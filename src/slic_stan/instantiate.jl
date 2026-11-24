@@ -80,12 +80,13 @@ const _STAN_REJECTION = isdefined(BridgeStan, :StanDomainError) ?
     getfield(BridgeStan, :StanDomainError) : Union{}
 
 """
-    StanBlocks.StanTarget
+    StanBlocks.StanTarget(model::BridgeStan.StanModel; nan_on_error=true)
 
 The log-density target `instantiate` returns: a compiled Stan program with its
 data, implementing the `LogDensityProblems` interface on the unconstrained
 scale (`propto=true`, `jacobian=true`). `target.model` is the
-`BridgeStan.StanModel`.
+`BridgeStan.StanModel`. For Stan text compiled with `stan_library`, construct
+it as `StanBlocks.StanTarget(BridgeStan.StanModel(library, stan_json))`.
 
 An evaluation that Stan rejects, as its own samplers do, answers `-Inf` with a
 `NaN`-filled gradient (and Hessian): a `std::domain_error`, raised by a failed
