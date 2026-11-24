@@ -632,6 +632,6 @@ function _instantiate_artifact(sc, data; path, make_args, nan_on_error, warn)
         make_args=String[arg for arg in make_args])
     # A published library is immutable, so constructing from it needs no build lock.
     lock(_native_constructor_lock) do
-        StanLogDensityProblems.StanProblem(library, data; nan_on_error, warn)
+        StanTarget(BridgeStan.StanModel(library, data; warn); nan_on_error)
     end
 end

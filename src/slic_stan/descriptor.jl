@@ -1464,7 +1464,8 @@ Run operation `name` of descriptor `d`. Errors loudly if `d` does not offer it
 # Per-operation contract
 
 - `:transpile` → `String`. Takes no keyword arguments.
-- `:instantiate`, `:fit` → a `StanLogDensityProblems.StanProblem` implementing
+- `:instantiate`, `:fit` → the `StanBlocks.StanTarget` that
+  [`stan_instantiate`](@ref StanBlocks.stan_instantiate) returns, implementing
   the `LogDensityProblems` interface. Data keyword arguments re-bind inputs
   before compiling (`stan_execute(d, :fit; y=newy)`); reserved
   `instantiate` keywords (`path`,
@@ -1475,7 +1476,7 @@ Run operation `name` of descriptor `d`. Errors loudly if `d` does not offer it
   - `draws` — one unconstrained parameter vector (`Vector{Float64}`), or a
     `Matrix` whose COLUMNS are such vectors, or a vector of them.
   - `seed::Int` — seeds BridgeStan's RNG for the generated-quantities draw.
-  Optional: `problem` — a `StanProblem` from a previous `:fit` / `:instantiate`,
+  Optional: `problem` — the target from a previous `:fit` / `:instantiate`,
   to skip recompilation. Any other keyword argument is forwarded to the
   compilation step exactly as for `:fit`.
   For a single draw each entry is a `Vector{Float64}` (length 1 for a scalar
@@ -1511,7 +1512,7 @@ _run_generated(role::Symbol) = (d::ModelDescriptor; draws=nothing, seed=nothing,
         "`stan_execute(d, :", role === :draw ? "predict" : "pointwise_loglik",
         "; draws=…, seed=…)` requires `draws`: one unconstrained parameter vector, ",
         "a matrix whose COLUMNS are such vectors, or a vector of them. Get them from ",
-        "a sampler run against the `StanProblem` that `:fit` returns."
+        "a sampler run against the target that `:fit` returns."
     )
     seed === nothing && error(
         "`stan_execute(d, :", role === :draw ? "predict" : "pointwise_loglik",
