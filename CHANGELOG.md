@@ -4,6 +4,21 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.72
+
+- **Fix: a sub-model called through a `GlobalRef` head embeds like its name.**
+  `mu ~ GlobalRef(Mod, :sub)(; X = Xdat)`, the head a producer writes for a
+  sub-model the model's own module cannot see (one living in a package
+  extension, say), traced the sub-model's body before its keywords bound its
+  data inputs, so the first data reference failed with `Could not find X in
+  model, builtin, … or Main!`. The same held for the `GlobalRef(mod, :sub)` that
+  macro hygiene writes for a name the model's module binds. Such a head now
+  resolves to the `SlicModel` or `@slic` sub-model function it names and embeds
+  it as the bare name and the spliced value do: the Stan program is identical,
+  and the body still prints the qualified name (`Mod.sub(; X = Xdat)`) rather
+  than `SlicModel(untraced; …)`. A `GlobalRef` head naming anything else
+  forwards as before (snag `globalref-submod-4e508e79`).
+
 ## v0.2.71
 
 - **Fix: a scalar `binomial_logit` observation gets its predictive draw.** Stan

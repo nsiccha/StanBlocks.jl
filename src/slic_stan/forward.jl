@@ -33,14 +33,17 @@ forward!(x::Function; info) = stan_expr(_slic_callable(x))
 # `mean` resolves to `stan.builtin.mean` (with a registered tracetype),
 # not `Statistics.mean` (which `_slic_callable` maps to it). Fall back to the
 # GlobalRef's native module only when nothing else matches.
-forward!(x::GlobalRef; info) = begin
+# `_globalref_value` is that lookup, returning the value before it is forwarded,
+# so a call head can dispatch on it (`_forward_head(::GlobalRef)` below).
+_globalref_value(x::GlobalRef; info) = begin
     rv = _try_symbol_lookup(x.name; info)
-    rv === nothing || return forward!(rv; info)
+    rv === nothing || return rv
     isdefined(x.mod, x.name) || error(
         "Could not resolve $x — not in SLIC scope (model/builtin/mod/Main) and not defined in $(x.mod)."
     )
-    forward!(getproperty(x.mod, x.name); info)
+    getproperty(x.mod, x.name)
 end
+forward!(x::GlobalRef; info) = forward!(_globalref_value(x; info); info)
 _try_symbol_lookup(x::Symbol; info) = begin
     x in keys(info) && return info[x]
     _is_builtin_name(x) && return getproperty(builtin, x)
@@ -101,6 +104,15 @@ _forward_call_args(x::CanonicalExpr, resolved_head; info) = forward!(x.args; inf
 _forward_head(v, info) = forward!(v; info)
 _forward_head(v::SlicModel, info) = v
 _forward_head(v::SubmodelFn, info) = v
+# A `GlobalRef` head (a producer's `GlobalRef(Mod, :name)`, printed `Mod.name`,
+# naming a sub-model the model's own module cannot see, or the one macro hygiene
+# writes for a name the module binds) resolves by the same lookup as
+# `forward!(::GlobalRef)`, then takes the head semantics of the value it names:
+# a `SlicModel`/`SubmodelFn` stays an untraced callee, everything else forwards
+# as before. A dotted `Mod.name(…)` written in a body is not a `GlobalRef`: it
+# reads the Module binding `Mod`, which a body does not resolve (decision `3bbtrv`).
+# Snag `globalref-submod-4e508e79`, reported by BayesianRegressionModels.
+_forward_head(v::GlobalRef, info) = _forward_head(_globalref_value(v; info), info)
 # Julia's built-in constants (`pi`, `ℯ`, …) are `Irrational`s that RESOLVE to a
 # scalar real literal (decision `3bbtrv`, `_forward_module_value(::Irrational)`),
 # so the bare constant already works: `pi` emits `3.141592653589793`. Written
