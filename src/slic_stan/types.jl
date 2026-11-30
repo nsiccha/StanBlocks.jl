@@ -126,8 +126,12 @@ mutable struct TraceContext
     # Inlined helpers' locals first bound inside an `if` branch at model
     # scope: out of scope after it (forward.jl `_forward_if!`).
     branch_locals::Set{Symbol}
+    # Indexed model bodies and demand depth for forward parameter references.
+    # Keys are the scope's binding dictionaries, shared by `remake(info; …)`.
+    parameter_scopes::IdDict{Any,Any}
+    parameter_demand::Int
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}())
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0)
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value

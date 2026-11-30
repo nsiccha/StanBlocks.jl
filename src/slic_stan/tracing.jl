@@ -524,6 +524,10 @@ Descends forwards through the expression tree. Basically _always_ returns a Stan
 """
 function forward! end
 forward!(x::SlicModel; info=StanModel()) = begin
+    info, body = _prepare_model_body(x, info)
+    _forward_model_body(body; info)
+end
+_prepare_model_body(x::SlicModel, info) = begin
     info = remake(info; mod=x.mod)
     raw_body = model(x)
     # A partly missing vector observed whole (`y ~ dist(…)`) takes §14's
@@ -546,9 +550,7 @@ forward!(x::SlicModel; info=StanModel()) = begin
     raw_body = isempty(series) ? raw_body : _missing_series_prelude(raw_body, series; info)
     body = canonical(raw_body)
     _reject_model_control_flow(body)
-    context = _trace_context(info)
-    context === nothing || (context.root_body = body)
-    forward!(body; info)
+    info, body
 end
 
 isexpr(h) = Base.Fix2(isexpr, h)
@@ -767,9 +769,12 @@ forward!(x::Symbol; info) = begin
     # while the compiler-owned loop is being traced.
     promoted = _plate_promoted_reference(x, info)
     promoted === nothing || return promoted
+    _resolve_submodel_input!(info, x)
     if x in keys(info)
         return info[x]
     end
+    parameter = _forward_parameter_reference(x, info)
+    parameter === nothing || return parameter
     _is_builtin_name(x) && return forward!(getproperty(builtin, x); info)
     mod = get_module(info)
     if isdefined(mod, x)

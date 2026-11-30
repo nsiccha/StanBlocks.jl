@@ -54,6 +54,43 @@ also covers partly-missing vectors and observations indexed by an annotated
 loop inside the component. An outer plate cannot repeat that whole observation
 in every cell: observe it outside that plate or index the data by cell.
 
+## Reading a component's parameters early
+
+A parameter introduced by a later `~` statement can be read early, including
+by its flattened name inside a component. This also lets a calculation feed
+back into that component:
+
+```@example composition
+const scaled_component = @slic begin
+    scale ~ std_normal(; lower=0.0)
+    return scale * supplied
+end
+feedback = @slic (; y=0.4) begin
+    supplied = effect_scale + 1.0
+    effect ~ scaled_component(; supplied)
+    y ~ normal(effect, 1.0)
+end
+println(stan_code(feedback))
+```
+
+`effect_scale` is declared and sampled once. SLIC resolves the parameter's
+dependencies before tracing the calculation that reads it, and waits until
+the call's position to evaluate the component's remaining body. With `y`
+omitted, the same dependency order places the prior draw before its uses in
+generated quantities. Existing fitted parameters remain available during
+population replay; parameters whose declarations depend on held-out inputs
+are redrawn as usual.
+
+This visibility applies to parameters, including nested names such as
+`outer_inner_scale`. Computed values and a component's returned result still
+require declaration before use. A declaration or prior that depends on its
+own parameter through another calculation is rejected as a dependency cycle.
+Named submodels select their overload using positional argument types, so
+those arguments must be resolvable before the body is chosen; keyword inputs
+can carry the feedback shown above.
+This applies at model and submodel scope; plate and scan loops retain their
+existing declaration rules.
+
 ## Replacement
 
 `Base.merge` with a quoted statement replaces the declaration with the same

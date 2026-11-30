@@ -45,7 +45,10 @@ _globalref_value(x::GlobalRef; info) = begin
 end
 forward!(x::GlobalRef; info) = forward!(_globalref_value(x; info); info)
 _try_symbol_lookup(x::Symbol; info) = begin
+    _resolve_submodel_input!(info, x)
     x in keys(info) && return info[x]
+    parameter = _forward_parameter_reference(x, info)
+    parameter === nothing || return parameter
     _is_builtin_name(x) && return getproperty(builtin, x)
     mod = get_module(info)
     if isdefined(mod, x)
@@ -844,7 +847,9 @@ forward!(x::BlockExpr; info) = _with_trace_state(info, :inline_pending, Any[]) d
     _with_stmt_frame(info, x.args) do frame
         for (i, arg) in enumerate(x.args)
             _at_stmt!(frame, i)
-            resolved = forward!(arg; info)
+            scope = _parameter_scope(info)
+            resolved = scope !== nothing && scope.body === x ?
+                _forward_indexed_statement(scope, i) : forward!(arg; info)
             # A partly missing series a scan of this statement consumed is,
             # from the next model-body statement on, its completed series.
             root_body && _bind_completed_series!(info)
@@ -2007,6 +2012,9 @@ _unsupported_dirichlet_frame(name, where) = error(
     "for ", where, " yet; drop `frame` to keep Stan's own simplex.")
 forward!(x::SamplingExpr{Symbol}; info) = begin
     name, rhs = x.args
+    _resolve_submodel_input!(info, name)
+    embedded = _forward_prepared_submodel(name, info)
+    embedded === nothing || return embedded
     rhs, frame = _take_dirichlet_frame(rhs; info)
     isempty(frame) || return _forward_framed_sampling!(x, name, rhs, frame; info)
     # A whole ragged-vector OBSERVATION fed to a top-level distribution is

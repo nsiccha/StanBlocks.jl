@@ -4,6 +4,16 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.83
+
+- **New: sampled parameters are visible before their declaring statement.** A model
+  can read a later submodel's flattened parameter, including when the
+  calculation feeds back into that submodel through a keyword. The compiler
+  resolves each parameter and its prerequisites once, preserving dependency
+  order for fitting, prior prediction and population replay. Computed values
+  still require declaration before use, and cyclic declaration/prior
+  dependencies are rejected (snag `slic-statement-c-e15bc0bd`).
+
 ## v0.2.82
 
 - Return a structured parse diagnostic when Julia's `Meta.ParseError` has no

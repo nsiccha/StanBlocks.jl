@@ -9,6 +9,7 @@ include("identifiers.jl")
 @nospecialize
 include("tracing.jl")
 include("forward.jl")
+include("parameter_dependencies.jl")
 include("passes.jl")
 
 include("functions.jl")
