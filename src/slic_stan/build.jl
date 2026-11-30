@@ -210,7 +210,37 @@ function _installed_bridgestan_home()
     realpath(home)
 end
 
-_build_file_digest(path) = isfile(path) ? bytes2hex(open(SHA.sha256, path)) : nothing
+# Keep the content digest, not the build context: environment variables, path
+# resolution and directory stamps must still be checked on every lookup.
+const _build_file_digests = Dict{String,Tuple{Base.Filesystem.StatStruct,String}}()
+const _build_file_digests_lock = ReentrantLock()
+const _BUILD_FILE_DIGEST_LIMIT = 256
+_build_file_state(s) = (s.device, s.inode, s.mode, s.size, s.mtime, s.ctime)
+
+function _build_file_digest(path)
+    path = abspath(path)
+    lock(_build_file_digests_lock) do
+        state = stat(path)
+        if !isfile(state)
+            pop!(_build_file_digests, path, nothing)
+            return nothing
+        end
+        cached = get(_build_file_digests, path, nothing)
+        if cached !== nothing && _build_file_state(first(cached)) == _build_file_state(state)
+            return last(cached)
+        end
+        digest = bytes2hex(open(SHA.sha256, path))
+        # A concurrent build can replace or write this file while it is read.
+        # Never retain that read as the digest of a later file state.
+        if _build_file_state(stat(path)) == _build_file_state(state)
+            if !haskey(_build_file_digests, path) && length(_build_file_digests) >= _BUILD_FILE_DIGEST_LIMIT
+                empty!(_build_file_digests)
+            end
+            _build_file_digests[path] = (state, digest)
+        end
+        return digest
+    end
+end
 
 # BridgeStan's model rules read files that every model build shares: `stanc`
 # (`%.hpp : %.stan $(STANC)`), and the bridge object and Stan Math libraries a
@@ -452,7 +482,10 @@ end
 _default_build_dir() = abspath(get(ENV, "STANBLOCKS_BUILD_DIR", joinpath(tempdir(), "stanblocks")))
 function _default_build_path(sc, context=(;); filename="model.stan")
     directory = _default_build_dir()
-    key = bytes2hex(SHA.sha256(JSON.json((; source=sc, context, filename, directory))))
+    # On Julia 1.10 both String and CodeUnits hash the whole string in each
+    # SHA block's alias check (JuliaLang/julia#62566). A byte vector is linear
+    # and preserves the exact JSON bytes and hence every existing artifact key.
+    key = bytes2hex(SHA.sha256(Vector{UInt8}(JSON.json((; source=sc, context, filename, directory)))))
     # Distinct C++ programs also need distinct model class/namespace names,
     # independently of the dynamic loader's library-path identity.
     stem = splitext(filename)[1]
