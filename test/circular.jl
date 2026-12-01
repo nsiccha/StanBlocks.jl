@@ -1,5 +1,5 @@
 @testitem "slic: circular declarations preserve angular laws and sampling coordinates" tags=[:slic, :regression, :descriptor, :stanc, :bridgestan] begin
-    using StanBlocks, Random, Statistics, SpecialFunctions
+    using StanBlocks, Random, Statistics, StanBlocks.SpecialFunctions
     import BridgeStan
 
     model(body; data...) = StanBlocks.SlicModel(body, (; data...), @__MODULE__)
@@ -114,7 +114,7 @@
 end
 
 @testitem "slic: circular priors re-draw on the principal interval" tags=[:slic, :regression, :bridgestan] begin
-    using StanBlocks, Random, Statistics, SpecialFunctions
+    using StanBlocks, Random, Statistics, StanBlocks.SpecialFunctions
     import BridgeStan
     prior = @slic (; n=2, mu=8.9, kappa=2.0) begin
         theta::circular ~ von_mises(mu, kappa)
@@ -154,7 +154,7 @@ end
 end
 
 @testitem "slic: a circular real-line prior is truncated to the principal interval" tags=[:slic, :regression, :stanc, :bridgestan] begin
-    using StanBlocks, SpecialFunctions
+    using StanBlocks, StanBlocks.SpecialFunctions
     import BridgeStan
     function checked(m)
         result = StanBlocks.stanc_check(stan_code(m); warn_pedantic=false)

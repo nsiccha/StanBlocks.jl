@@ -10,6 +10,15 @@ Such a local's qualifier is now the maximum over its writes, and its binding,
 updates and loops land in one block. Every helper below is defined twice, as a
 Stan function and inlined, and each model is traced with both: the two programs
 must have the same unconstrained coordinates and the same density.
+
+A helper `while` loop had no model-scope route at all (todo 13n9w1n). It is
+emitted whole in one block, because its condition reads what its body carries
+between iterations, and the locals it writes take the condition's qualifier
+too. Stan allows no integer at the top of transformed parameters, so a loop
+with an integer counter bound outside it runs in the model block, with
+everything that reads its locals. The same holds for a real accumulator whose
+update reads an integer accumulator in a `for` loop (`h_intacc`): its binding
+and that update were split over two blocks before.
 """
 @testmodule InlineReboundFixtures begin
     using StanBlocks
@@ -77,6 +86,89 @@ must have the same unconstrained coordinates and the same density.
             v = x .* 1.0
             v .= v .+ b
             sum(v)
+        end)),
+        # An integer counter bound before the loop.
+        h_while = (b -> 3b, 3.0, :(h_while(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            i = 1
+            while i <= n
+                acc += x[i] * b
+                i += 1
+            end
+            acc
+        end)),
+        # A plain rebind only; the condition reads the rebound real local.
+        h_while_rebind = (b -> b + ceil(3 - b), 1.0, :(h_while_rebind(x::vector[n], b::real)::real = begin
+            acc = b
+            while acc < 3.0
+                acc = acc + x[1]
+            end
+            acc
+        end)),
+        # Only the condition reads the parameter: the trip count depends on it.
+        h_while_cond = (b -> ceil(b + 2.5), 0.0, :(h_while_cond(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            while acc < b + 2.5
+                acc += x[1]
+            end
+            acc
+        end)),
+        # A fresh binding in the body and a loop-carried pair.
+        h_while_carried = (b -> 4b, 4.0, :(h_while_carried(x::vector[n], b::real)::real = begin
+            s = 0.0
+            t = 0.0
+            i = 1
+            while i <= n
+                xi = x[i]
+                t += s
+                s += xi * b
+                i += 1
+            end
+            t + s
+        end)),
+        h_while_for = (b -> 6b, 6.0, :(h_while_for(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            r = 0
+            while r < 2
+                for i in 1:n
+                    acc += x[i] * b
+                end
+                r += 1
+            end
+            acc
+        end)),
+        # The counter is bound inside the `for` body: a local of that body.
+        h_for_while = (b -> 4b, 4.0, :(h_for_while(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            for i in 1:n
+                j = 1
+                while j <= i
+                    acc += x[j] * b
+                    j += 1
+                end
+            end
+            acc
+        end)),
+        # A real accumulator whose update reads an integer accumulator.
+        h_intacc = (b -> 5b, 5.0, :(h_intacc(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            k = 0
+            for i in 1:n
+                k += 1
+                acc += k * x[i] * b
+            end
+            acc
+        end)),
+        # The same through a fresh binding in the loop body.
+        h_intacc_tmp = (b -> 10b, 10.0, :(h_intacc_tmp(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            k = 0
+            for i in 1:n
+                k += 1
+                w = k * 2.0
+                acc += w * x[i] * b
+            end
+            acc
         end)),
     )
     const D = (; x = [1.0, 2.0], y = [0.1, 0.2, 0.3])
@@ -183,6 +275,38 @@ end
     code = stan_code(INLINE.per[(:model, :h_carried)])
     @test !occursin("for(", stan_block(code, "transformed data"))
     @test count("for(", stan_block(code, "transformed parameters")) == 1
+    # A `while` loop is emitted once, whole, in the block of the locals it writes.
+    loops(f, block; ctx=:model) = count("while(", stan_block(stan_code(INLINE.per[(ctx, f)]), block))
+    for f in (:h_while_rebind, :h_while_cond)
+        @test loops(f, "transformed parameters") == 1
+        @test loops(f, "transformed data") == 0
+        @test loops(f, "model") == 0
+    end
+    # An integer counter bound at model scope: the loop, its locals and their
+    # reader `mu` are model-block locals, recomputed in generated quantities.
+    for f in (:h_while, :h_while_carried, :h_while_for)
+        code = stan_code(INLINE.per[(:model, f)])
+        @test !occursin("__il_", stan_block(code, "transformed parameters"))
+        @test !occursin("mu", stan_block(code, "transformed parameters"))
+        @test count("while(", stan_block(code, "model")) == 1
+        @test count("while(", stan_block(code, "generated quantities")) == 1
+    end
+    # A counter bound in a `for` body is a local of that body, in any block.
+    @test loops(:h_for_while, "transformed parameters") == 1
+    @test loops(:h_for_while, "model") == 0
+    for f in keys(InlineReboundFixtures.HELPERS)
+        startswith(String(f), "h_while") || continue
+        @test loops(f, "transformed parameters"; ctx=:plate) == 1
+        @test loops(f, "generated quantities"; ctx=:gq_only) == 1
+        @test loops(f, "model"; ctx=:gq_only) == 0
+        @test loops(f, "transformed data"; ctx=:data_only) == 1
+    end
+    # A binding and the updates that read an integer accumulator share a block.
+    for f in (:h_intacc, :h_intacc_tmp)
+        code = stan_code(INLINE.per[(:model, f)])
+        @test !occursin("acc__il_", stan_block(code, "transformed parameters"))
+        @test occursin(r"real acc__il_\d+ = 0.0;", stan_block(code, "model"))
+    end
     @test stanc_compiles(INLINE.all_model)
     @test stanc_compiles(INLINE.all_plate)
 end
