@@ -1577,7 +1577,9 @@ forward!(x::AssignmentExpr{Symbol}; info) = begin
     name, rhs = x.args
     promoted = _plate_promoted_target(name; info)
     promoted === nothing || return _forward_plate_assignment!(x, name, promoted, rhs; info)
-    name in keys(info) && _is_submodel_info(info) && return nothing
+    # A sub-model binding seen again keeps its first value. An inlined helper's
+    # local is never such a binding: its helper body rebinds it.
+    name in keys(info) && _is_submodel_info(info) && !_is_inline_local_name(name) && return nothing
     resolved = forward!(rhs; info)
     _check_assignment_rhs(name, resolved)
     center_type(resolved) === types.void && error(
@@ -1620,7 +1622,66 @@ _forward_updating_assignment!(x::CanonicalExpr; info) = begin
     _check_integer_quotient_update(x, args)
     rv = _trace_stan_expr(remake(x, args...), info)
     _tombstone_reassigned!(x.args[1]; info)
+    _maybe_mark_reassigned!(x.args[1], rv; info)
     rv
+end
+# An inlined helper's body runs at the call site's scope, so at model scope its
+# locals are model-scope bindings (`acc__il_1`). Where the helper's own body
+# rebinds one (`acc += x[i] * b`, `acc = acc + …` in a loop), the binding is no
+# single assignment: its qualifier is the maximum over all its writes, as a
+# compiler fill's is (`forward!(::AssignmentExpr)` below). The binding, each
+# update and the loops around them then route by that final qualifier to one
+# block (passes.jl `distribution_blocks`). Before todo 1w10ifc an update failed
+# with "distribution_blocks not defined for non-void StanExpr" (`+=`) or
+# `name ∉ keys(info)` (`=`). User-written model-scope names stay single-assignment.
+# The mark lives on the trace, not on the binding's type: a plain `mu = acc`
+# copies `acc`'s type metadata onto `mu`.
+_mark_reassigned!(name::Symbol, rhs; info) = begin
+    base = info[name]
+    info[name] = remake(base; qual=_promote_qual(qual(base), qual(rhs)), cv=cv(base) || cv(rhs))
+    context = _trace_context(info)
+    context === nothing || push!(context.reassigned, expr(info[name]))
+    nothing
+end
+_maybe_mark_reassigned!(name::Symbol, rhs; info) =
+    (_is_model_decl_scope(info) && _is_inline_local_name(name) && name in keys(info)) ?
+        _mark_reassigned!(name, rhs; info) : nothing
+_maybe_mark_reassigned!(::Any, rhs; info) = nothing
+# A helper loop carries values between iterations: in `for i …; t += s; s += b;
+# end`, `t += s` was traced while `s` still read as data. So once a loop that
+# updates a rebound local is traced, every inline local it writes takes the
+# largest qualifier among them and is routed by it (`_mark_reassigned!`), before
+# anything after the loop reads those locals: the loop's updates land in one
+# block. A local the loop body binds afresh (an element `v = x[i]`, a `tmp = …`)
+# is loop scratch, as in a plate cell: each block's copy of the loop that reads it
+# recomputes it (passes.jl `_loop_select`). Returns the body to emit.
+_settle_loop_rebinds!(body; info) = begin
+    _is_model_decl_scope(info) || return body
+    root = _plate_root_info(info)
+    context = _trace_context(root)
+    (context === nothing || isempty(context.reassigned)) && return body
+    isempty(_reassigned_updates!(Symbol[], body; info=root)) && return body
+    written = filter!(k -> k in keys(root), _inline_loop_writes!(Symbol[], body))
+    q = foldl((q, k) -> _promote_qual(q, qual(root[k])), written; init=:undefined)
+    c = any(k -> cv(root[k]), written)
+    for k in written
+        push!(context.reassigned, k)
+        (qual(root[k]) === q && cv(root[k]) == c) && continue
+        T = type(remake(root[k]; qual=q, cv=c))
+        info isa SubModel ? _set_aliased!(info, k, T) : (root[k] = StanExpr(k, T))
+    end
+    remake(body, Any[_is_inline_binding(s) ? CanonicalExpr(_loop_scratch, s) : s for s in body.args]...)
+end
+_is_inline_binding(x) = (n = _loop_scratch_name(x); n isa Symbol && _is_inline_local_name(n))
+# The inline locals a traced loop body binds, updates or fills, at any depth.
+_inline_loop_writes!(acc, x) = acc
+_inline_loop_writes!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _inline_loop_writes!(acc, a), x); acc)
+_inline_loop_writes!(acc, x::StanExpr) = _inline_loop_writes!(acc, expr(x))
+_inline_loop_writes!(acc, x::CanonicalExpr) = _inline_loop_writes!(acc, x.args)
+_inline_loop_writes!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
+    k = _base_lhs_symbol(x.args[1])
+    k isa Symbol && _is_inline_local_name(k) && !(k in acc) && push!(acc, k)
+    acc
 end
 # `m /= 2` is `m = m / 2`, a real in Julia (`_lower_integer_quotient`), which an
 # integer `m` cannot hold; Stan would round toward zero instead.
@@ -1638,8 +1699,9 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
     name, rhs = x.args
     promoted = _plate_promoted_target(name; info)
     promoted === nothing || return _forward_plate_assignment!(x, name, promoted, rhs; info)
-    if name in keys(info) && !_is_model_decl_scope(info)
-        # `name` is already bound and we are inside a `@deffun` body → this is a
+    if name in keys(info) && (!_is_model_decl_scope(info) || _is_inline_local_name(name))
+        # `name` is already bound and we are inside a `@deffun` body (or an
+        # inlined helper's body, whose renamed locals it rebinds) → this is a
         # REASSIGNMENT, not a fresh declaration. A bare-symbol `=` LHS otherwise renders
         # as a Stan DECLARATION (`T name = rhs;`, show.jl `AssignmentExpr{<:StanExpr{Symbol}}`),
         # which double-declares an existing local and stanc rejects it. Stan permits
@@ -1658,6 +1720,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
             "`", name, " = …` stores a real into the integer `", name, "` (`/` gives a ",
             "real, as in Julia). Write `÷` for integer division, or bind a real local.")
         _tombstone_reassigned!(name; info)
+        _maybe_mark_reassigned!(name, rhs; info)
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], rhs), info)
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
@@ -5079,9 +5142,10 @@ end
 # sugar's `tmp = …` (user decision `1rgglep`). Outside a plate they are unchanged.
 # LOCKSTEP: `_inline_local_name`, `_comprehension_result_name`.
 _inline_local_name(name, id) = Symbol(name, "__il_", id)
-_is_trace_scratch_name(s::Symbol) = let str = String(s)
-    occursin(r"__il_\d+$", str) || occursin(r"comprehension_result__lc_\d+$", str)
-end
+_is_inline_local_name(s::Symbol) = occursin(r"__il_\d+$", String(s))
+_is_inline_local_name(_) = false
+_is_trace_scratch_name(s::Symbol) =
+    _is_inline_local_name(s) || occursin(r"comprehension_result__lc_\d+$", String(s))
 _is_trace_scratch_name(_) = false
 # The names a statement writes: a plain or typed binding's name, a declaration's,
 # a fill's base, and the bases a fill loop writes; `nothing` for any statement
@@ -5090,7 +5154,7 @@ _scratch_writes(x) = nothing
 _scratch_writes(x::DocumentExpr) = _scratch_writes(x.args[2])
 _scratch_writes(x::StanExpr) = _scratch_writes(expr(x))
 _scratch_writes(x::DeclExpr) = (_decl_lhs_symbol(x),)
-_scratch_writes(x::AssignmentExpr) = let b = _base_lhs_symbol(x.args[1])
+_scratch_writes(x::Union{AssignmentExpr,UpdatingExpr}) = let b = _base_lhs_symbol(x.args[1])
     b isa Symbol ? (b,) : nothing
 end
 _scratch_writes(x::ForExpr) = begin
@@ -7327,6 +7391,7 @@ forward!(x::ForExpr; info) = begin
     body = _with_compiler_loop(info) do
         _with_loop_scope(() -> forward!(body; info), info)
     end
+    body = _settle_loop_rebinds!(body; info)
     pop!(info, idx)
     _trace_stan_expr(remake(x, remake(head, emitted_idx, idx_range), body), info)
 end

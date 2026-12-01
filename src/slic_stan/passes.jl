@@ -218,6 +218,12 @@ backward!(x::AssignmentExpr; info) = begin
         # A data-only fill (`qual == :data`, transformed data) needs neither.
         info[key] = remake(info[key]; qual=:quantities)
         remake(x, remake(lhs2, qual=:quantities), rhs)
+    elseif key isa Symbol && _is_reassigned(key; info)
+        # A rebound inline local no likelihood reads: its binding and every update
+        # follow its consumers to generated quantities, by the entry they all route
+        # by (`_assignment_qual`). Its sources stay unmarked, as for a slice fill.
+        qual(info[key]) == :parameter && (info[key] = remake(info[key]; qual=:quantities))
+        remake(x, info[key], x.args[2])
     elseif qual(lhs) == :parameter
         lhs2, rhs = x.args
         # An ordinary whole-variable prior-only assignment moves to generated
@@ -417,14 +423,44 @@ backward!(x::StanExpr{<:DeclExpr}; info) = x
 # `info` here. Re-scope the index, `backward!` only the body (the head is structural
 # `i = 1:n`), then pop — mirroring `forward!(::ForExpr)`. The base vars filled in the
 # body keep their `forward!`-promoted qual (this doesn't touch them).
+#
+# A loop that updates rebound inline locals carries values between iterations:
+# in `for i …; t += s; s += b; end`, the reverse pass reaches `s += b` before
+# `t += s` has marked `s`. Repeat the pass until no such local gains likelihood
+# reach (marks only grow, so this ends).
 backward!(x::StanExpr{<:ForExpr}; info) = begin
     fe = expr(x)
     head, body = fe.args
     idx = head.args[1]
     info[idx] = StanExpr(idx, StanType(types.int; qual=:data))   # :data — see forward!(::ForExpr)
-    rv = StanExpr(remake(fe, head, backward!(body; info)), type(x))
+    updated = _reassigned_updates!(Symbol[], body; info)
+    reached() = count(k -> lqual(info[k]) == :affects_likelihood, updated)
+    rv = nothing
+    while true
+        before = reached()
+        rv = StanExpr(remake(fe, head, backward!(body; info)), type(x))
+        reached() == before && break
+    end
     pop!(info, idx)
     rv
+end
+# The rebound inline locals a statement updates, at any depth.
+_reassigned_updates!(acc, x; info) = acc
+_reassigned_updates!(acc, x::Union{Tuple,Vector}; info) =
+    (foreach(a -> _reassigned_updates!(acc, a; info), x); acc)
+_reassigned_updates!(acc, x::CanonicalExpr; info) = _reassigned_updates!(acc, x.args; info)
+_reassigned_updates!(acc, x::StanExpr; info) = _reassigned_updates!(acc, expr(x); info)
+_reassigned_updates!(acc, x::StanExpr{<:UpdatingExpr}; info) = begin
+    key = _reassigned_key(expr(x).args[1]; info)
+    key === nothing || key in acc || push!(acc, key)
+    _reassigned_updates!(acc, expr(x).args[2]; info)
+end
+# An update of a rebound inline local reads its sources only for a likelihood
+# that reads the local; otherwise they stay unmarked and follow it.
+backward!(x::StanExpr{<:UpdatingExpr}; info) = begin
+    key = _reassigned_key(expr(x).args[1]; info)
+    key === nothing || lqual(info[key]) == :affects_likelihood || return x
+    StanExpr(backward!(expr(x); info), backward!(type(x); info))
 end
 backward!(x::StanExpr; info) = StanExpr(backward!(expr(x); info), backward!(type(x); info))
 backward!(x::StanExpr{Symbol}; info) = begin
@@ -448,7 +484,10 @@ backward!(x::StanExpr{Symbol}; info) = begin
     # occurrence forwarded earlier carries none: keep the current entry, as for
     # the ragged-density certificate. Data an observed `@scan` reads back is
     # marked after its loop is traced, likewise (`scan_observed`).
+    # A rebound inline local's earlier occurrences predate its later writes'
+    # qualifier (forward.jl `_mark_reassigned!`): keep the current entry too.
     certified = key in keys(info) && (get(type(info[key]).info, :ragged_density, false) ||
+        _is_reassigned(key; info) ||
         !isempty(_slice_records(info[key])) || !isempty(_slice_observations(info[key])) ||
         _scan_observed(info[key]) !== nothing)
     source = certified ? info[key] : x
@@ -785,12 +824,23 @@ _draw_reads(e::CanonicalExpr, x::StanExpr) =
     _is_rng_callee(head(e)) ? [_stan_snippet(x)] : _draw_reads(e.args)
 _draw_reads(_, x::StanExpr) = String[]
 _stan_snippet(x) = sprint(io -> show(nobreak(StanIO(io)), x))
-distribution_blocks(x::AssignmentExpr; info) = if qual(x) == :data
+distribution_blocks(x::AssignmentExpr; info) = if _assignment_qual(x; info) == :data
     (:transformed_data, )
-elseif qual(x) == :parameter
+elseif _assignment_qual(x; info) == :parameter
     _transform_blocks(x; info)
 else
     (:generated_quantities, )
+end
+# A rebound inline local (forward.jl `_mark_reassigned!`) is routed by its final
+# qualifier, the maximum over all its writes, so its binding lands with its updates.
+_is_reassigned(key::Symbol; info) = let context = _trace_context(info)
+    context !== nothing && key in context.reassigned && key in keys(info)
+end
+_reassigned_key(lhs; info) = let key = _base_lhs_symbol(lhs)
+    key isa Symbol && _is_reassigned(key; info) ? key : nothing
+end
+_assignment_qual(x::AssignmentExpr; info) = let key = _reassigned_key(x.args[1]; info)
+    key === nothing ? qual(x) : qual(info[key])
 end
 distribution_blocks(x::SamplingExpr; info) = if qual(x) == :data
     cv(x.args[1]) || _reject_draw_in_likelihood(x; info)
@@ -923,13 +973,21 @@ distribution_blocks(x::StanExpr{<:DeclExpr}; info) = begin
 end
 distribution_blocks(x::StanExpr{<:CanonicalExprV{:(=)}}; info) =
     _qual_blocks(qual(info[_base_lhs_symbol(expr(x))]), x; info)
+# An update of a rebound inline local (`acc += …`, `acc = acc + …`) goes with
+# its binding. No other update reaches model scope.
+distribution_blocks(x::StanExpr{<:UpdatingExpr}; info) = let key = _reassigned_key(expr(x).args[1]; info)
+    key === nothing && error(
+        "Updating assignment `", x, "` reached model scope, but `", _base_lhs_symbol(expr(x).args[1]),
+        "` is no local of an inlined helper; only a helper body may rebind a name.")
+    _qual_blocks(qual(info[key]), x; info)
+end
 # A compiler-injected `for` loop whose body is fills (Feature-1 ragged-simplex:
 # `for(g in 1:G) p_flat[lo:hi] = simplex_jacobian(...)`, G data-sized so it can't
 # unroll). Route the WHOLE loop by the coarse (max) qual over the base vars its body
 # fills — the same coarse-graining as a bare fill, one level into the body. The loop
 # emits intact (`show(::ForExpr)`) into the chosen block.
 _fill_base(x::StanExpr) = _fill_base(expr(x))
-_fill_base(x::AssignmentExpr) = _base_lhs_symbol(x.args[1])
+_fill_base(x::Union{AssignmentExpr,UpdatingExpr}) = _base_lhs_symbol(x.args[1])
 _fill_base(x) = nothing
 _for_body_qual(fe::ForExpr, info) = begin
     q = :undefined
@@ -970,7 +1028,7 @@ _loop_scratch_backward!(x::StanExpr; info) = StanExpr(_loop_scratch_backward!(ex
 _loop_scratch_backward!(x::AssignmentExpr; info) = remake(x, x.args[1], backward!(x.args[2]; info))
 # A compiler local's declaration and fill loop (forward.jl `_trace_scratch_wrap`)
 # pass reach on as the same statements do outside a plate.
-_loop_scratch_backward!(x::StanExpr{<:Union{DeclExpr,ForExpr}}; info) = backward!(x; info)
+_loop_scratch_backward!(x::StanExpr{<:Union{DeclExpr,ForExpr,UpdatingExpr}}; info) = backward!(x; info)
 _loop_distribution_stmt(x, ::Val; info) = x
 _loop_distribution_stmts(x, v::Val; info) = Any[_loop_distribution_stmt(x, v; info)]
 _loop_distribution_stmt(x::StanExpr{<:ForExpr}, v::Val; info) = begin
