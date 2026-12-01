@@ -4,6 +4,22 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.73
+
+- **Fix: an inlined helper may rebind its own locals at model scope.** An
+  `@deffun @inline` helper whose body updates one of its locals, `acc += x[i] *
+  b` or `acc = acc + …` in a loop (also `-=`, `*=`, `/=` and `.=`), failed to
+  transpile when inlined at model scope, in a plate cell or in a called
+  sub-model: "distribution_blocks not defined for non-void StanExpr" for a
+  compound update, `name ∉ keys(info)` for a plain rebind. The same helper as a
+  Stan function always worked. Such a local now lives in the block its latest
+  inputs need (transformed data, transformed parameters, or generated
+  quantities when no likelihood reads it), with its binding, every update and
+  the loops around them in that one block, and a binding made fresh inside a
+  helper loop is loop scratch. The density equals the Stan-function helper's.
+  A `while` loop in an inlined helper still fails at model scope (todo
+  `13n9w1n`).
+
 ## v0.2.72
 
 - **Fix: a sub-model called through a `GlobalRef` head embeds like its name.**
