@@ -260,7 +260,8 @@ _restore_sampling_kwargs(new, old) = new
 # parameters take their own sampled path (`ragged_density`).
 _ordered_center(x) = center_type(x) in (types.ordered, types.positive_ordered)
 _gq_redrawable(x, rhs) = (!_ordered_center(x) || _exchangeable_prior(rhs)) &&
-    _restricted_redrawable(rhs) && _stochastic_redrawable(x, rhs)
+    _restricted_redrawable(rhs) && _stochastic_redrawable(x, rhs) &&
+    (center_type(x) !== types.circular || _circular_redrawable(rhs))
 # A row- or column-stochastic matrix re-draws only from its per-row (column)
 # dirichlet (`dirichlet_rows` / `dirichlet_columns`), whose `_rng` fills one
 # simplex per row (column). No other family draws a stochastic matrix, so any
@@ -313,8 +314,11 @@ _center_support(decl) =
 # a family never needs (docs `examples/isba-2024.md`). Its re-draw is exempt the
 # same way (`_ordered_redraw`).
 _builtin_family(family) = family isa Function && parentmodule(family) === builtin
-_implied_support(decl, rhs::StanExpr) =
-    expr(rhs) isa CanonicalExpr && _builtin_family(head(expr(rhs))) ? _center_support(decl) : (;)
+_implied_support(decl, rhs::StanExpr) = begin
+    c = expr(rhs)
+    c isa CanonicalExpr && _builtin_family(head(c)) || return (;)
+    center_type(decl) === types.circular ? _circular_support(c) : _center_support(decl)
+end
 _implied_support(decl, rhs) = (;)
 # A bounded `~` samples from the `truncated` call (`_normalised_truncation`): an
 # observation always, a parameter prior that stays in the model block whenever
@@ -1161,6 +1165,7 @@ _declared_data(x::StanExpr) = get(type(x).info, :declared_data, false)
 # builtin adds its own log-Jacobian to the target. The builtins take arrays of
 # vectors too, so a plate's `array[n] ordered[k]` carrier lowers the same way.
 Base.push!(b::ParametersBlock, x::StanExpr{Symbol}; info) =
+    center_type(x) === types.circular ? _declare_circular!(b, x; info) :
     _stick_cells(type(x)) ? _declare_stick_cells!(b, x; info) :
     _lowered_ordered(type(x)) ? _declare_lowered_ordered!(b, x; info) : _declare!(b, x; info)
 _lowered_ordered(t::StanType) = _ordered_center(t) && !isempty(constraints(t))
@@ -1370,6 +1375,7 @@ end
 # per-cell): bounds honoured, and the two families that CANNOT be re-drawn fail
 # here with the reason rather than deep inside `tracetype`/emission.
 _gq_redraw(lhs, rhs, token) = begin
+    center_type(lhs) === types.circular && return _circular_redraw(lhs, rhs, token)
     _check_redraw_improper(lhs, rhs)
     _ordered_center(lhs) && return _ordered_redraw(lhs, rhs, token)
     _check_redraw_resolves(lhs, rhs, redraw_rng_expr(token, rhs))

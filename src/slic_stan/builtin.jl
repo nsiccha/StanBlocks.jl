@@ -61,6 +61,9 @@ end
     conditioning_bisect conditioning_bracket_up conditioning_bracket_down
     neg_binomial_2_lccdf_precise neg_binomial_lccdf_precise binomial_lccdf_precise
     ordered_rejection_rng ordered_rejection_unsorted
+    # Circular declarations (circular.jl): the exposed angle, the auxiliary
+    # radius law, and the wrap of a generated draw onto the principal interval.
+    circular_angle circular_radius_log_density circular_wrap
     lower_clamping_cell_rng upper_clamping_cell_rng clamping_cell_rng
     jbroadcasted_rng
     # Sequential-marginalization families (forward filter): the general

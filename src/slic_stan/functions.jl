@@ -21,6 +21,9 @@ module types
     abstract type positive_ordered <: vector end
     abstract type complex <: anything end
     abstract type real <: complex end
+    # A model angle, lowered to two auxiliary coordinates when sampled.
+    # Its value and function signatures are ordinary Stan reals.
+    abstract type circular <: real end
     abstract type int <: real end
     # A boolean is an `int` (Stan has no bool array — it emits as `array[] int`),
     # so `bool[n]` behaves like `int[n]` under EVERY dispatch (arithmetic, `sum`,
@@ -62,7 +65,7 @@ function stan_code end
 const DECLARATION_TYPES = (
     :real, :int, :vector, :row_vector, :matrix, :ordered, :simplex, :positive_ordered,
     :cov_matrix, :corr_matrix, :cholesky_factor_cov, :cholesky_factor_corr,
-    :row_stochastic_matrix, :column_stochastic_matrix,
+    :row_stochastic_matrix, :column_stochastic_matrix, :circular,
 )
 # Types flow through SLIC like functions: wrap once on entry, then dispatch
 # via the resulting StanExpr's `tokenof{T}` center type. Sized forms and
@@ -74,6 +77,7 @@ stan_type(expr, value::Type{T}; kwargs...) where {T<:types.anything} = StanType(
 Base.show(io::IO, ::Type{T}) where {T<:types.anything} = print(io, T.name.name)
 # A `bool` has no Stan spelling — it IS an `int` on the Stan side.
 Base.show(io::IO, ::Type{<:types.bool}) = print(io, "int")
+Base.show(io::IO, ::Type{types.circular}) = print(io, "real")
 Base.show(io::IO, ::Type{T}) where {T<:types.func} = print(io, "func")#.parameters[1].name.name)
 Base.show(io::IO, ::Type{<:types.closure}) = print(io, "closure")
 Base.show(io::IO, ::Type{<:types.tup}) = print(io, "tuple(...)")
@@ -1674,6 +1678,7 @@ begin
     # identical Stan signature → "already declared". `center_type` stays `bool`
     # for the `getindex` mask dispatch; only the Stan-facing signature collapses.
     sigtype(x::Type{<:types.bool}) = types.int
+    sigtype(x::Type{types.circular}) = types.real
     sigtype(x::StanExpr) = sigtype(x.type)
     sigtype(x::StanType) = begin 
         ct = center_type(x)

@@ -92,6 +92,54 @@ Stan carrier when inference from the probability statement is insufficient.
 They belong to the model language; they do not require Julia types with those
 names to exist. [Arrays and loops](arrays.md) shows executable container forms.
 
+## Circular parameters
+
+An angle can cross the end of its displayed interval without crossing a
+sampling boundary. Declare it with `circular` (StanBlocks 0.2.73):
+
+```@example models
+direction = @slic (; y=0.3, mu=2.9, kappa=2.0) begin
+    theta::circular ~ von_mises(mu, kappa)
+    y ~ normal(cos(theta), 1.0)
+end
+println(stan_code(direction))
+```
+
+`theta` is a real transformed parameter in `[-π, π]`; the two endpoints
+represent the same direction. `theta::circular[n]` declares an array of
+angles, and `uniform(-pi, pi)` supplies a uniform angular prior. Write
+periodic likelihoods such as functions of `sin(theta)` and `cos(theta)` if
+the endpoints are meant to be identical. A nonperiodic expression in the
+displayed angle can introduce a discontinuity of its own.
+
+The compiler samples `theta_circular`, a two-vector for each angle, and
+computes `theta = atan2(v[2], v[1])`. It adds `normal_lpdf(norm2(v) | 1, 0.1)`
+to keep the auxiliary length near one. Integrating out that length leaves
+the written angular density up to a constant. This avoids the broad radial
+variation of a standard-normal two-vector, which can create a narrow wedge
+near zero when the direction is well determined. It does not guarantee a
+divergence-free fit.
+
+A built-in real-line family other than von Mises is truncated to `[-π, π]`,
+as a `lower=`/`upper=` bound truncates it: when the family's arguments are
+parameters, the model block carries the normaliser, so
+`theta::circular ~ normal(mu, 1)` leaves `mu` its written prior. A truncated
+density generally differs at its two ends, so prefer a periodic prior such
+as `von_mises` when the angle can reach the seam. A prior-only angle under
+von Mises or a built-in family is drawn directly on the same interval. A
+custom family or a distribution combinator keeps its own density on the
+principal interval and stays sampled in a prior-only program; when its angle
+is re-drawn under cross-validation, the family's own draw is wrapped to the
+interval.
+
+Circular declarations accept no bound or affine keyword arguments. They
+currently support scalars and one-dimensional arrays at model or submodel
+scope; plate and scan cells are not supported. Binding a circular variable
+conditions on its angle without adding auxiliary parameters.
+`stan_unc_names` reports the emitted auxiliary coordinates. An unannotated
+`theta ~ von_mises(...)` or `theta ~ uniform(-pi, pi)` retains its existing
+bounded-real representation.
+
 ## Inspection
 
 `stan_code` returns the complete program the compiler emits. Inspect it before

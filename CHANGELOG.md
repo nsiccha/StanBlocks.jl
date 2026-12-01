@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.73
+
+- **Circular parameters:** `theta::circular ~ von_mises(mu, kappa)` and
+  `theta::circular[n] ~ uniform(-pi, pi)` declare angles on `[-pi, pi]`.
+  Fitted angles use two auxiliary coordinates with length concentrated near
+  one and expose `atan2` as the transformed parameter. Their angular density
+  is the written prior; the radial law adds only a constant to its marginal.
+  A built-in real-line family other than von Mises is truncated to
+  `[-pi, pi]`, normaliser included when it depends on a parameter. Prior-only
+  von Mises and built-in-family angles draw directly in generated quantities.
+  Scalar and one-dimensional arrays work at model/submodel scope; circular
+  plate/scan cells are not supported. Ordinary unannotated real declarations
+  keep their existing interval transforms.
+
 ## v0.2.72
 
 - **Fix: a sub-model called through a `GlobalRef` head embeds like its name.**
