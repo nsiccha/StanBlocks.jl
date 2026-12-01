@@ -19,10 +19,20 @@ with an integer counter bound outside it runs in the model block, with
 everything that reads its locals. The same holds for a real accumulator whose
 update reads an integer accumulator in a `for` loop (`h_intacc`): its binding
 and that update were split over two blocks before.
+
+A helper `if` had no model-scope route either (todo 0lwjxrc). It is one unit
+too: the locals its branches update take its conditions' qualifier, and the
+whole statement lands in their block. A branch is a block of its own in Stan,
+so a name first bound inside one ends with it, and a helper that reads it
+after the `if` is refused with the remedy. A `for` loop that leaves early is
+refused as well, because it is copied per block; a `while` loop may `break` or
+`continue`. Two helpers here also failed as Stan functions: `while true`
+emitted `while(true)`, and `continue` threw while printing.
 """
 @testmodule InlineReboundFixtures begin
     using StanBlocks
     # Each helper's value for `x = [1, 2]`, as a function of `b`: (value, slope).
+    # A slope may be a function of `b` where the helper is piecewise.
     const HELPERS = (
         h_pluseq = (b -> 3b, 3.0, :(h_pluseq(x::vector[n], b::real)::real = begin
             acc = 0.0
@@ -170,6 +180,108 @@ and that update were split over two blocks before.
             end
             acc
         end)),
+        h_if = (b -> 2b, 2.0, :(h_if(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            for i in 1:n
+                if x[i] > 1.5
+                    acc += x[i] * b
+                end
+            end
+            acc
+        end)),
+        h_if_else = (b -> b, 1.0, :(h_if_else(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            for i in 1:n
+                if x[i] > 1.5
+                    acc += x[i] * b
+                else
+                    acc -= b
+                end
+            end
+            acc
+        end)),
+        # An `if` outside any loop, with a plain rebind.
+        h_if_clamp = (b -> min(2b, 1.0), b -> 2b > 1 ? 0.0 : 2.0, :(h_if_clamp(x::vector[n], b::real)::real = begin
+            acc = x[2] * b
+            if acc > 1.0
+                acc = 1.0
+            end
+            acc
+        end)),
+        # Only the condition reads the parameter: `k` depends on it all the same.
+        h_if_cond = (b -> (b > 0) + b, 1.0, :(h_if_cond(x::vector[n], b::real)::real = begin
+            k = 0.0
+            if b > 0.0
+                k = 1.0
+            end
+            k + b
+        end)),
+        h_if_chain = (b -> b < -0.1 ? -b : b < 0.5 ? 2b : b^2, b -> b < -0.1 ? -1.0 : b < 0.5 ? 2.0 : 2b,
+            :(h_if_chain(x::vector[n], b::real)::real = begin
+                v = 0.0
+                if b < -0.1
+                    v = -b
+                elseif b < 0.5
+                    v = 2 * b
+                else
+                    v = b * b
+                end
+                v
+            end)),
+        # A name bound and read inside one branch.
+        h_if_local = (b -> 4b, 4.0, :(h_if_local(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            for i in 1:n
+                if x[i] > 1.5
+                    t = x[i] * 2.0
+                    acc += t * b
+                end
+            end
+            acc
+        end)),
+        # An integer set under a parameter condition.
+        h_if_int = (b -> 2 * (b > 0) + b, 1.0, :(h_if_int(x::vector[n], b::real)::real = begin
+            k = 0
+            if b > 0.0
+                k = 1
+            end
+            k * 2.0 + b
+        end)),
+        h_while_if = (b -> 2b, 2.0, :(h_while_if(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            i = 1
+            while i <= n
+                if x[i] > 1.5
+                    acc += x[i] * b
+                end
+                i += 1
+            end
+            acc
+        end)),
+        h_while_break = (b -> 3b, 3.0, :(h_while_break(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            i = 1
+            while true
+                if i > n
+                    break
+                end
+                acc += x[i] * b
+                i += 1
+            end
+            acc
+        end)),
+        h_while_continue = (b -> b, 1.0, :(h_while_continue(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            i = 0
+            while i < n
+                i += 1
+                if x[i] > 1.5
+                    continue
+                end
+                acc += x[i] * b
+            end
+            acc
+        end)),
     )
     const D = (; x = [1.0, 2.0], y = [0.1, 0.2, 0.3])
     # One observed series per helper, all with the same values.
@@ -248,6 +360,37 @@ and that update were split over two blocks before.
     end
     const PLAIN = models_for(Plain)
     const INLINE = models_for(Inline)
+    # Shapes an inlined helper may not have at model scope.
+    module Refused
+        using StanBlocks
+        @deffun @inline for_break(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            for i in 1:n
+                if x[i] > 1.5
+                    break
+                end
+                acc += x[i] * b
+            end
+            acc
+        end
+        @deffun @inline late_read(x::vector[n], b::real)::real = begin
+            if b > 0.0
+                t = b
+            else
+                t = -b
+            end
+            t * x[1]
+        end
+        import ..D
+        const for_break_model = @slic(D, begin
+            b ~ normal(0, 1)
+            y ~ normal(for_break(x, b), 1)
+        end)
+        const late_read_model = @slic(D, begin
+            b ~ normal(0, 1)
+            y ~ normal(late_read(x, b), 1)
+        end)
+    end
 end
 
 @testitem "slic: an inlined helper may rebind its own locals at model scope" tags=[:slic, :deffun, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup, InlineReboundFixtures] begin
@@ -307,8 +450,56 @@ end
         @test !occursin("acc__il_", stan_block(code, "transformed parameters"))
         @test occursin(r"real acc__il_\d+ = 0.0;", stan_block(code, "model"))
     end
+    # An `if` is emitted once, whole, in the block of the locals its branches write.
+    ifs(f, block; ctx=:model) = count("if(", stan_block(stan_code(INLINE.per[(ctx, f)]), block))
+    for f in (:h_if, :h_if_else, :h_if_clamp, :h_if_cond, :h_if_local)
+        @test ifs(f, "transformed parameters") == 1
+        @test ifs(f, "model") == 0
+        @test ifs(f, "transformed parameters"; ctx=:plate) == 1
+        @test ifs(f, "generated quantities"; ctx=:gq_only) == 1
+        @test ifs(f, "transformed data"; ctx=:data_only) == 1
+    end
+    # `if … elseif … else` is one statement.
+    chain = stan_block(stan_code(INLINE.per[(:model, :h_if_chain)]), "transformed parameters")
+    @test count("if(", chain) == 2 && occursin("else if(", chain) && occursin("} else {", chain)
+    # `k = 0.0` is data, but the condition reads `b`.
+    code = stan_code(INLINE.per[(:model, :h_if_cond)])
+    @test occursin(r"real k__il_\d+ = 0.0;", stan_block(code, "transformed parameters"))
+    @test !occursin("k__il_", stan_block(code, "transformed data"))
+    # An integer that depends on a parameter lives in the model block.
+    code = stan_code(INLINE.per[(:model, :h_if_int)])
+    @test occursin(r"int k__il_\d+ = 0;", stan_block(code, "model"))
+    @test !occursin("__il_", stan_block(code, "transformed parameters"))
+    # A branch-local name is declared inside its branch.
+    @test occursin(r"if\(.*\) \{\s+real t__il_\d+ = ", stan_block(stan_code(INLINE.per[(:model, :h_if_local)]), "transformed parameters"))
+    # These two also failed as Stan functions.
+    for f in (:h_while_break, :h_while_continue)
+        @test stanc_compiles(PLAIN.per[(:model, f)])
+    end
+    @test occursin("while(1)", stan_code(PLAIN.per[(:model, :h_while_break)]))
+    @test occursin("continue;", stan_code(PLAIN.per[(:model, :h_while_continue)]))
+    refusal(model) = try
+        stan_code(model)
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+    R = InlineReboundFixtures.Refused
+    @test occursin("`for` loop leaves early", refusal(R.for_break_model))
+    @test occursin("Write that loop with `while`, or drop `@inline`", refusal(R.for_break_model))
+    @test occursin("first bound inside an `if` branch", refusal(R.late_read_model))
+    @test occursin("Bind `t` before the `if`, or drop `@inline`", refusal(R.late_read_model))
     @test stanc_compiles(INLINE.all_model)
     @test stanc_compiles(INLINE.all_plate)
+    # In `@plate for` the likelihood reads each helper's result directly, so the
+    # model block's copy of the cell computes it: every helper loop and `if` runs
+    # there, none in transformed parameters. In 0.2.75 a `while` loop that held an
+    # `if` ran in transformed parameters only, and the likelihood read the
+    # accumulator's first value.
+    plate = stan_code(INLINE.all_plate)
+    @test count("while(", stan_block(plate, "model")) == 9
+    @test !occursin("while(", stan_block(plate, "transformed parameters"))
+    @test !occursin("if(", stan_block(plate, "transformed parameters"))
 end
 
 @testitem "slic: inlined helpers that rebind their locals keep the helper-call density" tags=[:slic, :deffun, :regression, :bridgestan] setup=[StanBlocksImports, InlineReboundFixtures] begin
@@ -320,7 +511,7 @@ end
         lp, grad = normal_lp(b, 0.0), -b
         for (mean, slope, _) in HELPERS
             lp += sum(normal_lp.(y, mean(b)))
-            grad += sum(y .- mean(b)) * slope
+            grad += sum(y .- mean(b)) * (slope isa Function ? slope(b) : slope)
         end
         lp, grad
     end

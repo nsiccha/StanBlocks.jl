@@ -4,6 +4,39 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.76
+
+- **Fix: a wrong density from a `while` loop that holds an `if`, in a plate
+  cell (v0.2.75).** An `@deffun @inline` helper whose `while` body held an `if`
+  transpiled in a plate cell since v0.2.75, but its loop ran in transformed
+  parameters only: where the cell's `~` read the helper's result, the model
+  block's copy of the cell declared the accumulator again with its first value
+  and the likelihood read that. No error was raised and stanc accepted the
+  program. The cell now copies the whole loop into each block that reads its
+  result, and a loop or `if` it cannot copy whole is refused when transpiling.
+- **Fix: an inlined helper may branch with `if` at model scope.** An `@deffun
+  @inline` helper whose body has an `if` statement failed to transpile when
+  inlined at model scope, in a plate cell or in a called sub-model:
+  "distribution_blocks not defined for non-void StanExpr at statement position:
+  if(…)". The `if` is now emitted whole in the block of the locals its branches
+  update, and those locals depend on its conditions: `k = 0.0; if b > 0; k =
+  1.0; end` makes `k` parameter-dependent. A `while` loop may `break` or
+  `continue` there. Two shapes are refused with their remedy: a name first
+  bound inside a branch and read after the `if` (bind it before the `if`), and
+  a `for` loop that leaves early (write it with `while`). Both work in a helper
+  without `@inline`.
+- **Fix: `continue` and `while true` in a `@deffun` body.** `continue` threw a
+  `BoundsError` while the function was printed, and `while true` emitted
+  `while(true)`, which stanc refuses. A boolean literal is now written `1` or
+  `0`, since Stan has none.
+- **Fix: `beta(a, b)` in an expression is Stan's beta function.** `beta` named
+  only the distribution, so `beta(1 / p, q)` in a helper or at model scope
+  failed with "`tracetype` not defined for beta(::real, ::real)::anything"
+  (snag `deffun-stanonly-4ebe77d7`). `theta ~ beta(a, b)` is unchanged.
+- **Fix: showing a model whose source holds a module.** Showing a `SlicModel`
+  as text, Markdown or HTML threw "deepcopy of Modules not supported" when its
+  source expression held a module object (snag `slicmodel-text-p-819e963e`).
+
 ## v0.2.75
 
 - **Fix: an inlined helper may loop with `while` at model scope.** An
