@@ -120,8 +120,11 @@ mutable struct TraceContext
     missing_completed::OrderedDict{Symbol,Any}
     missing_declared::Set{Symbol}
     root_body::Any
+    # Inlined helpers' locals, by emitted name, that the helper's own body
+    # rebinds at model scope (forward.jl `_mark_reassigned!`).
+    reassigned::Set{Symbol}
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing)
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}())
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value
@@ -215,6 +218,13 @@ Base.@nospecializeinfer _setindex_erased!(d, @nospecialize(v), @nospecialize(k))
 CanonicalExprV{H,A} = CanonicalExpr{Val{H},A}
 BlockExpr{A} = CanonicalExprV{:block,A}
 AssignmentExpr{L,R} = CanonicalExprV{:(=),Tuple{L,R}}
+# A statement that updates an existing binding in place: Stan's compound
+# assignments and the bare-name rebind (`name = rhs` of a bound local lowers to a
+# `.=`-headed node, forward.jl).
+UpdatingExpr = Union{
+    CanonicalExprV{Symbol("+=")}, CanonicalExprV{Symbol("-=")}, CanonicalExprV{Symbol("*=")},
+    CanonicalExprV{Symbol("/=")}, CanonicalExprV{Symbol(".=")},
+}
 SamplingExpr{L,R} = CanonicalExprV{:(~),Tuple{L,R}} 
 Colon2Expr{L,T} = CanonicalExpr{Colon,T} 
 ReturnExpr{V} = CanonicalExprV{:return,Tuple{V}} 
