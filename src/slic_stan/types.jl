@@ -123,8 +123,11 @@ mutable struct TraceContext
     # Inlined helpers' locals, by emitted name, that the helper's own body
     # rebinds at model scope (forward.jl `_mark_reassigned!`).
     reassigned::Set{Symbol}
+    # Inlined helpers' locals first bound inside an `if` branch at model
+    # scope: out of scope after it (forward.jl `_forward_if!`).
+    branch_locals::Set{Symbol}
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}())
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}())
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value

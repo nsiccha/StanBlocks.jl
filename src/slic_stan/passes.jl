@@ -471,6 +471,20 @@ backward!(x::StanExpr{<:WhileExpr}; info) = begin
     body = _backward_loop_body!(body; info)
     StanExpr(remake(we, backward!(cond; info), body), type(x))
 end
+# An inlined helper's `if` is one unit too (todo 0lwjxrc): when a likelihood reads
+# any local a branch updates, every local the branches update, the conditions
+# and what they read gain reach; otherwise the statement stays unmarked and
+# follows its locals.
+backward!(x::StanExpr{<:IfExpr}; info) = begin
+    updated = _reassigned_updates!(Symbol[], expr(x); info)
+    if !isempty(updated)
+        any(k -> lqual(info[k]) == :affects_likelihood, updated) || return x
+        for k in updated
+            info[k] = remake(info[k]; lqual=:affects_likelihood)
+        end
+    end
+    StanExpr(backward!(expr(x); info), type(x))
+end
 # The rebound inline locals a statement updates, at any depth.
 _reassigned_updates!(acc, x; info) = acc
 _reassigned_updates!(acc, x::Union{Tuple,Vector}; info) =
@@ -602,6 +616,12 @@ _rebound_bindings!(bindings, x::StanExpr{<:UpdatingExpr}; info) =
     _push_rebound_binding!(bindings, _reassigned_key(expr(x).args[1]; info), expr(x).args[2]; info)
 _rebound_bindings!(bindings, x::StanExpr{<:WhileExpr}; info) = begin
     for key in _inline_loop_writes!(Symbol[], expr(x).args[2])
+        _push_rebound_binding!(bindings, key, x; info)
+    end
+    _rebound_bindings!(bindings, expr(x).args; info)
+end
+_rebound_bindings!(bindings, x::StanExpr{<:IfExpr}; info) = begin
+    for key in _inline_loop_writes!(Symbol[], expr(x).args[2:end])
         _push_rebound_binding!(bindings, key, x; info)
     end
     _rebound_bindings!(bindings, expr(x).args; info)
@@ -1088,6 +1108,22 @@ _while_qual(we::WhileExpr, info) = begin
     foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
 end
 distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(expr(x), info), x; info)
+# An inlined helper's `if` goes whole to the block of the locals its branches
+# write (forward.jl `_forward_if!`). One that writes none follows its conditions.
+_if_qual(x::IfExpr, info) = begin
+    written = filter!(k -> k in keys(info), _inline_loop_writes!(Symbol[], x.args[2:end]))
+    isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=:undefined)
+    q === :undefined ? :data : q
+end
+_if_conditions!(acc, x::StanExpr) = _if_conditions!(acc, expr(x))
+_if_conditions!(acc, x::Union{IfExpr,ElseIfExpr}) = begin
+    _branch_conditions!(acc, x.args[1])
+    length(x.args) == 3 && _if_conditions!(acc, x.args[3])
+    acc
+end
+_if_conditions!(acc, x) = acc
+distribution_blocks(x::StanExpr{<:IfExpr}; info) = _qual_blocks(_if_qual(expr(x), info), x; info)
 
 # Route a compiler-owned loop FINE-GRAINED by body statement while preserving a
 # coarse symbolic runtime loop in every destination block. A plate body commonly
@@ -1118,7 +1154,7 @@ _loop_scratch_backward!(x::StanExpr; info) = StanExpr(_loop_scratch_backward!(ex
 _loop_scratch_backward!(x::AssignmentExpr; info) = remake(x, x.args[1], backward!(x.args[2]; info))
 # A compiler local's declaration and fill loop (forward.jl `_trace_scratch_wrap`)
 # pass reach on as the same statements do outside a plate.
-_loop_scratch_backward!(x::StanExpr{<:Union{DeclExpr,ForExpr,WhileExpr,UpdatingExpr}}; info) = backward!(x; info)
+_loop_scratch_backward!(x::StanExpr{<:Union{DeclExpr,ForExpr,WhileExpr,IfExpr,UpdatingExpr}}; info) = backward!(x; info)
 _loop_distribution_stmt(x, ::Val; info) = x
 _loop_distribution_stmts(x, v::Val; info) = Any[_loop_distribution_stmt(x, v; info)]
 _loop_distribution_stmt(x::StanExpr{<:ForExpr}, v::Val; info) = begin
