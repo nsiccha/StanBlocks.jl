@@ -4,6 +4,31 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.74
+
+- **Fix: an inlined helper may loop with `while` at model scope.** An
+  `@deffun @inline` helper whose body has a `while` loop failed to transpile
+  when inlined at model scope, in a plate cell or in a called sub-model:
+  "distribution_blocks not defined for non-void StanExpr at statement position:
+  while(…)". The same helper as a Stan function always worked. The loop is now
+  emitted once, whole, in the block of the locals it writes: transformed data,
+  transformed parameters, or generated quantities when no likelihood reads
+  them. Those locals depend on the loop's condition too, so `acc = 0.0; while
+  acc < b; acc += 1.0; end` makes `acc` parameter-dependent. Stan allows no
+  integer at the top of transformed parameters: a loop with an integer counter
+  bound outside it (`i = 1; while i <= n; …; i += 1; end`) runs in the model
+  block, together with everything that reads its locals, and again in generated
+  quantities. The density equals the Stan-function helper's. An `if` statement
+  in an inlined helper still fails at model scope (todo `0lwjxrc`).
+- **Fix: an inlined helper's real accumulator may read its integer
+  accumulator.** Since v0.2.73, `acc = 0.0; k = 0; for i in 1:n; k += 1; acc +=
+  k * x[i] * b; end` emitted Stan that stanc refused ("Cannot assign to global
+  variable … declared previously in transformed parameters block"): the update
+  ran in the model block, where the integer `k` lives, while `acc` was declared
+  in transformed parameters. A rebound local now follows every update that
+  computes it, also through a fresh binding in the loop body (`w = k * 2.0; acc
+  += w * …`).
+
 ## v0.2.73
 
 - **Fix: an inlined helper may rebind its own locals at model scope.** An
