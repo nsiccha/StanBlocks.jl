@@ -2496,6 +2496,7 @@ end
 # scalar. Other centers keep their constraints as folded. (A runtime check:
 # the `types` submodule is defined later, in functions.jl.)
 _center_constraints(ct, cons, rhs; name, type_expr, implied) = begin
+    ct === types.circular && return _circular_constraints(cons, rhs; name)
     if _transform_only_center(ct)
         cons = _transform_only_constraints(ct, cons;
             label="`$name::$(pretty_type_expr(type_expr))`", implied)
@@ -2575,6 +2576,7 @@ forward!(x::SamplingExpr{<:DeclExpr}; info) = begin
     _check_stochastic_sizes(ct_resolved, sizes; name, type_expr)
     sizes_forwarded = isempty(sizes) ? () : Tuple(forward!(collect(sizes); info))
     foreach(s -> _check_integer_size(s, "The size of `$name`"), sizes_forwarded)
+    ct_resolved === types.circular && _check_circular_shape(sizes_forwarded; name, info)
     name in keys(info) && !isempty(frame) && _misplaced_dirichlet_frame(name)
     name in keys(info) &&
         return _forward_typed_bound!(x, name, ct_resolved, sizes_forwarded, type_expr, rhs_raw; info)
@@ -2695,6 +2697,10 @@ _forward_typed_bound!(x, name, ct, sizes, type_expr, rhs_raw; info) = begin
     call = expr(rhs)
     implied = autokwargs(call)
     cons = _fold_constraints(name, merge(implied, call.kwargs); implied=keys(implied))
+    if ct === types.circular
+        cons, call = _circular_constraints(cons, call; name)
+        rhs = StanExpr(call, type(rhs))
+    end
     bounds = (; (k => v for (k, v) in pairs(cons) if k in BOUND_KEYS && _reads_data_only(v))...)
     declared = StanType(ct, sizes, type(bound).info; bounds..., declared_data=true)
     _holds_data(declared, type(bound)) || error(
@@ -7317,6 +7323,7 @@ forward!(x::DeclExpr; info) = begin
     # lets one compiler-injected decl serve both inline fills and plate params.
     # A COMPUTED-type decl (`::typeof(...)`/`return_type`, merged from devibe)
     # keeps its natural qual from `_decl_computed_type` — no fresh-decl override.
+    center_type(t) === types.circular && _check_circular_shape(stan_size(t); name=lhs, info)
     (ct isa Symbol || typed_center) && _is_model_decl_scope(info) &&
         (t = remake(t; fresh_decl=true, decl_role=:unfilled, qual=:parameter))
     rv = StanExpr(lhs, t)

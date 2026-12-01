@@ -19,6 +19,7 @@ include("macros.jl")
 include("builtin.jl")
 
 include("lpxf_builtin.jl")
+include("circular.jl")
 include("valuefamily.jl")
 include("show.jl")
 include("laplace.jl")
