@@ -304,6 +304,7 @@ end
 # reports that same Symbol so `type` round-trips against the emitted Stan.
 _descriptor_type(x::Union{StanExpr,StanType}) = _descriptor_type(center_type(x))
 _descriptor_type(T::Type) = T.name.name
+_descriptor_type(::Type{types.circular}) = :real
 _descriptor_type(::Any) = :anything
 
 # Size entries are EMITTED expressions, not values: a literal, a `Symbol` naming
