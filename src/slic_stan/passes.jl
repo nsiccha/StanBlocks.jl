@@ -433,16 +433,39 @@ backward!(x::StanExpr{<:ForExpr}; info) = begin
     head, body = fe.args
     idx = head.args[1]
     info[idx] = StanExpr(idx, StanType(types.int; qual=:data))   # :data — see forward!(::ForExpr)
+    body = _backward_loop_body!(body; info)
+    pop!(info, idx)
+    StanExpr(remake(fe, head, body), type(x))
+end
+_backward_loop_body!(body; info) = begin
     updated = _reassigned_updates!(Symbol[], body; info)
     reached() = count(k -> lqual(info[k]) == :affects_likelihood, updated)
-    rv = nothing
     while true
         before = reached()
-        rv = StanExpr(remake(fe, head, backward!(body; info)), type(x))
-        reached() == before && break
+        rv = backward!(body; info)
+        reached() == before && return rv
     end
-    pop!(info, idx)
-    rv
+end
+# An inlined helper's `while` loop is one unit (todo 13n9w1n): its condition
+# reads what the body carries between iterations, so no block can run a copy
+# holding only some of its statements, as the copies of a `for` loop do
+# (`_loop_select`). When a likelihood reads any local the loop updates, the whole
+# loop is computed for it: every local it updates, its condition and every source
+# they read gain reach. Otherwise the loop stays unmarked and follows its locals
+# to generated quantities. A loop that updates no rebound local (it only calls)
+# passes reach on as any other statement does.
+backward!(x::StanExpr{<:WhileExpr}; info) = begin
+    we = expr(x)
+    cond, body = we.args
+    updated = _reassigned_updates!(Symbol[], body; info)
+    if !isempty(updated)
+        any(k -> lqual(info[k]) == :affects_likelihood, updated) || return x
+        for k in updated
+            info[k] = remake(info[k]; lqual=:affects_likelihood)
+        end
+    end
+    body = _backward_loop_body!(body; info)
+    StanExpr(remake(we, backward!(cond; info), body), type(x))
 end
 # The rebound inline locals a statement updates, at any depth.
 _reassigned_updates!(acc, x; info) = acc
@@ -556,10 +579,62 @@ _transform_bindings!(bindings, x::DeclExpr; info) = begin
     qual(base) == :parameter && _decl_role(base) == :fill &&
         push!(bindings, (key, type(base), nothing))
 end
+# A rebound inline local (forward.jl `_mark_reassigned!`) is computed by more than
+# its binding: by each of its updates, and inside a helper `while` loop by the
+# whole loop, whose every write depends on the condition. A local bound as loop
+# scratch carries a dependency from what it reads to the statements that read
+# it. So each of these is a binding of that local too. Before, `acc = 0.0; k = 0;
+# for …; k += 1; acc += k * x[i] * b; end` kept `acc` in transformed parameters
+# while its update, which reads the integer `k`, ran in the model block, and stanc
+# refused the assignment. A scratch local is declared inside a loop body, where
+# Stan allows an integer in every block, so it never starts a model-block
+# computation by itself.
+_rebound_bindings!(bindings, x; info) = nothing
+_rebound_bindings!(bindings, x::Union{Tuple,Vector}; info) =
+    foreach(a -> _rebound_bindings!(bindings, a; info), x)
+_rebound_bindings!(bindings, x::CanonicalExpr; info) = _rebound_bindings!(bindings, x.args; info)
+_rebound_bindings!(bindings, x::StanExpr; info) = _rebound_bindings!(bindings, expr(x); info)
+_rebound_bindings!(bindings, x::StanExpr{<:UpdatingExpr}; info) =
+    _push_rebound_binding!(bindings, _reassigned_key(expr(x).args[1]; info), expr(x).args[2]; info)
+_rebound_bindings!(bindings, x::StanExpr{<:WhileExpr}; info) = begin
+    for key in _inline_loop_writes!(Symbol[], expr(x).args[2])
+        _push_rebound_binding!(bindings, key, x; info)
+    end
+    _rebound_bindings!(bindings, expr(x).args; info)
+end
+_rebound_bindings!(bindings, x::CanonicalExpr{typeof(_loop_scratch)}; info) = begin
+    stmt = only(x.args)
+    name = _loop_scratch_name(stmt)
+    name === nothing ||
+        _push_rebound_binding!(bindings, name, _loop_scratch_rhs(stmt); info)
+    _rebound_bindings!(bindings, stmt; info)
+end
+_loop_scratch_rhs(x::DocumentExpr) = _loop_scratch_rhs(x.args[2])
+_loop_scratch_rhs(x::StanExpr) = _loop_scratch_rhs(expr(x))
+_loop_scratch_rhs(x::AssignmentExpr) = x.args[2]
+_push_rebound_binding!(bindings, key, rhs; info) = begin
+    (key isa Symbol && key in keys(info) && qual(info[key]) == :parameter) || return nothing
+    push!(bindings, (key, type(info[key]), rhs))
+    nothing
+end
+# The names loop-scratch statements bind or write, at any depth.
+_scratch_bound!(acc, x) = acc
+_scratch_bound!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _scratch_bound!(acc, a), x); acc)
+_scratch_bound!(acc, x::CanonicalExpr) = _scratch_bound!(acc, x.args)
+_scratch_bound!(acc, x::StanExpr) = _scratch_bound!(acc, expr(x))
+_scratch_bound!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) =
+    _scratch_bound!(union!(acc, _loop_scratch_names(x)), x.args)
 _model_local_transforms(x; info) = begin
     bindings = Tuple{Symbol,StanType,Any}[]
     _transform_bindings!(bindings, x; info)
     names = Set{Symbol}(key for (key, t, _) in bindings if _contains_integer(t))
+    rebound = Tuple{Symbol,StanType,Any}[]
+    _rebound_bindings!(rebound, x; info)
+    if !isempty(rebound)
+        scratch = _scratch_bound!(Set{Symbol}(), x)
+        union!(names, (key for (key, t, _) in rebound if _contains_integer(t) && !(key in scratch)))
+        append!(bindings, rebound)
+    end
     isempty(names) && return names
     previous = -1
     while previous != length(names)
@@ -998,6 +1073,17 @@ _for_body_qual(fe::ForExpr, info) = begin
     q
 end
 distribution_blocks(x::StanExpr{<:ForExpr}; info) = _qual_blocks(_for_body_qual(expr(x), info), x; info)
+# An inlined helper's `while` loop goes whole to one block (see `backward!`
+# above): the block of the locals it writes, which share one qualifier
+# (forward.jl `_settle_loop_rebinds!`). A loop that writes none follows its
+# condition.
+_while_qual(we::WhileExpr, info) = begin
+    cond, body = we.args
+    written = filter!(k -> k in keys(info), _inline_loop_writes!(Symbol[], body))
+    isempty(written) && return cond isa StanExpr ? qual(cond) : :data
+    foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
+end
+distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(expr(x), info), x; info)
 
 # Route a compiler-owned loop FINE-GRAINED by body statement while preserving a
 # coarse symbolic runtime loop in every destination block. A plate body commonly
@@ -1028,7 +1114,7 @@ _loop_scratch_backward!(x::StanExpr; info) = StanExpr(_loop_scratch_backward!(ex
 _loop_scratch_backward!(x::AssignmentExpr; info) = remake(x, x.args[1], backward!(x.args[2]; info))
 # A compiler local's declaration and fill loop (forward.jl `_trace_scratch_wrap`)
 # pass reach on as the same statements do outside a plate.
-_loop_scratch_backward!(x::StanExpr{<:Union{DeclExpr,ForExpr,UpdatingExpr}}; info) = backward!(x; info)
+_loop_scratch_backward!(x::StanExpr{<:Union{DeclExpr,ForExpr,WhileExpr,UpdatingExpr}}; info) = backward!(x; info)
 _loop_distribution_stmt(x, ::Val; info) = x
 _loop_distribution_stmts(x, v::Val; info) = Any[_loop_distribution_stmt(x, v; info)]
 _loop_distribution_stmt(x::StanExpr{<:ForExpr}, v::Val; info) = begin

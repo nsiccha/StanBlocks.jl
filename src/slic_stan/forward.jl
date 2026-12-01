@@ -1655,15 +1655,22 @@ _maybe_mark_reassigned!(::Any, rhs; info) = nothing
 # block. A local the loop body binds afresh (an element `v = x[i]`, a `tmp = …`)
 # is loop scratch, as in a plate cell: each block's copy of the loop that reads it
 # recomputes it (passes.jl `_loop_select`). Returns the body to emit.
-_settle_loop_rebinds!(body; info) = begin
+#
+# A `while` loop passes its traced condition as `cond`: how often the body runs
+# depends on it, so every local the body writes depends on it too. In `acc = 0.0;
+# while acc < b; acc += 1.0; end` no update reads the parameter `b`, yet `acc`
+# is parameter-dependent after the loop. The locals take the condition's
+# qualifier as well.
+_settle_loop_rebinds!(body, cond=nothing; info) = begin
     _is_model_decl_scope(info) || return body
     root = _plate_root_info(info)
     context = _trace_context(root)
     (context === nothing || isempty(context.reassigned)) && return body
     isempty(_reassigned_updates!(Symbol[], body; info=root)) && return body
     written = filter!(k -> k in keys(root), _inline_loop_writes!(Symbol[], body))
-    q = foldl((q, k) -> _promote_qual(q, qual(root[k])), written; init=:undefined)
-    c = any(k -> cv(root[k]), written)
+    q = foldl((q, k) -> _promote_qual(q, qual(root[k])), written;
+        init=cond isa StanExpr ? qual(cond) : :undefined)
+    c = any(k -> cv(root[k]), written) || (cond isa StanExpr && cv(cond))
     for k in written
         push!(context.reassigned, k)
         (qual(root[k]) === q && cv(root[k]) == c) && continue
@@ -5148,8 +5155,9 @@ _is_trace_scratch_name(s::Symbol) =
     _is_inline_local_name(s) || occursin(r"comprehension_result__lc_\d+$", String(s))
 _is_trace_scratch_name(_) = false
 # The names a statement writes: a plain or typed binding's name, a declaration's,
-# a fill's base, and the bases a fill loop writes; `nothing` for any statement
-# that does something else (samples, branches, calls), which is never scratch.
+# a fill's base, and the bases a fill loop (`for` or `while`) writes; `nothing`
+# for any statement that does something else (samples, branches, calls), which
+# is never scratch.
 _scratch_writes(x) = nothing
 _scratch_writes(x::DocumentExpr) = _scratch_writes(x.args[2])
 _scratch_writes(x::StanExpr) = _scratch_writes(expr(x))
@@ -5157,7 +5165,7 @@ _scratch_writes(x::DeclExpr) = (_decl_lhs_symbol(x),)
 _scratch_writes(x::Union{AssignmentExpr,UpdatingExpr}) = let b = _base_lhs_symbol(x.args[1])
     b isa Symbol ? (b,) : nothing
 end
-_scratch_writes(x::ForExpr) = begin
+_scratch_writes(x::Union{ForExpr,WhileExpr}) = begin
     names = Symbol[]
     for s in x.args[2].args
         s isa LineNumberNode && continue
@@ -7452,6 +7460,9 @@ forward!(x::WhileExpr; info) = begin
     @assert _is_block_canonical(body)
     cond = forward!(cond; info)
     body = _with_loop_scope(() -> forward!(body; info), info)
+    # An inlined helper's `while` at model scope: the locals it writes settle on
+    # one qualifier, the condition's included (todo 13n9w1n).
+    body = _settle_loop_rebinds!(body, cond; info)
     _trace_stan_expr(remake(x, cond, body), info)
 end
 forward!(x::IfExpr; info) = _forward_if!(x, info)
