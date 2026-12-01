@@ -789,5 +789,5 @@ forward!(x::Symbol; info) = begin
         "`~`/`=` statement or `nothing`, so `$(x)` is not bound. End the cell with the ",
         "value to collect (for example its cell parameter).")
     _is_cv_observation(x; info) && error(_cv_values_read_error(x; info))
-    error("Could not find $(x) in model, builtin, $(mod) or Main!")
+    error("Could not find $(x) in model, builtin, $(mod) or Main!", _branch_local_hint(x; info))
 end

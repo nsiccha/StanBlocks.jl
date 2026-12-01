@@ -2872,6 +2872,9 @@ import Statistics
     hypot(x::real, y::real)::real
     binary_log_loss(y::int, y_hat::real)::real
     lbeta(a::real, b::real)::real
+    # Stan's beta function. `beta` is also the distribution family; a call with
+    # two scalars in an expression is the function (snag `deffun-stanonly-4ebe77d7`).
+    beta(a::real, b::real)::real
     lchoose(n::real, k::real)::real
     inc_beta(a::real, b::real, x::real)::real
     gamma_p(a::real, x::real)::real

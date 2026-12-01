@@ -1255,7 +1255,54 @@ _hoisted_value(name, t; info) = StanExpr(name, remake(t, [
     maybe_lazy_size(name, i, sizei, t; info) for (i, sizei) in enumerate(stan_size(t))
 ]...; value=missing, decl_role=:derived))
 
-_forward_if!(x, info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
+# An inlined helper's body runs at the call site, so at model scope its `if` is a
+# model-scope statement (todo 0lwjxrc). Like a helper `while` loop it is one
+# unit: its conditions decide which branch runs, so every local a branch
+# updates depends on them and takes their qualifier, and the whole statement
+# lands in the block of those locals (passes.jl). A branch is a block of its
+# own in the emitted Stan, so a name it binds afresh is declared inside it and
+# ends with it. A `@deffun` body hoists such a name when later code reads it
+# ("Branch scope" above); at model scope that is not built, and the later read
+# is refused with the remedy (`_branch_local_hint`).
+_forward_if!(x, info) = begin
+    _is_model_decl_scope(info) || return _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
+    conds = Any[]
+    traced = _forward_model_if!(x, conds; info)
+    _settle_writes!(traced, conds; info)
+    traced
+end
+_forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
+    cond = forward!(x.args[1]; info)
+    _branch_conditions!(conds, cond)
+    then = _forward_model_branch!(x.args[2]; info)
+    length(x.args) == 3 || return _trace_stan_expr(remake(x, cond, then), info)
+    _trace_stan_expr(remake(x, cond, then, _forward_model_else!(x.args[3], conds; info)), info)
+end
+_forward_model_else!(x::Union{IfExpr,ElseIfExpr}, conds; info) = _forward_model_if!(x, conds; info)
+_forward_model_else!(x, conds; info) = _forward_model_branch!(x; info)
+_forward_model_branch!(branch; info) = begin
+    fresh = filter!(name -> !(name in keys(info)), _branch_bound_names!(Symbol[], branch))
+    traced = forward!(branch; info)
+    context = _trace_context(info)
+    for name in fresh
+        name in keys(info) || continue
+        context === nothing || push!(context.branch_locals, name)
+        pop!(info, name)
+    end
+    traced
+end
+# An `elseif` condition is a block holding the condition.
+_branch_conditions!(acc, x::StanExpr) = push!(acc, x)
+_branch_conditions!(acc, x::BlockExpr) = (foreach(a -> _branch_conditions!(acc, a), x.args); acc)
+_branch_conditions!(acc, x) = acc
+_branch_local_hint(name; info) = begin
+    context = _trace_context(info)
+    (context !== nothing && name in context.branch_locals) || return ""
+    local_name = replace(String(name), r"__il_\d+$" => "")
+    string(" `", local_name, "` is a local of an inlined helper, first bound inside an `if` ",
+        "branch: in the emitted Stan it ends with that branch. Bind `", local_name,
+        "` before the `if`, or drop `@inline`.")
+end
 _forward_if!(x, info::AbstractDict) = begin
     hoist = Symbol[]
     _foreach_branch(branch -> _branch_bound_names!(hoist, branch), x)
@@ -1662,22 +1709,50 @@ _maybe_mark_reassigned!(::Any, rhs; info) = nothing
 # is parameter-dependent after the loop. The locals take the condition's
 # qualifier as well.
 _settle_loop_rebinds!(body, cond=nothing; info) = begin
-    _is_model_decl_scope(info) || return body
+    conds = Any[]
+    cond isa StanExpr && push!(conds, cond)
+    # A guarded `break` or `continue` decides how the loop runs, as its condition does.
+    _exit_guards!(conds, body)
+    _settle_writes!(body, conds; info) || return body
+    remake(body, Any[_is_inline_binding(s) ? CanonicalExpr(_loop_scratch, s) : s for s in body.args]...)
+end
+# Does a traced loop body leave its own loop early? Nested loops keep theirs.
+_has_loop_exit(x) = false
+_has_loop_exit(x::Union{Tuple,Vector}) = any(_has_loop_exit, x)
+_has_loop_exit(x::StanExpr) = _has_loop_exit(expr(x))
+_has_loop_exit(x::CanonicalExpr) = _has_loop_exit(x.args)
+_has_loop_exit(::Union{BreakExpr,ContinueExpr}) = true
+_has_loop_exit(::Union{ForExpr,WhileExpr}) = false
+# The conditions of every `if` that guards such an exit.
+_exit_guards!(acc, x) = acc
+_exit_guards!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _exit_guards!(acc, a), x); acc)
+_exit_guards!(acc, x::StanExpr) = _exit_guards!(acc, expr(x))
+_exit_guards!(acc, x::CanonicalExpr) = _exit_guards!(acc, x.args)
+_exit_guards!(acc, ::Union{ForExpr,WhileExpr}) = acc
+_exit_guards!(acc, x::Union{IfExpr,ElseIfExpr}) = begin
+    _has_loop_exit(x) && _branch_conditions!(acc, x.args[1])
+    _exit_guards!(acc, x.args[2:end])
+end
+# The inline locals `x` writes take one qualifier: the largest among them and
+# the conditions `conds` that decide whether or how often `x` runs. Returns
+# whether `x` updates a rebound local at all.
+_settle_writes!(x, conds; info) = begin
+    _is_model_decl_scope(info) || return false
     root = _plate_root_info(info)
     context = _trace_context(root)
-    (context === nothing || isempty(context.reassigned)) && return body
-    isempty(_reassigned_updates!(Symbol[], body; info=root)) && return body
-    written = filter!(k -> k in keys(root), _inline_loop_writes!(Symbol[], body))
+    (context === nothing || isempty(context.reassigned)) && return false
+    isempty(_reassigned_updates!(Symbol[], x; info=root)) && return false
+    written = filter!(k -> k in keys(root), _inline_loop_writes!(Symbol[], x))
     q = foldl((q, k) -> _promote_qual(q, qual(root[k])), written;
-        init=cond isa StanExpr ? qual(cond) : :undefined)
-    c = any(k -> cv(root[k]), written) || (cond isa StanExpr && cv(cond))
+        init=foldl((q, c) -> _promote_qual(q, qual(c)), conds; init=:undefined))
+    c = any(k -> cv(root[k]), written) || any(cv, conds)
     for k in written
         push!(context.reassigned, k)
         (qual(root[k]) === q && cv(root[k]) == c) && continue
         T = type(remake(root[k]; qual=q, cv=c))
         info isa SubModel ? _set_aliased!(info, k, T) : (root[k] = StanExpr(k, T))
     end
-    remake(body, Any[_is_inline_binding(s) ? CanonicalExpr(_loop_scratch, s) : s for s in body.args]...)
+    true
 end
 _is_inline_binding(x) = (n = _loop_scratch_name(x); n isa Symbol && _is_inline_local_name(n))
 # The inline locals a traced loop body binds, updates or fills, at any depth.
@@ -5171,20 +5246,69 @@ _scratch_writes(x::DeclExpr) = (_decl_lhs_symbol(x),)
 _scratch_writes(x::Union{AssignmentExpr,UpdatingExpr}) = let b = _base_lhs_symbol(x.args[1])
     b isa Symbol ? (b,) : nothing
 end
-_scratch_writes(x::Union{ForExpr,WhileExpr}) = begin
+# A loop or an `if` writes what the statements inside it write. Statements that
+# write nothing do not make it something else: a guarded `break` or `continue`,
+# a call made for its effect. Before, a `while` loop holding an `if` was no
+# scratch in a plate cell: it ran once, in transformed parameters, and the model
+# block's copy of the cell read the accumulator as it was first bound (0.2.75,
+# found with todo 0lwjxrc).
+_scratch_writes(x::Union{ForExpr,WhileExpr,IfExpr,ElseIfExpr}) = begin
+    names = _nested_writes(x)
+    (names === nothing || isempty(names)) ? nothing : names
+end
+# The names a statement inside a loop or branch writes: `()` for one that
+# writes nothing, `nothing` for one that does something else.
+_nested_writes(x) = _scratch_writes(x)
+_nested_writes(x::CanonicalExpr{typeof(_loop_scratch)}) = _loop_scratch_names(x)
+_nested_writes(x::DocumentExpr) = _nested_writes(x.args[2])
+_nested_writes(x::StanExpr) = center_type(x) === types.void ? () : _nested_writes(expr(x))
+_nested_writes(::Union{BreakExpr,ContinueExpr}) = ()
+_nested_writes(x::Union{ForExpr,WhileExpr}) = _block_writes(x.args[2])
+_nested_writes(x::Union{IfExpr,ElseIfExpr}) = begin
     names = Symbol[]
-    for s in x.args[2].args
-        s isa LineNumberNode && continue
-        w = s isa CanonicalExpr{typeof(_loop_scratch)} ? _loop_scratch_names(s) : _scratch_writes(s)
+    for branch in x.args[2:end]
+        w = branch isa BlockExpr ? _block_writes(branch) : _nested_writes(branch)
         w === nothing && return nothing
         append!(names, w)
     end
-    isempty(names) ? nothing : Tuple(unique(names))
+    Tuple(unique(names))
+end
+_block_writes(block) = begin
+    names = Symbol[]
+    for s in block.args
+        s isa LineNumberNode && continue
+        w = _nested_writes(s)
+        w === nothing && return nothing
+        append!(names, w)
+    end
+    Tuple(unique(names))
 end
 _trace_scratch_wrap(x; info) = begin
     _plate_context(info) === nothing && return x
     w = _scratch_writes(x)
-    w !== nothing && all(_is_trace_scratch_name, w) ? CanonicalExpr(_loop_scratch, x) : x
+    w !== nothing && all(_is_trace_scratch_name, w) && return CanonicalExpr(_loop_scratch, x)
+    # A loop or `if` that writes a compiler local of the cell, yet is no scratch
+    # as a whole, would run in one block while the other blocks' copies of the
+    # cell read that local as it was first bound. Refuse it rather than emit that.
+    _is_control_statement(x) && (stray = _bare_scratch_writes!(Symbol[], x); !isempty(stray)) && error(
+        "A loop or `if` of an inlined helper in a plate cell writes `",
+        replace(String(first(stray)), r"__il_\d+$" => ""), "` beside a statement the compiler ",
+        "cannot copy with it into each block of the cell. Drop `@inline` for that helper.")
+    x
+end
+_is_control_statement(x) = false
+_is_control_statement(x::DocumentExpr) = _is_control_statement(x.args[2])
+_is_control_statement(::StanExpr{<:Union{ForExpr,WhileExpr,IfExpr}}) = true
+# The compiler locals a statement writes outside the scratch statements it holds.
+_bare_scratch_writes!(acc, x) = acc
+_bare_scratch_writes!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _bare_scratch_writes!(acc, a), x); acc)
+_bare_scratch_writes!(acc, x::StanExpr) = _bare_scratch_writes!(acc, expr(x))
+_bare_scratch_writes!(acc, x::CanonicalExpr) = _bare_scratch_writes!(acc, x.args)
+_bare_scratch_writes!(acc, ::CanonicalExpr{typeof(_loop_scratch)}) = acc
+_bare_scratch_writes!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
+    k = _base_lhs_symbol(x.args[1])
+    k isa Symbol && _is_trace_scratch_name(k) && !(k in acc) && push!(acc, k)
+    acc
 end
 _loop_scratch_wrap(x::BlockExpr, names) = remake(x, Any[_loop_scratch_wrap(s, names) for s in x.args]...)
 _loop_scratch_wrap(x::StanExpr{<:ForExpr}, names) = begin
@@ -7407,6 +7531,13 @@ forward!(x::ForExpr; info) = begin
         _with_loop_scope(() -> forward!(body; info), info)
     end
     body = _settle_loop_rebinds!(body; info)
+    # A helper `for` loop at model scope is copied into each block that needs
+    # some of its statements (passes.jl `_loop_select`); an early exit would
+    # have to run in every copy. A `while` loop is emitted whole.
+    _is_model_decl_scope(info) && _has_loop_exit(body) && error(
+        "An inlined helper's `for` loop leaves early (`break` or `continue`), which is not ",
+        "supported where the helper is inlined at model scope. Write that loop with `while`, ",
+        "or drop `@inline`.")
     pop!(info, idx)
     _trace_stan_expr(remake(x, remake(head, emitted_idx, idx_range), body), info)
 end

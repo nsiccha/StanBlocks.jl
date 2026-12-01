@@ -118,6 +118,10 @@ Base.show(io::StanIO, ::Colon) = print(io, ":")
 # Julia's shortest round-trip spelling. The method names exactly the IEEE union
 # because Base's own `show(::IO, ::T) where T<:IEEEFloat` is more specific in
 # the value slot: an `AbstractFloat` method here would be ambiguous with it.
+# Stan has no boolean literal either: `true` and `false` are reserved words, and
+# a condition is an integer. `while true` emitted `while(true)`, which stanc
+# refuses.
+Base.show(io::StanIO, x::Bool) = print(io, x ? "1" : "0")
 Base.show(io::StanIO, x::Union{Float16,Float32,Float64}) =
     isnan(x) ? print(io, "not_a_number()") :
     isinf(x) ? print(io, signbit(x) ? "negative_infinity()" : "positive_infinity()") :
@@ -142,7 +146,7 @@ block_print(io, ::StanBlock, x::SamplingExpr{<:Any,<:StanExpr{<:CanonicalExpr{ty
 block_print(io, b::StanBlock, x::BlockExpr) = map(stmt->block_print(io, b, stmt), x.args)
 # A compiler local's declaration, fill loop or update as loop scratch (forward.jl
 # `_trace_scratch_wrap`) prints as the statement itself.
-block_print(io, b::StanBlock, x::CanonicalExpr{typeof(_loop_scratch),<:Tuple{StanExpr{<:Union{DeclExpr,ForExpr,WhileExpr,UpdatingExpr}}}}) =
+block_print(io, b::StanBlock, x::CanonicalExpr{typeof(_loop_scratch),<:Tuple{StanExpr{<:Union{DeclExpr,ForExpr,WhileExpr,IfExpr,UpdatingExpr}}}}) =
     block_print(io, b, only(x.args))
 # A local scope around a generated-quantities statement (passes.jl
 # `_ragged_scoped`): its leading declarations are Stan locals, not outputs.
@@ -272,7 +276,7 @@ Base.show(io::IO, x::DeclExpr) = print(io, type(x.args[1]), " ", expr(x.args[1])
 Base.show(io::IO, x::Colon2Expr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, x::ColonExpr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, ::BreakExpr) = print(io, "break")
-Base.show(io::IO, x::ContinueExpr) = print(io, "continue ", x.args[1])
+Base.show(io::IO, ::ContinueExpr) = print(io, "continue")
 Base.show(io::IO, x::ForExpr) = begin
     head, body = x.args
     idx, rhs = head.args 

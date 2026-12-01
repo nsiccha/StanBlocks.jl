@@ -20,9 +20,14 @@ _display_statement_count(x) = 1
 _display_statement_count(x::Expr) = x.head === :block ?
     count(stmt -> !(stmt isa LineNumberNode), x.args) : 1
 
+# `remove_linenums!` rewrites argument lists, so it works on a copy of the
+# expression tree. `copy` copies every nested `Expr` and shares the leaves; a
+# `deepcopy` threw "deepcopy of Modules not supported" for a source that holds a
+# module, as a generated model that names a callable by its module does (snag
+# `slicmodel-text-p-819e963e`).
 _display_source(x::SlicModel) = begin
-    body = deepcopy(model(x))
-    body isa Expr && Base.remove_linenums!(body)
+    body = model(x)
+    body isa Expr && (body = Base.remove_linenums!(copy(body)))
     sprint(Base.show_unquoted, body)
 end
 
