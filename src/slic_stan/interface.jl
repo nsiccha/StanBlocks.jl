@@ -45,6 +45,8 @@ Top level:
 
 A `"data"` entry:
 
+- `"slic_name"` — the original SLIC binding; `"name"` is its emitted Stan
+  spelling. Use `slic_name` to collect caller data and `name` as the JSON key.
 - `"name"`, `"type"` (the descriptor's center type: `"real"`, `"int"`,
   `"vector"`, `"matrix"`, `"RaggedVector"`, `"ntup"`, …) and `"size"` (each
   declared size as Stan source text).
@@ -87,6 +89,8 @@ for the bound data (`nothing` for every other output). No rule for rebuilding
 yet; both read `nothing` in `"segments_rule"` there.
 
 A tuple-typed output also lists its components in `"fields"`.
+Each output's `"slic_name"` is its logical descriptor name. `"name"`,
+`"source"` and names in computed rules use emitted Stan spellings.
 
 The JSON a program receives is [`stan_data_json`](@ref
 StanBlocks.stan_data_json); a consumer that encodes its own values from this
@@ -104,7 +108,7 @@ stan_interface(d::ModelDescriptor) = begin
         "program_id" => d.id,
         "name" => string(d.name),
         "data" => Any[_interface_input(i, rules) for i in inputs],
-        "parameters" => String[string(o.name) for o in d.outputs if o.kind === :parameter],
+        "parameters" => String[string(o.stan_name) for o in d.outputs if o.kind === :parameter],
         "unconstrained" => stan_unc_names(d),
         "outputs" => Any[_interface_output(d, o, ragged, ints) for o in d.outputs],
     )
@@ -156,7 +160,7 @@ stan_unc_names(d::ModelDescriptor) = begin
     for o in d.outputs
         o.kind === :parameter || continue
         array, element = _unc_shape(Val(o.type), o)
-        _unc_names!(names, string(o.name), (array..., element...))
+        _unc_names!(names, string(o.stan_name), (array..., element...))
     end
     names
 end
@@ -219,7 +223,8 @@ stan_data_json(d::ModelDescriptor) = stan_data_json(d.model)
 # A size or bound as the Stan source the program spells it with. A name or a
 # literal is its own spelling (the Stan printer shows a bare `Symbol` quoted).
 _interface_text(x) = sprint(io -> show(StanIO(io), x))
-_interface_text(x::Union{Symbol,Integer}) = string(x)
+_interface_text(x::Symbol) = string(_stan_reference(x))
+_interface_text(x::Integer) = string(x)
 
 # Every derived input is a declared size of a supplied one (`ModelInput.derived`):
 # record, for each such size, which input and component declares it and along
@@ -241,7 +246,7 @@ _interface_size_rules!(rules, of::Symbol, path, size, fields) = begin
     for (axis, s) in enumerate(size)
         (s isa Symbol && !haskey(rules, s)) || continue
         rules[s] = OrderedDict{String,Any}(
-            "rule" => "size", "of" => string(of), "component" => copy(path), "axis" => axis)
+            "rule" => "size", "of" => string(_stan_identifier(of)), "component" => copy(path), "axis" => axis)
     end
     for (key, f) in pairs(fields)
         _interface_size_rules!(rules, of, [path; string(key)], f.size, f.fields)
@@ -274,7 +279,8 @@ _interface_ragged(fields) = OrderedDict{String,Any}(
 )
 
 _interface_input(i::ModelInput, rules) = _with_ragged!(OrderedDict{String,Any}(
-        "name" => string(i.name),
+        "name" => string(i.stan_name),
+        "slic_name" => string(i.name),
         "type" => string(i.type),
         "size" => String[_interface_text(s) for s in i.size],
         "encoding" => _interface_encoding(i.type, i.fields),
@@ -287,13 +293,14 @@ _interface_input(i::ModelInput, rules) = _with_ragged!(OrderedDict{String,Any}(
     ), i.type, i.fields)
 
 _interface_output(d::ModelDescriptor, o::ModelOutput, ragged, ints) = OrderedDict{String,Any}(
-    "name" => string(o.name),
+    "name" => string(o.stan_name),
+    "slic_name" => string(o.name),
     "block" => _INTERFACE_BLOCKS[o.kind],
     "type" => string(o.type),
     "size" => String[_interface_text(s) for s in o.size],
     "dims" => collect(Int, o.dims),
     "generative" => string(o.generative),
-    "source" => o.source === nothing ? nothing : string(o.source),
+    "source" => o.source === nothing ? nothing : string(_stan_identifier(o.source)),
     "segments" => o.segments,
     "segments_rule" => _interface_segments_rule(d, o, ragged, ints),
     "groups" => o.groups,
@@ -320,10 +327,10 @@ _interface_segments_rule(d, o, ragged, ints) = begin
     rule !== nothing && return rule
     OrderedDict{String,Any}(
         "rule" => "expression", "cell_size" => _interface_text(layout.cell_size),
-        "index" => string(layout.index))
+        "index" => string(_stan_identifier(layout.index)))
 end
-_groups_of(name) = OrderedDict{String,Any}("rule" => "groups_of", "of" => string(name))
-_lengths_of(name) = OrderedDict{String,Any}("rule" => "lengths", "of" => string(name))
+_groups_of(name) = OrderedDict{String,Any}("rule" => "groups_of", "of" => string(_stan_identifier(name)))
+_lengths_of(name) = OrderedDict{String,Any}("rule" => "lengths", "of" => string(_stan_identifier(name)))
 
 # `1 + (ragged_end(y, i) - ragged_start(y, i))`, the length of group `i` of the
 # ragged input `y` (spelled `y.2` when a do-form positional slices it), and

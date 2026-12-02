@@ -1,5 +1,6 @@
 include("definitions.jl")
 include("types.jl")
+include("identifiers.jl")
 # The compiler proper (tracing, the forward/backward passes, functions-block
 # collection) walks expression nodes whose types differ per model, so it
 # compiles each method once for its declared signature instead of once per

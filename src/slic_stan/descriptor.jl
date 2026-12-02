@@ -34,12 +34,15 @@ One entry of a descriptor's data block — see [`stan_descriptor`](@ref
 StanBlocks.stan_descriptor).
 
 # Fields
-- `name::Symbol` — the Stan data variable name.
+- `name::Symbol` — the logical SLIC data name, used for rebinding.
+- `stan_name::Symbol` — its emitted Stan name and JSON data key. Reserved
+  identifiers are escaped; `name` remains available to SLIC callers.
 - `type::Symbol` — the declared Stan center type (`:real`, `:int`, `:vector`,
   `:matrix`, `:simplex`, …).
 - `size::Tuple` — the declared size expressions, outermost first. Entries are
-  *emitted expressions*: a literal, a `Symbol` naming another input, or a larger
-  expression. Resolve a symbolic entry against the other inputs' `value`.
+  expressions over logical SLIC names: a literal, a `Symbol` naming another
+  input, or a larger expression. Resolve a symbolic entry against the other
+  inputs' `value`; `stan_interface` renders them with emitted Stan names.
 - `constraints::NamedTuple` — the `lower`/`upper`/`offset`/`multiplier` subset
   actually spelled on the declaration, each as spelled: a literal, or an emitted
   expression. Read `constraint_values` for the values. Empty does **not** mean
@@ -97,6 +100,7 @@ struct ModelInput
     held_out::Bool
     constraint_values::NamedTuple
     fields::NamedTuple
+    stan_name::Symbol
 end
 
 """
@@ -106,8 +110,9 @@ One quantity the model produces — see [`stan_descriptor`](@ref
 StanBlocks.stan_descriptor).
 
 # Fields
-- `name::Symbol` — the Stan variable name (matches BridgeStan's `param_names`
-  prefix; a container appears there as `name.1`, `name.2`, …).
+- `name::Symbol` — the logical SLIC name, used by descriptor operations.
+- `stan_name::Symbol` — the emitted name (matches BridgeStan's `param_names`
+  prefix; a container appears there as `stan_name.1`, `stan_name.2`, …).
 - `kind::Symbol` — which Stan block declares it: `:parameter`,
   `:transformed_parameter`, or `:generated_quantity`.
 - `type::Symbol`, `size::Tuple`, `constraints::NamedTuple` — as for
@@ -193,6 +198,7 @@ struct ModelOutput
     dims::Tuple{Vararg{Int}}
     constraint_values::NamedTuple
     fields::NamedTuple
+    stan_name::Symbol
 end
 
 """
@@ -1038,6 +1044,7 @@ _block_outputs(scope, blockname::Symbol, kind::Symbol) = [
         row.source, row.segments, row.groups, _declared_dims(scope, "output", row.name, row.decl),
         _constraint_values(scope, "output", row.name, row.constraints),
         _output_fields(scope, row.name, type(row.decl)),
+        _stan_identifier(row.name),
     )
     for row in _block_output_rows(scope, blockname, kind)
 ]
@@ -1234,6 +1241,7 @@ stan_descriptor(m::StanModel; name=nothing) = begin
             row.name, row.type, row.size, row.constraints, row.value, row.inlined,
             row.derived, row.observed, row.held_out,
             _constraint_values(scope, "input", row.name, row.constraints), row.fields,
+            _stan_identifier(row.name),
         )
         for row in _input_rows(data, observed)
     )
@@ -1527,7 +1535,7 @@ _draw_generated(prob, wanted, columns, seed::Integer) = begin
         push!(get!(() -> Int[], idx, _bridgestan_stem(nm)), i)
     end
     for w in wanted
-        haskey(idx, w) || error(
+        haskey(idx, _stan_identifier(w)) || error(
             "Generated quantity `", w, "` is declared by the model descriptor but ",
             "absent from the compiled model's `param_names` (which has: ",
             join(sort!(collect(string.(keys(idx)))), ", "),
@@ -1538,7 +1546,7 @@ _draw_generated(prob, wanted, columns, seed::Integer) = begin
     rng = BridgeStan.StanRNG(sm, seed)
     cols = [BridgeStan.param_constrain(sm, θ; include_tp=true, include_gq=true, rng=rng)
             for θ in columns]
-    (; [w => _stack_draws([c[idx[w]] for c in cols]) for w in wanted]...)
+    (; [w => _stack_draws([c[idx[_stan_identifier(w)]] for c in cols]) for w in wanted]...)
 end
 # NB `hcat` inside this module resolves to the SLIC builtin, not `Base.hcat`
 # (builtin.jl shadows a long list of Base names) — build the matrix explicitly

@@ -93,6 +93,8 @@ end
 Base.show(io::StanIO, x::StanExpr) = _show_stan_expr(io, type(x), x)
 _show_stan_expr(io, ::StringStanType, x) = print(io, expr(x), "::", type(x))
 _show_stan_expr(io, _t, x) = print(io, expr(x))
+_show_stan_expr(io::StanIO, _t, x::StanExpr{Symbol}) = print(io, _stan_reference(expr(x)))
+_show_stan_expr(io::StanIO, ::StringStanType, x::StanExpr{Symbol}) = print(io, expr(x), "::", type(x))
 # A String-valued StanExpr is one of two things, discriminated by its center
 # type. A MESSAGE literal (reject/print — center `anything`) renders QUOTED.
 # A raw-Stan-code SIZE fragment (center `int` — an @deffun arg-placeholder
@@ -155,7 +157,7 @@ block_print(io, b::StanBlock, x::StanExpr{<:CanonicalExpr{typeof(_ragged_scope)}
     foreach(stmt -> block_print(indent(io), b, stmt), expr(x).args)
     print(io, current_indent(io), "}\n")
 end
-block_print(io, ::DeclarativeBlock, x) = !always_inline(x) && print(io, current_indent(io), type(x), " ", expr(x), line_terminator(x))
+block_print(io, ::DeclarativeBlock, x) = !always_inline(x) && print(io, current_indent(io), type(x), " ", _stan_reference(expr(x)), line_terminator(x))
 block_print(io, b::DeclarativeBlock, x::DocumentExpr) = begin
     print(io, current_indent(io), commentstring(x.args[1]))
     block_print(io, b, x.args[2])
@@ -207,7 +209,7 @@ Base.show(io::IO, x::CanonicalExpr{typeof(_loop_scratch)}) = begin
     lhs, rhs = stmt.args
     binding = _loop_scratch_binding(lhs)
     T = expr(lhs) isa Symbol ? type(rhs) : type(binding)
-    print(io, _local_decl_type(T), " ", expr(binding), " = ", rhs)
+    print(io, _local_decl_type(T), " ", _stan_reference(expr(binding)), " = ", rhs)
 end
 _local_decl_type(T::StanType) = begin
     ct = center_type(T)
@@ -272,7 +274,7 @@ Base.show(io::IO, x::ReturnExpr) = print(io, "return ", x.args[1])
 Base.show(io::IO, x::TupleExpr) = autoprint(io, "(", Join(x.args, ", "), ")")
 Base.show(io::IO, x::NamedTupleExpr) = autoprint(io, "(", Join([arg.args[2] for arg in expr.(x.args)], ", "), ")")
 Base.show(io::IO, x::VectExpr) = autoprint(io, "[", Join(x.args, ", "), "]'")
-Base.show(io::IO, x::DeclExpr) = print(io, type(x.args[1]), " ", expr(x.args[1]))
+Base.show(io::IO, x::DeclExpr) = print(io, type(x.args[1]), " ", _stan_reference(expr(x.args[1])))
 Base.show(io::IO, x::Colon2Expr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, x::ColonExpr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, ::BreakExpr) = print(io, "break")
@@ -280,7 +282,7 @@ Base.show(io::IO, ::ContinueExpr) = print(io, "continue")
 Base.show(io::IO, x::ForExpr) = begin
     head, body = x.args
     idx, rhs = head.args 
-    print(io, "for(", idx, " in ", rhs, ")", StanBlock(Symbol(), body.args))
+    print(io, "for(", _stan_reference(idx), " in ", rhs, ")", StanBlock(Symbol(), body.args))
 end
 Base.show(io::IO, x::WhileExpr) = begin
     head, body = x.args

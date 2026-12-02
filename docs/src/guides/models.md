@@ -24,6 +24,15 @@ edit the original declaration. Supply covariates and constants through these
 arguments as well. Ordinary numeric variables in the surrounding Julia module
 are not implicit model inputs.
 
+SLIC bindings may use Stan reserved names such as `offset`, `lower` and `upper`.
+StanBlocks escapes those names in emitted Stan, including a reserved name formed
+by flattening a submodel. The escape namespace is escaped too, so another
+binding cannot collide with the replacement. Keep using the original names
+when binding data or calling descriptor operations. Descriptor input and output
+rows expose both `name` (the SLIC name) and `stan_name` (the emitted name).
+`stan_data_json` and `stan_unc_names` use the emitted names; `stan_interface`
+reports them as `name` with the original binding in `slic_name`.
+
 ## Probability statements
 
 The left side of `~` is an observation when it has bound data and a latent

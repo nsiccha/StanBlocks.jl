@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.77
+
+- Escape reserved Stan variable names deterministically, including flattened
+  submodel bindings, function locals and arguments, and names that would collide
+  with an escaped name. Data rebinding and descriptor operations keep SLIC names;
+  descriptor inputs and outputs expose `stan_name`. `stan_data_json`,
+  `stan_unc_names` and `stan_interface` use emitted names, and interface rows
+  include `slic_name` for the original binding.
+
 ## v0.2.76
 
 - **Fix: a wrong density from a `while` loop that holds an `if`, in a plate

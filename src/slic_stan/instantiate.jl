@@ -348,7 +348,7 @@ end
 debug_instantiate(x; kwargs...) = instantiate(x; nan_on_error=false, kwargs...)
 stan_data(x::SlicModel) = stan_data(stan_model(x))
 stan_data(x::StanModel) = Dict([
-    key=>getvalue(value) for (key, value) in pairs(content(block(x, :data)))
+    _stan_identifier(key)=>getvalue(value) for (key, value) in pairs(content(block(x, :data)))
     if !always_inline(value)
 ])
 
