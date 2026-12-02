@@ -238,8 +238,8 @@ _descriptor_native_values(scope, requests) = begin
     end
     result = Dict{Any,Any}()
     for output in exports
-        dims = Tuple(Int(only(values[indices[d]])) for d in output.dims)
-        flat = values[get(indices, output.name, Int[])]
+        dims = Tuple(Int(only(values[indices[_stan_identifier(d)]])) for d in output.dims)
+        flat = values[get(indices, _stan_identifier(output.name), Int[])]
         output.integer && (flat = Int.(flat))
         result[output.x] = isempty(dims) ? only(flat) : Base.reshape(flat, dims)
     end

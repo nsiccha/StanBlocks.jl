@@ -615,7 +615,7 @@ _capture_dim_binds(f::StanFunction3) = begin
                 (e isa Symbol && !(e in seen)) || continue
                 push!(seen, e)
                 axis = stan_dim_index(center_type(cap), stan_ndim(cap), i)
-                push!(cands, e => "int $(e) = dims($(k))[$(axis)];")
+                push!(cands, e => string("int ", _stan_identifier(e), " = dims(", _stan_reference(k), ")[", axis, "];"))
             end
         end
     end
@@ -625,8 +625,8 @@ _capture_dim_binds(f::StanFunction3) = begin
     body_str = sprint(io0 -> show(StanIO(io0), StanBlock(Symbol(), f.body)))
     binds = String[]
     for (e, bind) in cands
-        occursin(Regex("\\b" * string(e) * "\\b"), body_str) || continue
-        occursin(Regex("\\bint\\s+" * string(e) * "\\b"), body_str) && continue
+        occursin(Regex("\\b" * string(_stan_identifier(e)) * "\\b"), body_str) || continue
+        occursin(Regex("\\bint\\s+" * string(_stan_identifier(e)) * "\\b"), body_str) && continue
         push!(binds, bind)
     end
     binds
@@ -2894,13 +2894,13 @@ begin
                     # Stan has no 1-element tuple type — single-dim tokens are passed
                     # as a plain `int`, so unpack without `.1` indexing.
                     ndims = length(arg_type.args) - 1
-                    ndims == 1 ? string(arg_name) : string(arg_name, ".", i)
+                    ndims == 1 ? string(_stan_identifier(arg_name)) : string(_stan_identifier(arg_name), ".", i)
                 else
                     ct, nd = actuals === nothing ?
                         (gettype(arg_type.args[1]), length(arg_type.args) - 1) :
                         (center_type(actuals[arg_index]), stan_ndim(actuals[arg_index]))
                     axis = stan_dim_index(ct, nd, i)
-                    string("dims(", arg_name, ")[", axis, "]")
+                    string("dims(", _stan_identifier(arg_name), ")[", axis, "]")
                 end
                 push!(get!(fun_size_sites, dim_name, Any[]), (arg_name, i, access, tok))
             end
@@ -2917,7 +2917,7 @@ begin
             # occurrence defines the binding and every later non-token
             # occurrence is guarded against it.
             fun_size_alias_names[Symbol(origin_access)] = dim_name
-            fun_size_candidates[dim_name] = "int $dim_name = $origin_access;"
+            fun_size_candidates[dim_name] = string("int ", _stan_identifier(dim_name), " = ", origin_access, ";")
             # A Stan `reject` argument list: literal text with each size access
             # spliced as its own expression (`… (= ", dims(x)[1], ") …`).
             sizes_clause = join(
@@ -2932,11 +2932,11 @@ begin
                 msg = string(
                     "\"", f, ": dim mismatch — `", arg_name, "` dim ", i,
                     " (= \", ", access, ", \") does not match `", dim_name,
-                    "` (= \", ", dim_name, ", \"), inferred from `", origin_arg,
+                    "` (= \", ", _stan_identifier(dim_name), ", \"), inferred from `", origin_arg,
                     "` dim ", origin_i, ". `", dim_name, "` sizes: ",
                     sizes_clause, ".\"",
                 )
-                push!(fun_checks, string("if (", access, " != ", dim_name, ") reject(", msg, ");"))
+                push!(fun_checks, string("if (", access, " != ", _stan_identifier(dim_name), ") reject(", msg, ");"))
             end
         end
         for dim_name in keys(fun_size_candidates)
@@ -3759,7 +3759,7 @@ Base.@nospecializeinfer anon_expr(key, @nospecialize(x::Tuple)) = begin
     (out...,)
 end
 anon_expr(key, x::StanExpr) = StanExpr(key, StanType(center_type(x), ([
-    StanExpr(string("dims(", key, ")[", stan_dim_index(center_type(x), stan_ndim(x), i), "]"), StanType(types.int))
+    StanExpr(string("dims(", _stan_reference(key), ")[", stan_dim_index(center_type(x), stan_ndim(x), i), "]"), StanType(types.int))
     for (i, s) in enumerate(stan_size(x))
 ]...,)))
 anon_expr(key, x::StanExpr2{<:types.func}) = StanExpr(type(x).info.value, type(x))
@@ -3775,7 +3775,7 @@ anon_expr(key, x::StanExpr2{<:types.closure}) = StanExpr(key, type(x))
 anon_expr(key, x::StanExpr2{<:types.tokenof,S}) where {S} = StanExpr(
     key,
     StanType(center_type(x), ([
-        StanExpr(string(key, ".", i), StanType(types.int))
+        StanExpr(string(_stan_reference(key), ".", i), StanType(types.int))
         for i in 1:S
     ]...,); value=type(x).info.value),
 )
@@ -3985,7 +3985,7 @@ _dedup_func_args!(seen::Set{Symbol}, name, x::StanExpr2{<:types.closure}) = begi
     for (k, v) in pairs(type(x).info.value.captures)
         (k in seen) && continue
         push!(seen, k)
-        push!(rv, sigtype(v) * " " * string(k))
+        push!(rv, sigtype(v) * " " * string(_stan_identifier(k)))
     end
     rv
 end
@@ -3998,7 +3998,7 @@ func_args(name, ::StanExpr2{<:types.func}) = []
 # the body), so naming the new Stan arg by the same Symbol makes the body
 # resolve naturally inside the function scope.
 func_args(name, x::StanExpr2{<:types.closure}) = [
-    sigtype(v) * " " * string(k)
+    sigtype(v) * " " * string(_stan_identifier(k))
     for (k, v) in pairs(type(x).info.value.captures)
 ]
 # Call-site arg expansion: when a closure flows into a `:call` CanonicalExpr's
@@ -4044,9 +4044,9 @@ _closure_captures(_) = ()
 # 1-element tuple type). N>1-dim tokens: pack dims into a single
 # `tuple(int, …)` parameter; the function body then unpacks fields via `.i`.
 func_args(name, ::StanExpr2{<:types.tokenof,0}) = []
-func_args(name, ::StanExpr2{<:types.tokenof,1}) = "int $name"
-func_args(name, ::StanExpr2{<:types.tokenof,S}) where {S} = "tuple(" * join(fill("int", S), ", ") * ") $name"
-func_args(name, value::StanExpr2) = sigtype(value) * " $name"
+func_args(name, ::StanExpr2{<:types.tokenof,1}) = "int " * string(_stan_identifier(name))
+func_args(name, ::StanExpr2{<:types.tokenof,S}) where {S} = "tuple(" * join(fill("int", S), ", ") * ") " * string(_stan_identifier(name))
+func_args(name, value::StanExpr2) = sigtype(value) * " " * string(_stan_identifier(name))
 func_args(name, value::Tuple) = reduce(vcat, [
     func_args(Symbol(name, i), vali)
     for (i, vali) in enumerate(filter(!always_inline, value))
