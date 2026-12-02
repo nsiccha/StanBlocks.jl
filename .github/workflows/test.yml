@@ -41,6 +41,12 @@ permissions:
 # tag it `:stanc`. Otherwise the portable job will reach for a Stan tool on
 # Windows and macOS.
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Let a branch run finish; keep only its newest pending revision.
+  # A newer PR revision replaces an obsolete in-progress PR run.
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+
 jobs:
   transpile:
     name: transpile (no Stan toolchain)
