@@ -1,4 +1,5 @@
 using TestItemRunner
+using SelectiveTests
 import Test
 # Load the package without copying its exports into `Main`. Fresh-workspace
 # integration tests must not pass through `forward!`'s last-resort Main lookup.
@@ -29,10 +30,10 @@ end
 
 function selected(ti)
     path = test_path(ti)
-    matches = record!(TEST_TALLY, TEST_SELECTION, path, ti.name, ti.tags; gate=test_gate(ti.tags))
+    matches = record!(TEST_TALLY, path, ti.name, ti.tags; gate=test_gate(ti.tags))
     if TEST_SELECTION.list && matches
         tag_text = isempty(ti.tags) ? "" : " [" * join(string.(ti.tags), ", ") * "]"
-        println(path, "::", ti.name, tag_text)
+        println(item_key(ti; root=pkgdir(StanBlocks)), tag_text)
         return false
     end
     return matches

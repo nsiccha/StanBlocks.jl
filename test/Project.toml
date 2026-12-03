@@ -1,4 +1,5 @@
 [deps]
+SelectiveTests = "18e2138f-de80-4938-8692-73036667e34d"
 BridgeStan = "c88b6f0a-829e-4b0b-94b7-f06ab5908f5a"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
@@ -13,7 +14,11 @@ Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
 
+[compat]
+SelectiveTests = "0.1.1"
+
 [sources]
+SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
 StanBlocks = {path = ".."}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 BridgeStan = {url = "https://github.com/nsiccha/bridgestan", subdir = "julia", rev = "4c25f569aafe9e651db4c62197ad40f5f987ec47"}

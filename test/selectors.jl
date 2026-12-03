@@ -1,7 +1,7 @@
 # Command-line test selection for `test/runtests.jl`: parse the selectors,
 # decide whether one test item is selected, and say what is wrong with a
-# selection that would test nothing. It loads neither TestItemRunner nor
-# StanBlocks, so `test/runner_selectors.jl` tests it on synthetic items.
+# selection that would test nothing. SelectiveTests owns exact item keys;
+# no StanBlocks import is needed to exercise this adapter on synthetic items.
 #
 # Selectors (each may be repeated; `--x value` works as well as `--x=value`):
 #
@@ -9,7 +9,7 @@
 # - `--name=<substring>`: the item's name contains it (case-insensitive).
 # - `--tag=<tag>`: the item has this tag (a leading `:` is accepted).
 # - `--skip-tag=<tag>`: the item does not have this tag.
-# - `--htmxo-test=<file>::<name>`: exactly this one item (once only).
+# - `--htmxo-test=<file>::<name>`: exactly these items (a union when repeated).
 # - `--list`: print the selected items instead of running them.
 #
 # Repeated `--file` or `--name` values are ALTERNATIVES: `--file=a --file=b`
@@ -24,6 +24,8 @@
 # five-file regression run tested nothing and exited 0 with `None`).
 module StanBlocksTestSelectors
 
+using SelectiveTests
+
 export parse_test_args, item_matches, SelectionTally, record!, selection_problems, selector_text
 
 function option_value(args, i, name)
@@ -36,7 +38,7 @@ function parse_test_args(args)
     tags = Symbol[]
     skip_tags = Symbol[]
     files = String[]
-    exact = nothing
+    exact_args = String[]
     list = false
 
     i = 1
@@ -70,20 +72,18 @@ function parse_test_args(args)
             value, i = option_value(args, i, arg)
             push!(files, replace(value, '\\' => '/'))
         elseif startswith(arg, "--htmxo-test=")
-            isnothing(exact) || error("--htmxo-test may only be specified once")
-            exact = split(arg, "="; limit=2)[2]
+            push!(exact_args, arg)
         elseif arg == "--htmxo-test"
-            isnothing(exact) || error("--htmxo-test may only be specified once")
-            exact, i = option_value(args, i, arg)
+            value, i = option_value(args, i, arg)
+            append!(exact_args, [arg, value])
         else
             error("Unknown test selector: $arg")
         end
         i += 1
     end
 
-    exact_parts = isnothing(exact) ? nothing : split(replace(exact, '\\' => '/'), "::"; limit=2)
-    isnothing(exact_parts) || length(exact_parts) == 2 || error("--htmxo-test must be file::name")
-    return (; names, tags, skip_tags, files, exact_parts, list)
+    exact_keys = parse_item_keys(exact_args; flag="--htmxo-test")
+    return (; names, tags, skip_tags, files, exact_keys, list)
 end
 
 contains_ci(haystack, needle) = occursin(lowercase(needle), lowercase(haystack))
@@ -92,16 +92,14 @@ contains_ci(haystack, needle) = occursin(lowercase(needle), lowercase(haystack))
     item_matches(selection, path, name, tags)
 
 Whether the test item at `path` (relative to the package root, `/`-separated)
-called `name` with `tags` is selected by `selection`, ignoring the optional
-suites' environment gates (`test/runtests.jl` applies those).
+called `name` with `tags` is selected by `selection`, ignoring exact keys and the optional
+suites' environment gates (`SelectionTally` combines those).
 """
 function item_matches(selection, path, name, tags)
     return (isempty(selection.files) || any(file -> contains_ci(path, file), selection.files)) &&
            (isempty(selection.names) || any(n -> contains_ci(name, n), selection.names)) &&
            all(tag -> tag in tags, selection.tags) &&
-           !any(tag -> tag in tags, selection.skip_tags) &&
-           (isnothing(selection.exact_parts) ||
-            (path == selection.exact_parts[1] && name == selection.exact_parts[2]))
+           !any(tag -> tag in tags, selection.skip_tags)
 end
 
 """
@@ -111,44 +109,50 @@ Counts, over every discovered test item, how many items each `--file`,
 `--name` and `--tag` value matches on its own, how many items the whole
 selection selects, and how many selected items an environment gate dropped.
 """
-mutable struct SelectionTally
+struct SelectionTally{F}
     file_hits::Vector{Int}
     name_hits::Vector{Int}
     tag_hits::Vector{Int}
-    selected::Int
-    gated::Dict{String,Int}
+    gated::Dict{String,String}
+    exact::ExactSelection{F}
 end
 
-SelectionTally(selection) = SelectionTally(zeros(Int, length(selection.files)),
-                                           zeros(Int, length(selection.names)),
-                                           zeros(Int, length(selection.tags)),
-                                           0, Dict{String,Int}())
-
-"""
-    record!(tally, selection, path, name, tags; gate=nothing)
-
-Counts one discovered test item and returns whether it is selected. `gate`
-names the environment variable that excludes the item from this run, or is
-`nothing` when the item may run.
-"""
-function record!(tally::SelectionTally, selection, path, name, tags; gate=nothing)
-    for (i, file) in enumerate(selection.files)
-        contains_ci(path, file) && (tally.file_hits[i] += 1)
+function SelectionTally(selection; root=dirname(@__DIR__))
+    file_hits = zeros(Int, length(selection.files))
+    name_hits = zeros(Int, length(selection.names))
+    tag_hits = zeros(Int, length(selection.tags))
+    gated = Dict{String,String}()
+    function local_filter(item)
+        path = replace(relpath(isabspath(item.filename) ? item.filename :
+                               joinpath(root, item.filename), root), '\\' => '/')
+        for (i, file) in enumerate(selection.files)
+            contains_ci(path, file) && (file_hits[i] += 1)
+        end
+        for (i, name) in enumerate(selection.names)
+            contains_ci(item.name, name) && (name_hits[i] += 1)
+        end
+        for (i, tag) in enumerate(selection.tags)
+            tag in item.tags && (tag_hits[i] += 1)
+        end
+        item_matches(selection, path, item.name, item.tags) || return false
+        if !isnothing(item.gate)
+            gated[item_key(item; root)] = item.gate
+            return false
+        end
+        return true
     end
-    for (i, n) in enumerate(selection.names)
-        contains_ci(name, n) && (tally.name_hits[i] += 1)
-    end
-    for (i, tag) in enumerate(selection.tags)
-        tag in tags && (tally.tag_hits[i] += 1)
-    end
-    item_matches(selection, path, name, tags) || return false
-    if !isnothing(gate)
-        tally.gated[gate] = get(tally.gated, gate, 0) + 1
-        return false
-    end
-    tally.selected += 1
-    return true
+    exact = ExactSelection(selection.exact_keys; root, filter=local_filter)
+    return SelectionTally(file_hits, name_hits, tag_hits, gated, exact)
 end
+
+"""
+    record!(tally, path, name, tags; gate=nothing)
+
+Record one discovered item through SelectiveTests and the local filters.
+`gate` names the environment variable excluding it, or is `nothing`.
+"""
+record!(tally::SelectionTally, path, name, tags; gate=nothing) =
+    tally.exact((; filename=path, name, tags, gate))
 
 """
     selector_text(selection)
@@ -161,7 +165,7 @@ function selector_text(selection)
     append!(parts, "--name=" .* selection.names)
     append!(parts, "--tag=" .* string.(selection.tags))
     append!(parts, "--skip-tag=" .* string.(selection.skip_tags))
-    isnothing(selection.exact_parts) || push!(parts, "--htmxo-test=" * join(selection.exact_parts, "::"))
+    append!(parts, "--htmxo-test=" .* selection.exact_keys)
     return isempty(parts) ? "(no selectors)" : join(parts, " ")
 end
 
@@ -183,9 +187,20 @@ function selection_problems(selection, tally::SelectionTally)
     for (tag, hits) in zip(selection.tags, tally.tag_hits)
         hits == 0 && push!(problems, "`--tag=$tag`: no test item has this tag.")
     end
-    if tally.selected == 0
+    try
+        validate_selection(tally.exact; require_selected=true)
+    catch err
+        err isa ArgumentError || rethrow()
+        push!(problems, sprint(showerror, err))
+    end
+    if isempty(tally.exact.selected)
         line = "The selection `$(selector_text(selection))` selects no test item."
-        for (gate, count) in sort!(collect(tally.gated))
+        gate_counts = Dict{String,Int}()
+        for (key, gate) in tally.gated
+            isempty(tally.exact.requested) || key in tally.exact.requested || continue
+            gate_counts[gate] = get(gate_counts, gate, 0) + 1
+        end
+        for (gate, count) in sort!(collect(gate_counts))
             line *= " It matches $count item(s) that run only when $gate=true."
         end
         push!(problems, line)
