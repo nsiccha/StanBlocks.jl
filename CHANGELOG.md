@@ -4,6 +4,13 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.79
+
+- Use LogExpFunctions for the Julia implementations of `log_inv_logit`,
+  `log1p_exp` and `log1m_exp`, including container calls. This corrects the
+  Enzyme derivatives of `log_inv_logit` and `log1p_exp` at negative zero to
+  `0.5`; Stan emission retains its builtin names.
+
 ## v0.2.78
 
 - Keep descriptor metadata evaluation inside the SLIC definition read boundary,

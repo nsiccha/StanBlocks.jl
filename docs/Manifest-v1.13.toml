@@ -855,10 +855,10 @@ version = "2.9.2"
     ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 
 [[deps.StanBlocks]]
-deps = ["BridgeStan", "FileWatching", "JSON", "LinearAlgebra", "LogDensityProblems", "Markdown", "OrderedCollections", "SHA", "SpecialFunctions", "StanLogDensityProblems", "StaticArrays", "Statistics", "Tables"]
+deps = ["BridgeStan", "FileWatching", "JSON", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "Markdown", "OrderedCollections", "SHA", "SpecialFunctions", "StanLogDensityProblems", "StaticArrays", "Statistics", "Tables"]
 path = ".."
 uuid = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
-version = "0.2.78"
+version = "0.2.79"
 
     [deps.StanBlocks.extensions]
     PosteriorDBExt = "PosteriorDB"

@@ -23,6 +23,7 @@ using OrderedCollections, JSON, StanLogDensityProblems, LogDensityProblems, Mark
 using BridgeStan
 import SHA
 import LinearAlgebra
+import LogExpFunctions
 import SpecialFunctions
 import StaticArrays
 using FileWatching: Pidfile, watch_file
