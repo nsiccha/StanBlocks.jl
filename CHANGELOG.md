@@ -4,6 +4,12 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.81
+
+- Restore native Stan `target +=` emission for circular parameters. Compiler
+  density increments remain distinct from user bindings named `target`, which
+  retain collision-safe escaping alongside other reserved names.
+
 ## v0.2.80
 
 - Serialize Boolean data as integer `0`/`1`, matching its Stan integer type.

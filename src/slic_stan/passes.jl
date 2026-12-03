@@ -778,11 +778,14 @@ _distribute_stick_simplex!(x; info) = begin
     push!(tp, CanonicalExpr(:(=), lhs, StanExpr(CanonicalExpr(exp, log_x), t)); info)
     density = StanExpr(CanonicalExpr(builtin.dirichlet_stick_lpdf, free, a),
         StanType(types.real; qual=:parameter))
-    push!(block(info, :model), CanonicalExpr(_stick_simplex_target, density); info)
+    push!(block(info, :model), CanonicalExpr(_target_increment, density); info)
     nothing
 end
-function _stick_simplex_target end
-Base.show(io::IO, x::CanonicalExpr{typeof(_stick_simplex_target)}) = print(io, "target += ", only(x.args))
+# A compiler-owned statement, not a reference to a logical user binding.
+# In particular, a user variable named `target` still goes through identifier
+# escaping; the Stan accumulator must never enter that namespace.
+function _target_increment end
+Base.show(io::IO, x::CanonicalExpr{typeof(_target_increment)}) = print(io, "target += ", only(x.args))
 _stick_owned_names(name) = (Symbol(name, :_free), Symbol(name, :_log))
 _check_stick_owned_free(name; info) = for owned in _stick_owned_names(name)
     owned in keys(info) && error(
@@ -867,7 +870,7 @@ _loop_distribution_stmts(x::SamplingExpr, v::Val{:model}; info) = begin
     c = _stick_cell_parts(x; info)
     density = StanExpr(CanonicalExpr(builtin.dirichlet_stick_lpdf, c.free, c.a),
         StanType(types.real; qual=:parameter))
-    Any[CanonicalExpr(_stick_simplex_target, density)]
+    Any[CanonicalExpr(_target_increment, density)]
 end
 qual(x::AssignmentExpr) = qual(x.args[1])
 qual(x::SamplingExpr) = qual(x.args[1])
