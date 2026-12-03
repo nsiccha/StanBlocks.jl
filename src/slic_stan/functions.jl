@@ -744,11 +744,8 @@ for (f, bf) in ((Symbol(".+"), +), (Symbol(".-"), -), (Symbol(".*"), *),
     @eval jcall(::Val{$(QuoteNode(f))}, ::_JuliaScope, args...) = broadcast($bf, args...)
 end
 
-_julia_log_inv_logit(x) = min(x, zero(x)) - log1p(exp(-abs(x)))
 _julia_logit(x) = log(x) - log1p(-x)
 _julia_log1m(x) = log1p(-x)
-_julia_log1p_exp(x) = max(x, zero(x)) + log1p(exp(-abs(x)))
-_julia_log1m_exp(x) = x < -log(2) ? log1p(-exp(x)) : log(-expm1(x))
 # Stan Math's two-argument `log_sum_exp`, special cases included: a `-Inf`
 # first argument returns the second, two `+Inf` arguments return `+Inf`, and
 # otherwise the larger argument is factored out so `exp` cannot overflow.
@@ -814,10 +811,10 @@ _julia_check_matching_sizes(name, x, y) = size(x) == size(y) || throw(DimensionM
 
 jcall(::Val{:inv_logit}, ::_JuliaScope, x) = inv(one(x) + exp(-x))
 jcall(::Val{:logit}, ::_JuliaScope, x) = _julia_logit(x)
-jcall(::Val{:log_inv_logit}, ::_JuliaScope, x) = _julia_log_inv_logit(x)
+jcall(::Val{:log_inv_logit}, ::_JuliaScope, x) = LogExpFunctions.loglogistic(x)
 jcall(::Val{:log1m}, ::_JuliaScope, x) = _julia_log1m(x)
-jcall(::Val{:log1p_exp}, ::_JuliaScope, x) = _julia_log1p_exp(x)
-jcall(::Val{:log1m_exp}, ::_JuliaScope, x) = _julia_log1m_exp(x)
+jcall(::Val{:log1p_exp}, ::_JuliaScope, x) = LogExpFunctions.log1pexp(x)
+jcall(::Val{:log1m_exp}, ::_JuliaScope, x) = LogExpFunctions.log1mexp(x)
 jcall(::Val{:lgamma}, ::_JuliaScope, x) = _julia_lgamma(x)
 jcall(::Val{:tgamma}, ::_JuliaScope, x) = _julia_tgamma(x)
 jcall(::Val{:lchoose}, ::_JuliaScope, n::Real, k::Real) = _julia_lchoose(n, k)
