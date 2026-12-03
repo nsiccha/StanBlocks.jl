@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>Observed success proportions (orange), posterior median success probability (blue), and central 95% intervals for replicate proportions at the observed attempt counts. Systematic deviations assess the angle-only assumption.</title>
 <style>body{font-family:system-ui,sans-serif;margin:1rem}</style>
-<script src="../vendor/vega.min.js?v=463f3db6a40b20e9" data-aov-vendor="vega.min.js"></script><script src="../vendor/vega-lite.min.js?v=58c27358e26f2d31" data-aov-vendor="vega-lite.min.js"></script><script src="../vendor/vega-embed.min.js?v=12d02acfbe3ec59e" data-aov-vendor="vega-embed.min.js"></script><link rel="stylesheet" href="../vendor/aov.css?v=5261f1e4be6049af" data-aov-vendor="aov.css"><script src="../vendor/aov-runtime.js?v=761bbc1f8912fffc" data-aov-vendor="aov-runtime.js"></script><style>@layer htmxo {
+<script src="../vendor/vega.min.js?v=8f6a3587cf8d4f42" data-aov-vendor="vega.min.js"></script><script src="../vendor/vega-lite.min.js?v=4611fc8f25a0331b" data-aov-vendor="vega-lite.min.js"></script><script src="../vendor/vega-embed.min.js?v=ce2af3455101e8c8" data-aov-vendor="vega-embed.min.js"></script><link rel="stylesheet" href="../vendor/aov.css?v=821d9285b12f03d6" data-aov-vendor="aov.css"><script src="../vendor/aov-runtime.js?v=1ecd37b33252bbd9" data-aov-vendor="aov-runtime.js"></script><style>@layer htmxo {
 figure.captioned { margin: 0 0 1rem 0; }
 /* The header takes what the toggle of a long text leaves of the row. */
 figcaption.caption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.5rem; margin-bottom: 0.5rem; }
@@ -59,17 +59,36 @@ figcaption.caption > details.caption-long[open]::details-content {
     border-radius: var(--pico-border-radius, 0.25rem);
 }
 figcaption.caption > details.caption-long > :last-child > :last-child { margin-bottom: 0; }
-</style><script>// The cell that starts at a column. A cell spanning columns counts under its
+</style><script>// The text a cell shows, as its sort key and the search read it: its
+// `textContent` without a glossary term's definition box (`.htmxo-term-def`
+// beside the term's link, `link_terms`), which opens only on hover, focus or a
+// tap. The ⬇ CSV (`downloadTableCsv`'s `lines`) leaves the box out too.
+function htmxoShownText(node) {
+    if (!node.querySelector('.htmxo-term-def, button[data-htmxo-fold-from]')) return node.textContent;
+    let out = '';
+    const walk = n => {
+        for (const c of n.childNodes) {
+            if (c.nodeType === Node.TEXT_NODE) out += c.nodeValue;
+            else if (c.nodeType === Node.ELEMENT_NODE && !c.matches('.htmxo-term-def, button[data-htmxo-fold-from]')) walk(c);
+        }
+    };
+    walk(node);
+    return out;
+}
+// The cell that starts at a column. A cell spanning columns counts under its
 // first, and a row has none at the others, so it is not ordered by them.
 function htmxoCellAt(row, col) {
     let at = 0;
     for (const cell of row.cells) {
         if (at === col) return cell;
-        at += cell.colSpan;
+        at += htmxoSpan(cell);
         if (at > col) return undefined;
     }
     return undefined;
 }
+// The columns a cell covers: its `colspan`, or while columns it covers are
+// hidden (`column_menu`), the count it keeps in `data-htmxo-span`.
+function htmxoSpan(cell) { return cell.dataset.htmxoSpan ? Number(cell.dataset.htmxoSpan) : cell.colSpan; }
 function sortTable(col, th) {
     // Accept sortTable(th): with a single <th> element, use its leaf-column
     // marker in a grouped header, else its position in the header row. Lets a
@@ -104,44 +123,7 @@ function sortTable(col, th) {
     th.closest('thead').querySelectorAll('th').forEach(h => {
         if (h !== th) { delete h.dataset.sortDir; h.removeAttribute('aria-sort'); }
     });
-    // Sort key: prefer `data-sort-value` if the cell sets one, else the
-    // exact number a number cell or a group sum carries for the CSV
-    // (`data-htmxo-number`; the shown `1.234,5` would read as 1.234), else the
-    // visible text. This lets callers force a semantic order (e.g. status:
-    // proposed → approved → rejected) without re-encoding the displayed text.
-    // `sortable_table(...; default_sort)` writes its rows in this same order
-    // on the server (`_default_sort_rows`): change the two together.
-    const sortKey = cell => (cell.dataset.sortValue ?? cell.dataset.htmxoNumber ?? (cell.querySelector(':scope > [data-htmxo-row-label]') || cell).textContent).trim();
-    // A column with several sort keys (`ColumnSpec(...; sort_keys)`) sorts by
-    // its active key: the value at that place in each cell's
-    // `data-htmxo-sort-keys`. A missing value sorts last in both directions.
-    const keys = th.dataset.htmxoSortKeys ? JSON.parse(th.dataset.htmxoSortKeys) : null;
-    const key = keys ? Number(th.dataset.htmxoSortKey || 0) : 0;
-    const keyed = new Map();
-    const keyOf = row => {
-        if (!keyed.has(row)) keyed.set(row, htmxoSortValue(htmxoCellAt(row, col), key, keys.length, sortKey));
-        return keyed.get(row);
-    };
-    // Two texts that start with the same number compare as whole texts, each
-    // run of digits read as its number: '2 x 5' before '2 x 10'.
-    const natural = new Intl.Collator(undefined, {numeric: true}).compare;
-    const byValue = keys ? (a, b) => {
-        const av = keyOf(a), bv = keyOf(b);
-        if (av === null || bv === null) return av === bv ? 0 : av === null ? 1 : -1;
-        const c = typeof av === 'number' && typeof bv === 'number' ? av - bv : String(av).localeCompare(String(bv));
-        return asc ? c : -c;
-    } : (a, b) => {
-        const av = sortKey(htmxoCellAt(a, col));
-        const bv = sortKey(htmxoCellAt(b, col));
-        const an = parseFloat(av), bn = parseFloat(bv);
-        // `an - bn` is 0 for the same number and NaN for two infinities: both tie.
-        const c = !isNaN(an) && !isNaN(bn) ? (an - bn) || natural(av, bv) : av.localeCompare(bv);
-        return asc ? c : -c;
-    };
-    // A pinned row (`data-htmxo-pinned`) stays ahead of the others in every
-    // sort; pinned rows sort among themselves.
-    const pinned = r => r.dataset.htmxoPinned !== undefined && r.dataset.htmxoPinned !== 'false';
-    const compare = (a, b) => (pinned(b) - pinned(a)) || byValue(a, b);
+    const {compare, keys, key} = htmxoSortOrder(col, th, asc);
     const append = r => {
         tbody.appendChild(r);
         const c = companions.get(r.id);
@@ -192,8 +174,68 @@ function sortTable(col, th) {
         b.setAttribute('aria-pressed', String(b.closest('th') === th && b.dataset.htmxoSortPick === order)));
 }
 
-// A cell's value for sort key `key` of its column's `n`: from its
-// `data-htmxo-sort-keys`, else (a group row) its `data-sort-value` or text.
+// The same order applies within a group on screen and across all leaves in a flat CSV.
+function htmxoSortOrder(col, th, asc) {
+    // Sort key: prefer `data-sort-value` if the cell sets one, else the
+    // exact number a number cell or a group sum carries for the CSV
+    // (`data-htmxo-number`; the shown `1.234,5` would read as 1.234), else the
+    // visible text. This lets callers force a semantic order (e.g. status:
+    // proposed → approved → rejected) without re-encoding the displayed text.
+    // `sortable_table(...; default_sort)` writes its rows in this same order
+    // on the server (`_default_sort_rows`): change the two together. The
+    // server reads a cell before the answer's glossary links its terms
+    // (`_glossary_answer`), so it never sees the definition box
+    // `htmxoShownText` leaves out.
+    const sortKey = cell => (cell.dataset.sortValue ?? cell.dataset.htmxoNumber ?? htmxoShownText(cell.querySelector(':scope > [data-htmxo-row-label]') || cell)).trim();
+    // A column with several sort keys (`ColumnSpec(...; sort_keys)`) sorts by
+    // its active key: the value at that place in each cell's
+    // `data-htmxo-sort-keys`. A missing value sorts last in both directions.
+    const keys = th.dataset.htmxoSortKeys ? JSON.parse(th.dataset.htmxoSortKeys) : null;
+    const key = keys ? Number(th.dataset.htmxoSortKey || 0) : 0;
+    const keyed = new Map();
+    const numeric = /^[+-]?(?:Infinity|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$/;
+    const keyOf = row => {
+        if (!keyed.has(row)) {
+            const cell = htmxoCellAt(row, col);
+            if (keys) keyed.set(row, htmxoSortValue(cell, key, keys.length, sortKey));
+            // A compared cell without a ratio (`RelativeTo`) sorts last.
+            else if ('htmxoMissing' in cell.dataset) keyed.set(row, {missing: true});
+            else {
+                const text = sortKey(cell);
+                const explicit = cell.dataset.sortValue ?? cell.dataset.htmxoNumber;
+                keyed.set(row, {text, number: parseFloat(text), numeric: explicit !== undefined && numeric.test(text)});
+            }
+        }
+        return keyed.get(row);
+    };
+    // Two texts that start with the same number compare as whole texts, each
+    // run of digits read as its number: '2 x 5' before '2 x 10'.
+    const natural = new Intl.Collator(undefined, {numeric: true}).compare;
+    const byValue = keys ? (a, b) => {
+        const av = keyOf(a), bv = keyOf(b);
+        if (av === null || bv === null) return av === bv ? 0 : av === null ? 1 : -1;
+        const c = typeof av === 'number' && typeof bv === 'number' ? av - bv : String(av).localeCompare(String(bv));
+        return asc ? c : -c;
+    } : (a, b) => {
+        const av = keyOf(a), bv = keyOf(b);
+        if (av.missing || bv.missing) return av.missing && bv.missing ? 0 : av.missing ? 1 : -1;
+        let c;
+        if (!isNaN(av.number) && !isNaN(bv.number)) {
+            c = av.number < bv.number ? -1 : av.number > bv.number ? 1 : 0;
+            // Equal numeric keys tie even with different spellings or signs.
+            // Keep them a separate category from text at the same number so
+            // equality cannot depend on which pair happens to be compared.
+            if (!c) c = Number(bv.numeric) - Number(av.numeric) ||
+                (av.numeric ? 0 : natural(av.text, bv.text));
+        } else c = av.text.localeCompare(bv.text);
+        return asc ? c : -c;
+    };
+    // A pinned row (`data-htmxo-pinned`) stays ahead of the others in every
+    // sort; pinned rows sort among themselves.
+    const pinned = r => r.dataset.htmxoPinned !== undefined && r.dataset.htmxoPinned !== 'false';
+    return {compare: (a, b) => (pinned(b) - pinned(a)) || byValue(a, b), keys, key};
+}
+// A cell's value for sort key `key` of its column's `n`.
 function htmxoSortValue(cell, key, n, sortKey) {
     if (cell && cell.dataset.htmxoSortKeys) {
         const values = JSON.parse(cell.dataset.htmxoSortKeys);
@@ -206,14 +248,22 @@ function htmxoSortValue(cell, key, n, sortKey) {
     return text === '' ? null : isNaN(number) ? text : number;
 }
 
-// The ▾ beside a multi-key column's label: open or close its menu, a
-// popover placed under the button so no scroll box or sticky header clips
-// it. A click elsewhere, Escape or moving the focus out closes it.
+// The ▾ beside a multi-key column's label: open or close its menu.
 function htmxoSortMenu(button, event) {
     if (event) event.stopPropagation();
     const menu = button.nextElementSibling;
-    if (menu.matches(':popover-open')) { htmxoSortMenuClose(menu, true); return; }
-    document.querySelectorAll('.htmxo-sort-menu:popover-open').forEach(m => htmxoSortMenuClose(m, false));
+    if (menu.matches(':popover-open')) { htmxoMenuClose(menu, true); return; }
+    htmxoMenuOpen(button, menu, () => menu.querySelector('.htmxo-sort-pick[aria-pressed="true"]') ||
+        menu.querySelector('.htmxo-sort-pick'));
+}
+function htmxoSortMenuClose(menu, refocus) { htmxoMenuClose(menu, refocus); }
+// A table's popover menu (a column's sort orders, the *Columns* menu): the
+// button's next sibling, placed under the button so no scroll box or sticky
+// header clips it. A click elsewhere, Escape or moving the focus out closes
+// it; `focus()` names what takes the focus.
+function htmxoMenuOpen(button, menu, focus) {
+    document.querySelectorAll('.htmxo-sort-menu:popover-open, .htmxo-column-menu:popover-open')
+        .forEach(m => htmxoMenuClose(m, false));
     menu.showPopover();
     button.setAttribute('aria-expanded', 'true');
     const place = () => {
@@ -226,24 +276,25 @@ function htmxoSortMenu(button, event) {
         if (e.type === 'keydown' ? e.key === 'Escape'
             : e.type === 'focusout' ? e.relatedTarget && !menu.contains(e.relatedTarget) && e.relatedTarget !== button
             : !menu.contains(e.target) && !button.contains(e.target))
-            htmxoSortMenuClose(menu, e.type === 'keydown');
+            htmxoMenuClose(menu, e.type === 'keydown');
     };
     document.addEventListener('pointerdown', close, true);
     document.addEventListener('keydown', close, true);
     menu.addEventListener('focusout', close);
     window.addEventListener('scroll', place, true);
     window.addEventListener('resize', place);
-    menu.htmxoSortMenuDone = () => {
+    menu.htmxoMenuDone = () => {
         document.removeEventListener('pointerdown', close, true);
         document.removeEventListener('keydown', close, true);
         menu.removeEventListener('focusout', close);
         window.removeEventListener('scroll', place, true);
         window.removeEventListener('resize', place);
     };
-    (menu.querySelector('.htmxo-sort-pick[aria-pressed="true"]') || menu.querySelector('.htmxo-sort-pick')).focus();
+    const first = focus();
+    if (first) first.focus();
 }
-function htmxoSortMenuClose(menu, refocus) {
-    if (menu.htmxoSortMenuDone) { menu.htmxoSortMenuDone(); menu.htmxoSortMenuDone = null; }
+function htmxoMenuClose(menu, refocus) {
+    if (menu.htmxoMenuDone) { menu.htmxoMenuDone(); menu.htmxoMenuDone = null; }
     if (menu.matches(':popover-open')) menu.hidePopover();
     const button = menu.previousElementSibling;
     button.setAttribute('aria-expanded', 'false');
@@ -257,7 +308,7 @@ function htmxoSortPick(button, key, dir, event) {
     // `sortTable` flips the direction it finds.
     th.dataset.sortDir = dir === 'asc' ? 'desc' : 'asc';
     sortTable(th);
-    if (menu) htmxoSortMenuClose(menu, true);
+    if (menu) htmxoMenuClose(menu, true);
 }
 
 // Pair lookup uses literal ids, so punctuation in a hand-built key cannot
@@ -303,6 +354,13 @@ function htmxoSearchOf(root) {
 function htmxoTreeRemember(row) {
     const root = row.closest('.htmxo-searchable-table');
     if (root) htmxoSearchOf(root).open.set(row.id, row.dataset.htmxoTreeOpen);
+}
+
+function htmxoOpenGroup(row) {
+    if (row.dataset.htmxoTreeOpen !== 'false') return false;
+    row.dataset.htmxoTreeOpen = 'true';
+    htmxoTreeRemember(row);
+    return true;
 }
 
 // Re-open (or close) the remembered branches of a rendered table; a lazy
@@ -392,27 +450,70 @@ function htmxoFilterTable(target) {
     if (query.length === 0) delete root.dataset.htmxoSearchCollapsed;
     const collapsed = query.length > 0 && 'htmxoSearchCollapsed' in root.dataset;
     const direct = new Set();
-    // A branch whose rows have not loaded yet also matches its rows' text.
-    const ownText = r => r.dataset.htmxoSearch ?? Array.from(r.cells).map(c => (c.querySelector(':scope > [data-htmxo-row-label]') || c).textContent).join(' ');
-    const text = r => (ownText(r) + htmxoLazyLeaves(r).map(([, t]) => ' ' + t).join('')).toLocaleLowerCase();
-    rows.forEach(row => {
+    // Read each row's text at most once. Full ancestor text is only assembled
+    // when a custom predicate asks for ctx.text; ordinary phrase search carries
+    // a match flag and the short suffix that can overlap the next row's text.
+    const nodes = new Map(rows.map(row => [row, {row, parent: null}]));
+    nodes.forEach(node => { node.parent = nodes.get(byId.get(node.row.dataset.htmxoParent)); });
+    const order = [];
+    const ordered = new Set();
+    nodes.forEach(node => {
+        const path = [], visiting = new Set();
+        for (let n = node; n && !ordered.has(n) && !visiting.has(n); n = n.parent) {
+            visiting.add(n); path.push(n);
+        }
+        // Rows emitted by the server form a forest. Break a malformed cycle
+        // instead of hanging the browser on a hand-built table.
+        if (path.length && visiting.has(path[path.length - 1].parent)) path[path.length - 1].parent = null;
+        while (path.length) { const n = path.pop(); ordered.add(n); order.push(n); }
+    });
+    const ownText = node => node.own ??= (node.row.dataset.htmxoSearch ??
+        Array.from(node.row.cells).map(c => htmxoShownText(c.querySelector(':scope > [data-htmxo-row-label]') || c)).join(' ')).toLocaleLowerCase();
+    const text = node => node.text ??= ownText(node) + htmxoLazyLeaves(node.row).map(([, t]) => ' ' + t.toLocaleLowerCase()).join('');
+    const fullText = node => {
         const path = [];
-        for (let r = row; r; r = byId.get(r.dataset.htmxoParent)) path.push(r);
-        // Ancestor text participates: a group match includes its descendants,
-        // and a leaf match retains the entire path needed to understand it.
-        const ctx = {query, input: raw, text: path.reverse().map(text).join(' ').replace(/\s+/g, ' ')};
-        const failed = filters.find(([, keep]) => !keep(row, ctx));
-        if (failed) rejectedBy.set(row, failed[0]);
-        else path.forEach(r => visible.add(r));
-        const own = {query, input: raw, text: text(row)};
-        if (collapsed && !failed && filters.every(([, keep]) => keep(row, own))) path.forEach(r => direct.add(r));
+        for (let n = node; n; n = n.parent) path.push(text(n));
+        return path.reverse().join(' ').replace(/\s+/g, ' ');
+    };
+    const context = (getText) => {
+        let value, ready = false;
+        return {query, input: raw,
+            get text() { if (!ready) { value = getText(); ready = true; } return value; },
+            set text(t) { value = t; ready = true; }};
+    };
+    const needle = unsigned(query);
+    const extend = (parent, own) => {
+        const joined = ((parent ? parent.suffix + ' ' : '') + unsigned(own)).replace(/\s+/g, ' ');
+        return {matches: Boolean(parent && parent.matches) || joined.includes(needle),
+            suffix: needle.length > 1 ? joined.slice(-(needle.length - 1)) : ''};
+    };
+    const defaultSearch = !registered.get('search');
+    order.forEach(node => {
+        node.ancestorsOpen = !node.parent || (node.parent.ancestorsOpen && node.parent.row.dataset.htmxoTreeOpen !== 'false');
+        if (defaultSearch && query.length) Object.assign(node, extend(node.parent, text(node)));
+        else { node.matches = true; node.suffix = ''; }
     });
     rows.forEach(row => {
-        let ancestorsOpen = true;
-        for (let p = byId.get(row.dataset.htmxoParent); p; p = byId.get(p.dataset.htmxoParent)) {
-            if (p.dataset.htmxoTreeOpen === 'false') ancestorsOpen = false;
+        const node = nodes.get(row);
+        const ctx = context(() => fullText(node));
+        const failed = filters.find(([name, keep]) => name === 'search' && defaultSearch ? !node.matches : !keep(row, ctx));
+        if (failed) rejectedBy.set(row, failed[0]);
+        else visible.add(row);
+        if (collapsed && !failed) {
+            const own = {query, input: raw, text: text(node)};
+            if (filters.every(([, keep]) => keep(row, own))) direct.add(row);
         }
-        row.hidden = !visible.has(row) || (query.length === 0 && !ancestorsOpen) || (collapsed && !direct.has(row));
+    });
+    // A leaf match retains its ancestors. One reverse walk propagates these
+    // flags regardless of the current DOM order after sorting or row updates.
+    for (let i = order.length - 1; i >= 0; i--) {
+        const node = order[i];
+        if (!node.parent) continue;
+        if (visible.has(node.row)) visible.add(node.parent.row);
+        if (direct.has(node.row)) direct.add(node.parent.row);
+    }
+    rows.forEach(row => {
+        row.hidden = !visible.has(row) || (query.length === 0 && !nodes.get(row).ancestorsOpen) || (collapsed && !direct.has(row));
         if (visible.has(row)) delete row.dataset.htmxoFiltered; else row.dataset.htmxoFiltered = '';
     });
     const shownParents = new Set(rows.filter(r => !r.hidden).map(r => r.dataset.htmxoParent));
@@ -423,7 +524,8 @@ function htmxoFilterTable(target) {
             // reveals the rows that matched.
             const pending = 'htmxoLazyRows' in row.dataset;
             const open = pending ? false : query.length > 0 ? !collapsed || shownParents.has(row.id) : row.dataset.htmxoTreeOpen === 'true';
-            row.setAttribute('aria-expanded', open);
+            // Only a treegrid's row states it (`master_detail_table`'s role).
+            if (row.hasAttribute('aria-expanded')) row.setAttribute('aria-expanded', open);
             branch.setAttribute('aria-expanded', open);
             if (!branch.hasAttribute('data-htmxo-tree-label'))
                 branch.textContent = open ? '▾' : '▸';
@@ -466,13 +568,13 @@ function htmxoFilterTable(target) {
         }
         const leaves = htmxoLazyLeaves(row);
         if (!leaves.length) return;
-        const kept = visible.has(row), path = [ownText(row).toLocaleLowerCase()];
-        for (let r = byId.get(row.dataset.htmxoParent); r; r = byId.get(r.dataset.htmxoParent)) path.unshift(text(r));
+        const kept = visible.has(row), node = nodes.get(row);
+        const prefix = defaultSearch && query.length ? extend(node.parent, ownText(node)) : null;
         // The unloaded leaves this pass hides, for hover linking.
         row.htmxoLazyFiltered = new Set();
         leaves.forEach(([key, t]) => {
-            const ctx = {query, input: raw, text: (path.join(' ') + ' ' + t.toLocaleLowerCase()).replace(/\s+/g, ' ')};
-            const shown = kept && search(row, ctx);
+            const ctx = context(() => ((node.parent ? fullText(node.parent) + ' ' : '') + ownText(node) + ' ' + t.toLocaleLowerCase()).replace(/\s+/g, ' '));
+            const shown = kept && (defaultSearch ? !query.length || extend(prefix, t.toLocaleLowerCase()).matches : search(row, ctx));
             if (!shown) row.htmxoLazyFiltered.add(key);
             tally('leaf:' + key, shown, kept ? 'search' : rejectedBy.get(row));
         });
@@ -527,6 +629,7 @@ function htmxoLoadRows(row, expand) {
             const wrapper = row.closest('[data-htmxo-group-scope]');
             if (wrapper) htmxoRescope(rows, body.dataset.htmxoGroupScope, wrapper.dataset.htmxoGroupScope);
             row.after(...rows);
+            htmxoColumnsShow(row.closest('table'));
             ['htmxoLazyRows', 'htmxoLazyLeaves', 'htmxoSelectMembers'].forEach(k => delete row.dataset[k]);
             delete row.htmxoMembers;
             row.removeAttribute('aria-busy');
@@ -594,8 +697,10 @@ function htmxoUpdateRows(update, origin) {
     if (typeof update === 'string') {
         const template = document.createElement('template');
         template.innerHTML = update;
-        update = template.content.querySelector('tbody[data-htmxo-row-update]');
+        update = template.content.querySelector('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]');
     }
+    if (update && update.matches('template[data-htmxo-row-updates]'))
+        update = update.content.querySelector('tbody[data-htmxo-row-update]');
     if (!update) throw new Error('htmxoUpdateRows: no <tbody data-htmxo-row-update> to apply');
     const isDetail = r => r.id.startsWith('detail-');
     const detailId = r => 'detail-' + r.id.slice(r.id.indexOf('-') + 1);
@@ -659,6 +764,11 @@ function htmxoUpdateRows(update, origin) {
         }
     }
     const table = tbody.closest('table');
+    const flatLeaves = update.querySelector(':scope > template[data-htmxo-export-leaves]');
+    if (flatLeaves) {
+        const saved = table.parentElement.querySelector(':scope > template[data-htmxo-export-leaves]');
+        if (saved) saved.replaceWith(flatLeaves);
+    }
     const masters = () => Array.from(tbody.rows).filter(r => !isDetail(r));
     const byId = new Map(masters().map(r => [r.id, r]));
     const own = id => { const el = document.getElementById(id); return el && el.parentElement === tbody ? el : null; };
@@ -805,6 +915,8 @@ function htmxoUpdateRows(update, origin) {
         if (detail) fresh.push(detail);
     });
     htmxoPreservePlace(held, claimed, parked);
+    // The new rows are written for the columns the table hides.
+    htmxoColumnsShow(table);
     // The new rows are htmx content like any swapped in: processed, then
     // announced with htmx:load (the table's own restore runs once, below).
     if (window.htmx) {
@@ -823,7 +935,7 @@ function htmxoUpdateRows(update, origin) {
         if (p) { if (!kidsOf.has(p)) kidsOf.set(p, []); kidsOf.get(p).push(r.id); }
     });
     touched.forEach(b => {
-        const toggle = b.isConnected && b.querySelector(':scope > td [data-htmxo-tree-toggle]');
+        const toggle = b.isConnected && b.querySelector(':scope > :is(td, th) [data-htmxo-tree-toggle]');
         if (!toggle) return;
         const kids = kidsOf.get(b.id) || [];
         if (kids.length) toggle.setAttribute('aria-controls', kids.join(' '));
@@ -833,13 +945,12 @@ function htmxoUpdateRows(update, origin) {
     // group that has not loaded its rows the rest waits for them (below).
     const parentId = id => { const r = byId.get(id) || incomingById.get(id); return r ? parentOf(r) : ''; };
     const above = id => { const path = []; for (let p = parentId(id); p; p = parentId(p)) path.unshift(p); return path; };
-    const openGroup = r => { if (r.dataset.htmxoTreeOpen === 'false') { r.dataset.htmxoTreeOpen = 'true'; htmxoTreeRemember(r); } };
     const later = follow.filter(f => {
         for (const p of above(f.id)) {
             const r = own(p);
             if (!r) return false;
             if ('htmxoLazyRows' in r.dataset) return true;
-            openGroup(r);
+            htmxoOpenGroup(r);
         }
         return false;
     });
@@ -878,7 +989,7 @@ function htmxoUpdateRows(update, origin) {
             const r = own(p);
             if (!r) return;
             if ('htmxoLazyRows' in r.dataset) await htmxoLoadRows(r);
-            else openGroup(r);
+            else htmxoOpenGroup(r);
         }
         const row = own(f.id), d = row && own(detailId(row));
         if (!row) return;
@@ -977,16 +1088,31 @@ if (!window.htmxoRowUpdateBound) {
         if (!d.shouldSwap || typeof d.serverResponse !== 'string' || !d.serverResponse.includes('data-htmxo-row-update')) return;
         const template = document.createElement('template');
         template.innerHTML = d.serverResponse;
-        const update = template.content.querySelector('tbody[data-htmxo-row-update]');
-        if (!update) return;
+        const updates = Array.from(template.content.querySelectorAll('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]'));
+        if (!updates.length) return;
+        const terminal = updates[0].closest('.treebar-terminal-content');
+        // The helper's template keeps table tags intact even inside a div.
+        // Remove only the transport: the rest is the ordinary htmx response.
+        updates.forEach(update => update.remove());
+        const hasNodes = parent => Array.from(parent.childNodes).some(node =>
+            node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
+        // An automatic terminal is only transport too. With rows alone it
+        // must retire the poller and restore the target, as a bare update does.
+        template.content.querySelectorAll('.treebar-terminal-content[data-htmxo-auto-terminal]').forEach(el => {
+            if (!hasNodes(el)) el.remove();
+        });
+        const remainder = template.innerHTML;
+        const hasContent = hasNodes(template.content);
         d.shouldSwap = false;
-        // Nothing replaces a poller this answer ends: it leaves here, with what
-        // it displaced back first, since that can be the row being updated.
-        // The element that asked is then the one that started the operation.
-        const ended = window.htmxoPollerAnswered ? window.htmxoPollerAnswered(d, update) : null;
+        // A rows-only answer replaces no poller: restore what it displaced
+        // before updating (it can be the row itself). A surrounding response
+        // instead takes the normal swap path, including poller replacement.
+        const ended = !hasContent && window.htmxoPollerAnswered ? window.htmxoPollerAnswered(d, terminal || updates[0]) : null;
         const asked = ended && ended.elt && ended.elt.isConnected ? ended.elt : d.requestConfig && d.requestConfig.elt;
         try {
-            htmxoUpdateRows(update, asked);
+            updates.forEach(update => htmxoUpdateRows(update, asked));
+            d.serverResponse = remainder;
+            d.shouldSwap = hasContent;
         } catch (err) {
             if (window.htmxoToast) window.htmxoToast(err.message, 'error');
             throw err;
@@ -1004,13 +1130,89 @@ function htmxoSearchRestore(elt) {
     if (around) roots.add(around);
     roots.forEach(root => {
         const state = htmxoSearchOf(root);
+        // A table's first load on the page takes the query the address
+        // keeps for it; the user's later typing lives in the state.
+        if (!state.addressRead) {
+            state.addressRead = true;
+            const query = htmxoSearchFromAddress(root);
+            if (query !== null && !state.input) state.input = query;
+        }
         const reopened = htmxoTreeRestore(root, state);
         if (state.input || state.filters.size || reopened) htmxoFilterTable(root);
     });
 }
+
+// --- The search in the page address (`search_param`) ---
+// A table keeps the reader's query in the page address, as a tabset keeps its
+// open tab, so a shared link, a reload or Back shows the same rows: under
+// `q.<id>` for a table with an id (the id that keys its search state), `q`
+// without one, or the name `search_param` gives it
+// (`data-htmxo-search-param`; empty: kept out). A table whose own parameter
+// the address lacks takes a plain `q`, so `?q=...` searches every table of
+// the page. Only a table that shows its field takes part, and none inside a
+// docs embed, whose address belongs to the host page.
+function htmxoSearchParam(root) {
+    const label = root.querySelector(':scope > .htmxo-table-toolbar > label');
+    if (!label || label.hidden || root.closest('.htmxo-embed')) return '';
+    const name = root.getAttribute('data-htmxo-search-param');
+    if (name !== null) return name;
+    const id = root.querySelector('table').tBodies[0].id;
+    return id ? 'q.' + id : 'q';
+}
+// The query the address keeps for a table, or null.
+function htmxoSearchFromAddress(root) {
+    const name = htmxoSearchParam(root);
+    if (!name) return null;
+    const params = new URLSearchParams(location.search);
+    if (params.has(name)) return params.get(name);
+    return name !== 'q' && params.has('q') ? params.get('q') : null;
+}
+// Write the reader's query into the address. The history entry is replaced
+// and keeps its state, and htmx's Back snapshot follows the address, as for
+// a tab click (`tabset_script`). A table cleared under a page-wide `q` keeps
+// an empty value of its own, so it opens empty again.
+function htmxoSearchToAddress(root, raw) {
+    const name = htmxoSearchParam(root);
+    if (!name) return;
+    const url = new URL(location.href);
+    if (raw.trim()) url.searchParams.set(name, raw);
+    else if (name !== 'q' && url.searchParams.has('q')) url.searchParams.set(name, '');
+    else url.searchParams.delete(name);
+    if (url.href === location.href) return;
+    // Safari refuses more than 100 address changes in 30 s (typing is
+    // debounced below); the search itself goes on either way.
+    try { history.replaceState(history.state, '', url); } catch (_) { return; }
+    if (window.htmx) try { sessionStorage.setItem('htmx-current-path-for-history', url.pathname + url.search); } catch (_) {}
+}
 if (!window.htmxoSearchBound) {
     window.htmxoSearchBound = true;
     document.addEventListener('htmx:load', e => htmxoSearchRestore(e.target));
+    // Only the reader's typing writes the address, not `htmxoTableSearch`:
+    // once the typing pauses, at once when the field commits its value
+    // (`change`: Enter, leaving the field), and before any swap, so a table
+    // the swap renders again reads the query the reader left. A write still
+    // pending when the page has moved to another path is dropped.
+    const field = '.htmxo-searchable-table > .htmxo-table-toolbar > label > input[type="search"]';
+    const pending = window.htmxoSearchAddressPending = new Map();
+    const flush = root => {
+        const p = pending.get(root);
+        if (!p) return;
+        pending.delete(root);
+        clearTimeout(p.timer);
+        if (location.pathname === p.path) htmxoSearchToAddress(root, p.input.value);
+    };
+    const write = (e, delay) => {
+        const input = e.target;
+        if (!(input instanceof Element) || !input.matches(field)) return;
+        const root = input.closest('.htmxo-searchable-table');
+        const p = pending.get(root);
+        if (p) clearTimeout(p.timer);
+        pending.set(root, {input, path: (p || {path: location.pathname}).path,
+            timer: setTimeout(() => flush(root), delay)});
+    };
+    document.addEventListener('input', e => write(e, 300));
+    document.addEventListener('change', e => write(e, 0));
+    document.addEventListener('htmx:beforeSwap', () => Array.from(pending.keys()).forEach(flush));
 }
 // Included inside swapped-in content, this script runs after that content's
 // htmx load event: restore what is already in the document.
@@ -1023,13 +1225,11 @@ if (document.body) htmxoSearchRestore(document.body);
 // `.table-wrap` is `data-htmxo-width="fits"` while its table fits it, which
 // drops the sideways scroll box so the header can stick to the window, else
 // `"wide"`: a window-tall box scrolling both ways with the header at its top.
-// Measurements run in a task of their own, never inside the observer's
-// callback, whose layout changes would re-notify in the same frame; a newly
-// found element is measured that way too, without waiting for the
-// observer's first notice. A table inside another table's cell does not
-// stick to the window, but its wrapper is measured all the same, so a wide
-// one becomes that box too, sized to fit below the outer table's line and
-// header. Its own line and header are not measured: its rows keep scrolling
+// Measure new tables and toolbars after the swap's column sizing and before
+// paint. Later resizes run in a separate task because measuring inside the
+// observer's callback could re-notify it in the same frame. A nested table's
+// wrapper is measured too, so a wide one fits below the outer table's toolbar
+// and header. Its own line and header are not measured: its rows keep scrolling
 // into view below the outer ones, whose heights they inherit.
 // Only the observer and a newly found element measure. A swap anywhere on the
 // page can drop the values the server did not render (a morph, or htmx's
@@ -1108,19 +1308,21 @@ function htmxoStickyTrack(elt) {
     const sticky = '.htmxo-table-toolbar[data-htmxo-sticky], table[data-htmxo-sticky]';
     const found = Array.from(elt.querySelectorAll(sticky));
     if (elt.matches && elt.matches(sticky)) found.push(elt);
+    const fresh = [];
     found.forEach(el => {
         if (!el.isConnected || (el.tagName !== 'TABLE' && el.parentElement.closest('td, th'))) return;
         const wrap = el.tagName === 'TABLE' && el.parentElement.classList.contains('table-wrap') ? el.parentElement : null;
+        if (tracked.has(el) && (!wrap || tracked.has(wrap))) return htmxoStickyRestore(el);
+        fresh.push(el);
         [el, wrap].forEach(t => {
-            if (!t) return;
-            if (tracked.has(t)) return htmxoStickyRestore(t);
+            if (!t || tracked.has(t)) return;
             tracked.add(t);
             // A toolbar or table by its border box, the height and width
             // measured; the wrapper by its content box, which a scrollbar changes.
             ro.observe(t, {box: t === wrap ? 'content-box' : 'border-box'});
-            htmxoStickyQueue(t);
         });
     });
+    if (fresh.length) queueMicrotask(() => fresh.forEach(htmxoStickyMeasure));
 }
 function htmxoStickyRestoreAll() {
     window.htmxoStickyTracked.forEach(htmxoStickyRestore);
@@ -1129,11 +1331,514 @@ if (!window.htmxoStickyBound) {
     window.htmxoStickyBound = true;
     document.addEventListener('htmx:load', e => htmxoStickyTrack(e.target));
     // A morph drops the values at the swap, htmx's settle at the settle.
-    document.addEventListener('htmx:afterSwap', htmxoStickyRestoreAll);
+    document.addEventListener('htmx:afterSwap', () => htmxoStickyTrack(document.body));
     document.addEventListener('htmx:afterSettle', htmxoStickyRestoreAll);
     document.addEventListener('DOMContentLoaded', () => htmxoStickyTrack(document.body));
 }
 if (document.body) htmxoStickyTrack(document.body);
+
+// --- Columns a reader hides: `column_menu` / `hidden_columns` ---
+// A table opens with the columns its app hides (`data-htmxo-hidden-columns`,
+// 1-based) hidden, and its *Columns* menu hides and shows any column but the
+// first. The reader's choice is kept in this browser (`localStorage`) per
+// table (its body id) and page path, by column name: a column the app adds
+// later follows the app, one it drops is forgotten. A hidden column's cells
+// carry `data-htmxo-column-hidden`; a cell spanning columns spans only its
+// shown ones and keeps the count it covers in `data-htmxo-span` (`htmxoSpan`),
+// which sorting, the ⬇ CSV and the held widths read. The table names the
+// columns its rows are written for (`data-htmxo-columns-applied`) and each
+// body row the ones it was written for (`data-htmxo-cols`), so rows that come
+// later (lazy group rows, row updates, a regroup's rows, a bound table's new
+// rows) are written as they arrive and the rest are left alone.
+window.htmxoColumnsChoices = window.htmxoColumnsChoices || new Map();
+// The positions of the columns the table's rows are written hidden for.
+function htmxoColumnsApplied(table) {
+    const s = table.dataset.htmxoColumnsApplied;
+    return new Set(s ? s.split(',').map(Number) : []);
+}
+// Visit each header cell with its first column (1-based) and the columns it
+// covers, counted across header rows as the browser lays them out; returns
+// the number of columns.
+function htmxoHeadWalk(table, visit) {
+    const taken = [];
+    let n = 0;
+    if (table.tHead) Array.from(table.tHead.rows).forEach((row, r) => {
+        let c = 0;
+        Array.from(row.cells).forEach(cell => {
+            while (taken[r] && taken[r][c]) c++;
+            const span = htmxoSpan(cell);
+            for (let i = 0; i < Math.max(cell.rowSpan, 1); i++)
+                for (let j = 0; j < span; j++) (taken[r + i] = taken[r + i] || [])[c + j] = true;
+            visit(cell, c + 1, span);
+            c += span;
+            n = Math.max(n, c);
+        });
+    });
+    return n;
+}
+// Each column's own header cell (`leaves[col]`, 1-based) and the headings
+// spanning several (`groups`: {cell, col, span}).
+function htmxoColumnHead(table) {
+    const leaves = [], groups = [];
+    const n = htmxoHeadWalk(table, (cell, col, span) => {
+        if (span === 1) leaves[col] = cell; else groups.push({cell, col, span});
+    });
+    return {leaves, groups, n};
+}
+// A header cell's name, without its sort caret, ⓘ and ▾ menu.
+function htmxoColumnLabel(th) {
+    const copy = th.cloneNode(true);
+    copy.querySelectorAll('.htmxo-sort-caret, .htmxo-column-help, .htmxo-sort-menu-holder').forEach(e => e.remove());
+    return htmxoShownText(copy).replace(/\s+/g, ' ').trim();
+}
+// Every column's name (1-based), "Group / Leaf" under a heading, as the ⬇
+// CSV names it; a name the header repeats is numbered, `Rate #2`.
+function htmxoColumnNames(table) {
+    const head = htmxoColumnHead(table), names = [], seen = new Map();
+    for (let c = 1; c <= head.n; c++) names[c] = head.leaves[c] ? htmxoColumnLabel(head.leaves[c]) : '';
+    head.groups.forEach(g => {
+        const group = htmxoColumnLabel(g.cell);
+        for (let c = g.col; c < g.col + g.span; c++) names[c] = names[c] ? group + ' / ' + names[c] : group;
+    });
+    for (let c = 1; c <= head.n; c++) {
+        const k = (seen.get(names[c]) || 0) + 1;
+        seen.set(names[c], k);
+        if (k > 1) names[c] += ' #' + k;
+    }
+    return names;
+}
+function htmxoColumnsScope(table) {
+    const id = table.tBodies[0] && table.tBodies[0].id;
+    return id ? 'htmxo-columns|' + id + '|' + location.pathname : null;
+}
+// The reader's choice for the table, {hidden: [names], shown: [names]}, or
+// null where they made none. A table without an id keeps it on its element.
+function htmxoColumnsChoice(table) {
+    const scope = htmxoColumnsScope(table);
+    if (!scope) return table.htmxoColumnsChoice || null;
+    if (!window.htmxoColumnsChoices.has(scope)) {
+        let stored = null;
+        try { stored = JSON.parse(localStorage.getItem(scope) || 'null'); } catch (e) {}
+        const valid = stored && Array.isArray(stored.hidden) && Array.isArray(stored.shown);
+        window.htmxoColumnsChoices.set(scope, valid ? stored : null);
+    }
+    return window.htmxoColumnsChoices.get(scope);
+}
+function htmxoColumnsRemember(table, choice) {
+    const scope = htmxoColumnsScope(table);
+    if (!scope) { table.htmxoColumnsChoice = choice; return; }
+    window.htmxoColumnsChoices.set(scope, choice);
+    try {
+        if (choice) localStorage.setItem(scope, JSON.stringify(choice));
+        else localStorage.removeItem(scope);
+    } catch (e) {}
+}
+// The columns to hide: the reader's choice where it names a column, else
+// the app's.
+function htmxoColumnsHidden(table) {
+    const app = new Set(JSON.parse(table.dataset.htmxoHiddenColumns || '[]'));
+    const choice = htmxoColumnsChoice(table);
+    if (!choice) return app;
+    const names = htmxoColumnNames(table), out = new Set();
+    for (let c = 2; c < names.length; c++) {
+        if (choice.hidden.includes(names[c])) out.add(c);
+        else if (!choice.shown.includes(names[c]) && app.has(c)) out.add(c);
+    }
+    return out;
+}
+// Write one cell, starting at column `col`, for the `hidden` columns;
+// returns the columns it covers.
+function htmxoColumnsCell(cell, col, hidden) {
+    const span = htmxoSpan(cell);
+    let shown = 0;
+    for (let c = col; c < col + span; c++) if (!hidden.has(c)) shown++;
+    if (shown) cell.removeAttribute('data-htmxo-column-hidden');
+    else cell.setAttribute('data-htmxo-column-hidden', '');
+    const want = Math.max(shown, 1);
+    if (want !== span) { cell.dataset.htmxoSpan = String(span); cell.colSpan = want; }
+    else if ('htmxoSpan' in cell.dataset) { delete cell.dataset.htmxoSpan; cell.colSpan = span; }
+    return span;
+}
+// A body cell as the other kind of cell (`td`, `th`): a new element with the
+// same attributes and the same child nodes, in its place. A cell that htmx or
+// _hyperscript wired itself (`hx-*`, `_`) is left as it is: its replacement
+// would carry the attributes without their listeners.
+function htmxoRetaggable(cell) {
+    return cell.tagName === 'TD' && !Array.from(cell.attributes).some(a => /^(data-)?hx-|^_$/.test(a.name));
+}
+function htmxoRetagCell(cell, tag) {
+    const next = document.createElement(tag);
+    Array.from(cell.attributes).forEach(a => next.setAttribute(a.name, a.value));
+    while (cell.firstChild) next.appendChild(cell.firstChild);
+    cell.replaceWith(next);
+    return next;
+}
+// Write the table's header and the rows not written yet for the columns it
+// hides; true when those columns changed. Rows that come later are written
+// relative to the reader's reference column too (`htmxoRelativeShow`).
+function htmxoColumnsShow(table) {
+    htmxoRelativeShow(table);
+    if (!table || !table.tHead) return false;
+    const groups = table.hasAttribute('data-htmxo-group-columns');
+    const chosen = groups || 'htmxoColumnMenu' in table.dataset || 'htmxoHiddenColumns' in table.dataset;
+    if (!chosen && !table.dataset.htmxoColumnsApplied) return false;
+    const hidden = chosen ? htmxoColumnsHidden(table) : new Set();
+    if (groups) {
+        const columns = JSON.parse(table.dataset.htmxoGroupColumns), wrapper = table.closest('[data-htmxo-grouped]');
+        const levels = wrapper ? JSON.parse(wrapper.dataset.htmxoGrouped) : [];
+        const folding = levels.filter(n => Object.hasOwn(columns, n)).map(n => columns[n]);
+        const available = folding.filter(c => !hidden.has(c));
+        folding.forEach(c => hidden.add(c));
+        if (available.length && hidden.size === htmxoColumnHead(table).n) hidden.delete(Math.max(...available));
+    }
+    const stamp = Array.from(hidden).sort((a, b) => a - b).join(',');
+    const changed = (table.dataset.htmxoColumnsApplied || '') !== stamp;
+    if (stamp) table.dataset.htmxoColumnsApplied = stamp; else delete table.dataset.htmxoColumnsApplied;
+    htmxoHeadWalk(table, (cell, col) => htmxoColumnsCell(cell, col, hidden));
+    Array.from(table.tBodies).forEach(body => Array.from(body.rows).forEach(row => {
+        if ((row.dataset.htmxoCols || '') === stamp) return;
+        let c = 1;
+        Array.from(row.cells).forEach(cell => { c += htmxoColumnsCell(cell, c, hidden); });
+        if (groups) {
+            const first = Array.from(row.cells).find(c => !c.hasAttribute('data-htmxo-column-hidden'));
+            row.querySelectorAll(':scope > :is(td, th) > [data-htmxo-fold-from]').forEach(el => {
+                const home = row.cells[Number(el.dataset.htmxoFoldFrom) - 1];
+                const target = home.hasAttribute('data-htmxo-column-hidden') ? first : home;
+                if (target && target !== el.parentElement) {
+                    if (el.hasAttribute('data-htmxo-fold-summary')) target.append(el);
+                    else target.prepend(el);
+                }
+            });
+            // The row's header follows its controls: while the row-header
+            // column is folded into a group heading, the first cell shown is
+            // the row's header in its place, and a cell again once the
+            // column shows (`_place_fold_controls!` writes the same). ARIA
+            // allows a `td` in a table no `rowheader` role, so the cell
+            // itself is written as a `th` (`htmxoRetagCell`).
+            const declared = row.querySelector(':scope > th[scope="row"]:not([data-htmxo-row-header])');
+            const shown = Array.from(row.cells).filter(c => !c.hasAttribute('data-htmxo-column-hidden'));
+            const standin = declared && declared.hasAttribute('data-htmxo-column-hidden') && shown.length >= 2 &&
+                (shown[0].hasAttribute('data-htmxo-row-header') || htmxoRetaggable(shown[0])) ? shown[0] : null;
+            row.querySelectorAll(':scope > th[data-htmxo-row-header]').forEach(cell => {
+                if (cell === standin) return;
+                const back = htmxoRetagCell(cell, 'td');
+                back.removeAttribute('scope'); back.removeAttribute('data-htmxo-row-header');
+            });
+            if (standin && standin.tagName === 'TD') {
+                const header = htmxoRetagCell(standin, 'th');
+                header.setAttribute('scope', 'row'); header.setAttribute('data-htmxo-row-header', '');
+            }
+        }
+        if (stamp) row.dataset.htmxoCols = stamp; else delete row.dataset.htmxoCols;
+    }));
+    return changed;
+}
+// The table a *Columns* menu belongs to: the first after its toolbar.
+function htmxoColumnTable(el) {
+    const bar = el.closest('.htmxo-table-toolbar');
+    return bar && bar.parentElement ? bar.parentElement.querySelector('table[data-htmxo-columns]') : null;
+}
+// The *Columns* button: open or close its menu, one checkbox per column (the
+// first shown and fixed); a heading over several columns (`header_groups`)
+// hides and shows them together.
+function htmxoColumnMenu(button, event) {
+    if (event) event.stopPropagation();
+    const menu = button.nextElementSibling;
+    if (menu.matches(':popover-open')) { htmxoMenuClose(menu, true); return; }
+    htmxoColumnMenuFill(menu);
+    htmxoMenuOpen(button, menu, () => menu.querySelector('input:not(:disabled)'));
+}
+function htmxoColumnMenuFill(menu) {
+    const table = htmxoColumnTable(menu);
+    if (!table) return;
+    const head = htmxoColumnHead(table);
+    const box = (cols, text) => {
+        const input = document.createElement('input'), label = document.createElement('label');
+        input.type = 'checkbox';
+        input.dataset.htmxoColumns = cols.join(',');
+        input.disabled = cols.every(c => c === 1);
+        input.addEventListener('change', () => htmxoColumnPick(input));
+        label.append(input, document.createTextNode(text));
+        return label;
+    };
+    const items = [];
+    for (let c = 1; c <= head.n; c++) {
+        const g = head.groups.find(x => x.col === c);
+        if (!g) { items.push(box([c], head.leaves[c] ? htmxoColumnLabel(head.leaves[c]) : '')); continue; }
+        const set = document.createElement('fieldset'), legend = document.createElement('legend'), group = htmxoColumnLabel(g.cell);
+        const cols = Array.from({length: g.span}, (_, i) => g.col + i);
+        legend.append(box(cols, group));
+        set.append(legend, ...cols.map(k => box([k], head.leaves[k] ? htmxoColumnLabel(head.leaves[k]) : group)));
+        items.push(set);
+        c = g.col + g.span - 1;
+    }
+    menu.querySelector('[data-htmxo-column-list]').replaceChildren(...items);
+    htmxoColumnMenuSync(menu, htmxoColumnsHidden(table));
+}
+// A box is ticked when its columns show; a heading's is mixed when only some do.
+function htmxoColumnMenuSync(menu, hidden) {
+    menu.querySelectorAll('input[data-htmxo-columns]').forEach(input => {
+        const cols = input.dataset.htmxoColumns.split(',').map(Number);
+        const off = cols.filter(c => hidden.has(c)).length;
+        input.checked = off === 0;
+        input.indeterminate = off > 0 && off < cols.length;
+    });
+}
+function htmxoColumnPick(input) {
+    const table = htmxoColumnTable(input);
+    if (!table) return;
+    const hidden = htmxoColumnsHidden(table);
+    input.dataset.htmxoColumns.split(',').map(Number).forEach(c => {
+        if (c > 1) { if (input.checked) hidden.delete(c); else hidden.add(c); }
+    });
+    htmxoColumnsChoose(table, hidden);
+}
+// Hide exactly the `hidden` columns, as the reader's choice: kept, written,
+// the widths held again and announced (`htmxo:columns-changed`).
+function htmxoColumnsChoose(table, hidden) {
+    const names = htmxoColumnNames(table), choice = {hidden: [], shown: []};
+    for (let c = 2; c < names.length; c++) (hidden.has(c) ? choice.hidden : choice.shown).push(names[c]);
+    htmxoColumnsRemember(table, choice);
+    htmxoColumnsRefresh(table);
+}
+// The *Columns* menu's reset: the columns the table opens with.
+function htmxoColumnsReset(button) {
+    const table = htmxoColumnTable(button);
+    if (!table) return;
+    htmxoColumnsRemember(table, null);
+    htmxoColumnsRefresh(table);
+}
+function htmxoColumnsRefresh(table) {
+    if (htmxoColumnsShow(table)) htmxoColumnsMeasure(table, true);
+    const hidden = htmxoColumnsApplied(table), n = htmxoColumnHead(table).n, shown = [];
+    for (let c = 1; c <= n; c++) if (!hidden.has(c)) shown.push(c);
+    document.querySelectorAll('.htmxo-column-menu').forEach(m => { if (htmxoColumnTable(m) === table) htmxoColumnMenuSync(m, htmxoColumnsHidden(table)); });
+    table.dispatchEvent(new CustomEvent('htmxo:columns-changed', {bubbles: true,
+        detail: {shown, hidden: Array.from(hidden).sort((a, b) => a - b)}}));
+}
+// The 1-based columns the table at `target` (the table, its body's id, or an
+// element around it) shows; with `columns`, show exactly those and the first,
+// as the reader's choice.
+function htmxoTableColumns(target, columns) {
+    const el = typeof target === 'string' ? document.querySelector(target) : target;
+    const table = !el ? null : el.matches('table') ? el : el.matches('thead, tbody, tr, td, th') ? el.closest('table') :
+        el.querySelector('table[data-htmxo-columns]') || el.closest('table');
+    if (!table) throw new Error('htmxoTableColumns: no table at ' + target);
+    const n = htmxoColumnHead(table).n;
+    if (columns !== undefined) {
+        const wanted = new Set(Array.from(columns, Number)), hidden = new Set();
+        for (let c = 2; c <= n; c++) if (!wanted.has(c)) hidden.add(c);
+        htmxoColumnsChoose(table, hidden);
+    }
+    const hidden = htmxoColumnsApplied(table), out = [];
+    for (let c = 1; c <= n; c++) if (!hidden.has(c)) out.push(c);
+    return out;
+}
+
+// --- A reader's reference column: `relative_to = RelativeTo(...)` ---
+// A table with `data-htmxo-relative-to` (its compared columns and, for each
+// label a reader may pick, the column each compared one is divided by,
+// `of`) shows its compared number cells as multiples of the picked column's
+// cell in the same row. `htmxoRelativeShow` writes a cell's text, sort key
+// (`data-sort-value`) and ⬇ CSV number (`data-htmxo-number`) from its exact
+// value and keeps what it replaced (`data-htmxo-absolute-number`,
+// `data-htmxo-absolute-sort`, the cell's markup; the server keeps the markup
+// of a table that opens relative in a `<template data-htmxo-absolute>`), so
+// *Absolute values* puts it back. Two cells pair unless either is
+// `data-htmxo-incomparable` or both have `data-htmxo-compare` keys that
+// differ; a cell without a pair reads `–` and sorts last
+// (`data-htmxo-missing`). `data-htmxo-relative` is the ratio a cell was
+// written with: a cell whose number is no longer it was written again by the
+// table (a group sum after a regroup) and counts as absolute. Each row is
+// stamped with the pick it is written for (`data-htmxo-relative-for`), so
+// rows that come later (lazy group rows, row updates, a bound table's new
+// rows) are written as they arrive and the rest are left alone; a regroup,
+// which writes its group rows' sums again in place, has every row checked.
+// The pick is kept in this browser (`localStorage`) per table (its body id)
+// and page path, like the *Columns* menu's.
+window.htmxoRelativeChoices = window.htmxoRelativeChoices || new Map();
+function htmxoRelativeSpec(table) {
+    const s = table && table.dataset ? table.dataset.htmxoRelativeTo : undefined;
+    if (!s) return null;
+    if (table.htmxoRelativeSource !== s) { table.htmxoRelativeSource = s; table.htmxoRelativeParsed = JSON.parse(s); }
+    return table.htmxoRelativeParsed;
+}
+function htmxoRelativeScope(table) {
+    const id = table.tBodies[0] && table.tBodies[0].id;
+    return id ? 'htmxo-relative|' + id + '|' + location.pathname : null;
+}
+// The picked label, '' for absolute values: the reader's pick where it names
+// one of the table's labels, else the label the table opens with.
+function htmxoRelativeChoice(table, spec) {
+    const scope = htmxoRelativeScope(table);
+    let stored = table.htmxoRelativeChoice;
+    if (scope) {
+        if (!window.htmxoRelativeChoices.has(scope)) {
+            let v = null;
+            try { v = JSON.parse(localStorage.getItem(scope) || 'null'); } catch (e) {}
+            window.htmxoRelativeChoices.set(scope, typeof v === 'string' ? v : null);
+        }
+        stored = window.htmxoRelativeChoices.get(scope);
+    }
+    if (typeof stored === 'string' && (stored === '' || spec.choices.some(c => c.name === stored))) return stored;
+    return spec.default || '';
+}
+function htmxoRelativeRemember(table, name) {
+    const scope = htmxoRelativeScope(table);
+    if (!scope) { table.htmxoRelativeChoice = name; return; }
+    window.htmxoRelativeChoices.set(scope, name);
+    try { localStorage.setItem(scope, JSON.stringify(name)); } catch (e) {}
+}
+// Whether a cell shows a ratio written for it now. A cell the table wrote
+// again since (its number is not the ratio) loses the marks, its sort key
+// back as the table had it.
+function htmxoRelativeCurrent(cell) {
+    const ds = cell.dataset;
+    if (!('htmxoRelative' in ds)) return false;
+    if ((ds.htmxoNumber ?? '') === ds.htmxoRelative && ('htmxoMissing' in ds) === (ds.htmxoRelative === '')) return true;
+    if ('htmxoAbsoluteSort' in ds) ds.sortValue = ds.htmxoAbsoluteSort; else delete ds.sortValue;
+    ['htmxoRelative', 'htmxoAbsoluteNumber', 'htmxoAbsoluteSort', 'htmxoMissing'].forEach(k => delete ds[k]);
+    delete cell.htmxoAbsoluteHtml;
+    const kept = cell.querySelector(':scope > template[data-htmxo-absolute]');
+    if (kept) kept.remove();
+    return false;
+}
+// A compared cell's exact value as the table wrote it; undefined for a cell
+// without one, or one sorted by several keys (an interval cell).
+function htmxoRelativeValue(cell) {
+    if (!cell || 'htmxoSortKeys' in cell.dataset || 'htmxoInterval' in cell.dataset) return undefined;
+    const s = htmxoRelativeCurrent(cell) ? cell.dataset.htmxoAbsoluteNumber : cell.dataset.htmxoNumber;
+    return s === undefined ? undefined : Number(s);
+}
+function htmxoRelativePair(a, b) {
+    if ('htmxoIncomparable' in a.dataset || 'htmxoIncomparable' in b.dataset) return false;
+    const ka = a.dataset.htmxoCompare, kb = b.dataset.htmxoCompare;
+    return ka === undefined || kb === undefined || ka === kb;
+}
+// The cell as the table wrote it.
+function htmxoRelativeAbsolute(cell) {
+    const ds = cell.dataset, kept = cell.querySelector(':scope > template[data-htmxo-absolute]');
+    const html = cell.htmxoAbsoluteHtml ?? (kept ? kept.innerHTML : null);
+    if (html !== null) cell.innerHTML = html;
+    if ('htmxoAbsoluteNumber' in ds) ds.htmxoNumber = ds.htmxoAbsoluteNumber;
+    if ('htmxoAbsoluteSort' in ds) ds.sortValue = ds.htmxoAbsoluteSort; else delete ds.sortValue;
+    ['htmxoRelative', 'htmxoAbsoluteNumber', 'htmxoAbsoluteSort', 'htmxoMissing'].forEach(k => delete ds[k]);
+    delete cell.htmxoAbsoluteHtml;
+}
+// The cell as the ratio `r` (null: no pair), as `_relative_cell` writes it.
+function htmxoRelativeWrite(cell, r, spec, texts) {
+    const ds = cell.dataset;
+    if (!('htmxoRelative' in ds)) {
+        cell.htmxoAbsoluteHtml = cell.innerHTML;
+        ds.htmxoAbsoluteNumber = ds.htmxoNumber;
+        if ('sortValue' in ds) ds.htmxoAbsoluteSort = ds.sortValue;
+    } else if (cell.htmxoAbsoluteHtml === undefined) {
+        const kept = cell.querySelector(':scope > template[data-htmxo-absolute]');
+        cell.htmxoAbsoluteHtml = kept ? kept.innerHTML : cell.innerHTML;
+    }
+    if (r === null) {
+        delete ds.htmxoNumber;
+        delete ds.sortValue;
+        ds.htmxoMissing = '';
+        ds.htmxoRelative = '';
+        cell.textContent = '–';
+    } else {
+        const v = String(r);
+        ds.htmxoNumber = v;
+        ds.sortValue = v;
+        ds.htmxoRelative = v;
+        delete ds.htmxoMissing;
+        cell.textContent = htmxoNumberText(r, {texts, sigdigits: spec.sigdigits}, false) + spec.suffix;
+    }
+}
+// Write the table's compared cells for the reader's pick, in the rows not
+// written for it yet (`force`: every row); true when a cell changed (a
+// sorted table is sorted again by the new values).
+function htmxoRelativeShow(table, force, storedRows) {
+    const spec = htmxoRelativeSpec(table);
+    if (!spec) return false;
+    const name = htmxoRelativeChoice(table, spec);
+    const choice = spec.choices.find(c => c.name === name);
+    const of = choice ? choice.of : {};
+    const texts = htmxoTexts(table);
+    let changed = false;
+    const project = row => {
+        if (row.id && row.id.startsWith('detail-')) return;
+        if (!force && row.dataset.htmxoRelativeFor === name) return;
+        row.dataset.htmxoRelativeFor = name;
+        const at = [];
+        let c = 1;
+        Array.from(row.cells).forEach(cell => { const n = htmxoSpan(cell); if (n === 1) at[c] = cell; c += n; });
+        spec.columns.forEach(i => {
+            const cell = at[i], a = htmxoRelativeValue(cell);
+            if (a === undefined) return;
+            const j = of[i];
+            if (j === undefined && !htmxoRelativeCurrent(cell)) return;
+            const ref = at[j], b = htmxoRelativeValue(ref);
+            const r = b !== undefined && isFinite(a) && isFinite(b) && b !== 0 && htmxoRelativePair(cell, ref) ? a / b : null;
+            const was = htmxoRelativeCurrent(cell) ? cell.dataset.htmxoRelative : undefined;
+            if (j !== undefined && was === (r === null ? '' : String(r))) return;
+            const carried = cell.querySelectorAll(':scope > [data-htmxo-fold-from]');
+            carried.forEach(el => el.remove());
+            if (j === undefined) htmxoRelativeAbsolute(cell);
+            else htmxoRelativeWrite(cell, r, spec, texts);
+            cell.prepend(...carried);
+            changed = true;
+        });
+    };
+    if (storedRows) {
+        storedRows.forEach(project);
+        return changed;
+    }
+    Array.from(table.tBodies).forEach(body => Array.from(body.rows).forEach(project));
+    if (name) {
+        table.dataset.htmxoRelativeShown = name;
+        table.dataset.htmxoRelativeCols = Object.keys(of).map(Number).sort((x, y) => x - y).join(',');
+    } else {
+        delete table.dataset.htmxoRelativeShown;
+        delete table.dataset.htmxoRelativeCols;
+    }
+    document.querySelectorAll('select[data-htmxo-relative-select]').forEach(s => {
+        if (s.value !== name && htmxoColumnTable(s) === table) s.value = name;
+    });
+    if (changed && table.querySelector('thead th[data-sort-dir]')) htmxoResort(table);
+    return changed;
+}
+// The *Relative to* control: show the table relative to the picked label.
+function htmxoRelativePick(select) {
+    const table = htmxoColumnTable(select);
+    if (table) htmxoRelativeChoose(table, select.value);
+}
+function htmxoRelativeChoose(table, name) {
+    htmxoRelativeRemember(table, name);
+    if (htmxoRelativeShow(table)) htmxoColumnsMeasure(table, true);
+    table.dispatchEvent(new CustomEvent('htmxo:relative-changed', {bubbles: true,
+        detail: {reference: htmxoRelativeChoice(table, htmxoRelativeSpec(table)) || null}}));
+}
+// The label the table at `target` (the table, its body's id, or an element
+// around it) is shown relative to, '' for absolute values; with `name`, show
+// it relative to that label ('' for absolute values), as the reader's pick.
+function htmxoTableRelative(target, name) {
+    const el = typeof target === 'string' ? document.querySelector(target) : target;
+    const table = !el ? null : el.matches('table') ? el : el.matches('thead, tbody, tr, td, th') ? el.closest('table') :
+        el.querySelector('table[data-htmxo-relative-to]') || el.closest('table');
+    const spec = table && htmxoRelativeSpec(table);
+    if (!spec) throw new Error('htmxoTableRelative: no table with relative_to at ' + target);
+    if (name !== undefined) {
+        name = String(name || '');
+        if (name && !spec.choices.some(c => c.name === name))
+            throw new Error('htmxoTableRelative: ' + JSON.stringify(name) + ' is none of ' + JSON.stringify(spec.choices.map(c => c.name)));
+        htmxoRelativeChoose(table, name);
+    }
+    return htmxoRelativeChoice(table, spec);
+}
+if (!window.htmxoRelativeBound) {
+    window.htmxoRelativeBound = true;
+    document.addEventListener('htmxo:regrouped', e => {
+        const t = e.target.querySelector('table[data-htmxo-relative-to]');
+        if (t) htmxoRelativeShow(t, true);
+    });
+}
 
 // --- Columns keep their widths: every sortable_table (`data-htmxo-columns`) ---
 // Auto table layout sizes the columns over the rows that are shown, so a
@@ -1157,22 +1862,16 @@ window.htmxoColumnsHeld = window.htmxoColumnsHeld || new WeakMap();
 window.htmxoColumnsWatched = window.htmxoColumnsWatched || new Map();
 // Tables whose room had no width when last measured (a closed tab or detail).
 window.htmxoColumnsUnlaid = window.htmxoColumnsUnlaid || new WeakSet();
-// The header cell of each column: the one spanning that column alone (a
-// grouped header's leaf, or a cell spanning both header rows).
+// The header cell of each shown column: the one spanning that column alone
+// (a grouped header's leaf, or a cell spanning both header rows). A hidden
+// column (`column_menu`) has none: its width is not held.
 function htmxoColumnCells(table) {
-    const cells = [], taken = [];
-    if (!table.tHead) return cells;
-    Array.from(table.tHead.rows).forEach((row, r) => {
-        let c = 0;
-        Array.from(row.cells).forEach(cell => {
-            while (taken[r] && taken[r][c]) c++;
-            for (let i = 0; i < Math.max(cell.rowSpan, 1); i++)
-                for (let j = 0; j < cell.colSpan; j++) (taken[r + i] = taken[r + i] || [])[c + j] = true;
-            if (cell.colSpan === 1) cells[c] = cell;
-            c += cell.colSpan;
-        });
-    });
-    return cells;
+    const cells = [], hidden = htmxoColumnsApplied(table);
+    const n = htmxoHeadWalk(table, (cell, col, span) => { if (span === 1) cells[col - 1] = cell; });
+    if (!hidden.size) return cells;
+    const shown = [];
+    for (let c = 1; c <= n; c++) if (!hidden.has(c)) shown.push(cells[c - 1]);
+    return shown;
 }
 function htmxoColumnsApply(table, held) {
     let group = table.querySelector(':scope > colgroup[data-htmxo-columns]');
@@ -1187,6 +1886,7 @@ function htmxoColumnsApply(table, held) {
         return col;
     }));
     table.style.width = held.fill ? '100%' : held.width + 'px';
+    table.toggleAttribute('data-htmxo-columns-tight', !!held.tight);
     table.dataset.htmxoColumns = 'held';
 }
 // How much an ancestor's transform or zoom (a report tile scaled to fit)
@@ -1210,8 +1910,7 @@ function htmxoColumnsMeasure(table, force) {
     if (!room) return;
     const held = window.htmxoColumnsHeld.get(table);
     if (held && !force && held.widths.length === cells.length && Math.abs(held.room - room) <= 40) {
-        if (table.dataset.htmxoColumns !== 'held' ||
-            !table.querySelector(':scope > colgroup[data-htmxo-columns]')) htmxoColumnsApply(table, held);
+        htmxoColumnsRestore(table, cells);
         return;
     }
     const group = table.querySelector(':scope > colgroup[data-htmxo-columns]');
@@ -1219,13 +1918,117 @@ function htmxoColumnsMeasure(table, force) {
     // Size with the table's own width, if the app gave it one.
     const own = held ? held.own : table.style.width;
     table.style.width = own;
+    table.removeAttribute('data-htmxo-columns-tight');
     table.dataset.htmxoColumns = 'sizing';
+    const selector = ':scope > tbody > tr:not([id^="detail-"]) > [data-htmxo-interval]:not([data-htmxo-column-hidden]) > .htmxo-interval-bounds';
+    const crowded = table.offsetWidth > room + 1;
+    const tight = !!(crowded && !own && !table.hasAttribute('data-htmxo-density') &&
+        getComputedStyle(table).getPropertyValue('--pico-spacing'));
+    if (tight) table.setAttribute('data-htmxo-columns-tight', '');
+    const wrap = crowded && table.querySelector(selector) && (!tight || table.offsetWidth > room + 1);
+    if (wrap)
+        table.dataset.htmxoColumns = 'sizing-wrap';
     const box = table.getBoundingClientRect().width, scale = htmxoColumnsScale(table, box);
-    const width = box / scale;
-    const next = {room, own, width, fill: Math.abs(width - room) < 1,
-                  widths: cells.map(c => c.getBoundingClientRect().width / scale)};
+    const widths = cells.map(c => c.getBoundingClientRect().width / scale);
+    let width = box / scale;
+    if (!own && width - room > 1) width -= htmxoColumnsNarrow(table, cells, widths, width - room, room, scale);
+    else if (wrap && width <= room + 1) htmxoColumnsFitIntervals(table, cells, table.querySelectorAll(selector), widths, scale);
+    const next = {room, own, width, fill: Math.abs(width - room) < 1, widths, tight};
     window.htmxoColumnsHeld.set(table, next);
     htmxoColumnsApply(table, next);
+}
+// The table fits only with breaks allowed. Keep its total column width,
+// but spend slack where it lets more cells show their whole range. All
+// geometry reads in each pass use one layout, including in a scaled tile.
+function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
+    table.style.width = '0px';
+    const floors = cells.map((c, i) => Math.min(widths[i], c.getBoundingClientRect().width / scale));
+    table.dataset.htmxoColumns = 'sizing';
+    // Use the column's physical start: hidden cells, grouped headers, and
+    // row/column spans can all make cellIndex differ from the shown column.
+    const columns = new Map(cells.map((c, i) => [c.getBoundingClientRect().left, i]));
+    const needs = cells.map(() => new Map());
+    for (const span of bounds) {
+        const cell = span.parentElement;
+        if (cell.colSpan !== 1) continue;
+        const i = columns.get(cell.getBoundingClientRect().left);
+        const box = span.getBoundingClientRect();
+        if (i === undefined || !box.width) continue;
+        const style = getComputedStyle(cell);
+        const borders = parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth);
+        const needed = box.width / scale + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) +
+            (style.borderCollapse === 'collapse' ? borders / 2 : borders);
+        // Reserve every range the natural layout already fits. Group longer
+        // ranges by whole layout pixels, so repeated values cost one step.
+        if (needed <= widths[i]) floors[i] = Math.max(floors[i], needed);
+        else {
+            const target = Math.ceil(needed);
+            needs[i].set(target, (needs[i].get(target) || 0) + 1);
+        }
+    }
+    const sum = xs => xs.reduce((a, b) => a + b, 0);
+    const budget = sum(widths);
+    let spare = budget - sum(floors);
+    const steps = needs.map(m => Array.from(m).sort((a, b) => a[0] - b[0]));
+    // Prefer the fewest extra pixels per additional intact range. Consider
+    // all affordable widths in a column: several ranges can fit together.
+    for (;;) {
+        let best, price = Infinity;
+        for (let i = 0; i < steps.length; i++) {
+            let gain = 0;
+            for (const [target, count] of steps[i]) {
+                const cost = target - floors[i];
+                if (cost <= 0) continue;
+                if (cost > spare) break;
+                gain += count;
+                if (cost / gain < price) {
+                    best = {i, target, cost};
+                    price = cost / gain;
+                }
+            }
+        }
+        if (!best) break;
+        floors[best.i] = best.target;
+        spare -= best.cost;
+    }
+    // Give unused room back in proportion to what each column lent. This
+    // also restores the original layout when no extra range can be kept.
+    const lent = widths.map((w, i) => Math.max(0, w - floors[i]));
+    const totalLent = sum(lent);
+    if (totalLent > 0)
+        floors.forEach((w, i) => { widths[i] = w + lent[i] * spare / totalLent; });
+}
+// A word longer than a column can be (an identifier, a URL, a long `code`
+// span) must not make the table wider than its room. A table wider than its
+// room has every column at its narrowest, its widest word, as `widths` holds.
+// A column whose widest word is longer than 16rem, or 40% of the room if that
+// is less, narrows until the table fits. Prefer that bound, but when it
+// would leave overflow, use what its cells need with words broken anywhere
+// (respecting text kept on one line and controls). Every other column keeps
+// its width, so a table wide for its number of columns still holds pixels
+// and scrolls in its box.
+// Narrows `widths` in place and returns how much narrower the table is.
+function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const bound = Math.min(16 * rem, 0.4 * room);
+    if (!widths.some(w => w > bound)) return 0;
+    table.dataset.htmxoColumnsBreak = '';
+    table.style.width = '0px';
+    const broken = cells.map(c => c.getBoundingClientRect().width / scale);
+    delete table.dataset.htmxoColumnsBreak;
+    table.style.width = '';
+    const floor = widths.map((w, i) => Math.max(Math.min(w, broken[i]), Math.min(w, bound)));
+    const sum = ws => ws.reduce((a, b) => a + b, 0);
+    const target = sum(widths) - excess;
+    if (sum(floor) > target)
+        widths.forEach((w, i) => { if (w > bound) floor[i] = Math.min(w, broken[i]); });
+    const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
+    let lo = 0, hi = Math.max(...widths);
+    if (sum(at(lo)) < target)
+        for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (sum(at(mid)) < target) lo = mid; else hi = mid; }
+    const next = at(sum(at(lo)) < target ? hi : lo), less = sum(widths) - sum(next);
+    next.forEach((w, i) => { widths[i] = w; });
+    return less;
 }
 // The observer's notices are measured in a task of their own: the layout a
 // measurement changes would re-notify inside the callback.
@@ -1259,6 +2062,9 @@ function htmxoColumnsTrack(elt) {
     if (elt.matches && elt.matches('table[data-htmxo-columns]')) found.unshift(elt);
     found.forEach(t => {
         if (!t.isConnected) return;
+        // Rows the swap brought are written for the hidden columns first; a
+        // table whose hidden columns changed (a re-render) is sized again.
+        if (htmxoColumnsShow(t) && watched.has(t)) { htmxoColumnsMeasure(t, true); return; }
         if (watched.has(t) && ro && (htmxoColumnsRestore(t) || window.htmxoColumnsUnlaid.has(t))) return;
         if (!watched.has(t) && t.parentElement) {
             watched.set(t, t.parentElement);
@@ -1269,10 +2075,10 @@ function htmxoColumnsTrack(elt) {
 }
 // Put back the widths a table holds if a swap dropped them, reading no
 // layout. False when it holds none, or none for its present columns.
-function htmxoColumnsRestore(table) {
-    const held = window.htmxoColumnsHeld.get(table), cells = htmxoColumnCells(table);
+function htmxoColumnsRestore(table, cells = htmxoColumnCells(table)) {
+    const held = window.htmxoColumnsHeld.get(table);
     if (!held || held.widths.length !== cells.length || cells.length !== cells.filter(Boolean).length) return false;
-    if (table.dataset.htmxoColumns !== 'held' ||
+    if (table.dataset.htmxoColumns !== 'held' || table.hasAttribute('data-htmxo-columns-tight') !== !!held.tight ||
         !table.querySelector(':scope > colgroup[data-htmxo-columns]')) htmxoColumnsApply(table, held);
     return true;
 }
@@ -1284,7 +2090,7 @@ if (!window.htmxoColumnsBound) {
     document.addEventListener('htmx:load', e => htmxoColumnsTrack(e.target));
     document.addEventListener('htmxo:regrouped', e => {
         const t = e.target.querySelector('table[data-htmxo-columns]');
-        if (t) htmxoColumnsMeasure(t, true);
+        if (t) { htmxoColumnsShow(t); htmxoColumnsMeasure(t, true); }
     });
     document.addEventListener('DOMContentLoaded', () => htmxoColumnsTrack(document.body));
     if (document.fonts && document.fonts.status !== 'loaded')
@@ -1480,6 +2286,24 @@ function htmxoSelectionKeydown(root, row, e) {
         next.scrollIntoView({block: 'nearest', inline: 'nearest'});
         e.preventDefault();
         return;
+    } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && !e.shiftKey && 'htmxoParent' in row.dataset) {
+        // A selectable tree is a treegrid, whose rows open and close with
+        // →/←: → opens a closed branch, else moves to its first shown child
+        // row; ← closes an open branch, else moves to its parent row.
+        e.preventDefault();
+        const toggle = row.querySelector('[data-htmxo-tree-toggle]');
+        const open = row.dataset.htmxoTreeOpen === 'true', right = e.key === 'ArrowRight';
+        if (toggle && !toggle.disabled && open !== right) { htmxoTreeToggle(toggle); return; }
+        const shown = htmxoSelectionShown(root);
+        const next = right ? shown.find(r => r.dataset.htmxoParent === row.id)
+                           : shown.find(r => r.id === row.dataset.htmxoParent);
+        if (!next) return;
+        state.keys = new Set([htmxoSelectionKey(next)]);
+        state.anchor = state.active = htmxoSelectionKey(next);
+        htmxoSelectionUpdate(root);
+        next.focus({preventScroll: true});
+        next.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        return;
     } else if (e.key === 'Escape') {
         state.keys = new Set([key]);
         state.anchor = key;
@@ -1667,6 +2491,16 @@ function htmxoRegroupConfig(wrapper) {
 }
 // `_md_safe_key` and JSON.jl string arrays, as the server writes them.
 function htmxoSafeKey(key) { return String(key).replace(/[^A-Za-z0-9_\-]/gu, '--'); }
+// A row header that names its label alone (`aria-labelledby`, as
+// `_row_header_named!` writes it): the label's id, `rowlabel-<key>`, follows
+// the id of its row, `row-<key>`, wherever the runtime renames a row.
+function htmxoRowLabelId(row) {
+    const cell = row.querySelector(':scope > th[aria-labelledby]');
+    const label = cell && cell.querySelector(':scope > [data-htmxo-row-label]');
+    if (!label || !row.id.startsWith('row-')) return;
+    label.id = 'rowlabel-' + row.id.slice(4);
+    cell.setAttribute('aria-labelledby', label.id);
+}
 // A group row's id holds the name of its table (`data-htmxo-group-scope`,
 // see `_grouped_master_detail_table`). Give `rows`, rendered under the name
 // `from`, the name `to` of the table they join: their group rows' ids and
@@ -1679,6 +2513,7 @@ function htmxoRescope(rows, from, to) {
     const rename = id => id.startsWith(a) ? b + id.slice(a.length) : id;
     rows.forEach(r => {
         r.id = rename(r.id);
+        htmxoRowLabelId(r);
         if (r.dataset.htmxoParent) r.dataset.htmxoParent = rename(r.dataset.htmxoParent);
         r.querySelectorAll('[data-htmxo-tree-toggle][aria-controls]').forEach(t => t.setAttribute('aria-controls',
             t.getAttribute('aria-controls').split(' ').map(rename).join(' ')));
@@ -1749,36 +2584,6 @@ function htmxoSummaryFill(cell, target, x, s, table) {
     target.textContent = text(x);
     cell.dataset.htmxoNumber = key(x);
 }
-// `_format_fixed`; `minus` is the sign (a machine-read key keeps `-`).
-function htmxoFixed(x, digits, decimal, thousands, minus = '-') {
-    const scaled = Math.round(Math.abs(x) * [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10][digits]);
-    const s = BigInt(scaled).toString().padStart(digits + 1, '0');
-    const out = (x < 0 && scaled !== 0 ? minus : '') + htmxoGrouped(s.slice(0, s.length - digits), thousands);
-    return digits > 0 ? out + decimal + s.slice(s.length - digits) : out;
-}
-// `_round_sig`: x to k significant digits, halves away from zero, as
-// [negative, digits, point] for ±0.digits × 10^point, by the same steps.
-function htmxoSigDigits(x, k) {
-    const a = Math.abs(x), pow10 = n => Number('1e' + n);
-    if (!isFinite(a)) throw new RangeError('cannot round ' + x + ' to significant digits: it is not a finite number');
-    if (a === 0) return [false, '', 0];
-    let e = Math.floor(Math.log10(a));
-    while (a < pow10(e)) e--;
-    while (a >= pow10(e + 1)) e++;
-    const d = k - 1 - e;
-    const s = String(Math.round(d > 300 ? a * 1e300 * pow10(d - 300) : d >= 0 ? a * pow10(d) : a / pow10(-d)));
-    return [x < 0, s.replace(/0+$/, ''), s.length + e + 1 - k];
-}
-// `_format_digits`: ±0.ds × 10^point, as a power of ten (`sci`) or positionally.
-function htmxoDigitsText(negative, ds, point, decimal, thousands, sci, minus = '-') {
-    if (!ds) return '0';
-    const sup = n => (n < 0 ? '⁻' : '') + String(Math.abs(n)).replace(/[0-9]/g, c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]);
-    const out = negative ? minus : '';
-    if (sci) return out + ds[0] + (ds.length > 1 ? decimal + ds.slice(1) : '') + '·10' + sup(point - 1);
-    if (point <= 0) return out + '0' + decimal + '0'.repeat(-point) + ds;
-    if (point >= ds.length) return out + htmxoGrouped(ds + '0'.repeat(point - ds.length), thousands);
-    return out + htmxoGrouped(ds.slice(0, point), thousands) + decimal + ds.slice(point);
-}
 // `_md_summary_cell`: a summary `s` as the table writes it, or as the ⬇ CSV
 // does (`csv`: no power of ten, and `-` whatever `minus` is).
 function htmxoSummaryText(x, s, decimal, thousands, csv, minus = '-') {
@@ -1827,17 +2632,17 @@ function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-')
     cell.dataset.htmxoNumber = htmxoSummaryText(total, s, '.', '', true);
 }
 // The scale :tally bars share: the table sets, for each column and level
-// (`aria-level`), the longest total among its rows, hidden ones included (so
+// (`data-htmxo-level`), the longest total among its rows, hidden ones included (so
 // opening a group or searching never rescales), as the custom property
 // `--htmxo-tally-max-<column>-<level>` each bar names. A cell an app builds
 // (`summary_cell`) gets that name here. Run again whenever rows arrive: a
 // regroup, a row update, lazy rows, a page load.
 function htmxoTallyScale(table) {
     const longest = new Map();
-    table.querySelectorAll(':scope > tbody > tr > td [data-htmxo-tally]').forEach(v => {
-        const cell = v.closest('td');
+    table.querySelectorAll(':scope > tbody > tr > :is(td, th) [data-htmxo-tally]').forEach(v => {
+        const cell = v.closest('td, th');
         if (cell.closest('table') !== table) return;
-        const name = '--htmxo-tally-max-' + cell.cellIndex + '-' + (cell.parentElement.getAttribute('aria-level') || '0');
+        const name = '--htmxo-tally-max-' + cell.cellIndex + '-' + (cell.parentElement.dataset.htmxoLevel || '0');
         if (!v.style.getPropertyValue('--htmxo-tally-max')) v.style.setProperty('--htmxo-tally-max', 'var(' + name + ')');
         longest.set(name, Math.max(longest.get(name) || 0, Number(v.dataset.htmxoTally) || 0));
     });
@@ -1862,6 +2667,7 @@ function htmxoRekeyLeaf(row, detail, safe) {
     const old = row.id.slice(4), call = "var show=htmxoMdToggle(this,event,'";
     if (old === safe) return;
     row.id = 'row-' + safe;
+    htmxoRowLabelId(row);
     const click = row.getAttribute('onclick');
     if (click && click.startsWith(call + old + "'")) row.setAttribute('onclick', call + safe + click.slice(call.length + old.length));
     row.querySelectorAll('[aria-controls="detail-' + old + '"]').forEach(b => b.setAttribute('aria-controls', 'detail-' + safe));
@@ -1870,22 +2676,76 @@ function htmxoRekeyLeaf(row, detail, safe) {
     const slot = detail.querySelector('[id="detail-slot-' + old + '"]');
     if (slot) slot.id = 'detail-slot-' + safe;
 }
+// Put a tree grouping's tree back from `stash` (`htmxoRegroup`). Each leaf's
+// first row in the tree is the row the page shows or keeps beside the table
+// now (its copy with the detail open, else its first), moved to that row's
+// place (a cell-less copy, or the server's row when the table opened on
+// another grouping) with the place's id, parent and level. Its other rows in
+// the tree take its elements that have an id, as an htmx out-of-band swap
+// updates every element of that id while the tree shows.
+function htmxoTreeBack(body, stash, store) {
+    const live = Array.from(body.rows).concat(store ? Array.from(store.content.children) : []);
+    const companions = htmxoTableCompanions(live), leaves = new Map();
+    live.forEach(r => {
+        if (!('htmxoLeaf' in r.dataset)) return;
+        const have = leaves.get(r.dataset.htmxoLeaf), open = r.dataset.htmxoDetailOpen === 'true';
+        if (!have || (open && !have.open)) leaves.set(r.dataset.htmxoLeaf, {row: r, detail: companions.get(r.id) || null, open});
+    });
+    body.replaceChildren(stash.content);
+    if (store) store.content.replaceChildren();
+    const rows = Array.from(body.rows), details = htmxoTableCompanions(rows), others = new Map();
+    rows.forEach(r => {
+        const key = r.dataset.htmxoLeaf;
+        if (key === undefined) return;
+        if (others.has(key)) { others.get(key).push(r); return; }
+        others.set(key, []);
+        const m = leaves.get(key);
+        if (!m) { if ('htmxoTreePlace' in r.dataset) r.remove(); return; }
+        htmxoRekeyLeaf(m.row, m.detail, r.id.slice(4));
+        ['data-htmxo-parent', 'data-htmxo-level', 'aria-level'].forEach(a =>
+            r.hasAttribute(a) ? m.row.setAttribute(a, r.getAttribute(a)) : m.row.removeAttribute(a));
+        if (details.has(r.id)) details.get(r.id).remove();
+        r.replaceWith(...(m.detail ? [m.row, m.detail] : [m.row]));
+    });
+    others.forEach((copies, key) => {
+        const m = leaves.get(key), byId = new Map();
+        if (!m || !copies.length) return;
+        [m.row, m.detail].forEach(x => { if (x) x.querySelectorAll('[id]').forEach(e => byId.set(e.id, e)); });
+        copies.forEach(c => [c, details.get(c.id)].forEach(x => {
+            if (x) x.querySelectorAll('[id]').forEach(e => {
+                const now = byId.get(e.id);
+                if (now && x.contains(e)) e.replaceWith(now.cloneNode(true));
+            });
+        }));
+    });
+}
 // Regroup a table by `levels` (grouping names, outermost first; none for the
 // flat view). Branches the reader opened and the selection, search and sort
 // apply to the new rows as after a re-render, and a group holding a leaf
 // whose detail is open opens.
+// A tree row's depth is `data-htmxo-level`, which the indentation, the tally
+// scales and hover linking read. Only a treegrid's row (a selectable tree,
+// `master_detail_table`) also states it, and its open state, in ARIA, which
+// allows both on a row nowhere else.
+function htmxoTreegrid(table) { return table.getAttribute('role') === 'treegrid'; }
+function htmxoRowLevel(row, level, table) {
+    row.dataset.htmxoLevel = String(level);
+    if (htmxoTreegrid(table)) row.setAttribute('aria-level', String(level));
+}
 function htmxoRegroup(wrapper, levels) {
     const cfg = htmxoRegroupConfig(wrapper);
     const table = wrapper.querySelector('table'), body = table.tBodies[0];
     const store = wrapper.querySelector('template[data-htmxo-unplaced]');
     // A tree grouping (`name => :children`) shows the app's tree, which waits
     // in `template[data-htmxo-tree]` while another grouping shows and comes
-    // back as the reader left it. The other groupings are built from copies
-    // of each leaf's first row in the tree, the row the server lists.
+    // back as the reader left it (`htmxoTreeBack`). The other groupings show
+    // each leaf's first row in the tree, the row the server lists: the row
+    // itself, with its detail, so what the page changes in it (an update by
+    // id, a loaded detail) is there in every grouping. A cell-less copy of it
+    // keeps its place in the tree.
     const stash = cfg.tree != null ? wrapper.querySelector('template[data-htmxo-tree]') : null;
     if (stash && levels.includes(cfg.tree)) {
-        if (store) store.content.replaceChildren();
-        body.replaceChildren(stash.content);
+        htmxoTreeBack(body, stash, store);
         if (window.htmx) Array.from(body.rows).forEach(r => htmx.process(r));
         htmxoRegrouped(wrapper, table, levels, cfg);
         return;
@@ -1893,14 +2753,23 @@ function htmxoRegroup(wrapper, levels) {
     let source = Array.from(body.rows);
     const fresh = new Set();
     if (stash && JSON.parse(wrapper.dataset.htmxoGrouped).includes(cfg.tree)) {
-        const firsts = htmxoTableCompanions(source), seen = new Set(), copies = [];
+        const firsts = htmxoTableCompanions(source), seen = new Set(), leaves = new Set(), moved = [];
         source.forEach(r => {
             if (!('htmxoLeaf' in r.dataset) || seen.has(r.dataset.htmxoLeaf)) return;
             seen.add(r.dataset.htmxoLeaf);
-            [r, firsts.get(r.id)].forEach(x => { if (x) { const copy = x.cloneNode(true); copies.push(copy); fresh.add(copy); } });
+            leaves.add(r);
+            moved.push(r);
+            if (firsts.has(r.id)) moved.push(firsts.get(r.id));
         });
-        source.forEach(r => stash.content.append(r));
-        source = copies;
+        const going = new Set(moved);
+        source.forEach(r => {
+            if (leaves.has(r)) {
+                const spot = r.cloneNode(false);
+                spot.dataset.htmxoTreePlace = '';
+                stash.content.append(spot);
+            } else if (!going.has(r)) stash.content.append(r);
+        });
+        source = moved;
     }
     const stored = store ? Array.from(store.content.children) : [];
     stored.forEach(r => fresh.add(r));
@@ -1951,7 +2820,7 @@ function htmxoRegroup(wrapper, levels) {
         m.placed = true;
         htmxoRekeyLeaf(row, detail, htmxoSafeKey(path.length ? 'group:' + path.join('/') + '/' + m.key : m.key) + place);
         row.dataset.htmxoParent = parent;
-        row.setAttribute('aria-level', String(level));
+        htmxoRowLevel(row, level, table);
         out.push(row);
         if (detail) out.push(detail);
         return row.id;
@@ -1966,13 +2835,14 @@ function htmxoRegroup(wrapper, levels) {
         } else list.forEach(m => children.push(leaf(m, path, id, level + 1)));
         const open = String(cfg.open || list.some(m => m.open));
         row.id = id;
+        htmxoRowLabelId(row);
         row.dataset.htmxoParent = parent;
-        row.setAttribute('aria-level', String(level));
+        htmxoRowLevel(row, level, table);
         // A table whose branches are not collapsible keeps its groups open,
         // with no toggle (`branches_collapsible=false`).
         if ('htmxoTreeOpen' in row.dataset) {
             row.dataset.htmxoTreeOpen = open;
-            row.setAttribute('aria-expanded', open);
+            if (htmxoTreegrid(table)) row.setAttribute('aria-expanded', open);
             const toggle = row.querySelector('[data-htmxo-tree-toggle]');
             toggle.setAttribute('aria-controls', children.join(' '));
             toggle.setAttribute('aria-expanded', open);
@@ -2014,6 +2884,7 @@ function htmxoRegrouped(wrapper, table, levels, cfg) {
     wrapper.dataset.htmxoGroupBy = htmxoJsonList(levels.length ? levels : [cfg.flat ?? '']);
     const pills = wrapper.querySelector('.htmxo-group-pills');
     if (pills) htmxoGroupPillsSync(pills, levels);
+    if (table.hasAttribute('data-htmxo-group-columns')) htmxoColumnsShow(table);
     htmxoTallyScale(table);
     htmxoResort(table);
     const root = wrapper.querySelector('.htmxo-searchable-table');
@@ -2236,7 +3107,7 @@ function htmxoLinkMove(to, from) {
 function htmxoLinkLazyDepth(row) {
     const wrapper = row.closest('[data-htmxo-grouped]');
     const levels = wrapper ? JSON.parse(wrapper.dataset.htmxoGrouped).length : 1;
-    return Math.max(1, levels + 1 - Number(row.getAttribute('aria-level') || 1));
+    return Math.max(1, levels + 1 - Number(row.dataset.htmxoLevel || 1));
 }
 // Scroll `row` into view inside the nearest scroll box around it, never the
 // page: a hover on a plot must not move the plot away from the pointer.
@@ -2385,7 +3256,7 @@ if (!window.htmxoLoadOnceGuarded) {
 }
 // A table text (`TableTexts`) with its {placeholders} filled in: from the
 // nearest `data-htmxo-texts` the table's `texts=` wrote, else English.
-var htmxoTableTextsDefault = {"search":"Search","count":"{shown} of {total} rows shown","empty":"No matching rows","selected":"{count} selected","selected_filtered":"{count} hidden by the filter","selected_collapsed":"{count} in collapsed groups","select_all":"Select all shown","clear_selection":"Clear","expand_all":"Expand all","collapse_all":"Collapse all","toggle_children":"Toggle child rows","details":"Details","group_by":"Group by","group_add":"Group by {name}","group_add_inner":"Also group by {name}, as the innermost level","group_level":"Level {level}: stop grouping by {name}; drag or press ←/→ to reorder","group_kept":"Grouped by {name}; add another grouping to change it","group_stop":"Stop grouping by {name}","group_earlier":"Move {name} earlier","group_later":"Move {name} later","loading":"Loading…","retrying":"Connection lost — retrying…","load_failed":"Failed to load — click to retry","rows_failed":"Loading rows failed ({status})","rows_missing":"Loading rows failed: no rows in the response","csv":"⬇ CSV","more":"More","decimal":".","thousands":",","minus":"-","linked_inside":"↳ inside","linked_deep":"↳ {levels} levels down","linked_inside_many":"↳ {count} inside","sort_by":"Sort by","sort_ascending":"{name}, ascending","sort_descending":"{name}, descending","sort_estimate":"Estimate","sort_lower":"Lower bound","sort_upper":"Upper bound","sort_width":"Interval width","sort_relative_width":"Relative width","interval":"{estimate} ({lower}–{upper})","interval_signed":"{estimate} ({lower} to {upper})","range":"{lower}–{upper}","range_signed":"{lower} to {upper}"};
+var htmxoTableTextsDefault = {"search":"Search","count":"{shown} of {total} rows shown","empty":"No matching rows","selected":"{count} selected","selected_filtered":"{count} hidden by the filter","selected_collapsed":"{count} in collapsed groups","select_all":"Select all shown","clear_selection":"Clear","expand_all":"Expand all","collapse_all":"Collapse all","toggle_children":"Toggle child rows","details":"Details","group_by":"Group by","group_add":"Group by {name}","group_add_inner":"Also group by {name}, as the innermost level","group_level":"Level {level}: stop grouping by {name}; drag or press ←/→ to reorder","group_kept":"Grouped by {name}; add another grouping to change it","group_stop":"Stop grouping by {name}","group_earlier":"Move {name} earlier","group_later":"Move {name} later","loading":"Loading…","retrying":"Connection lost — retrying…","load_failed":"Failed to load — click to retry","rows_failed":"Loading rows failed ({status})","rows_missing":"Loading rows failed: no rows in the response","csv":"⬇ CSV","columns":"Columns","columns_reset":"Reset","relative_to":"Relative to","relative_absolute":"Absolute values","relative_column":"{name} relative to {reference}","more":"More","decimal":".","thousands":",","minus":"-","linked_inside":"↳ inside","linked_deep":"↳ {levels} levels down","linked_inside_many":"↳ {count} inside","sort_by":"Sort by","sort_ascending":"{name}, ascending","sort_descending":"{name}, descending","sort_estimate":"Estimate","sort_lower":"Lower bound","sort_upper":"Upper bound","sort_width":"Interval width","sort_relative_width":"Relative width","interval":"{estimate} ({lower}–{upper})","interval_signed":"{estimate} ({lower} to {upper})","range":"{lower}–{upper}","range_signed":"{lower} to {upper}","percent":"{number}%"};
 // `_print_grouped`: an integer's digits with `thousands` every three from the right.
 function htmxoGrouped(whole, thousands) {
     let out = '';
@@ -2395,15 +3266,106 @@ function htmxoGrouped(whole, thousands) {
     }
     return out;
 }
-function htmxoText(el, name, values) {
-    var holder = el && el.closest ? el.closest('[data-htmxo-texts]') : null, texts = htmxoTableTextsDefault;
-    if (holder) {
-        if (holder.htmxoTextsSource !== holder.dataset.htmxoTexts) {
-            holder.htmxoTextsSource = holder.dataset.htmxoTexts;
-            holder.htmxoTexts = JSON.parse(holder.htmxoTextsSource);
-        }
-        texts = holder.htmxoTexts;
+// `_format_fixed`; `minus` is the sign (a machine-read key keeps `-`).
+function htmxoFixed(x, digits, decimal, thousands, minus = '-') {
+    const scaled = Math.round(Math.abs(x) * [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10][digits]);
+    const s = BigInt(scaled).toString().padStart(digits + 1, '0');
+    const out = (x < 0 && scaled !== 0 ? minus : '') + htmxoGrouped(s.slice(0, s.length - digits), thousands);
+    return digits > 0 ? out + decimal + s.slice(s.length - digits) : out;
+}
+// `_round_sig`: x to k significant digits, halves away from zero, as
+// [negative, digits, point] for ±0.digits × 10^point, by the same steps.
+function htmxoSigDigits(x, k) {
+    const a = Math.abs(x), pow10 = n => Number('1e' + n);
+    if (!isFinite(a)) throw new RangeError('cannot round ' + x + ' to significant digits: it is not a finite number');
+    if (a === 0) return [false, '', 0];
+    let e = Math.floor(Math.log10(a));
+    while (a < pow10(e)) e--;
+    while (a >= pow10(e + 1)) e++;
+    const d = k - 1 - e;
+    const s = String(Math.round(d > 300 ? a * 1e300 * pow10(d - 300) : d >= 0 ? a * pow10(d) : a / pow10(-d)));
+    return [x < 0, s.replace(/0+$/, ''), s.length + e + 1 - k];
+}
+// `_format_digits`: ±0.ds × 10^point, as a power of ten (`sci`) or positionally.
+function htmxoDigitsText(negative, ds, point, decimal, thousands, sci, minus = '-') {
+    if (!ds) return '0';
+    const sup = n => (n < 0 ? '⁻' : '') + String(Math.abs(n)).replace(/[0-9]/g, c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]);
+    const out = negative ? minus : '';
+    if (sci) return out + ds[0] + (ds.length > 1 ? decimal + ds.slice(1) : '') + '·10' + sup(point - 1);
+    if (point <= 0) return out + '0' + decimal + '0'.repeat(-point) + ds;
+    if (point >= ds.length) return out + htmxoGrouped(ds + '0'.repeat(point - ds.length), thousands);
+    return out + htmxoGrouped(ds.slice(0, point), thousands) + decimal + ds.slice(point);
+}
+// `_shortest_digits`: the digits of the number's shortest round-trip form,
+// which the browser's `toExponential()` writes as Julia's `string` does.
+function htmxoShortestDigits(x) {
+    const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(x.toExponential());
+    return [m[1] === '-', (m[2] + (m[3] || '')).replace(/0+$/, ''), Number(m[4]) + 1];
+}
+// `_percent_value`: 100x, its decimal point moved by two places.
+function htmxoPercentValue(x, integer) {
+    if (integer) return x * 100;
+    const [negative, ds, point] = htmxoShortestDigits(x);
+    return ds ? Number((negative ? '-' : '') + '0.' + ds + 'e' + (point + 2)) : 0;
+}
+// `format_number`: the number `x` (`integer` when it is a Julia integer) with
+// `f.digits` or `f.sigdigits` and `f.percent`, in the language of `f.texts`
+// (`decimal`, `thousands`, `minus`, `percent`).
+function htmxoNumberText(x, f, integer) {
+    const t = f.texts || htmxoTableTextsDefault, minus = t.minus;
+    if (x === null || x === undefined) return '–';
+    if (x !== x) return 'NaN';
+    if (x === Infinity || x === -Infinity) return (x < 0 ? minus : '') + '∞';
+    if (f.percent) x = htmxoPercentValue(x, integer);
+    let s;
+    if (integer && !f.sigdigits) {
+        s = (x < 0 ? minus : '') + htmxoGrouped(String(Math.abs(x)), t.thousands);
+        if (f.digits) s += t.decimal + '0'.repeat(f.digits);
+    } else if (f.digits !== undefined && f.digits !== null) {
+        s = htmxoFixed(x, f.digits, t.decimal, t.thousands, minus);
+    } else {
+        const [negative, ds, point] = f.sigdigits ? htmxoSigDigits(x, f.sigdigits) : htmxoShortestDigits(x);
+        s = htmxoDigitsText(negative, ds, point, t.decimal, t.thousands, !integer && (point <= -4 || point >= 16), minus);
     }
+    return f.percent ? t.percent.replace('{number}', s) : s;
+}
+// `_date_day`: the UTC day of `ms` milliseconds since 1970 (a `Date`), or
+// null for no day (no number, NaN, ±Inf, beyond ±8.64e15 ms).
+function htmxoDay(ms) {
+    if (typeof ms !== 'number') return null;
+    const t = new Date(ms);
+    return isNaN(t.getTime()) ? null : t;
+}
+// `string(day)`: the ISO day (`2019-11-16`), which a day cell's ⬇ CSV field holds.
+function htmxoDateKey(ms) {
+    const t = htmxoDay(ms);
+    if (!t) return null;
+    const y = t.getUTCFullYear(), pad = (n, w) => String(n).padStart(w, '0');
+    return (y < 0 ? '-' + pad(-y, 4) : pad(y, 4)) + '-' + pad(t.getUTCMonth() + 1, 2) + '-' + pad(t.getUTCDate(), 2);
+}
+// `format_date`: the day of `ms` in the words `d` gives (`_date_words`: its
+// `layout`, and the `months` or `months_short` it names); `–` for no day.
+function htmxoDateText(ms, d) {
+    const t = htmxoDay(ms);
+    if (!t) return '–';
+    const m = t.getUTCMonth();
+    return d.layout.replace(/[{](day|month_short|month|year)[}]/g, (x, k) =>
+        k === 'day' ? String(t.getUTCDate()) : k === 'year' ? String(t.getUTCFullYear()) :
+        k === 'month' ? d.months[m] : d.months_short[m]);
+}
+
+// The texts of the table `el` is in: the nearest `data-htmxo-texts`, else English.
+function htmxoTexts(el) {
+    var holder = el && el.closest ? el.closest('[data-htmxo-texts]') : null;
+    if (!holder) return htmxoTableTextsDefault;
+    if (holder.htmxoTextsSource !== holder.dataset.htmxoTexts) {
+        holder.htmxoTextsSource = holder.dataset.htmxoTexts;
+        holder.htmxoTexts = JSON.parse(holder.htmxoTextsSource);
+    }
+    return holder.htmxoTexts;
+}
+function htmxoText(el, name, values) {
+    var texts = htmxoTexts(el);
     // `_table_text`: a number takes the table's `thousands`, a string stays as it is.
     return texts[name].replace(/[{]([A-Za-z_]+)[}]/g, function(m, k) {
         if (!values || !(k in values)) return m;
@@ -2427,6 +3389,7 @@ function htmxoMdToggle(row, event, key, slot) {
     // only because a search or a closed branch hides it.
     var show = row.dataset.htmxoParent === undefined ? d.hidden : row.dataset.htmxoDetailOpen !== 'true';
     htmxoMdShow(row, d, show);
+    htmxoMdAddress(row, show);
     if (show && slot) {
         var s = document.getElementById(slot === 1 ? 'detail-slot-' + key : slot);
         htmxoLoadSlot(s);
@@ -2435,14 +3398,15 @@ function htmxoMdToggle(row, event, key, slot) {
 }
 // Open or close a row's detail `d`, mirroring the state on the row and on its
 // detail control. A row update re-applies it to the rows it replaces.
-// `aria-expanded` is valid on a row only inside a treegrid, so a flat table's
-// row (`data-htmxo-detail-open` without `data-htmxo-parent`) keeps its state in
+// `aria-expanded` is valid on a row only inside a treegrid, so a
+// `master_detail_table` row (`data-htmxo-detail-open`) states it only when
+// rendered in one (a selectable tree's leaf); otherwise it keeps its state in
 // the data attribute, and its detail control tells assistive technology.
 function htmxoMdShow(row, d, show) {
     d.hidden = !show;
     if (row.dataset.htmxoDetailOpen !== undefined) row.dataset.htmxoDetailOpen = String(show);
     if (row.dataset.htmxoTreeOpen === undefined &&
-        (row.dataset.htmxoDetailOpen === undefined || row.dataset.htmxoParent !== undefined))
+        (row.dataset.htmxoDetailOpen === undefined || row.hasAttribute('aria-expanded')))
         row.setAttribute('aria-expanded', show);
     var control = row.querySelector('[data-htmxo-detail-toggle]');
     if (control) {
@@ -2450,6 +3414,95 @@ function htmxoMdShow(row, d, show) {
         if (control.hasAttribute('data-htmxo-disclosure'))
             control.textContent = show ? '▾' : '▸';
     }
+}
+// Reveal a fragment target in a collapsed table. Detail rows nest in the DOM;
+// a tree row's logical parents are sibling rows named by data-htmxo-parent.
+function htmxoMdReveal(target) {
+    var changed = false;
+    for (var hidden = target.closest('tr[hidden]'); hidden; hidden = hidden.parentElement.closest('tr[hidden]')) {
+        var row = hidden, detail = hidden.id.startsWith('detail-');
+        if (detail) {
+            row = hidden.previousElementSibling;
+            if (!row || row.id !== 'row-' + hidden.id.slice(7) ||
+                !hidden.querySelector(':scope > td > .htmxo-md-detail')) continue;
+        }
+        if (row.hidden && row.dataset.htmxoParent && !row.hasAttribute('data-htmxo-filtered') &&
+            typeof htmxoOpenGroup === 'function') {
+            var opened = false, seen = new Set([row]);
+            for (var parent = row; parent.dataset.htmxoParent;) {
+                parent = document.getElementById(parent.dataset.htmxoParent);
+                if (!parent || parent.parentElement !== row.parentElement || seen.has(parent)) break;
+                seen.add(parent);
+                if (htmxoOpenGroup(parent)) opened = true;
+            }
+            if (opened) { htmxoFilterTable(row); changed = true; }
+        }
+        if (detail && hidden.hidden && !row.hidden) {
+            htmxoMdShow(row, hidden, true);
+            changed = true;
+        }
+    }
+    return changed;
+}
+// The master row a page address names by its item's key (`url_anchor_script`):
+// a grouped leaf's row in whatever grouping the table shows (its first copy,
+// `data-htmxo-leaf`), else the row `row-<key>` of a flat or tree table, the
+// key made safe as `_md_safe_key` makes it. `row-<key>` names it too.
+function htmxoMdRowOf(name) {
+    var keys = name.indexOf('row-') === 0 ? [name, name.slice(4)] : [name];
+    for (var i = 0; i < keys.length; i++) {
+        var leaf = document.querySelector('tr[data-htmxo-leaf="' + CSS.escape(keys[i]) + '"]');
+        if (leaf) return leaf;
+        var row = document.getElementById('row-' + keys[i].replace(/[^A-Za-z0-9_-]/gu, '--'));
+        if (row && row.localName === 'tr') return row;
+    }
+    return null;
+}
+// The group row whose rows have not loaded yet and hold the leaf `name`
+// (`data-htmxo-lazy-leaves`), or null.
+function htmxoMdLazyGroupOf(name) {
+    var keys = name.indexOf('row-') === 0 ? [name, name.slice(4)] : [name];
+    var groups = document.querySelectorAll('tr[data-htmxo-lazy-leaves]');
+    for (var i = 0; i < groups.length; i++) {
+        var leaves = JSON.parse(groups[i].dataset.htmxoLazyLeaves);
+        if (leaves.some(function(l) { return keys.indexOf(String(l[0])) >= 0; })) return groups[i];
+    }
+    return null;
+}
+// Open the detail of the master row `row` an address names; a lazy detail
+// loads. True when it opened. A row a search hides stays hidden.
+function htmxoMdOpenRow(row) {
+    if (!row || row.localName !== 'tr' || row.id.indexOf('row-') !== 0 || row.hidden) return false;
+    var key = row.id.slice(4), d = document.getElementById('detail-' + key);
+    if (!d || d.previousElementSibling !== row) return false;
+    var open = row.dataset.htmxoParent === undefined ? !d.hidden : row.dataset.htmxoDetailOpen === 'true';
+    if (open) return false;
+    htmxoMdShow(row, d, true);
+    var s = document.getElementById('detail-slot-' + key);
+    if (s) htmxoLoadSlot(s);
+    return true;
+}
+// The names a page address gives the master row `row`: its id, its item's key
+// (a grouped leaf's `data-htmxo-leaf`, else the id's) and `row-<key>`.
+function htmxoMdRowNames(row) {
+    var key = row.dataset.htmxoLeaf !== undefined ? row.dataset.htmxoLeaf : row.id.slice(4);
+    return [row.id, key, 'row-' + key];
+}
+// The page address follows the row a reader opens, as it follows the open tab
+// of a tabset: opening a row's detail writes `#<key>` (`#row-<key>` while
+// another element of the page has the id `<key>`), and closing the row the
+// address names removes it. The history entry is replaced and keeps its
+// state. A docs embed leaves the address to the host page.
+function htmxoMdAddress(row, show) {
+    if (!row.id || row.id.indexOf('row-') !== 0 || row.closest('.htmxo-embed')) return;
+    var names = htmxoMdRowNames(row), named = location.hash.slice(1);
+    try { named = decodeURIComponent(named); } catch (e) {}
+    var current = named !== '' && names.indexOf(named) >= 0;
+    if (show === current) return;
+    var other = document.getElementById(names[1]);
+    var url = show ? '#' + encodeURIComponent(other && other !== row ? names[2] : names[1]) :
+        location.pathname + location.search;
+    try { history.replaceState(history.state, '', url); } catch (e) {}
 }
 function htmxoLoadSlot(s) {
     if (s && s.dataset.loaded !== '1' && s.dataset.loading !== '1') htmxoMdFire(s);
@@ -2546,6 +3599,6 @@ if (!window.__htmxoMdReady) {
 </script>
 </head>
 <body>
-<figure class="captioned"><figcaption class="caption"><div class="caption-header"><span><strong>Observed success proportions (orange), posterior median success probability (blue), and central 95% intervals for replicate proportions at the observed attempt counts. Systematic deviations assess the angle-only assumption.</strong></span><span class="caption-actions"><button type="button" class="outline caption-action" popovertarget="stanblocks-golf-download-menu">⬇ Export <span aria-hidden="true">▾</span></button><div id="stanblocks-golf-download-menu" class="aov-download-menu" popover="auto" onbeforetoggle="AoV._downloadMenuToggle(this, event)"><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotData(&#39;stanblocks-golf&#39;, &#39;stanblocks-golf&#39;, {})">⬇ CSV</button><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotImage(&#39;stanblocks-golf&#39;, &#39;png&#39;, &#39;stanblocks-golf&#39;)">⬇ PNG</button><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotImage(&#39;stanblocks-golf&#39;, &#39;svg&#39;, &#39;stanblocks-golf&#39;)">⬇ SVG</button><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotHtml(&#39;stanblocks-golf&#39;, &#39;stanblocks-golf&#39;)">⬇ HTML</button></div></span></div></figcaption><div class="aov-plot-area"><div id="stanblocks-golf" class="u-w-full"></div><script>AoV.embed('stanblocks-golf', {"$schema":"https://vega.github.io/schema/vega-lite/v5.json","config":{"axis":{"labelLimit":0},"header":{"labelLimit":0},"legend":{"labelLimit":0}},"data":{"values":{"n":19,"columns":{"distance":{"start":2.0,"step":1.0},"lo":[0.9424809424809425,0.7881844380403458,0.6395604395604395,0.5240793201133145,0.4375,0.37109375,0.32083333333333336,0.28110599078341014,0.25,0.22784810126582278,0.20297029702970298,0.18229166666666666,0.16666666666666666,0.1497005988023952,0.14427860696517414,0.13333333333333333,0.1256544502617801,0.10884353741496598,0.10526315789473684],"observed":[0.9327789327789328,0.8314121037463977,0.7406593406593407,0.5892351274787535,0.5477941176470589,0.53125,0.4625,0.31797235023041476,0.335,0.31645569620253167,0.25742574257425743,0.23958333333333334,0.3103448275862069,0.16766467065868262,0.13432835820895522,0.15897435897435896,0.17277486910994763,0.1360544217687075,0.15789473684210525],"prediction":[0.9555484849779838,0.8195972013120598,0.6848832796209501,0.5783721039965775,0.49691983498669257,0.434017757871733,0.38449196164887445,0.344706809823943,0.3121519003087796,0.28507570154315776,0.26223329501873005,0.24272173473011316,0.22587308116982618,0.21118409052053044,0.19826919076891936,0.18682843257409654,0.17662523269320052,0.16747063859275868,0.1592120151996439],"hi":[0.9674289674289674,0.8501440922190202,0.7296703296703296,0.6317280453257791,0.5588235294117647,0.49609375,0.44583333333333336,0.41013824884792627,0.38,0.3459915611814346,0.32673267326732675,0.3072916666666667,0.28735632183908044,0.2754491017964072,0.2537313432835821,0.24102564102564103,0.23036649214659685,0.23129251700680273,0.21710526315789475]}}},"height":300,"layer":[{"encoding":{"tooltip":[{"field":"distance","type":"quantitative"},{"field":"lo","type":"quantitative"},{"field":"hi","type":"quantitative"}],"x":{"field":"distance","scale":{"zero":false},"title":"Distance (ft)","type":"quantitative"},"y":{"field":"lo","scale":{"zero":false},"title":"Success proportion","type":"quantitative"},"y2":{"field":"hi","type":"quantitative"}},"mark":{"color":"#2a78d6","type":"errorbar"}},{"data":{"values":{"n":19,"columns":{"distance":{"start":2.0,"step":1.0},"lo":[0.9424809424809425,0.7881844380403458,0.6395604395604395,0.5240793201133145,0.4375,0.37109375,0.32083333333333336,0.28110599078341014,0.25,0.22784810126582278,0.20297029702970298,0.18229166666666666,0.16666666666666666,0.1497005988023952,0.14427860696517414,0.13333333333333333,0.1256544502617801,0.10884353741496598,0.10526315789473684],"observed":[0.9327789327789328,0.8314121037463977,0.7406593406593407,0.5892351274787535,0.5477941176470589,0.53125,0.4625,0.31797235023041476,0.335,0.31645569620253167,0.25742574257425743,0.23958333333333334,0.3103448275862069,0.16766467065868262,0.13432835820895522,0.15897435897435896,0.17277486910994763,0.1360544217687075,0.15789473684210525],"prediction":[0.9555484849779838,0.8195972013120598,0.6848832796209501,0.5783721039965775,0.49691983498669257,0.434017757871733,0.38449196164887445,0.344706809823943,0.3121519003087796,0.28507570154315776,0.26223329501873005,0.24272173473011316,0.22587308116982618,0.21118409052053044,0.19826919076891936,0.18682843257409654,0.17662523269320052,0.16747063859275868,0.1592120151996439],"hi":[0.9674289674289674,0.8501440922190202,0.7296703296703296,0.6317280453257791,0.5588235294117647,0.49609375,0.44583333333333336,0.41013824884792627,0.38,0.3459915611814346,0.32673267326732675,0.3072916666666667,0.28735632183908044,0.2754491017964072,0.2537313432835821,0.24102564102564103,0.23036649214659685,0.23129251700680273,0.21710526315789475]}}},"encoding":{"tooltip":[{"field":"distance","type":"quantitative"},{"field":"prediction","type":"quantitative"}],"x":{"field":"distance","scale":{"zero":false},"title":"Distance (ft)","type":"quantitative"},"y":{"field":"prediction","scale":{"zero":false},"title":"Success proportion","type":"quantitative"}},"mark":{"color":"#2a78d6","type":"line"}},{"data":{"values":{"n":19,"columns":{"distance":{"start":2.0,"step":1.0},"lo":[0.9424809424809425,0.7881844380403458,0.6395604395604395,0.5240793201133145,0.4375,0.37109375,0.32083333333333336,0.28110599078341014,0.25,0.22784810126582278,0.20297029702970298,0.18229166666666666,0.16666666666666666,0.1497005988023952,0.14427860696517414,0.13333333333333333,0.1256544502617801,0.10884353741496598,0.10526315789473684],"observed":[0.9327789327789328,0.8314121037463977,0.7406593406593407,0.5892351274787535,0.5477941176470589,0.53125,0.4625,0.31797235023041476,0.335,0.31645569620253167,0.25742574257425743,0.23958333333333334,0.3103448275862069,0.16766467065868262,0.13432835820895522,0.15897435897435896,0.17277486910994763,0.1360544217687075,0.15789473684210525],"prediction":[0.9555484849779838,0.8195972013120598,0.6848832796209501,0.5783721039965775,0.49691983498669257,0.434017757871733,0.38449196164887445,0.344706809823943,0.3121519003087796,0.28507570154315776,0.26223329501873005,0.24272173473011316,0.22587308116982618,0.21118409052053044,0.19826919076891936,0.18682843257409654,0.17662523269320052,0.16747063859275868,0.1592120151996439],"hi":[0.9674289674289674,0.8501440922190202,0.7296703296703296,0.6317280453257791,0.5588235294117647,0.49609375,0.44583333333333336,0.41013824884792627,0.38,0.3459915611814346,0.32673267326732675,0.3072916666666667,0.28735632183908044,0.2754491017964072,0.2537313432835821,0.24102564102564103,0.23036649214659685,0.23129251700680273,0.21710526315789475]}}},"encoding":{"tooltip":[{"field":"distance","type":"quantitative"},{"field":"observed","type":"quantitative"}],"x":{"field":"distance","scale":{"zero":false},"title":"Distance (ft)","type":"quantitative"},"y":{"field":"observed","scale":{"zero":false},"title":"Success proportion","type":"quantitative"}},"mark":{"color":"#eb6834","filled":true,"type":"point"}}],"width":560}, {actions: false}).then(function(){});</script></div><details class="aov-data-preview" ontoggle="if(this.open) AoV._lazyRenderDataView(this, &#39;raw&#39;)"><summary>Show data</summary><div class="aov-data-raw-body" id="stanblocks-golf-data-preview" data-aov-plot-id="stanblocks-golf" data-aov-labels="{}"></div></details></figure>
+<figure class="captioned" data-aov-description="Observed success proportions (orange), posterior median success probability (blue), and central 95% intervals for replicate proportions at the observed attempt counts. Systematic deviations assess the angle-only assumption."><figcaption class="caption"><div class="caption-header"><span><strong>Observed success proportions (orange), posterior median success probability (blue), and central 95% intervals for replicate proportions at the observed attempt counts. Systematic deviations assess the angle-only assumption.</strong></span><span class="caption-actions"><button type="button" class="outline caption-action" popovertarget="stanblocks-golf-download-menu">⬇ Export <span aria-hidden="true">▾</span></button><div id="stanblocks-golf-download-menu" class="aov-download-menu" popover="auto" onbeforetoggle="AoV._downloadMenuToggle(this, event)"><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotData(&#39;stanblocks-golf&#39;, &#39;stanblocks-golf&#39;, {})" data-aov-csv="stanblocks-golf" data-aov-csv-base="stanblocks-golf" data-aov-labels="{}">⬇ CSV</button><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotImage(&#39;stanblocks-golf&#39;, &#39;png&#39;, &#39;stanblocks-golf&#39;)">⬇ PNG</button><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotImage(&#39;stanblocks-golf&#39;, &#39;svg&#39;, &#39;stanblocks-golf&#39;)">⬇ SVG</button><button type="button" popovertarget="stanblocks-golf-download-menu" popovertargetaction="hide" onclick="AoV.downloadPlotHtml(&#39;stanblocks-golf&#39;, &#39;stanblocks-golf&#39;)">⬇ HTML</button></div></span></div></figcaption><div class="aov-plot-area"><div id="stanblocks-golf" class="u-w-full"></div><script>AoV.embed('stanblocks-golf', {"$schema":"https://vega.github.io/schema/vega-lite/v6.json","_aov":{"intervals":true},"config":{"axis":{"labelFontSize":11,"labelLimit":0,"labelSeparation":4,"titleFontSize":12,"titleFontWeight":"normal"},"axisX":{"tickCount":7},"axisY":{"tickCount":5},"header":{"labelFontSize":12,"labelLimit":0,"titleFontSize":12},"legend":{"labelFontSize":12,"labelLimit":0,"titleFontSize":12},"title":{"fontSize":14},"view":{"continuousHeight":200,"continuousWidth":200}},"data":{"values":{"n":19,"columns":{"distance":{"start":2.0,"step":1.0},"lo":[0.9424809424809425,0.7881844380403458,0.6395604395604395,0.5240793201133145,0.4375,0.37109375,0.32083333333333336,0.28110599078341014,0.25,0.22784810126582278,0.20297029702970298,0.18229166666666666,0.16666666666666666,0.1497005988023952,0.14427860696517414,0.13333333333333333,0.1256544502617801,0.10884353741496598,0.10526315789473684],"observed":[0.9327789327789328,0.8314121037463977,0.7406593406593407,0.5892351274787535,0.5477941176470589,0.53125,0.4625,0.31797235023041476,0.335,0.31645569620253167,0.25742574257425743,0.23958333333333334,0.3103448275862069,0.16766467065868262,0.13432835820895522,0.15897435897435896,0.17277486910994763,0.1360544217687075,0.15789473684210525],"prediction":[0.9555484849779838,0.8195972013120598,0.6848832796209501,0.5783721039965775,0.49691983498669257,0.434017757871733,0.38449196164887445,0.344706809823943,0.3121519003087796,0.28507570154315776,0.26223329501873005,0.24272173473011316,0.22587308116982618,0.21118409052053044,0.19826919076891936,0.18682843257409654,0.17662523269320052,0.16747063859275868,0.1592120151996439],"hi":[0.9674289674289674,0.8501440922190202,0.7296703296703296,0.6317280453257791,0.5588235294117647,0.49609375,0.44583333333333336,0.41013824884792627,0.38,0.3459915611814346,0.32673267326732675,0.3072916666666667,0.28735632183908044,0.2754491017964072,0.2537313432835821,0.24102564102564103,0.23036649214659685,0.23129251700680273,0.21710526315789475]}}},"height":300,"layer":[{"_aovInterval":true,"encoding":{"tooltip":[{"field":"distance","title":"Distance (ft)","type":"quantitative"},{"field":"lo","title":"Success proportion","type":"quantitative"},{"field":"hi","type":"quantitative"}],"x":{"field":"distance","scale":{"zero":false},"title":"Distance (ft)","type":"quantitative"},"y":{"field":"lo","scale":{"zero":false},"title":"Success proportion","type":"quantitative"},"y2":{"field":"hi","type":"quantitative"}},"mark":{"color":"#2a78d6","type":"errorbar"}},{"data":{"values":{"n":19,"columns":{"distance":{"start":2.0,"step":1.0},"lo":[0.9424809424809425,0.7881844380403458,0.6395604395604395,0.5240793201133145,0.4375,0.37109375,0.32083333333333336,0.28110599078341014,0.25,0.22784810126582278,0.20297029702970298,0.18229166666666666,0.16666666666666666,0.1497005988023952,0.14427860696517414,0.13333333333333333,0.1256544502617801,0.10884353741496598,0.10526315789473684],"observed":[0.9327789327789328,0.8314121037463977,0.7406593406593407,0.5892351274787535,0.5477941176470589,0.53125,0.4625,0.31797235023041476,0.335,0.31645569620253167,0.25742574257425743,0.23958333333333334,0.3103448275862069,0.16766467065868262,0.13432835820895522,0.15897435897435896,0.17277486910994763,0.1360544217687075,0.15789473684210525],"prediction":[0.9555484849779838,0.8195972013120598,0.6848832796209501,0.5783721039965775,0.49691983498669257,0.434017757871733,0.38449196164887445,0.344706809823943,0.3121519003087796,0.28507570154315776,0.26223329501873005,0.24272173473011316,0.22587308116982618,0.21118409052053044,0.19826919076891936,0.18682843257409654,0.17662523269320052,0.16747063859275868,0.1592120151996439],"hi":[0.9674289674289674,0.8501440922190202,0.7296703296703296,0.6317280453257791,0.5588235294117647,0.49609375,0.44583333333333336,0.41013824884792627,0.38,0.3459915611814346,0.32673267326732675,0.3072916666666667,0.28735632183908044,0.2754491017964072,0.2537313432835821,0.24102564102564103,0.23036649214659685,0.23129251700680273,0.21710526315789475]}}},"encoding":{"tooltip":[{"field":"distance","title":"Distance (ft)","type":"quantitative"},{"field":"prediction","title":"Success proportion","type":"quantitative"}],"x":{"field":"distance","scale":{"zero":false},"title":"Distance (ft)","type":"quantitative"},"y":{"field":"prediction","scale":{"zero":false},"title":"Success proportion","type":"quantitative"}},"mark":{"color":"#2a78d6","type":"line"},"params":[{"bind":"scales","name":"grid","select":{"encodings":["x","y"],"type":"interval"}}]},{"data":{"values":{"n":19,"columns":{"distance":{"start":2.0,"step":1.0},"lo":[0.9424809424809425,0.7881844380403458,0.6395604395604395,0.5240793201133145,0.4375,0.37109375,0.32083333333333336,0.28110599078341014,0.25,0.22784810126582278,0.20297029702970298,0.18229166666666666,0.16666666666666666,0.1497005988023952,0.14427860696517414,0.13333333333333333,0.1256544502617801,0.10884353741496598,0.10526315789473684],"observed":[0.9327789327789328,0.8314121037463977,0.7406593406593407,0.5892351274787535,0.5477941176470589,0.53125,0.4625,0.31797235023041476,0.335,0.31645569620253167,0.25742574257425743,0.23958333333333334,0.3103448275862069,0.16766467065868262,0.13432835820895522,0.15897435897435896,0.17277486910994763,0.1360544217687075,0.15789473684210525],"prediction":[0.9555484849779838,0.8195972013120598,0.6848832796209501,0.5783721039965775,0.49691983498669257,0.434017757871733,0.38449196164887445,0.344706809823943,0.3121519003087796,0.28507570154315776,0.26223329501873005,0.24272173473011316,0.22587308116982618,0.21118409052053044,0.19826919076891936,0.18682843257409654,0.17662523269320052,0.16747063859275868,0.1592120151996439],"hi":[0.9674289674289674,0.8501440922190202,0.7296703296703296,0.6317280453257791,0.5588235294117647,0.49609375,0.44583333333333336,0.41013824884792627,0.38,0.3459915611814346,0.32673267326732675,0.3072916666666667,0.28735632183908044,0.2754491017964072,0.2537313432835821,0.24102564102564103,0.23036649214659685,0.23129251700680273,0.21710526315789475]}}},"encoding":{"tooltip":[{"field":"distance","title":"Distance (ft)","type":"quantitative"},{"field":"observed","title":"Success proportion","type":"quantitative"}],"x":{"field":"distance","scale":{"zero":false},"title":"Distance (ft)","type":"quantitative"},"y":{"field":"observed","scale":{"zero":false},"title":"Success proportion","type":"quantitative"}},"mark":{"color":"#eb6834","filled":true,"type":"point"}}],"width":560}, {actions: false}).then(function(){});</script></div><details class="aov-data-preview" ontoggle="if(this.open) AoV._lazyRenderDataView(this, &#39;raw&#39;)"><summary>Show data</summary><div class="aov-data-raw-body" id="stanblocks-golf-data-preview" data-aov-plot-id="stanblocks-golf" data-aov-labels="{}"></div></details></figure>
 </body>
 </html>

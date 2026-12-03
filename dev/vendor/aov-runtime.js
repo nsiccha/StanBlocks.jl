@@ -30,6 +30,9 @@ window.AoV = window.AoV || {
     _tipThemes: {},
     _tipStyle: null,
     _cellTips: {},
+    // vega-embed's tooltip handler per tooltip option, for a plot whose
+    // tooltips name each facet panel's own axis title (_panelTooltip).
+    _tipHandlers: {},
     // Keyed highlights (AoV.highlight): each plot's match test and the
     // revision its view's `aov_highlight` signal shows. Hovers: the mark
     // under the pointer, and the key it announced to its link group.
@@ -47,6 +50,21 @@ window.AoV = window.AoV || {
     // The observers that keep a plot's scroll frame keyboard-reachable while
     // it scrolls (see _syncScrollFrame).
     _scrollFrames: {},
+    // A map's pan and zoom ({k, x, y} of its `aov_zoom` signal), carried into
+    // the re-embeds of its element (see _mapZoom).
+    _mapZooms: {},
+    // A two-finger gesture on a map in progress (see _mapPinchStart).
+    _mapPinches: {},
+    // A config(legend_zoom=true) plot's zoom plan and colour legends (see
+    // _legendZoomWatch).
+    _legendZooms: {},
+    // Plots whose reader turned their "Show intervals" switch off (see
+    // _withIntervals).
+    _intervalsHidden: {},
+    // A figure an htmx swap brought under the id of the plot on the page,
+    // waiting for the swap to end to take that plot's drawing over (see
+    // _adoptAfterSwap).
+    _adopting: {},
 
     // Every map keyed by plot id; dispose() clears each. A new per-plot
     // map belongs in this list.
@@ -54,7 +72,9 @@ window.AoV = window.AoV || {
         '_signals', '_liveRows', '_specRows', '_origSpecs', '_droppedLegends',
         '_embedOpts', '_observers', '_computedWidths', '_corrections', '_correctedRegime',
         '_cur', '_pickers', '_mappings', '_themeKeys', '_reembeds', '_frames',
-        '_highlights', '_hovers', '_touches', '_unmeasured', '_ribbonViews', '_scrollFrames'],
+        '_highlights', '_hovers', '_touches', '_unmeasured', '_ribbonViews', '_scrollFrames',
+        '_mapZooms', '_mapPinches', '_readouts', '_refPending', '_adopting', '_legendZooms', '_intervalsHidden',
+        '_keyedShown'],
 
     // Whether the runtime sizes this spec to its container: Julia's
     // `_embed_spec` marks a responsive layered/faceted/per-column spec with
@@ -72,9 +92,16 @@ window.AoV = window.AoV || {
     // `_aov.autoColumns`. In the browser the row takes as many panels as fit the
     // plot's width instead (_wrapColumns), re-wrapping when that width changes.
     // An authored count (`config(columns=N)`, `wrapped(cols=N)`) carries no
-    // marker and is never changed.
+    // marker and is never changed. A wrap given per-panel Y scales is a
+    // `concat` of its panels (`_per_wrap_y_concat!`), wrapped the same way.
     _autoColumns: function(spec) {
-        return !!(spec && spec._aov && spec._aov.autoColumns && this._wrapField(spec));
+        return !!(spec && spec._aov && spec._aov.autoColumns && (this._wrapField(spec) || this._isPanelWrap(spec)));
+    },
+
+    // A `layout=` facet given per-panel Y scales: a `concat` of one view per
+    // panel, each recording its wrap value (`_aovPanel`).
+    _isPanelWrap: function(spec) {
+        return !!(spec && Array.isArray(spec.concat) && this._panelKids(spec));
     },
 
     // The field of a wrap facet: the operator's `facet.field`, or a single
@@ -99,16 +126,20 @@ window.AoV = window.AoV || {
     // for the y axis on the left and ~6px of x-label overhang per panel
     // (measured on Vega-Lite 5.23: 170px panels take 196px each). At most one
     // row of every level; without inline rows the Julia count stays. A first
-    // paint that still overshoots drops columns once (_fitCorrection).
+    // paint that still overshoots drops columns until it fits or reaches
+    // one column (_fitCorrection). A per-panel-Y wrap (`concat`) counts its
+    // panels, and every panel draws its own y axis, so each takes the ~40px.
     _wrapColumns: function(spec, budget, fit) {
-        var n = this._distinctCount(spec.data && spec.data.values, this._wrapField(spec));
+        var wrap = this._isPanelWrap(spec);
+        var n = wrap ? spec.concat.length : this._distinctCount(spec.data && spec.data.values, this._wrapField(spec));
         if (!n) return spec.columns;
-        var panel = spec.spec || spec;
+        var panel = wrap ? spec.concat[0] : (spec.spec || spec);
         var cell = (!fit && typeof panel.width === 'number') ? panel.width : 200;
-        var facetCfg = (spec.config && spec.config.facet) || {};
-        var gap = typeof spec.spacing === 'number' ? spec.spacing :
-            (typeof facetCfg.spacing === 'number' ? facetCfg.spacing : 20);
-        var k = Math.floor((budget - 40 + gap) / (cell + gap + 6));
+        var cfg = (spec.config && (wrap ? spec.config.concat : spec.config.facet)) || {};
+        var sp = wrap && spec.spacing && typeof spec.spacing === 'object' ? spec.spacing.column : spec.spacing;
+        var gap = typeof sp === 'number' ? sp : (typeof cfg.spacing === 'number' ? cfg.spacing : 20);
+        var k = wrap ? Math.floor((budget + gap) / (cell + 40 + gap + 6)) :
+            Math.floor((budget - 40 + gap) / (cell + gap + 6));
         return Math.max(1, Math.min(n, k));
     },
 
@@ -170,7 +201,7 @@ window.AoV = window.AoV || {
         };
         var fit = this._fitSized(spec), wrap = this._autoColumns(spec);
         if (!fit && !wrap) return unsized();
-        var el = document.getElementById(id);
+        var el = this._elOf(id);
         if (!el) return unsized();
         var containerWidth = budget;
         if (containerWidth === undefined) {
@@ -188,23 +219,33 @@ window.AoV = window.AoV || {
         // authored panel widths that is all the runtime changes.
         if (wrap) {
             var wrapEst = this._wrapColumns(spec, containerWidth, fit);
-            var wrapRegime = [containerWidth, 'wrap', wrapEst, this._wrapField(spec)].join('|');
+            var wrapRegime = [containerWidth, 'wrap', wrapEst, this._wrapField(spec) || 'concat'].join('|');
             var wrapCorr = (self._corrections || {})[id];
-            var wrapCols = (wrapCorr && wrapCorr.regime === wrapRegime && wrapCorr.cols) ? wrapCorr.cols : wrapEst;
+            var wrapCols = (wrapCorr && wrapCorr.wrapRegime === wrapRegime && wrapCorr.cols) ? wrapCorr.cols : wrapEst;
             spec = Object.assign({}, spec, {columns: wrapCols,
                 _aov: Object.assign({}, spec._aov, {nFacetCols: wrapCols})});
             if (!fit) {
                 self._computedWidths = self._computedWidths || {};
                 self._computedWidths[id] = {kind: 'wrap', nCols: wrapCols, estimate: wrapEst,
-                    budget: containerWidth, regime: wrapRegime};
+                    budget: containerWidth, regime: wrapRegime, wrapRegime: wrapRegime};
                 return spec;
             }
         }
 
-        // Classify the shape. Only _aov-marked composite specs are JS-sized
-        // (single views use VL-native width:"container").
+        // Classify the shape. Single views use the same measured fitting as
+        // composite specs, including a bare width:"container" without _aov.
         var kind = null, nCols = 0, computed = 0;
-        if (spec._aov && spec._aov.nFacetCols && spec.hconcat) {
+        if (spec._aov && this._isPanelWrap(spec)) {
+            // A per-panel-Y wrap (`concat`): `columns` panels to a row, each
+            // written its share of the container, as the hconcat's children.
+            kind = 'concat'; nCols = Math.max(1, Math.min(spec.concat.length, spec.columns || spec.concat.length));
+            computed = Math.max(minCell, Math.floor((containerWidth - padding) / nCols) - padding);
+        } else if (spec._aov && spec.vconcat) {
+            // A `vconcat` stack (src/vconcat.jl): every panel spans the
+            // container, one width for all, so their plot areas line up.
+            kind = 'vconcat';
+            computed = Math.max(minCell, containerWidth - padding);
+        } else if (spec._aov && spec._aov.nFacetCols && spec.hconcat) {
             // hconcat of per-column facet views (per-column Y scales):
             // per-child width from container / nCols, written into every
             // child's inner spec.
@@ -219,14 +260,12 @@ window.AoV = window.AoV || {
             // CELL here, so divide the same way but write it top-level.
             kind = 'encfacet'; nCols = spec._aov.nFacetCols;
             computed = Math.max(minCell, Math.floor((containerWidth - padding) / nCols) - padding);
-        } else if (spec._aov && !spec._aov.nFacetCols) {
-            // Row-only faceted (width lives on the inner spec) or layered
-            // specs: one panel spans the container.
+        } else if (fit) {
+            // Row-only faceted (width lives on the inner spec), layered or
+            // single-view specs: one panel spans the container.
             computed = Math.max(minCell, containerWidth - padding);
             kind = spec.spec ? 'inner' : 'top';
         } else {
-            // A single view without `_aov`: Vega-Lite reads its
-            // `width: "container"` itself.
             return unsized();
         }
         var colField = spec.facet && spec.facet.column && spec.facet.column.field;
@@ -243,15 +282,26 @@ window.AoV = window.AoV || {
             spec.hconcat.forEach(function(child) {
                 if (child && child.spec) child.spec = Object.assign({}, child.spec, {width: width});
             });
+        } else if (kind === 'vconcat' || kind === 'concat') {
+            var kids = {};
+            kids[kind] = spec[kind].map(function(child) { return Object.assign({}, child, {width: width}); });
+            spec = Object.assign({}, spec, kids);
         } else if (kind === 'facet' || kind === 'inner') {
             spec.spec = Object.assign({}, spec.spec, {width: width});
         } else {
             // 'top' and 'encfacet' both write top-level width: total span
             // for plain/layered specs, per-cell width for encoding facets.
+            // A container-sized single view must expose its full bounds.
+            // Leaving fit-x here hides clipped titles/legends from the
+            // post-paint measurement and can consume the whole plot width.
+            var container = spec.width === 'container';
             spec = Object.assign({}, spec, {width: width});
+            if (container) spec.autosize = Object.assign({},
+                typeof spec.autosize === 'object' ? spec.autosize : {}, {type: 'pad'});
         }
         self._computedWidths = self._computedWidths || {};
-        self._computedWidths[id] = {kind: kind, width: width, computed: computed, nCols: nCols, budget: containerWidth, regime: regime};
+        self._computedWidths[id] = {kind: kind, width: width, computed: computed, nCols: nCols,
+            budget: containerWidth, regime: regime, wrapRegime: wrap ? wrapRegime : null};
         return spec;
     },
 
@@ -260,29 +310,37 @@ window.AoV = window.AoV || {
     // headers, per-panel axes, spacing, legends) varies per spec — so the
     // first paint can overshoot the budget it was sized for. Measure the
     // rendered canvas; if it overshoots, shrink the cells by the excess
-    // and re-embed once via reembed(budget). Bounded: at most one correction
-    // per regime (budget/kind/columns/fields); a resize/remap opens a new
-    // regime. The re-embed reuses the measured budget rather than measuring
+    // and remeasure via reembed(budget). Facet titles can become wider than
+    // the cells as they shrink, so the first correction need not fit.
+    // Every overflow correction reduces the cell width (or wrap count),
+    // bounded below by the readable minimum (or one column). If shrinking
+    // stops reducing the drawing, try that minimum directly. After a
+    // correction, never grow within the same column count: chrome thresholds
+    // could oscillate. At the minimum, an automatic wrap can take fewer columns
+    // and fit their cells afresh; authored counts keep their scrolling frame.
+    // Re-embeds reuse the measured budget rather than measuring
     // again: in a container that grows with its content the overshooting
     // paint has already widened it, so a fresh measurement opened a new
     // regime on every pass and the corrections never ended. When cells
-    // already sit at the readable minimum there is nothing to shrink — the
-    // frame's in-frame scroll takes over.
+    // already sit at the readable minimum and no further wrapping is possible,
+    // the frame's in-frame scroll takes over.
     _fitCorrection: function(id, reembed) {
         var self = window.AoV || {};
         var info = (self._computedWidths || {})[id];
         if (!info) return;
-        if (self._correctedRegime && self._correctedRegime[id] === info.regime) return;
-        var el = document.getElementById(id);
-        var canvas = el && el.querySelector('canvas.marks');
-        if (!canvas) return;
-        // Layout px (pre-zoom): CSS zoom scales the canvas and the budget's
+        var corrected = self._correctedRegime && self._correctedRegime[id] === info.regime;
+        var el = self._elOf(id);
+        var drawing = el && el.querySelector('canvas.marks, svg.marks');
+        if (!drawing) return;
+        // Layout px (pre-zoom): CSS zoom scales the drawing and the budget's
         // container alike, so the factor cancels in the difference.
-        var over = canvas.clientWidth - info.budget;
+        var rendered = drawing.clientWidth;
+        var over = rendered - info.budget;
         self._correctedRegime = self._correctedRegime || {};
         self._corrections = self._corrections || {};
         var minCell = 100;
-        var perCell = (info.kind === 'facet' || info.kind === 'encfacet' || info.kind === 'hconcat') && info.nCols > 0;
+        var perCell = (info.kind === 'facet' || info.kind === 'encfacet' || info.kind === 'hconcat' ||
+            info.kind === 'concat') && info.nCols > 0;
         // A relayout can also need less room than the correction made: a mark
         // at the domain's edge drawn past the frame for some rows, then not.
         // The plot widens back by what it falls short of its column, never
@@ -292,6 +350,7 @@ window.AoV = window.AoV || {
         // comes back with its first rows, so widening it would only replace
         // the view twice (keyed removal of the last group, then its return).
         if (over < -2) {
+            if (corrected) return;
             var corr = self._corrections[id];
             if (info.kind === 'wrap' || !corr || corr.regime !== info.regime || !(info.computed > info.width)) return;
             if (!self._drawsMarks(self.views[id])) return;
@@ -299,26 +358,40 @@ window.AoV = window.AoV || {
             var wider = Math.min(info.computed, info.width + grow);
             if (wider <= info.width) return;
             self._correctedRegime[id] = info.regime;
-            self._corrections[id] = {regime: info.regime, width: wider};
+            self._corrections[id] = {regime: info.regime, width: wider,
+                wrapRegime: info.wrapRegime, cols: info.nCols};
             reembed(info.budget);
             return;
         }
-        if (over <= 2) return;
-        if (info.kind === 'wrap') {
-            // Authored panel widths stay: the row takes fewer panels instead.
+        // Automatic wraps can fit exactly; even a 1px overshoot gives their
+        // scroll frame a horizontal scrollbar. Preserve the existing rounding
+        // tolerance for shapes whose column count is not ours to change.
+        if (over <= (info.wrapRegime ? 0 : 2)) return;
+        if (info.kind === 'wrap' || (info.wrapRegime && info.width <= minCell)) {
+            // Authored widths stay; fitted cells have exhausted their readable
+            // width. In either case only an automatic count may be reduced.
             if (info.nCols <= 1) return;
             var cols = Math.max(1, Math.min(info.nCols - 1,
-                Math.floor(info.nCols * info.budget / canvas.clientWidth)));
+                Math.floor(info.nCols * info.budget / rendered)));
             self._correctedRegime[id] = info.regime;
-            self._corrections[id] = {regime: info.regime, cols: cols};
+            self._corrections[id] = {wrapRegime: info.wrapRegime, cols: cols};
             reembed(info.budget);
             return;
         }
         var shrink = perCell ? Math.ceil(over / info.nCols) : Math.ceil(over);
-        var newWidth = info.width - shrink;
-        if (newWidth >= info.width || newWidth < minCell) return;
+        var previous = self._corrections[id];
+        if (corrected && previous && previous.previousWidth > info.width) {
+            // Use the observed width reduction when fixed-size titles or
+            // labels kept some columns from shrinking with their cells.
+            var gain = (previous.previousRendered - rendered) / (previous.previousWidth - info.width);
+            shrink = gain > 0 ? Math.max(shrink, Math.ceil(over / gain)) : info.width - minCell;
+        }
+        var newWidth = Math.max(minCell, info.width - shrink);
+        if (newWidth >= info.width) return;
         self._correctedRegime[id] = info.regime;
-        self._corrections[id] = {regime: info.regime, width: newWidth};
+        self._corrections[id] = {regime: info.regime, width: newWidth,
+            wrapRegime: info.wrapRegime, cols: info.nCols,
+            previousWidth: info.width, previousRendered: rendered};
         reembed(info.budget);
     },
 
@@ -337,7 +410,7 @@ window.AoV = window.AoV || {
     },
 
     // Run a view whose data changed, laying it out again. Vega sizes the
-    // view (autosize padding, and the plot width of an autosize "fit" view)
+    // view (autosize padding, and the plot width of an autosize "fit-x" view)
     // only when it is embedded or resized: its `autosize.resize` is false,
     // so a plain run keeps the layout of the rows it was embedded with. A
     // plot that starts empty has no axis labels then, and its axis titles
@@ -351,15 +424,41 @@ window.AoV = window.AoV || {
     // it was sized for (an empty first paint has no axis labels). Vega calls
     // a view's resize listeners when it resizes the canvas, which after the
     // embed only a relayout does, and the overshoot is corrected as a first
-    // paint's is, once for each data change that brings it.
+    // paint's is, once for each data change that brings it. A correction
+    // of the plot's width is applied to the mounted view (its width
+    // signal), so a data change keeps the view, its canvas and its zoom:
+    // a keyed removal whose axis labels come out a few pixels wider no
+    // longer rebuilds the plot. Only a wrap count, or a composition whose
+    // width has no single signal, re-embeds. The resize that in-place
+    // correction causes is checked as a corrected regime's, so the width
+    // can only keep shrinking towards the readable minimum, never swing.
     _refitOnRelayout: function(id, view, reembed) {
         var self = this;
         if (!(self._computedWidths || {})[id]) return;
+        var applying = false;
         view.addResizeListener(function() {
             if (self.views[id] !== view) return;
-            if (self._correctedRegime) delete self._correctedRegime[id];
-            self._fitCorrection(id, reembed);
+            if (!applying && self._correctedRegime) delete self._correctedRegime[id];
+            self._fitCorrection(id, function(budget) {
+                var sig = self._widthSignal(id, view);
+                if (!sig) return reembed(budget);
+                self._computedWidths[id].width = self._corrections[id].width;
+                applying = true;
+                view.signal(sig, self._corrections[id].width);
+                view.resize().runAsync().then(function() { applying = false; }, function() { applying = false; });
+            });
         });
+    },
+
+    // The view signal holding the width a fit correction sets, when the
+    // correction is a width (not a wrap count) and one signal holds it: a
+    // single or layered plot's `width`, a facet's `child_width`.
+    _widthSignal: function(id, view) {
+        var info = (this._computedWidths || {})[id], corr = (this._corrections || {})[id];
+        if (!info || !corr || corr.width === undefined || corr.regime !== info.regime) return null;
+        var sig = {top: 'width', facet: 'child_width', inner: 'child_width', encfacet: 'child_width'}[info.kind];
+        if (!sig) return null;
+        try { return typeof view.signal(sig) === 'number' ? sig : null; } catch (e) { return null; }
     },
 
     // ggplot-style "broadcast across all facet panels" pass.
@@ -442,17 +541,149 @@ window.AoV = window.AoV || {
     },
 
     embed: function(id, spec, opts) {
+        var el = this._plotElement(id), pending = this._adopting[id];
+        if (pending) {
+            // A further embed of the figure waiting to take the drawing over,
+            // in the same swap (an update_spec script after it): its newest
+            // spec is the one the figure shows.
+            if (pending.el === el) {
+                pending.spec = spec;
+                pending.opts = opts;
+                return pending.promise;
+            }
+            this._settleAdoption(id);
+        }
+        // A new element with the id of a plot that has a live view: an htmx
+        // swap replacing that figure, or a second figure under the id.
+        var old = this._els[id];
+        if (el && old && old !== el && this.views[id] && !this._inFlight[id] &&
+                !old.contains(el) && !el.contains(old) && this._keptOnSwap(id)) {
+            return this._adoptAfterSwap(id, el, old, spec, opts);
+        }
         return this._embed(id, this._takeRibbonViews(id, spec, false), opts, false);
     },
 
+    // --- A same-id swap keeps the drawing ---
+    // A fragment that brings a new figure under the id of the one on the
+    // page, with the same structure (a control's refresh, a part sent ahead,
+    // the finished answer after them), updates that figure in place, as
+    // update_spec does: the drawing, its view and what the reader set on it
+    // (zoom and pan, the legend selection, the Ribbons | Intervals choice)
+    // stay, and only the new rows (and the tick values axes list, which
+    // often follow them) are swapped in. The caption, tables and
+    // everything else around the plot come from the new fragment.
+    //
+    // htmx runs a swapped fragment's scripts as it inserts them, before it
+    // removes what they replace (HTMXObjects' first part sent ahead removes
+    // the old result just before), so when the new figure's embed runs, the
+    // old figure may or may not be on its way out. The take-over therefore
+    // waits for the swap to end: the removal sweep, which runs when it has,
+    // or the next microtask, whichever comes first (_settleAdoption). Only
+    // then does the old element take the new one's place: moving it while
+    // htmx is still swapping could move the very node htmx is about to
+    // remove. An old figure still in the page by then was not replaced (a
+    // second figure under the id), so the new figure embeds on its own, as
+    // does any figure the take-over does not apply to (_adopt).
+    _adoptAfterSwap: function(id, el, old, spec, opts) {
+        var self = this, a = {el: el, old: old, spec: spec, opts: opts};
+        a.promise = new Promise(function(resolve) { a.resolve = resolve; });
+        self._adopting[id] = a;
+        var later = typeof queueMicrotask === 'function' ? queueMicrotask :
+            function(fn) { Promise.resolve().then(fn); };
+        later(function() { if (self._adopting[id] === a) self._settleAdoption(id); });
+        return a.promise;
+    },
+    // The waiting figure of plot `id` takes the drawing over, or embeds on
+    // its own. Queued data ops and whenReady callbacks run after either.
+    _settleAdoption: function(id) {
+        var self = this, a = self._adopting[id];
+        if (!a) return;
+        delete self._adopting[id];
+        var done;
+        try {
+            done = self._adopt(id, a) ||
+                self._embed(id, self._takeRibbonViews(id, a.spec, false), a.opts, false, a.el);
+        } catch (err) {
+            done = Promise.reject(err);
+        }
+        a.resolve(done);
+    },
+    // The take-over, when it applies; null otherwise.
+    _adopt: function(id, a) {
+        var self = this, old = a.old, el = a.el, view = self.views[id], cur = self._cur[id];
+        // The old figure stayed, the new one has already left, or the old
+        // drawing is no longer this plot's settled live view.
+        if (old.isConnected || !el.isConnected || self._els[id] !== old || !view || !cur ||
+                self._inFlight[id]) return null;
+        if (!self._keptOnSwap(id)) return null;
+        if (JSON.stringify(self._withDefaultActions(a.opts)) !== JSON.stringify(self._embedOpts[id] || {})) return null;
+        var p = self._preparedUpdate(id, a.spec);
+        if (!self._sameStructure(id, p.prepared)) return null;
+        // The old element, with its drawing, view and listeners, takes the new
+        // one's place in the new figure.
+        el.replaceWith(old);
+        var done = null, swapped = self._swapData(id, view, p.prepared);
+        if (swapped) {
+            cur.spec = p.prepared;
+            delete self._liveRows[id];
+            delete self._keyedShown[id];
+            self._showSelect(id);
+            self._ribbonViewControls(id, old);
+            self._intervalControls(id, old, cur.spec);
+            // The plot sits in the new figure's area now.
+            self._observeResize(id, cur.spec);
+            self._watchScrollFrame(id);
+            done = Promise.resolve(self._results[id]);
+        } else {
+            // A legend the new rows would leave empty: re-embed in place
+            // (its view runs what is queued).
+            done = self._embed(id, p.shown, a.opts, false, old);
+        }
+        self._origSpecs[id] = p.pristine;
+        self._dataChanged(id);
+        if (swapped) {
+            var queued = self._pending[id] || [];
+            delete self._pending[id];
+            queued.forEach(function(fn) { fn(view); });
+        }
+        return done;
+    },
+    // Whether plot `id` can be kept across a swap. Not when the new figure's
+    // own scripts set up again what keeping the old one would double or
+    // contradict: a channel picker (its controls come with the new figure)
+    // and signals wired to requests. A map starts at its fitted view, as a
+    // swap that shows other regions (a drill-down) needs. A frame player and
+    // a legend dropped for an empty domain re-embed on any new spec.
+    _keptOnSwap: function(id) {
+        return !(this._pickers[id] || this._mappings[id] || (this._signals[id] || []).length ||
+            this._mapView(id) || this._frames[id] || this._droppedLegends[id]);
+    },
+    // A call that reads or changes plot `id`'s state while a swapped-in
+    // figure waits to take it over settles that first, so it acts on the
+    // plot the page will show.
+    _settleWaiting: function(id) {
+        if (this._adopting[id]) this._settleAdoption(id);
+    },
+    // Keep AoV's canvas default explicit: Vega-Embed 7 defaults to SVG.
+    // A caller can still select SVG. Also apply the page's actions menu.
+    _withDefaultActions: function(opts) {
+        opts = Object.assign({renderer: 'canvas'}, opts || {});
+        if (window.AoV && window.AoV.defaultActions !== undefined) {
+            opts = Object.assign({}, opts, {actions: window.AoV.defaultActions});
+        }
+        return opts;
+    },
+
     // --- Ribbons | Intervals ---
-    // A coloured ribbon over a few x values arrives with two drawings
+    // A ribbon over a few x values arrives with two drawings
     // (src/ribbon_view.jl): the spec shows the starting one and carries the
     // other as `_aov.ribbonView.alt`. Record both and return the drawing to
     // show: the starting one, or, for a new spec of the same plot (`keep`,
     // update_spec), the one the reader chose. The drawings are stored without
     // that metadata, so an update that changes only data still swaps in place.
     _takeRibbonViews: function(id, spec, keep) {
+        // A new figure also starts with its intervals shown (_withIntervals).
+        if (!keep) delete this._intervalsHidden[id];
         var rv = spec && spec._aov && spec._aov.ribbonView;
         var prev = this._ribbonViews[id];
         if (!rv || !rv.alt) {
@@ -463,7 +694,8 @@ window.AoV = window.AoV || {
         specs[rv.view] = this._withoutRibbonView(spec);
         specs[rv.alt._aov.ribbonView.view] = this._withoutRibbonView(rv.alt);
         var view = keep && prev && specs[prev.view] ? prev.view : rv.view;
-        this._ribbonViews[id] = {view: view, specs: specs, score: rv.score, threshold: rv.threshold};
+        this._ribbonViews[id] = {view: view, specs: specs, score: rv.score, threshold: rv.threshold,
+                                 pairs: rv.pairs !== false};
         return specs[view];
     },
     _withoutRibbonView: function(spec) {
@@ -478,6 +710,7 @@ window.AoV = window.AoV || {
     // render and the host theme carry over, as on a picker change. Returns
     // whether the plot has that drawing.
     setRibbonView: function(id, view) {
+        this._settleWaiting(id);
         var st = this._ribbonViews[id];
         if (!st || !st.specs[view]) return false;
         if (st.view === view) return true;
@@ -504,11 +737,14 @@ window.AoV = window.AoV || {
     // buttons, first in its captioned figure's action row (HTMXObjects'
     // caption styles give them the row's look), else in a group right after
     // the plot (as a frame player). Removed when a new spec no longer
-    // offers the point-interval drawing.
+    // offers the point-interval drawing. Only the buttons beside this
+    // element count: a figure that an htmx swap is replacing still holds
+    // its own pair while the new figure's script runs (_plotElement), and
+    // reusing that pair left the new figure without one.
     _ribbonViewControls: function(id, el) {
         var self = this, st = this._ribbonViews[id];
         var sel = '[data-aov-ribbon-view-for="' + id + '"]';
-        var buttons = document.querySelectorAll(sel);
+        var buttons = this._ownRibbonButtons(el, sel);
         if (!st) {
             buttons.forEach(function(b) {
                 var group = b.parentElement;
@@ -546,21 +782,153 @@ window.AoV = window.AoV || {
                 var host = el.parentElement && el.parentElement.classList.contains('aov-plot-area') ? el.parentElement : el;
                 host.insertAdjacentElement('afterend', group);
             }
-            buttons = document.querySelectorAll(sel);
+            buttons = made;
         }
         if (!buttons.length) return;
         var text = this._texts(buttons[0]);
         var pct = function(x) { return Math.round(100 * x) + '%'; };
-        var tip = st.threshold === null || st.threshold === undefined ?
+        // Without two colour groups sharing an x (one group, as a ribbon
+        // without a colour mapping) the overlap score compared nothing.
+        var tip = !st.pairs ? null : st.threshold === null || st.threshold === undefined ?
             text('overlap', {score: pct(st.score)}) :
             text('overlap_auto', {score: pct(st.score), threshold: pct(st.threshold)});
         var group = buttons[0].parentElement;
         if (group && group.classList.contains('aov-ribbon-view')) group.setAttribute('aria-label', text('ribbon_view'));
         buttons.forEach(function(b) {
             b.textContent = text(b.dataset.view);
-            b.title = tip;
+            if (tip) b.title = tip; else b.removeAttribute('title');
             b.setAttribute('aria-pressed', String(b.dataset.view === st.view));
         });
+    },
+    // --- The "Show intervals" switch (src/interval_switch.jl) ---
+    // A figure Julia marks `_aov.intervals` draws interval marks beside other
+    // marks, each interval unit tagged `_aovInterval`. The copy an embed
+    // draws gets a top-level param `aov_intervals` and a filter on every
+    // tagged unit, so the switch only sets that signal: the intervals'
+    // rows leave their marks and Vega-Lite's own scale domains, which fit
+    // the marks still drawn (an authored domain stays), and the zoom, the
+    // legend selection and the rest of the view stay as they are. The
+    // reader's choice lives in `_intervalsHidden` and carries into every
+    // re-embed of the plot (resize, theme, picker, Ribbons | Intervals,
+    // update_spec); a new figure starts shown (_takeRibbonViews).
+    _INTERVALS: 'aov_intervals',
+    _intervalsOffered: function(spec) { return !!(spec && spec._aov && spec._aov.intervals === true); },
+    _withIntervals: function(id, s) {
+        if (!this._intervalsOffered(s)) return s;
+        var name = this._INTERVALS, found = false;
+        (function walk(node) {
+            if (!node || typeof node !== 'object') return;
+            if (Array.isArray(node)) return node.forEach(walk);
+            if (node.mark && node._aovInterval === true) {
+                node.transform = (node.transform || []).concat([{filter: name}]);
+                found = true;
+            }
+            ['layer', 'hconcat', 'vconcat', 'concat'].forEach(function(k) { if (node[k]) walk(node[k]); });
+            if (node.spec) walk(node.spec);
+        })(s);
+        if (found) s.params = (s.params || []).concat([{name: name, value: !this._intervalsHidden[id]}]);
+        return s;
+    },
+    // Public: show (`true`) or hide (`false`) the interval marks of plot
+    // `id`, as its "Show intervals" switch does. Returns whether the plot
+    // offers the switch.
+    setIntervals: function(id, shown) {
+        this._settleWaiting(id);
+        var cur = this._cur[id];
+        if (!cur || !this._intervalsOffered(cur.spec)) return false;
+        if (shown === false) this._intervalsHidden[id] = true; else delete this._intervalsHidden[id];
+        this._intervalControls(id, this._elOf(id), cur.spec);
+        var self = this, view = this.views[id];
+        if (!view) return true;
+        try { view.signal(this._INTERVALS); } catch (err) { return true; }
+        view.signal(this._INTERVALS, shown !== false);
+        // The axes refit, so their labels can change width: lay the plot
+        // out again, as a data change does.
+        this._runRelayout(view);
+        this._refLabelsSoon(id);
+        if (this._legendZooms[id]) view.runAsync().then(function() {
+            if (self.views[id] === view) self._legendZoomApply(id, false);
+        });
+        return true;
+    },
+    // The switch: one pressed/unpressed button ("Show intervals"), in its
+    // captioned figure's action row after any Ribbons | Intervals buttons
+    // (HTMXObjects' caption styles give it the row's look), else in a group
+    // after the plot and its ribbon switch. Removed when a new spec no
+    // longer offers it.
+    _intervalControls: function(id, el, spec) {
+        var self = this, sel = '[data-aov-intervals-for="' + id + '"]';
+        var buttons = this._ownIntervalButtons(el, sel);
+        if (!this._intervalsOffered(spec)) {
+            buttons.forEach(function(b) {
+                var group = b.parentElement;
+                b.remove();
+                if (group && group.classList.contains('aov-intervals') && !group.children.length) group.remove();
+            });
+            return;
+        }
+        if (!buttons.length && el && el.parentNode) {
+            var fig = el.closest('figure.captioned');
+            var acts = fig && fig.querySelector('.caption-actions');
+            var header = fig && fig.querySelector('.caption-header');
+            if (!acts && header) {
+                acts = document.createElement('span');
+                acts.className = 'caption-actions';
+                header.appendChild(acts);
+            }
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = acts ? 'outline caption-action' : 'outline';
+            b.setAttribute('data-aov-intervals-for', id);
+            b.addEventListener('click', function() {
+                self.setIntervals(id, b.getAttribute('aria-pressed') !== 'true');
+            });
+            if (acts) {
+                var ribbon = acts.querySelectorAll('[data-aov-ribbon-view-for="' + id + '"]');
+                var after = ribbon.length ? ribbon[ribbon.length - 1] : null;
+                acts.insertBefore(b, after ? after.nextSibling : acts.firstChild);
+            } else {
+                var group = document.createElement('div');
+                group.className = 'aov-intervals';
+                group.appendChild(b);
+                var anchor = el.parentElement && el.parentElement.classList.contains('aov-plot-area') ? el.parentElement : el;
+                var next = anchor.nextElementSibling;
+                if (next && next.classList.contains('aov-ribbon-view')) anchor = next;
+                anchor.insertAdjacentElement('afterend', group);
+            }
+            buttons = [b];
+        }
+        var text = this._texts(buttons[0]);
+        buttons.forEach(function(b) {
+            b.textContent = text('show_intervals');
+            b.setAttribute('aria-pressed', String(!self._intervalsHidden[id]));
+        });
+    },
+    // The switch button of the plot drawn in `el`: in its captioned figure,
+    // else in the group after it (and after its ribbon switch).
+    _ownIntervalButtons: function(el, sel) {
+        if (!el) return [];
+        var fig = el.closest('figure.captioned');
+        if (fig) return Array.prototype.slice.call(fig.querySelectorAll(sel));
+        var next = el.parentElement && el.parentElement.classList.contains('aov-plot-area') ? el.parentElement : el;
+        for (var i = 0; i < 2 && next; i++) {
+            next = next.nextElementSibling;
+            if (next && next.classList.contains('aov-intervals')) return Array.prototype.slice.call(next.querySelectorAll(sel));
+            if (!next || !next.classList.contains('aov-ribbon-view')) break;
+        }
+        return [];
+    },
+
+    // The switch buttons (`sel`) of the plot drawn in `el`: those in its
+    // captioned figure, else those in the group right after it.
+    _ownRibbonButtons: function(el, sel) {
+        if (!el) return [];
+        var fig = el.closest('figure.captioned');
+        if (fig) return Array.prototype.slice.call(fig.querySelectorAll(sel));
+        var host = el.parentElement && el.parentElement.classList.contains('aov-plot-area') ? el.parentElement : el;
+        var next = host.nextElementSibling;
+        return next && next.classList.contains('aov-ribbon-view') ?
+            Array.prototype.slice.call(next.querySelectorAll(sel)) : [];
     },
 
     // --- Polygon winding (geometry loaded from a URL) ---
@@ -668,7 +1036,22 @@ window.AoV = window.AoV || {
     _preloadScript: function(id) {
         var self = this, cur = self._cur[id];
         var urls = cur ? self._dataUrls(cur.spec) : [];
-        if (!urls.length) return Promise.resolve('');
+        // A plot that follows a click selection opens at the keys it shows,
+        // and carries their rows when they come from a per-key address.
+        var f = self._follow(id), seed = '';
+        if (f) {
+            var keys = self.selected(f.group);
+            (f.keyed || []).forEach(function(e) {
+                keys.forEach(function(k) {
+                    var address = e.url.split('{' + f.field + '}').join(encodeURIComponent(k));
+                    if (urls.indexOf(address) === -1) urls.push(address);
+                });
+            });
+            var g = JSON.stringify(f.group);
+            seed = 'AoV._selections[' + g + '] = AoV._selections[' + g + '] || ' +
+                JSON.stringify({keys: keys, source: null}) + ';';
+        }
+        if (!urls.length && !seed) return Promise.resolve('');
         return Promise.all(urls.map(function(url) {
             if (Object.prototype.hasOwnProperty.call(self._preloaded, url)) return self._preloaded[url];
             return fetch(url).then(function(r) {
@@ -678,9 +1061,9 @@ window.AoV = window.AoV || {
         })).then(function(texts) {
             var map = {};
             urls.forEach(function(url, i) { map[url] = texts[i]; });
+            var body = (urls.length ? 'AoV._preload(' + JSON.stringify(map) + ');' : '') + seed;
             // The same closing-tag rule as `_inlineVendored`.
-            var json = JSON.stringify(map).replace(/<\/(?=(?:script|style|head|body|html)\b)/gi, '<\\/');
-            return '<script>AoV._preload(' + json + ');<\/script>';
+            return '<script>' + body.replace(/<\/(?=(?:script|style|head|body|html)\b)/gi, '<\\/') + '<\/script>';
         });
     },
 
@@ -690,9 +1073,41 @@ window.AoV = window.AoV || {
     // microtask checkpoint, so a node removed and re-inserted synchronously
     // stays live; it compares element identity, so a same-id re-render
     // already embedded into its new element is untouched.
+    // The element a new embed of plot `id` draws into. An id names one
+    // element, except while an htmx 2 swap runs: htmx runs a swapped
+    // fragment's scripts as it inserts them, before it removes what they
+    // replace, and HTMXObjects keeps the parts a running read sent ahead
+    // above its finished answer until that swap has ended. For that moment
+    // the old figure and the new one share the id, and getElementById names
+    // the old one whenever it comes first (sent-ahead parts do). An embed
+    // the old element then owned was disposed with it when it left the page
+    // (_sweepDetached): no switch, no fit, no view. So an embed called from
+    // an inline script (to_node's sits beside its plot) takes the element
+    // nearest that script; any other call takes _elOf(id).
+    _plotElement: function(id) {
+        var script = document.currentScript;
+        if (script && script.parentNode && typeof CSS !== 'undefined' && CSS.escape) {
+            var sel = '#' + CSS.escape(id);
+            for (var n = script.parentNode; n && n.querySelector; n = n.parentNode) {
+                var hit = n.querySelector(sel);
+                if (hit) return hit;
+            }
+        }
+        return this._elOf(id);
+    },
+    // The element plot `id` lives in: the one its last embed took while that
+    // is still in the page, else the one the id names. Sizing, observers and
+    // exports read it, so they follow the embed's own element (_plotElement).
+    _elOf: function(id) {
+        var el = this._els[id];
+        return el && el.isConnected ? el : document.getElementById(id);
+    },
     _sweepDetached: function() {
         var self = this;
         Object.keys(self._els).forEach(function(id) {
+            // A figure waiting to take this plot's drawing over goes first:
+            // the swap that brought it has ended (_adoptAfterSwap).
+            if (self._adopting[id]) self._settleAdoption(id);
             var el = self._els[id];
             if (el && !el.isConnected) self.dispose(id);
         });
@@ -707,6 +1122,70 @@ window.AoV = window.AoV || {
             }
         });
         this._removalObserver.observe(document.documentElement, {childList: true, subtree: true});
+    },
+
+    // The element styles a single `width: "container"` view needs, written at
+    // each embed and again after an htmx settle (_restoreSettled).
+    // - Its width: Vega-Lite sizes the view from the embed element's own
+    //   width, and vega-embed makes that element display:inline-block, which
+    //   shrink-wraps its (not yet rendered) content: unless a page stylesheet
+    //   happens to widen it, the container measures 0 and the plot renders
+    //   0px wide. Sized here, where the runtime runs, single-view plots fill
+    //   their container on any page (vega_head pages, to_html files,
+    //   runtime-only docs embeds).
+    // - Its cap: width:"container" has no max, so the element itself is
+    //   bounded and the plot fills min(container, cap). (JS-sized
+    //   layered/faceted specs are capped through the sizing budget in
+    //   _applyResponsiveWidth instead.)
+    _styleElement: function(el, spec) {
+        if (!spec) return;
+        if (spec.width === 'container' && el) el.style.width = '100%';
+        var cap = (spec._aov && spec._aov.maxWidth) || (window.AoV && window.AoV.maxWidth);
+        if (cap !== undefined && cap !== null && isFinite(cap) && spec.width === 'container' && el) {
+            el.style.maxWidth = cap + 'px';
+        }
+    },
+
+    // An htmx swap that brings a plot element in under the id of one it
+    // replaces settles it: the swap gives the new element the old one's
+    // `class` and `style`, and the settle, about 20 ms later, puts the served
+    // values back (htmx.config.attributesToSettle). The plot's script runs
+    // in between, so whatever its embed wrote there first is reverted:
+    // vega-embed's `vega-embed` and `has-actions` classes (its stylesheet
+    // makes the element the positioned box the reset control hangs from, and
+    // lays out the actions menu) and the runtime's width and cap
+    // (_styleElement). Each plot the settle covered gets them back, so a
+    // swapped-in figure matches a freshly loaded one (snag
+    // map-reset-button-4351fbe6: on every RegionExplorer drill-down the
+    // reset button hung from the map column, over the caption). One listener
+    // per page; it holds no view (R3).
+    _watchSettles: function() {
+        if (this._settleListener || typeof document === 'undefined') return;
+        var self = this;
+        this._settleListener = function(event) { self._restoreSettled(event.target); };
+        document.addEventListener('htmx:afterSettle', this._settleListener);
+    },
+    _restoreSettled: function(root) {
+        var self = this;
+        if (!root || typeof root.contains !== 'function') return;
+        Object.keys(self._els).forEach(function(id) {
+            var el = self._els[id];
+            if (!el || !root.contains(el)) return;
+            // vega-embed's classes, once it has drawn into the element (an
+            // embed yet to draw adds them itself): `has-actions` goes with the
+            // chart wrapper it makes for an actions menu.
+            var wrapper = false, drawing = false;
+            Array.prototype.forEach.call(el.children, function(c) {
+                if (c.classList.contains('chart-wrapper')) wrapper = true;
+                if (c.classList.contains('marks')) drawing = true;
+            });
+            if (wrapper || drawing) {
+                el.classList.add('vega-embed');
+                if (wrapper) el.classList.add('has-actions');
+            }
+            self._styleElement(el, self._origSpecs[id]);
+            if (el.querySelector('.aov-zoom-reset')) self._positionedBox(el);
+        });
     },
 
     // The primitive units of a spec, each with the data and encoding it
@@ -764,36 +1243,49 @@ window.AoV = window.AoV || {
     // lowering. Restore their recorded opacity/filter before electing one
     // owner per colour legend; explicit user params and encodings survive
     // unchanged. Mirrors `_add_auto_legend_interactivity!` (to_vegalite.jl).
+    _compositeUnit: function(u) {
+        var m = typeof u.mark === 'string' ? u.mark : u.mark.type;
+        return ['boxplot', 'errorbar', 'errorband'].indexOf(m) !== -1;
+    },
+    // The categorical field a unit draws a colour legend for, or null.
+    // Mirrors `_legend_color_field` (to_vegalite.jl).
+    _legendField: function(info) {
+        var c = info.encoding.color;
+        if (this._compositeUnit(info.unit) || !c || !c.field ||
+            ['nominal', 'ordinal'].indexOf(c.type) === -1 || c.legend === null || c.scale === null ||
+            c.aggregate || c.bin || c.timeUnit) return null;
+        return String(c.field);
+    },
+    // A spec's colour legends, in Vega-Lite's order: each one's scope, its
+    // first unit, the fields its units colour by and the name of the
+    // selection it binds. Vega-Lite names a merged legend after its first
+    // field, so each legend's selection projects that field, owned by its
+    // first unit. Mirrors `_add_auto_legend_interactivity!`.
+    _legendGroups: function(units) {
+        var self = this, legends = Object.create(null), order = [];
+        units.forEach(function(info) {
+            var f = self._legendField(info);
+            if (f === null) return;
+            var legend = legends[info.scope];
+            if (!legend) { legend = legends[info.scope] = {scope:info.scope, owner:info.unit, fields:[]}; order.push(legend); }
+            if (legend.fields.indexOf(f) === -1) legend.fields.push(f);
+        });
+        order.forEach(function(legend, i) { legend.name = i ? 'legend_selection_' + (i+1) : 'legend_selection'; });
+        return order;
+    },
     _refreshLegendSelections: function(spec) {
         var mode = spec._aov && spec._aov.legendInteraction;
         if (!mode) return;
         this._stripLegendSelections(spec);
-        var units = this._legendUnits(spec);
+        var self = this, units = this._legendUnits(spec);
         var legends = Object.create(null), order = [];
-        function composite(u) {
-            var m = typeof u.mark === 'string' ? u.mark : u.mark.type;
-            return ['boxplot', 'errorbar', 'errorband'].indexOf(m) !== -1;
-        }
-        function legendField(info) {
-            var c = info.encoding.color;
-            if (composite(info.unit) || !c || !c.field ||
-                ['nominal', 'ordinal'].indexOf(c.type) === -1 || c.legend === null || c.scale === null ||
-                c.aggregate || c.bin || c.timeUnit) return null;
-            return String(c.field);
-        }
-        // Vega-Lite names a merged legend after its first field, so each
-        // legend's selection projects that field, owned by its first unit.
-        units.forEach(function(info) {
-            var f = legendField(info);
-            if (f === null) return;
-            var legend = legends[info.scope];
-            if (!legend) { legend = legends[info.scope] = {owner:info.unit, fields:[]}; order.push(info.scope); }
-            if (legend.fields.indexOf(f) === -1) legend.fields.push(f);
+        var composite = function(u) { return self._compositeUnit(u); };
+        var legendField = function(info) { return self._legendField(info); };
+        this._legendGroups(units).forEach(function(legend) {
+            legends[legend.scope] = legend;
+            order.push(legend.scope);
         });
-        function selName(s) {
-            var i = order.indexOf(s);
-            return i ? 'legend_selection_' + (i+1) : 'legend_selection';
-        }
+        function selName(s) { return legends[s].name; }
         // Clicked entries are stored under the legend's bound field; another
         // field of a merged legend uses Vega-Lite's own legend-entry test.
         function legendTest(s, tested) {
@@ -874,22 +1366,23 @@ window.AoV = window.AoV || {
     },
 
     // `keepData` retains rows added via updateData/appendData on re-embed.
-    _embed: function(id, spec, opts, keepData) {
-        opts = opts || {};
-        if (window.AoV && window.AoV.defaultActions !== undefined) {
-            opts = Object.assign({}, opts, {actions: window.AoV.defaultActions});
-        }
+    // `into` is the element to draw in, for an embed that no inline script
+    // calls (a figure that waited for its swap to end); else _plotElement.
+    _embed: function(id, spec, opts, keepData, into) {
+        opts = this._withDefaultActions(opts);
         var self = this;
         self._watchRemovals();
+        self._watchSettles();
         self._watchTheme();
         self._watchLinks();
+        self._watchBound();
         // Live state (rows added via updateData/appendData, onSignal listeners) belongs
         // to the plot element: a new element with this ID (e.g. after an HTMX swap)
         // starts fresh, a new spec for the same element keeps the listeners.
         // Same element: the one the last embed recorded — which also covers
         // a re-embed issued while the previous one is still in flight (no
         // view registered yet), e.g. the two remaps of one picker change.
-        var prev = self.views[id], el = document.getElementById(id);
+        var prev = self.views[id], el = into || self._plotElement(id);
         var sameEl = el && (self._els[id] === el || (prev && el.contains(prev.container())));
         if (!sameEl) {
             // A hover on the replaced element ends (its link group hears the
@@ -903,8 +1396,11 @@ window.AoV = window.AoV || {
             delete self._mappings[id];
             self._frameStop(id);
             delete self._frames[id];
+            delete self._mapZooms[id];
+            delete self._keyedShown[id];
         } else if (!keepData) {
             delete self._liveRows[id];
+            delete self._keyedShown[id];
         }
         // A new spec is sized afresh, on a new element or the same one (a
         // picker remap, a structural update_spec, a legend restore). The fit
@@ -946,25 +1442,9 @@ window.AoV = window.AoV || {
         // every frame shares, computed once per spec before the first embed.
         var framePlan = self._frameSetup(id, el, origSpec, opts);
         self._ribbonViewControls(id, el);
+        self._intervalControls(id, el, origSpec);
 
-        // width:"container" sizes the view from the embed element's own
-        // width, and vega-embed makes that element display:inline-block,
-        // which shrink-wraps its (not yet rendered) content: unless a page
-        // stylesheet happens to widen it, the container measures 0 and the
-        // plot renders 0px wide. Size the element here, where the runtime
-        // runs, so single-view plots fill their container on any page
-        // (vega_head pages, to_html files, runtime-only docs embeds).
-        if (spec.width === 'container' && el) el.style.width = '100%';
-
-        // Width cap for VL-native single-view specs: width:"container" has
-        // no max, so bound the embed element itself and the plot fills
-        // min(container, cap). (JS-sized layered/faceted specs are capped
-        // through the sizing budget in _applyResponsiveWidth instead.)
-        var _cap = (spec._aov && spec._aov.maxWidth) || (window.AoV && window.AoV.maxWidth);
-        if (_cap !== undefined && _cap !== null && isFinite(_cap) && spec.width === 'container') {
-            var _capEl = document.getElementById(id);
-            if (_capEl) _capEl.style.maxWidth = _cap + 'px';
-        }
+        self._styleElement(el, spec);
 
         // `budget` (the correction re-embed only) pins the sizing budget.
         var doEmbed = function(budget) {
@@ -975,11 +1455,21 @@ window.AoV = window.AoV || {
             // Superseded by a newer embed of this id, or disposed: a resize or
             // fit re-embed scheduled earlier must not resurrect the old spec.
             if (self._embedTok[id] !== tok) return Promise.resolve();
-            var s = self._withHighlight(id, self._applyResponsiveWidth(id, JSON.parse(JSON.stringify(cur.spec)), budget));
+            var s = self._withDescription(el, self._bindDodge(self._capTicks(id, self._withSelected(id, self._withSelect(id, self._withHighlight(id, self._withIntervals(id, self._applyResponsiveWidth(id, JSON.parse(JSON.stringify(cur.spec)), budget))))))));
             // Host theme, read now: a theme change re-runs this embed.
             var embedOpts = self._withFrame(id, self._themedOpts(id, s, opts), plan);
             var fonts = self._fontsPending((s.config && s.config.font) || (embedOpts.config && embedOpts.config.font));
-            return fonts ? fonts.then(function() { return render(s, embedOpts); }) : render(s, embedOpts);
+            // Per-panel axis titles (src/panel_labels.jl): the tooltip names
+            // each panel's title, through a handler vega-embed installs
+            // before the view first draws (setting one later resets the
+            // renderer). Other plots embed as before, in the same tick.
+            var labels = self._panelLabelsOf(s);
+            var draw = !labels ? function() { return render(s, embedOpts); } : function() {
+                return self._tooltipHandler(embedOpts.tooltip).then(function(base) {
+                    return render(s, base ? Object.assign({}, embedOpts, {tooltip: self._panelTooltip(base, labels)}) : embedOpts);
+                });
+            };
+            return fonts ? fonts.then(draw) : draw();
         };
         var render = function(s, embedOpts) {
             // Superseded while its font loaded.
@@ -998,7 +1488,11 @@ window.AoV = window.AoV || {
                 settled = true;
                 if (--self._inFlight[id] <= 0) delete self._inFlight[id];
             };
-            return vegaEmbed('#' + id, s, self._withLiveRows(id, embedOpts, gen)).then(function(result) {
+            // By selector, as pages and test harnesses that wrap vegaEmbed
+            // expect. vega-embed resolves it only after its own awaits, by
+            // which time a swap that briefly gave two elements this id
+            // (_plotElement) has removed the old one.
+            return vegaEmbed('#' + id, s, self._withViewLog(id, self._withLiveRows(id, embedOpts, gen, s))).then(function(result) {
                 settle();
                 if (self._gens[id] !== gen) {
                     result.finalize();
@@ -1016,12 +1510,17 @@ window.AoV = window.AoV || {
                 self._attachClick(id, view);
                 self._attachHover(id, view);
                 self._attachTouch(id, view);
+                self._attachReadout(id);
+                self._legendZoomWatch(id, view, s, result.vgSpec);
+                self._refLabelsWatch(id, view);
+                self._mapZoom(id, view, result.vgSpec);
                 self._frameSync(id, view);
+                self._selectEmbedded(id, view);
                 // Run anything queued before the view was ready (e.g. appendData)
                 var pending = self._pending[id] || [];
                 delete self._pending[id];
                 pending.forEach(function(fn) { fn(view); });
-                // One bounded correction pass for JS-sized specs whose
+                // Bounded correction passes for JS-sized specs whose
                 // rendered chrome overshoots the computed budget. Not for an
                 // embed a newer spec has superseded before it resolved: its
                 // correction would describe the old chrome and be read by
@@ -1029,6 +1528,7 @@ window.AoV = window.AoV || {
                 if (self._embedTok[id] === tok) self._fitCorrection(id, function(budget) { doEmbed(budget); });
                 self._refitOnRelayout(id, view, function(budget) { doEmbed(budget); });
                 self._watchScrollFrame(id);
+                self._syncCsvEntries(id);
                 return result;
             }).catch(function(err) { settle(); self._console.error.call(console, '[' + id + ']', err); });
         };
@@ -1069,7 +1569,7 @@ window.AoV = window.AoV || {
     _observeResize: function(id, spec) {
         var self = this;
         if (spec._aov || self._fitSized(spec)) {
-            var el = document.getElementById(id);
+            var el = self._elOf(id);
             if (el && el.parentElement && window.ResizeObserver) {
                 var timer = null;
                 var lastWidth = el.parentElement.clientWidth;
@@ -1146,6 +1646,19 @@ window.AoV = window.AoV || {
             frame.removeAttribute('aria-label');
         }
     },
+    // A plot in a captioned figure is named by the figure's text alternative
+    // (`data-aov-description`, written by `with_plot_caption`: its `alt`, or
+    // the caption's title and short summary). It goes into the spec's
+    // `description`, which Vega writes as the `aria-label` of the plot's
+    // `role="graphics-document"` element, so a screen reader announces the
+    // plot by it. A spec with its own `description` keeps it. Applied to the
+    // embed's own copy of the spec, on every embed.
+    _withDescription: function(el, s) {
+        if (s.description) return s;
+        var named = el && el.closest('[data-aov-description]');
+        if (named) s.description = named.getAttribute('data-aov-description');
+        return s;
+    },
     // The title of the caption of the figure around `el` (as the HTML download
     // reads it).
     _captionTitle: function(el) {
@@ -1187,7 +1700,7 @@ window.AoV = window.AoV || {
     _wrapChanged: function(id, spec) {
         var info = (this._computedWidths || {})[id];
         if (!info || info.kind !== 'wrap') return true;
-        var el = document.getElementById(id);
+        var el = this._elOf(id);
         var budget = el ? this._sizingBudget(el, spec) : null;
         return budget !== null && this._wrapColumns(spec, budget, false) !== info.estimate;
     },
@@ -1258,20 +1771,26 @@ window.AoV = window.AoV || {
     // look is a theme of its own: one rule, written once. The rule ranks with
     // vega-tooltip's defaults and comes right after them, so a page's own
     // `#vg-tooltip-element` rules still win.
-    _tooltipTheme: function(el) {
+    // An opaque surface in the page's colours for chrome drawn over a plot
+    // (the tooltip, a map's reset control): the page's text colour on its
+    // background.
+    _surfaceLook: function(el) {
         var cs = el ? getComputedStyle(el) : null;
         var text = (cs && this._rgba(cs.color)) || [0, 0, 0, 1];
         var back = (el && this._rgba(this.hostBackground(el))) || [255, 255, 255, 1];
         // Text that cannot be read on that background is not read on it: a
-        // background image or gradient, a translucent card (hostBackground
-        // takes its colour as opaque) or a dark `color-scheme` page that
-        // paints no background of its own. Pick the surface for the text.
+        // background image or gradient may differ from its solid fallback.
+        // Pick a surface for the text when that fallback is unreadable.
         var lt = this._luminance(text), lb = this._luminance(back);
         if ((Math.max(lt, lb) + 0.05) / (Math.min(lt, lb) + 0.05) < 3) {
             back = this._lightText(text) ? [32, 32, 32, 1] : [255, 255, 255, 1];
         }
-        var surface = this._withAlpha(back, 1), color = this._withAlpha(text, 1);
-        var border = this._withAlpha(text, 0.15), key = this._withAlpha(text, 0.75);
+        return {surface: this._withAlpha(back, 1), color: this._withAlpha(text, 1),
+            border: this._withAlpha(text, 0.15), key: this._withAlpha(text, 0.75)};
+    },
+    _tooltipTheme: function(el) {
+        var l = this._surfaceLook(el);
+        var surface = l.surface, color = l.color, border = l.border, key = l.key;
         var look = [surface, color, border, key].join('|');
         var theme = this._tipThemes[look];
         if (theme) return theme;
@@ -1308,10 +1827,17 @@ window.AoV = window.AoV || {
             text: {color: text},
             style: {'aov-ink': {color: text}, 'aov-ink-stroke': {stroke: text}, 'aov-ink-fill': {fill: text}}
         };
+        var background = this.hostBackground(el);
+        cfg.style['aov-background'] = {color: background};
+        cfg.style['aov-background-stroke'] = {stroke: background};
+        cfg.style['aov-background-fill'] = {fill: background};
         var dark = this._lightText(c) && this._darkCategory();
         if (dark) {
             cfg.range = {category: dark};
             cfg.mark = {color: dark[0]};
+            // Rules drawn in the default mark colour (an uncoloured
+            // ribbon's interval drawing, src/ribbon_view.jl) follow it.
+            cfg.style['aov-mark-color'] = {color: dark[0]};
         }
         if (cs) this._hostLook(cfg, el, cs);
         return cfg;
@@ -1423,13 +1949,49 @@ window.AoV = window.AoV || {
             console.warn('AoV: plot font ' + font + ' did not load; drawing with the fallback:', err);
         });
     },
-    // The first opaque background behind `el` (exports paint it).
+    // The solid drawing surface behind `el`, compositing translucent ancestors.
+    // Images/gradients have no single colour; this follows their solid fallback.
     hostBackground: function(el) {
+        var rgb = [0, 0, 0], remaining = 1;
         for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
             var c = this._rgba(getComputedStyle(n).backgroundColor);
-            if (c && c[3] > 0) return 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
+            if (!c) continue;
+            for (var i = 0; i < 3; i++) rgb[i] += remaining * c[3] * c[i];
+            remaining *= 1 - c[3];
+            if (!remaining) break;
         }
-        return 'white';
+        if (remaining) {
+            var canvas = this._cssRGBA('Canvas', document.documentElement) || [255, 255, 255, 1];
+            for (var j = 0; j < 3; j++) rgb[j] += remaining * canvas[j];
+        }
+        return 'rgb(' + rgb.map(Math.round).join(',') + ')';
+    },
+    _cssRGBA: function(color, el) {
+        var direct = this._rgba(color);
+        if (direct) return direct;
+        var probe = document.createElement('span');
+        probe.style.display = 'none';
+        probe.style.color = color;
+        if (!probe.style.color) return null;
+        (el || document.documentElement).appendChild(probe);
+        var rgba = this._rgba(getComputedStyle(probe).color);
+        probe.remove();
+        return rgba;
+    },
+    _solidBackground: function(color, el, under) {
+        var back = this._rgba(under || this.hostBackground(el));
+        var c = color && this._cssRGBA(color, el);
+        if (!c) return this._withAlpha(back, 1);
+        return 'rgb(' + c.slice(0, 3).map(function(v, i) {
+            return Math.round(c[3] * v + (1 - c[3]) * back[i]);
+        }).join(',') + ')';
+    },
+    _plotBackground: function(spec, el, config) {
+        config = config || spec.config || {};
+        var color = spec.background;
+        if (color === undefined) color = config.background;
+        var surface = this._solidBackground(color, el);
+        return config.view ? this._solidBackground(config.view.fill, el, surface) : surface;
     },
     _deepMerge: function(base, over) {
         var out = Object.assign({}, base);
@@ -1445,25 +2007,49 @@ window.AoV = window.AoV || {
     // `aov-ink` (`color=:ink`, dot-interval rules), a style Vega-Lite
     // resolves, and `aov-ink-stroke` / `aov-ink-fill` (`stroke=:ink`,
     // `fill=:ink`), whose colour the server also wrote onto every mark that
-    // carries them. LOCKSTEP: `_AOV_INK_STYLES` (src/to_vegalite.jl).
-    _hostInk: function(spec, theme) {
+    // carries them. Background styles likewise take the local solid surface;
+    // `_aov.paintDefaults` records their server-side defaults so explicit style
+    // overrides survive. LOCKSTEP: `_AOV_INK_STYLES` and
+    // `_apply_background_default!` (src/to_vegalite.jl).
+    // `aov-mark-color` likewise, unless the spec set a mark colour other
+    // than Vega-Lite's default (`_AOV_MARK_COLOR`, src/ribbon_view.jl).
+    // A palette's `:ink` entries (`scales(Color=(; palette=[:ink, …]))`)
+    // follow the `aov-ink` colour: `_aov.inkPalette` records the range as
+    // written and the ink entries' positions, and every colour scale with
+    // exactly that range takes the host ink there, so the category's marks
+    // and legend symbol do. LOCKSTEP: `_record_ink_palette!`
+    // (src/to_vegalite.jl).
+    _hostInk: function(spec, theme, el, config) {
         var styles = spec.config && spec.config.style;
         if (!styles) return;
-        var paint = [];
+        var paint = [], ink = null;
+        var defaults = (spec._aov && spec._aov.paintDefaults) || {};
         Object.keys(theme.style).forEach(function(name) {
             var prop = Object.keys(theme.style[name])[0], own = styles[name];
-            if (!own || own[prop] !== '#333') return;
-            own[prop] = theme.style[name][prop];
-            if (prop !== 'color') paint.push([name, prop, own[prop]]);
-        });
-        if (!paint.length) return;
+            var background = Object.prototype.hasOwnProperty.call(defaults, name);
+            var base = background ? defaults[name] : name === 'aov-mark-color' ? '#4c78a8' : '#333';
+            if (!own || own[prop] !== base) return;
+            own[prop] = background ? this._plotBackground(spec, el, config) : theme.style[name][prop];
+            if (name === 'aov-ink') ink = own[prop];
+            if (prop !== 'color') paint.push([name, prop, own[prop], base]);
+        }, this);
+        var pal = ink && spec._aov && spec._aov.inkPalette;
+        var palKey = pal && Array.isArray(pal.range) && Array.isArray(pal.ink) ? JSON.stringify(pal.range) : null;
+        if (!paint.length && !palKey) return;
         (function walk(node) {
             if (Array.isArray(node)) { node.forEach(walk); return; }
             if (!node || typeof node !== 'object') return;
             var style = node.style;
             paint.forEach(function(p) {
                 var styled = style === p[0] || (Array.isArray(style) && style.indexOf(p[0]) !== -1);
-                if (styled && node[p[1]] === '#333') node[p[1]] = p[2];
+                if (styled && node[p[1]] === p[3]) node[p[1]] = p[2];
+            });
+            var enc = palKey && node.encoding;
+            if (enc && typeof enc === 'object') ['color', 'stroke', 'fill'].forEach(function(ch) {
+                var sc = enc[ch] && enc[ch].scale;
+                if (!sc || !Array.isArray(sc.range) || JSON.stringify(sc.range) !== palKey) return;
+                sc.range = sc.range.slice();
+                pal.ink.forEach(function(i) { sc.range[i] = ink; });
             });
             Object.keys(node).forEach(function(k) {
                 if (k !== 'data' && k !== 'datasets' && k !== 'config') walk(node[k]);
@@ -1474,10 +2060,10 @@ window.AoV = window.AoV || {
     // applied. Records the theme so refreshTheme can tell when it changed.
     _themedOpts: function(id, spec, opts) {
         if (!this._themeOn(spec)) { delete this._themeKeys[id]; return opts; }
-        var el = this._els[id] || document.getElementById(id);
+        var el = this._elOf(id);
         var cfg = this.hostThemeConfig(el), tip = this._tooltipTheme(el);
         this._themeKeys[id] = this._themeKey(cfg, tip);
-        this._hostInk(spec, cfg);
+        this._hostInk(spec, cfg, el, this._deepMerge(opts.config || {}, spec.config));
         var themed = Object.assign({}, opts, {config: this._deepMerge(cfg, opts.config)});
         if (opts.tooltip === undefined) themed.tooltip = {theme: tip};
         return themed;
@@ -1535,10 +2121,164 @@ window.AoV = window.AoV || {
         ['warn', 'error'].forEach(function(level) {
             console[level] = function() {
                 var a = Array.prototype.slice.call(arguments), ids = Object.keys(self._inFlight);
-                if (ids.length === 1) a[0] = '[' + ids[0] + '] ' + a[0];
+                if (ids.length === 1 && !self._viewLogging) a[0] = '[' + ids[0] + '] ' + a[0];
                 return orig[level].apply(console, a);
             };
         });
+    },
+
+    // A view's own dataflow messages (Vega's transforms, data loading) are
+    // logged after its embed settled, often while another plot's embed is
+    // in flight, so _tagConsole would tag them with that plot's id. Each
+    // view therefore logs through a logger of its own (vega-embed's
+    // `viewClass`), which tags them with its plot's id and leaves out
+    // _emptyExtent's message. It reaches the view only through this logger,
+    // which the view holds, and keeps no per-plot state.
+    _viewLogging: false,
+    _withViewLog: function(id, opts) {
+        var self = this, patch = opts.patch, Base = opts.viewClass || vega.View, refs = null;
+        var View = function(spec, viewOpts) {
+            var view = null;
+            var logger = vega.logger(vega.Warn, undefined, function(method, level, args) {
+                args = Array.prototype.slice.call(args);
+                if (method === 'warn' && self._emptyExtent(id, view, refs, args)) return;
+                self._viewLogging = true;
+                try { console[method].apply(console, ['[' + id + '] ' + level].concat(args)); }
+                finally { self._viewLogging = false; }
+            });
+            view = Reflect.construct(Base, [spec, Object.assign({}, viewOpts, {logger: logger})], View);
+            return view;
+        };
+        View.prototype = Base.prototype;
+        return Object.assign({}, opts, {viewClass: View, patch: function(vg) {
+            if (typeof patch === 'function') vg = patch(vg);
+            refs = self._extentRefs(vg);
+            return vg;
+        }});
+    },
+
+    // Vega takes one extent per dataset and field of a continuous scale's
+    // domain and skips an extent with no finite value, so a layer with no
+    // rows (a bound reference that is off, a typed-empty start) leaves the
+    // domain to the other layers. It still warns `Infinite extent for
+    // field "f": [Infinity, -Infinity]` for it, on every update. The
+    // message names only the field, so it is left out when every dataset
+    // over that field with no finite value comes from source rows that
+    // are empty. On a plot that follows a click selection, source rows the
+    // selection lets none of through count as empty too: a chart opened at
+    // a key whose rows are still on their way (its page carries the
+    // `initial` key's), or with nothing selected, draws no rows, which is
+    // what the selection asks for (snag `select-by-url-ad-bce2d734`). Rows
+    // behind the Show intervals filter count as empty while it is off.
+    // Literal domain arrays are tracked too: Vega ingests them as anonymous
+    // datasets with field "data" (including the empty union used to keep
+    // a same-colour stroke's legend separate). Rows that are there but
+    // have no finite value (all missing or non-finite)
+    // still warn: those are rows the layer cannot draw.
+    _EMPTY_EXTENT: /^Infinite extent for field "(.*)": \[Infinity, -Infinity\]$/,
+    _emptyExtent: function(id, view, refs, args) {
+        var m = view && refs && args.length === 1 && typeof args[0] === 'string' &&
+            this._EMPTY_EXTENT.exec(args[0]);
+        var list = m && Object.prototype.hasOwnProperty.call(refs, m[1]) && refs[m[1]];
+        if (!list) return false;
+        try {
+            var kept = this._selectKeptBy(id, view), intervalSignal = this._INTERVALS, empty = false;
+            var finiteValue = function(v) { return v != null && v !== '' && Number.isFinite(+v); };
+            var none = function(root) {
+                if (root.intervals && view.signal(intervalSignal) === false) return true;
+                var rows = view.data(root.data);
+                return !rows.length || (kept !== null && !rows.some(kept));
+            };
+            for (var i = 0; i < list.length; i++) {
+                if (list[i].values) {
+                    if (list[i].values.some(finiteValue)) continue;
+                    if (list[i].values.length) return false;
+                    empty = true;
+                    continue;
+                }
+                if (list[i].roots.every(none)) { empty = true; continue; }
+                // Scoped datasets cannot be read with the top-level view.data.
+                if (list[i].scoped) return false;
+                var get = vega.field(list[i].field);
+                var finite = view.data(list[i].data).some(function(t) {
+                    return finiteValue(get(t));
+                });
+                if (!finite) return false;
+            }
+            return empty;
+        } catch (err) { return false; }
+    },
+    // Field -> its domain references in a compiled Vega spec, each
+    // {data, field, roots}, or {field: 'data', values} for a literal domain.
+    // Each root records its dataset and whether the path to the extent is
+    // gated by the interval switch. False when one of them cannot be
+    // traced (then nothing is left out).
+    _extentRefs: function(vg) {
+        var refs = [], byField = Object.create(null), seenRefs = new Map();
+        var intervalSignal = this._INTERVALS;
+        var domainRefs = function(d, union) {
+            // A standalone array is already a domain, with no Extent.
+            // An array inside a union is ingested as an anonymous dataset.
+            if (Array.isArray(d)) return union ? [[null, 'data', d]] : [];
+            if (!d || typeof d !== 'object' || d.signal) return [];
+            if (typeof d.data === 'string' && typeof d.field === 'string') return [[d.data, d.field]];
+            if (typeof d.data === 'string' && Array.isArray(d.fields)) return d.fields
+                .filter(function(f) { return typeof f === 'string'; })
+                .map(function(f) { return [d.data, f]; });
+            if (Array.isArray(d.fields)) return d.fields.reduce(function(out, f) {
+                return out.concat(domainRefs(f, true));
+            }, []);
+            return [];
+        };
+        (function walk(g, parent) {
+            // Vega dataset names are local to a group. A facet can reuse a
+            // top-level name for a different transform chain.
+            var sources = Object.create(parent);
+            (g.data || []).forEach(function(d) {
+                sources[d.name] = {data: d.name, scope: sources, scoped: parent !== null,
+                    source: d.source === undefined ? null : [].concat(d.source),
+                    intervals: (d.transform || []).some(function(t) {
+                        return t.type === 'filter' && t.expr === intervalSignal;
+                    })};
+            });
+            var facet = g.from && g.from.facet;
+            if (facet && facet.name) sources[facet.name] = {data: facet.name, scope: parent,
+                scoped: true, source: [].concat(facet.data), intervals: false};
+            (g.scales || []).forEach(function(s) {
+                var scale = vega.scale(s.type || 'linear'), meta = scale && scale.metadata;
+                // Discrete and quantile domains collect values, not extents.
+                if (meta && (meta.discrete || meta.quantile)) return;
+                domainRefs(s.domain, false).forEach(function(ref) { refs.push({ref: ref, scope: sources}); });
+            });
+            (g.marks || []).forEach(function(m) { walk(m, sources); });
+        })(vg || {}, null);
+        var trace = function(node, seen, gated) {
+            if (!node || seen.indexOf(node) >= 0) return null;
+            gated = gated || node.intervals;
+            if (node.source === null) return node.scoped ? null : [{data: node.data, intervals: gated}];
+            var out = [];
+            for (var i = 0; i < node.source.length; i++) {
+                var r = trace(node.scope && node.scope[node.source[i]], seen.concat([node]), gated);
+                if (!r) return null;
+                out = out.concat(r);
+            }
+            return out;
+        };
+        refs.forEach(function(entry) {
+            var ref = entry.ref, data = ref[0], field = ref[1], node = entry.scope[data];
+            var roots = data === null ? [] : trace(node, [], false);
+            if (byField[field] === false) return;
+            if (!roots) { byField[field] = false; return; }
+            var list = byField[field] = byField[field] || [];
+            if (data === null) { list.push({field: field, values: ref[2]}); return; }
+            var fields = seenRefs.get(node);
+            if (!fields) seenRefs.set(node, fields = new Set());
+            if (!fields.has(field)) {
+                fields.add(field);
+                list.push({data: data, field: field, roots: roots, scoped: node.scoped});
+            }
+        });
+        return byField;
     },
 
     // Finalize a plot's current view through vega-embed's own finalize:
@@ -1558,15 +2298,24 @@ window.AoV = window.AoV || {
     // embed still in flight is finalized, and its drawing released, when it
     // resolves.
     dispose: function(id) {
-        var self = this, el = self._els[id];
+        var self = this, el = self._els[id], waiting = self._adopting[id], queued = self._pending[id];
         self._touchReset(id);
         self._hoverEnd(id, null);
         self._frameStop(id);
         self._finalizeView(id);
         if (self._observers && self._observers[id]) self._observers[id].disconnect();
         if (self._scrollFrames[id]) self._scrollFrames[id].disconnect();
+        if (self._refPending[id]) clearTimeout(self._refPending[id]);
         self._perPlotState.forEach(function(k) { if (self[k]) delete self[k][id]; });
         self._releaseDrawing(id, el);
+        // A figure that was waiting to take this drawing over (an app that
+        // disposes what a swap removes) draws its own; what was queued for
+        // it runs on that view.
+        if (waiting) {
+            if (queued) self._pending[id] = queued;
+            waiting.resolve(self._embed(id, self._takeRibbonViews(id, waiting.spec, false), waiting.opts,
+                false, waiting.el));
+        }
     },
 
     // A finalized view stays reachable from the drawing it leaves in the page:
@@ -1605,6 +2354,7 @@ window.AoV = window.AoV || {
             }
         });
         el.querySelectorAll('svg.marks').forEach(function(svg) { svg.replaceWith(svg.cloneNode(true)); });
+        el.querySelectorAll('.aov-zoom-reset').forEach(function(b) { b.remove(); });
         el.querySelectorAll('.vega-actions').forEach(function(menu) {
             var details = menu.closest('details');
             (details && el.contains(details) ? details : menu).remove();
@@ -1623,8 +2373,10 @@ window.AoV = window.AoV || {
     },
 
     whenReady: function(id, fn) {
+        // While a swapped-in figure waits to take the plot over, the view
+        // that will show its rows is not settled yet (_adoptAfterSwap).
         var view = this.views[id];
-        if (view) { fn(view); return; }
+        if (view && !this._adopting[id]) { fn(view); return; }
         this._pending[id] = this._pending[id] || [];
         this._pending[id].push(fn);
     },
@@ -1661,16 +2413,29 @@ window.AoV = window.AoV || {
     // {n, columns: {name: column}}, where a column is an array of values, a
     // scalar shared by every row, {runs, lengths}, or a numeric sequence
     // {start, step, scale?, den?, period?} whose row i holds
-    // ((start + j*step)*scale)/den with j = i % period. Returns the row
+    // ((start + j*step)*scale)/den with j = i % period. Rows whose keys
+    // differ (a faceted figure's merged tables) come as {n, parts: [...]},
+    // consecutive parts of that form (`_wire_rows`). Returns the row
     // objects the row-wise JSON would have parsed to; a row array passes
     // through unchanged. The server picks a sequence only when exactly
     // these double operations reproduce every value.
     _isColumns: function(data) {
         return !!data && typeof data === 'object' && !Array.isArray(data) &&
-            typeof data.n === 'number' && !!data.columns && typeof data.columns === 'object';
+            typeof data.n === 'number' &&
+            (Array.isArray(data.parts) || (!!data.columns && typeof data.columns === 'object'));
     },
     _rowsFromColumns: function(data) {
         if (!this._isColumns(data)) return data;
+        if (Array.isArray(data.parts)) {
+            var all = new Array(data.n), at = 0, that = this;
+            data.parts.forEach(function(part) {
+                var rows = that._rowsFromColumns(part);
+                for (var r = 0; r < rows.length; r++) all[at++] = rows[r];
+            });
+            if (at !== data.n)
+                throw new Error('AoV: a dataset of ' + data.n + ' rows arrived in parts holding ' + at);
+            return all;
+        }
         var n = data.n, names = Object.keys(data.columns), self = this;
         var cols = names.map(function(k) { return self._columnValues(k, data.columns[k], n); });
         var rows = new Array(n);
@@ -1816,7 +2581,8 @@ window.AoV = window.AoV || {
         if (remapped) this._origSpecs[id] = orig;
         return true;
     },
-    // A ribbon layered with other layers (`lineribbon(...) + visual(...)`)
+    // A layered ribbon whose rows are not the plot's top-level data (the
+    // second of two ribbons: `layers_to_vl` hoists only one shared table)
     // keeps its group layers each with its own copy of the rows, which a
     // data change cannot extend: say so when the rows bring a group it lacks.
     _warnUngrownRibbons: function(id, spec, rows) {
@@ -1913,10 +2679,15 @@ window.AoV = window.AoV || {
                 });
                 return c;
             });
+            // Painted by kind, as `_ribbonGroupLayers`: each group's i-th
+            // layer (its own, or a new group's copy) for every group, then
+            // the (i+1)-th.
+            var groups = self._rowGroups(rows, run.field), own = groups.map(function(g) {
+                return byGroup[JSON.stringify(g)] || self._ribbonGroupLayers(proto, run.field, [g]);
+            });
             var next = [];
-            self._rowGroups(rows, run.field).forEach(function(g) {
-                next = next.concat(byGroup[JSON.stringify(g)] ||
-                    self._ribbonGroupLayers(proto, run.field, [g]));
+            proto.forEach(function(_, i) {
+                own.forEach(function(gl) { next.push(gl[i]); });
             });
             // Parameters (the zoom/pan binding) of layers that are dropped —
             // the prototype layers, a group the rows no longer carry — move
@@ -1930,13 +2701,16 @@ window.AoV = window.AoV || {
         host.layer = result.concat(layers.slice(at));
         return out;
     },
-    // One colour group's layers (`proto`: bands, then line) for each of
-    // `groups`, each copy filtered to its group and tagged `_lr_group`.
+    // The colour groups' layers (`proto`: bands, then line) for `groups`,
+    // each copy filtered to its group and tagged `_lr_group`. They paint by
+    // kind, as the server emits them (`_ribbon_to_vl`): every group's copy
+    // of `proto[0]` (the outer band), then of `proto[1]`, …, so no group's
+    // band covers another group's median line.
     _ribbonGroupLayers: function(proto, field, groups) {
         var out = [];
-        groups.forEach(function(g) {
-            var expr = 'datum[' + JSON.stringify(field) + '] === ' + JSON.stringify(g);
-            proto.forEach(function(tl) {
+        proto.forEach(function(tl) {
+            groups.forEach(function(g) {
+                var expr = 'datum[' + JSON.stringify(field) + '] === ' + JSON.stringify(g);
                 var gl = JSON.parse(JSON.stringify(tl));
                 gl.transform = (gl.transform || []).concat([{filter: expr}]);
                 gl._lr_layer = true;
@@ -2015,55 +2789,78 @@ window.AoV = window.AoV || {
     // Refresh a plot from a newly lowered spec (`update_spec`), keeping the
     // reader's state. The picker's current channel assignment is re-applied
     // to the new spec. When the result differs from the embedded spec only
-    // in inline data, the view's datasets are swapped in place, so zoom/pan,
+    // in inline data and listed axis tick values, the view's datasets and
+    // tick lists are swapped in place, so zoom/pan,
     // legend selection and the canvas survive; any structural change
     // (panels, layers, encodings, size) re-embeds in place.
     updateSpec: function(id, spec, opts) {
-        var self = this, el = document.getElementById(id);
+        var self = this, el = self._plotElement(id);
         // Not embedded into this element yet (a first render, or a fresh
         // element from an htmx swap): an ordinary embed.
         if (el && self._els[id] !== el) return self.embed(id, spec, opts);
         self.whenReady(id, function(view) {
-            var now = document.getElementById(id);
+            var now = self._elOf(id);
             // Sent while no element had this id: apply to the plot that
             // has since embedded under it (as appendData/updateData do).
             if (!el) { if (now) self.updateSpec(id, spec, opts); return; }
             // Removed, or replaced by a fresh render, meanwhile.
             if (now !== el || self._els[id] !== el) return;
-            // A ribbon keeps the drawing the reader chose.
-            var drawn = self._takeRibbonViews(id, spec, true);
-            var pristine = self._expandSpecData(JSON.parse(JSON.stringify(drawn)));
-            self._refreshLegendSelections(pristine);
-            self._broadcastCrossSource(pristine);
-            var shown = pristine;
-            if (self._mappings[id]) {
-                // The picker builds combo columns from the stored original.
-                self._origSpecs[id] = pristine;
-                var mapping = self._pickers[id] ? self._pickers[id]() : self._mappings[id];
-                shown = (mapping && self._remappedSpec(id, mapping)) || pristine;
-            }
-            var prepared = JSON.parse(JSON.stringify(shown));
-            self._refreshLegendSelections(prepared);
-            self._broadcastCrossSource(prepared);
-            var cur = self._cur[id];
-            // A framed plot's fixed domains come from all its rows: re-embed.
-            if (cur && !self._droppedLegends[id] && !self._framed(prepared) && !self._framed(cur.spec) &&
-                    self._structureKey(prepared) === self._structureKey(cur.spec) &&
-                    self._swapData(id, view, prepared)) {
-                cur.spec = prepared;
+            var p = self._preparedUpdate(id, spec), cur = self._cur[id];
+            if (self._sameStructure(id, p.prepared) && self._swapData(id, view, p.prepared)) {
+                cur.spec = p.prepared;
                 delete self._liveRows[id];
+                // The swap brought the initial keys' rows back.
+                delete self._keyedShown[id];
+                self._showSelect(id);
                 self._ribbonViewControls(id, el);
+                self._intervalControls(id, el, cur.spec);
             } else {
-                self._embed(id, shown, opts, false);
+                self._embed(id, p.shown, opts, false);
             }
-            self._origSpecs[id] = pristine;
+            self._origSpecs[id] = p.pristine;
             self._dataChanged(id);
         });
     },
+    // A new spec of plot `id` as the reader would see it: `pristine`, the
+    // spec as sent (with the Ribbons | Intervals drawing the reader chose);
+    // `shown`, with the picker's current channel assignment; `prepared`, a
+    // copy of `shown` ready to compare and swap in.
+    _preparedUpdate: function(id, spec) {
+        var self = this;
+        // A ribbon keeps the drawing the reader chose.
+        var drawn = self._takeRibbonViews(id, spec, true);
+        var pristine = self._expandSpecData(JSON.parse(JSON.stringify(drawn)));
+        self._refreshLegendSelections(pristine);
+        self._broadcastCrossSource(pristine);
+        var shown = pristine;
+        if (self._mappings[id]) {
+            // The picker builds combo columns from the stored original.
+            self._origSpecs[id] = pristine;
+            var mapping = self._pickers[id] ? self._pickers[id]() : self._mappings[id];
+            shown = (mapping && self._remappedSpec(id, mapping)) || pristine;
+        }
+        var prepared = JSON.parse(JSON.stringify(shown));
+        self._refreshLegendSelections(prepared);
+        self._broadcastCrossSource(prepared);
+        return {pristine: pristine, shown: shown, prepared: prepared};
+    },
+    // Whether `prepared` differs from what plot `id` shows only in its
+    // inline rows and the tick values its axes list, so they can be swapped
+    // into its view. A framed plot's fixed domains come from all its rows,
+    // and a dropped empty legend comes back only on an embed: both re-embed.
+    _sameStructure: function(id, prepared) {
+        var cur = this._cur[id];
+        return !!cur && !this._droppedLegends[id] && !this._framed(prepared) && !this._framed(cur.spec) &&
+            this._structureKey(prepared) === this._structureKey(cur.spec);
+    },
 
-    // A spec's JSON with its inline data rows blanked: equal keys mean two
-    // specs compile to the same dataflow, differing only in the rows.
+    // A spec's JSON with its inline data rows, its listed tick values and
+    // its interval dodge's step blanked: equal keys mean two specs compile to
+    // the same dataflow, differing only in the rows, in tick lists and in the
+    // dodge step, which the view holds in signals (_bindTicks, _bindDodge).
     _structureKey: function(spec) {
+        var self = this, dx = spec && spec._aov && spec._aov.dodgeX;
+        var dodged = self._dodgeStep(dx) !== undefined;
         return JSON.stringify(spec, function(k, v) {
             if (k === 'data' && v && typeof v === 'object' && Array.isArray(v.values)) {
                 var shape = Object.assign({}, v);
@@ -2071,25 +2868,167 @@ window.AoV = window.AoV || {
                 return shape;
             }
             if (k === 'datasets' && v && typeof v === 'object') return Object.keys(v).sort();
+            if (k === 'encoding' && v && typeof v === 'object' && !Array.isArray(v)) return self._ticksBlanked(v);
+            // The recipe's field, groups and scale stay: with them, the
+            // expression depends on the step alone.
+            if (dodged && v === dx) return Object.assign({}, v, {span: null});
+            if (dodged && v && typeof v === 'object' && v.as === dx.as && typeof v.calculate === 'string') {
+                return Object.assign({}, v, {calculate: null});
+            }
             return v;
         });
     },
+    // An encoding whose axes that list their tick values are written without
+    // them, and without the tick count beside them.
+    _ticksBlanked: function(enc) {
+        var self = this, out = null;
+        Object.keys(enc).forEach(function(ch) {
+            var def = enc[ch], ax = def && typeof def === 'object' ? def.axis : null;
+            if (!ax || typeof ax !== 'object' || !self._listsTicks(ax.values)) return;
+            var blank = Object.assign({}, ax, {values: null});
+            if (typeof blank.tickCount === 'number') blank.tickCount = null;
+            out = out || Object.assign({}, enc);
+            out[ch] = Object.assign({}, def, {axis: blank});
+        });
+        return out || enc;
+    },
+    // A tick list written out: numbers, strings, booleans or Vega-Lite
+    // DateTime objects, not a list a signal or an expression computes.
+    _listsTicks: function(values) {
+        return Array.isArray(values) && values.every(function(v) {
+            return v === null || typeof v !== 'object' || (!('signal' in v) && !('expr' in v));
+        });
+    },
+
+    // --- Listed tick values follow the rows ---
+    // An axis that lists its tick values (`config(encoding=(; x=(; axis=(;
+    // values=…))))`, or the 1-2-5 values the lowering lists on a log axis)
+    // often lists values its rows hold, such as the doses a figure draws plus
+    // the dose a marker shows. Written into the compiled axes, a new list
+    // would make every new spec with other rows structural: an embed, which
+    // resets zoom and redraws. So each embed holds a scale's list, and the
+    // tick count beside it, in signals of the view (`aov_ticks_<scale>`,
+    // `aov_tick_count_<scale>`) that its axes read, and a swap of rows
+    // (`update_spec`, a same-id swap) sets them to the new spec's list.
+
+    // Per scale of a compiled spec, the tick lists its axes write out: `raw`,
+    // as written, in walk order, and `ticks`, the values and count all of
+    // the scale's axes share (an axis and its grid twin, or every panel's
+    // axis on a shared scale) as a signal holds them; null when the axes
+    // differ or a value cannot be read.
+    _axisTicks: function(vg) {
+        var self = this, out = {};
+        (function walk(g) {
+            (g.axes || []).forEach(function(a) {
+                if (!Array.isArray(a.values)) return;
+                var s = String(a.scale), e = out[s] = out[s] || {raw: [], ticks: undefined};
+                e.raw.push(JSON.stringify([a.values, a.tickCount]));
+                var values = self._tickValues(a.values);
+                var t = values && {values: values, count: typeof a.tickCount === 'number' ? a.tickCount : undefined};
+                if (e.ticks === undefined) e.ticks = t;
+                else if (!t || !e.ticks || JSON.stringify(t) !== JSON.stringify(e.ticks)) e.ticks = null;
+            });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
+        })(vg || {});
+        return out;
+    },
+    // The values of a compiled tick list: numbers, strings and booleans as
+    // written, and the `datetime(…)` / `utc(…)` calls Vega-Lite writes for
+    // dates, evaluated as Vega's expressions evaluate them (`new Date(…)`,
+    // `Date.UTC(…)`). null when a value is anything else.
+    _tickValues: function(values) {
+        var out = [];
+        for (var i = 0; i < values.length; i++) {
+            var v = values[i];
+            if (v === null || typeof v !== 'object') { out.push(v); continue; }
+            var m = typeof v.signal === 'string' && /^\s*(datetime|utc)\s*\(([^()]*)\)\s*$/.exec(v.signal);
+            if (!m) return null;
+            var args;
+            try { args = JSON.parse('[' + m[2] + ']'); } catch (e) { return null; }
+            if (!args.length || !args.every(function(a) { return typeof a === 'number' || typeof a === 'string'; })) return null;
+            out.push(m[1] === 'utc' ? Date.UTC.apply(null, args) : Reflect.construct(Date, args));
+        }
+        return out;
+    },
+    _tickSignals: function(scale) {
+        var s = String(scale).replace(/\W/g, '_');
+        return {values: 'aov_ticks_' + s, count: 'aov_tick_count_' + s};
+    },
+    // At embed (_withLiveRows): every scale whose axes share one readable
+    // tick list holds it in signals, which those axes read.
+    _bindTicks: function(vg) {
+        if (!vg) return vg;
+        var self = this, lists = self._axisTicks(vg), bound = {};
+        Object.keys(lists).forEach(function(scale) {
+            var t = lists[scale].ticks;
+            if (!t) return;
+            var n = bound[scale] = self._tickSignals(scale);
+            vg.signals = vg.signals || [];
+            vg.signals.push({name: n.values, value: t.values});
+            if (t.count !== undefined) vg.signals.push({name: n.count, value: t.count});
+        });
+        (function walk(g) {
+            (g.axes || []).forEach(function(a) {
+                var n = bound[a.scale];
+                if (!n || !Array.isArray(a.values)) return;
+                a.values = {signal: n.values};
+                if (typeof a.tickCount === 'number') a.tickCount = {signal: n.count};
+            });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
+        })(vg);
+        return vg;
+    },
+    // The new compiled spec `vg`'s tick lists as a swap into plot `id`'s
+    // view sets them: [signal, value] pairs. null when the view cannot show
+    // them without an embed: a list its axes hold as written that changed,
+    // or a list or count it holds no signal for.
+    _swappedTicks: function(id, view, vg) {
+        var self = this, lists = self._axisTicks(vg), sets = [];
+        var held = self._results[id] && self._results[id].vgSpec;
+        var written = held ? self._axisTicks(held) : {};
+        var has = function(name) { try { view.signal(name); return true; } catch (e) { return false; } };
+        var ok = Object.keys(lists).every(function(scale) {
+            var t = lists[scale].ticks, n = self._tickSignals(scale);
+            if (!has(n.values)) {
+                return !!written[scale] && JSON.stringify(written[scale].raw) === JSON.stringify(lists[scale].raw);
+            }
+            if (!t || (t.count !== undefined) !== has(n.count)) return false;
+            sets.push([n.values, t.values]);
+            if (t.count !== undefined) sets.push([n.count, t.count]);
+            return true;
+        });
+        return ok ? sets : null;
+    },
 
     // Insert `spec`'s inline datasets into the live view in place of its
-    // current rows. `spec` matches the embedded one up to data rows, so its
-    // compiled dataset names are the view's. Returns false (the caller then
-    // re-embeds) when that cannot be established or a legend would be left
-    // with an empty domain (handled by the embed-time legend drop).
+    // current rows, and its listed tick values into the view's tick signals
+    // (_bindTicks). `spec` matches the embedded one up to data rows and tick
+    // lists, so its compiled dataset names are the view's. Returns false (the
+    // caller then re-embeds) when that cannot be established or a legend
+    // would be left with an empty domain (handled by the embed-time legend
+    // drop).
     _swapData: function(id, view, spec) {
         var vg, self = this, opts = self._embedOpts[id] || {};
         try {
-            vg = vegaLite.compile(JSON.parse(JSON.stringify(spec)),
+            // Each listing axis states its tick count, as the embed's spec
+            // does (_capTicks).
+            // With the intervals filter the embed added, which can number
+            // the datasets differently (_withIntervals).
+            vg = vegaLite.compile(self._listedTicks(self._withIntervals(id, JSON.parse(JSON.stringify(spec)))),
                 {logger: vega.logger(vega.None)}).spec;
             if (typeof opts.patch === 'function') vg = opts.patch(vg);
         } catch (e) { return false; }
         if (self._emptyLegends(vg).length) return false;
+        var ticks = self._swappedTicks(id, view, vg);
+        if (!ticks) return false;
+        var step = self._dodgeStep(spec._aov && spec._aov.dodgeX);
+        if (step !== undefined) {
+            try { view.signal(self._DODGE_STEP); } catch (e) { return false; }
+            ticks.push([self._DODGE_STEP, step]);
+        }
         var sources = (vg.data || []).filter(function(d) { return Array.isArray(d.values); });
         try { sources.forEach(function(d) { view.data(d.name); }); } catch (e) { return false; }
+        ticks.forEach(function(t) { view.signal(t[0], t[1]); });
         var specRows = self._specRows[id] = self._specRows[id] || {};
         sources.forEach(function(d) {
             var rows = d.format ? vega.read(d.values, d.format) : d.values;
@@ -2105,7 +3044,14 @@ window.AoV = window.AoV || {
     // the rest stale so they render fresh when opened.
     _dataChanged: function(id) {
         var self = this;
+        self._refLabelsSoon(id);
+        // An active legend zoom re-fits to the new rows; the reader's own
+        // pan/zoom stays.
+        if (self._legendZooms[id]) self.whenReady(id, function(view) {
+            view.runAsync().then(function() { if (self.views[id] === view) self._legendZoomApply(id, false); });
+        });
         self.whenReady(id, function() {
+            self._syncCsvEntries(id);
             var sel = '[data-aov-plot-id="' + id + '"]';
             document.querySelectorAll('.aov-data-raw-body' + sel + ', .aov-data-pretty-body' + sel)
                 .forEach(function(body) {
@@ -2185,16 +3131,18 @@ window.AoV = window.AoV || {
     // aov:hover, touch and link groups. Vega-Lite has no mark property for
     // Vega's `interactive`, so the server styles the layer's marks
     // `aov-passive` and each compiled spec gets `interactive: false` on them
-    // here (`_withLiveRows`, the cell charts). LOCKSTEP: `_AOV_PASSIVE`
+    // here (`_withLiveRows`, the cell charts). The readout leaves such a
+    // layer out too (`_readoutPlan`). LOCKSTEP: `_AOV_PASSIVE`
     // (src/to_vegalite.jl) and the bare
     // `to_html(spec)` embed's `_PASSIVE_PATCH_JS` (src/to_html.jl).
+    _isPassiveStyle: function(style) {
+        return style === 'aov-passive' || (Array.isArray(style) && style.indexOf('aov-passive') !== -1);
+    },
     _passiveMarks: function(vg) {
+        var self = this;
         (function walk(marks) {
             (marks || []).forEach(function(m) {
-                var style = m.style;
-                if (style === 'aov-passive' || (Array.isArray(style) && style.indexOf('aov-passive') !== -1)) {
-                    m.interactive = false;
-                }
+                if (self._isPassiveStyle(m.style)) m.interactive = false;
                 walk(m.marks);
             });
         })(vg && vg.marks);
@@ -2214,21 +3162,55 @@ window.AoV = window.AoV || {
     // projected field, which is exactly what the zoomed scale's domain reads
     // (`grid["<field>"]`, in layered, faceted and concatenated views alike; a
     // facet's store stays empty). A double-click reset clears it and draws
-    // everything again. The size of a mark's frame is its group's (`width` at
+    // everything again. A panel of a composition can also zoom through its
+    // own selection, `grid_p<k>` (`_name_panel_zooms!`, src/to_vegalite.jl),
+    // beside or instead of the shared `grid`: a mark is cut once any selection
+    // of its unit holds a domain. The size of a mark's frame is its group's (`width` at
     // the top, `child_width` in a facet cell, ...); a mark in a group whose
     // size is not a signal or a number is cut at the whole frame once zoomed.
     // A layer that authors `clip: true` keeps it: its marks carry
     // `aov-own-clip`. LOCKSTEP: `_AOV_OWN_CLIP` (src/to_vegalite.jl) and the
     // bare `to_html(spec)` embed's `_PAN_ZOOM_CLIP_JS` (src/to_html.jl).
+    //
+    // A map (`aov_zoom`, Julia's `_add_map_zoom!`) is cut the same way at its
+    // whole frame: every mark of a group that draws its areas (the view, or
+    // each facet cell: a geoshape's `shape` marks, a geobox's `rect` marks
+    // with the `aov-geobox` style) is drawn whole until the reader zooms or pans, and
+    // cut at the group's frame from then until the reset. Vega-Lite clips no
+    // map mark of its own, so a mark already clipped was authored so (a
+    // framed RegionExplorer map clips every layer) and stays cut throughout.
+    // AoV's automatic zoom selections: the figure's `grid`, and a composition
+    // panel's own `grid_p<k>`. LOCKSTEP: `_is_auto_zoom_name` (src/to_vegalite.jl).
+    _isZoomSignal: function(name) { return /^grid(_p\d+)?$/.test(name || ''); },
     _panZoomClip: function(vg) {
-        if (!vg || !(vg.signals || []).some(function(s) { return s.name === 'grid'; })) return vg;
+        if (vg && (vg.signals || []).some(function(s) { return s.name === 'aov_zoom'; })) {
+            var moved = 'aov_zoom.k !== 1 || aov_zoom.x !== 0 || aov_zoom.y !== 0';
+            (function walk(group) {
+                var marks = group.marks || [];
+                var map = marks.some(function(m) {
+                    return m.type === 'shape' || [].concat(m.style || []).indexOf('aov-geobox') !== -1;
+                });
+                marks.forEach(function(m) {
+                    if (m.type === 'group') return walk(m);
+                    if (!map || m.clip) return;
+                    m.clip = {signal: moved};
+                });
+            })(vg);
+        }
+        var self = this;
+        if (!vg || !(vg.signals || []).some(function(s) { return self._isZoomSignal(s.name); })) return vg;
         function size(v) {
             return v && typeof v.signal === 'string' ? '(' + v.signal + ')' : typeof v === 'number' ? String(v) : null;
         }
+        // A unit's zoomed fields: one entry per selection and projected field.
         (function walk(group, w, h, fields) {
+            var own = [];
             (group.signals || []).forEach(function(s) {
-                if (s.name === 'grid_tuple_fields' && Array.isArray(s.value)) fields = s.value;
+                var sel = /_tuple_fields$/.test(s.name) ? s.name.replace(/_tuple_fields$/, '') : null;
+                if (!sel || !self._isZoomSignal(sel) || !Array.isArray(s.value)) return;
+                s.value.forEach(function(f) { own.push({sel: sel, field: f.field, channel: f.channel}); });
             });
+            if (own.length) fields = own;
             (group.marks || []).forEach(function(m) {
                 if (m.type === 'group') {
                     var u = (m.encode && m.encode.update) || {};
@@ -2239,7 +3221,7 @@ window.AoV = window.AoV || {
                 if ([].concat(m.style || []).indexOf('aov-own-clip') !== -1) return;
                 var channels = fields.map(function(f) { return f.channel; });
                 var x = channels.indexOf('x') !== -1, y = channels.indexOf('y') !== -1;
-                var zoomed = fields.map(function(f) { return 'isValid(grid[' + JSON.stringify(f.field) + '])'; }).join(' || ');
+                var zoomed = fields.map(function(f) { return 'isValid(' + f.sel + '[' + JSON.stringify(f.field) + '])'; }).join(' || ');
                 var cut = x && !y && w ? "pathShape('M0,-100000H' + " + w + " + 'V100000H0Z')" :
                     y && !x && h ? "pathShape('M-100000,0H100000V' + " + h + " + 'H-100000Z')" : 'true';
                 m.clip = {signal: '(' + zoomed + ') ? ' + cut + ' : false'};
@@ -2248,17 +3230,422 @@ window.AoV = window.AoV || {
         return vg;
     },
 
+    // --- Each facet cell zooms its own unlinked axes ---
+    // Vega-Lite computes AoV's automatic pan/zoom (`grid`, or a composition
+    // panel's `grid_p<k>`) inside each facet cell, from that cell's own
+    // scale, then pushes it to one top-level signal per field
+    // (`grid_<field>`, `push: "outer"`) that every cell's scale reads back
+    // (`domainRaw: grid["<field>"]`). On an axis the figure unlinks
+    // (`linkxaxes`/`linkyaxes=:none`: the scale is defined in the cell), a
+    // zoom in one cell therefore set every cell to that interval, far from most
+    // cells' data. A scale defined in a cell now reads the cell's own
+    // `grid_<field>`, which is no longer pushed, so each cell zooms alone; an
+    // axis the cells share (a scale outside the cell) keeps the pushed
+    // signal and zooms in every cell. A double-click still resets every cell
+    // (each cell signal's own `view` dblclick handler). The top-level `grid`
+    // stays empty while only cells zoom, so the runtime follows the cells
+    // through two top-level signals: `aov_cell_zoom` changes with every cell
+    // zoom (_refLabelsWatch), and a change of `aov_cell_zoom_reset` clears
+    // every cell's zoom (_legendZoomApply). A cell's `on` handler is not
+    // run when a top-level signal it names changes (measured: a cell can
+    // push to one, but not hear one), so each cell copies the reset into its
+    // own `aov_cell_zoom_reset_cell` through an `update`, which does follow
+    // it, and its zoom signals listen to that copy. The frame clip (_panZoomClip,
+    // which runs first) reads `grid["<field>"]`; in such a cell it now reads
+    // the cell's signal. LOCKSTEP: `_FACET_CELL_ZOOM_JS` (src/to_html.jl).
+    _CELL_ZOOM: 'aov_cell_zoom',
+    _CELL_ZOOM_RESET: 'aov_cell_zoom_reset',
+    _facetCellZoom: function(vg) {
+        var self = this, TICK = self._CELL_ZOOM, RESET = self._CELL_ZOOM_RESET, refs = {}, any = false;
+        // Each zoom selection's field signals, from its object signal:
+        // `grid` updates to {"<field>": grid_<field>, …}; keyed by what a
+        // scale's domainRaw reads, `grid["<field>"]`.
+        (vg && vg.signals || []).forEach(function(s) {
+            if (!self._isZoomSignal(s.name) || typeof s.update !== 'string') return;
+            var re = /("(?:[^"\\]|\\.)*")\s*:\s*([A-Za-z_$][\w$]*)/g, m;
+            while ((m = re.exec(s.update))) refs[s.name + '[' + m[1] + ']'] = m[2];
+        });
+        if (!Object.keys(refs).length) return vg;
+        (function walk(group) {
+            (group.marks || []).forEach(function(m) {
+                if (m.type !== 'group') return;
+                if (m.from && m.from.facet) {
+                    var own = {}, names = [];
+                    (m.scales || []).forEach(function(s) {
+                        var ref = s.domainRaw && typeof s.domainRaw.signal === 'string' ? s.domainRaw.signal : null;
+                        var name = ref && refs[ref];
+                        if (!name || !(m.signals || []).some(function(x) { return x.name === name && x.push === 'outer'; })) return;
+                        own[ref] = name;
+                        if (names.indexOf(name) === -1) names.push(name);
+                        s.domainRaw = {signal: name};
+                    });
+                    if (names.length) {
+                        any = true;
+                        m.signals.forEach(function(x) {
+                            if (names.indexOf(x.name) === -1) return;
+                            delete x.push;
+                            x.on = (x.on || []).concat([{events: {signal: RESET + '_cell'}, update: 'null'}]);
+                        });
+                        m.signals.push({name: RESET + '_cell', update: RESET});
+                        m.signals.push({name: TICK, push: 'outer', on: [{
+                            events: names.map(function(n) { return {signal: n}; }), update: TICK + ' + 1'}]});
+                        (function clip(g) {
+                            (g.marks || []).forEach(function(mk) {
+                                if (mk.clip && typeof mk.clip.signal === 'string') {
+                                    Object.keys(own).forEach(function(ref) { mk.clip.signal = mk.clip.signal.split(ref).join(own[ref]); });
+                                }
+                                if (mk.type === 'group') clip(mk);
+                            });
+                        })(m);
+                    }
+                }
+                walk(m);
+            });
+        })(vg);
+        if (any) vg.signals.push({name: TICK, value: 0}, {name: RESET, value: 0});
+        return vg;
+    },
+
+    // --- Clearing a legend selection: a click on blank plot space ---
+    // Vega-Lite follows every click in the view with its legend selection's
+    // "clear" handler, `!event.item || !datum ? null : <last entry>`, forced.
+    // Blank space it recognises only where no item is picked, so a click on
+    // a facet cell (a group whose datum is the cell's facet values), on a
+    // tooltip scatter's nearest-point overlay (its datum is the nearest
+    // point), on a data mark or at the end of a pan set the selection to the
+    // last clicked entry again: the click cleared nothing, and a selection
+    // of several entries shrank to that one (with Shift, that entry was
+    // dropped). On each legend selection AoV adds, the patch fires that
+    // handler only when `aovLegendClear(event)` holds (_legendClears): a
+    // click without Shift whose press did not move more than _CLICK_SLOP px
+    // (`aov_legend_press`; `aov:click` tells a drag the same way,
+    // _attachClick) and which lands on blank space: no item, a group's
+    // background (the view, a facet cell, a concat panel), or the
+    // nearest-point overlay away from the point's own shape. It then clears
+    // the selection; any other click leaves the selection as it is. The test
+    // is a function because a stream filter does not see a signal's current
+    // value (the press of this click), while `view.signal` does.
+    _LEGEND_PRESS: 'aov_legend_press',
+    _legendClearOn: function(spec) {
+        return !!(spec && spec._aov && spec._aov.legendInteraction);
+    },
+    _legendClears: function(event) {
+        if (!event || event.shiftKey) return false;
+        var view = event.vega && event.vega.view && event.vega.view(), press = null;
+        try { press = view ? view.signal(this._LEGEND_PRESS) : null; } catch (err) { /* not patched */ }
+        if (press && (Math.abs(event.clientX - press[0]) > this._CLICK_SLOP ||
+            Math.abs(event.clientY - press[1]) > this._CLICK_SLOP)) return false;
+        var item = event.item;
+        if (!item || !item.mark || item.mark.marktype === 'group') return true;
+        if (!item.isVoronoi) return !item.datum;
+        // The overlay's datum is the nearest point's scenegraph item, its
+        // bounds in the coordinates of its group.
+        var point = item.datum, group = point && point.mark && point.mark.group;
+        if (!point || !point.bounds || !group || !event.vega.xy) return true;
+        var xy = event.vega.xy(group);
+        return !point.bounds.contains(xy[0], xy[1]);
+    },
+    _registerLegendClear: function() {
+        if (this._legendClearRegistered || typeof vega === 'undefined' || !vega.expressionFunction) return;
+        var self = this;
+        vega.expressionFunction('aovLegendClear', function(event) { return self._legendClears(event); });
+        this._legendClearRegistered = true;
+    },
+    _legendClearPatch: function(vg, spec) {
+        var self = this;
+        var names = self._legendGroups(self._legendUnits(spec)).map(function(l) { return l.name + '_'; });
+        if (!names.length || !vg) return vg;
+        var clear = /^!event\.item \|\| !datum \? null : /, found = false;
+        (vg.signals || []).forEach(function(s) {
+            if (!names.some(function(n) { return s.name.indexOf(n) === 0; })) return;
+            (s.on || []).forEach(function(h) {
+                if (typeof h.update !== 'string' || !clear.test(h.update)) return;
+                // Vega-Lite shares these stream objects with the selection's
+                // toggle signal, which must still see every click: copy them.
+                var events = h.events && h.events.merge ? h.events.merge : [].concat(h.events || []);
+                h.events = events.map(function(e) {
+                    return Object.assign({}, e, {filter: [].concat(e.filter || [], ['aovLegendClear(event)'])});
+                });
+                h.update = 'null';
+                h.force = true;
+                found = true;
+            });
+        });
+        if (!found) return vg;
+        self._registerLegendClear();
+        vg.signals.push({name:self._LEGEND_PRESS, value:null,
+            on:[{events:{source:'view', type:'pointerdown'}, update:'[event.clientX, event.clientY]'}]});
+        return vg;
+    },
+
+    // --- Legend zoom: config(legend_zoom=true) (src/link.jl) ---
+    // Selecting colour legend entries zooms each panel's continuous x and y
+    // axes to the marks of the selected entries; clearing the selection
+    // brings back the full view. Only marks coloured by a legend's field
+    // count, so an uncoloured identity line, a reference rule or band never
+    // holds the range: it is cut at the frame, as during a zoom.
+    // - The compile patch (_legendZoomPatch) adds the top-level signal
+    //   `aov_legend_zoom`, an object of domains keyed by scale and panel, or
+    //   null. Every continuous position scale with a data-driven domain
+    //   falls back to it after the reader's pan/zoom (`grid`), so a wheel
+    //   zoom still starts from the zoomed view. A scale defined in a facet
+    //   cell is keyed by the cell's facet values (`parent[...]` in its
+    //   `domainRaw`), so each panel of independent scales zooms to its own
+    //   marks, and a shared scale takes the extent over every panel. A
+    //   panel with no selected marks keeps its full range. An authored
+    //   domain (a literal list) is kept.
+    // - A listener on each legend selection (_legendZoomWatch) computes the
+    //   domains from the scenegraph (_legendZoomExtents), with a 5 % margin,
+    //   and clears the reader's pan/zoom so the new zoom shows. A data
+    //   change re-fits an active zoom to the new rows (_dataChanged).
+    // - A click on blank plot space clears the selection, and with it the
+    //   zoom; a pan keeps it (_legendClearPatch, on every legend selection).
+    _LEGEND_ZOOM: 'aov_legend_zoom',
+    _LEGEND_ZOOM_SCALES: ['linear', 'log', 'pow', 'sqrt', 'symlog', 'time', 'utc'],
+    _legendZoomOn: function(spec) {
+        return !!(spec && spec._aov && spec._aov.legendZoom === true && spec._aov.legendInteraction);
+    },
+    // What the zoom reads from a compiled Vega spec: the zoomable scales by
+    // name (type, the facet fields of the group defining them), the groups
+    // that define them, every data mark that positions on one of them (its
+    // position channels and the fields its fill/stroke colour by), and the
+    // reader's pan/zoom signals (the top-level `grid` signal's fields).
+    _legendZoomPlan: function(vg) {
+        var self = this, defs = {}, groups = {}, marks = {}, used = {};
+        var POS = ['x', 'x2', 'xc', 'y', 'y2', 'yc'];
+        function facetOf(m) {
+            var f = m.from && m.from.facet;
+            var by = f && f.groupby ? [].concat(f.groupby) : [];
+            return by.length && by.every(function(g) { return typeof g === 'string'; }) ? by : null;
+        }
+        (function walk(g, gname, facet) {
+            (g.scales || []).forEach(function(s) {
+                if (self._LEGEND_ZOOM_SCALES.indexOf(s.type || 'linear') === -1 || Array.isArray(s.domain)) return;
+                if (s.domainRaw && typeof s.domainRaw.signal !== 'string') return;
+                defs[s.name] = {type:s.type || 'linear', group:gname, facet:facet};
+            });
+            (g.marks || []).forEach(function(m) {
+                if (m.type === 'group') return walk(m, m.name, facetOf(m));
+                var u = (m.encode && m.encode.update) || {}, chans = [], colors = [];
+                POS.forEach(function(p) {
+                    [].concat(u[p] || []).forEach(function(e) {
+                        if (!e || e.test || typeof e.scale !== 'string') return;
+                        if (typeof e.field === 'string') chans.push({scale:e.scale, get:vega.field(e.field)});
+                        else if (typeof e.value === 'number') chans.push({scale:e.scale, value:e.value});
+                    });
+                });
+                ['fill', 'stroke'].forEach(function(p) {
+                    [].concat(u[p] || []).forEach(function(e) {
+                        if (e && typeof e.field === 'string' && colors.indexOf(e.field) === -1) colors.push(e.field);
+                    });
+                });
+                if (!m.name || !chans.length) return;
+                chans.forEach(function(c) { used[c.scale] = true; });
+                marks[m.name] = {chans:chans, colors:colors};
+            });
+        })(vg, null, null);
+        var scales = {};
+        Object.keys(defs).forEach(function(n) {
+            if (!used[n]) return;
+            scales[n] = defs[n];
+            if (defs[n].group) (groups[defs[n].group] = groups[defs[n].group] || []).push(n);
+        });
+        Object.keys(marks).forEach(function(n) {
+            marks[n].chans = marks[n].chans.filter(function(c) { return scales[c.scale]; });
+            if (!marks[n].chans.length) delete marks[n];
+        });
+        // The reader's pan/zoom: one signal per zoomed field, the ones
+        // `grid_tuple` follows (`grid_x || grid_y`), at the top level in a
+        // single view and pushed there from a facet's cells; a composition
+        // panel's own selection `grid_p<k>` likewise (`grid_p<k>_tuple`).
+        var grid = [];
+        (function walk(g) {
+            (g.signals || []).forEach(function(s) {
+                if (!/_tuple$/.test(s.name) || !self._isZoomSignal(s.name.replace(/_tuple$/, ''))) return;
+                (s.on || []).forEach(function(h) {
+                    [].concat(h.events || []).forEach(function(e) {
+                        if (!e || typeof e.signal !== 'string') return;
+                        (e.signal.match(/\bgrid_[A-Za-z_$][\w$]*/g) || []).forEach(function(n) {
+                            if (grid.indexOf(n) === -1) grid.push(n);
+                        });
+                    });
+                });
+            });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
+        })(vg);
+        return {scales:scales, groups:groups, marks:marks, grid:grid};
+    },
+    // A panel's key for scale `name`: its name, then each facet value of
+    // the cell that defines it. LOCKSTEP: _legendZoomKeyExpr.
+    _legendZoomKey: function(name, facet, datum) {
+        var key = name;
+        (facet || []).forEach(function(f) { key += '|' + (datum ? datum[f] : undefined); });
+        return key;
+    },
+    _legendZoomKeyExpr: function(name, facet) {
+        return [JSON.stringify(name)].concat((facet || []).map(function(f) {
+            return '"|" + parent[' + JSON.stringify(f) + ']';
+        })).join(' + ');
+    },
+    _legendZoomPatch: function(vg) {
+        var self = this, plan = self._legendZoomPlan(vg), Z = self._LEGEND_ZOOM;
+        if (!Object.keys(plan.scales).length) return vg;
+        vg.signals = (vg.signals || []).concat([{name:Z, value:null}]);
+        (function walk(g) {
+            (g.scales || []).forEach(function(s) {
+                var d = plan.scales[s.name];
+                if (!d) return;
+                var zoom = Z + ' ? ' + Z + '[' + self._legendZoomKeyExpr(s.name, d.facet) + '] : null';
+                s.domainRaw = {signal: s.domainRaw ? '(' + s.domainRaw.signal + ') || (' + zoom + ')' : zoom};
+            });
+            (g.marks || []).forEach(function(m) {
+                if (m.type === 'group') return walk(m);
+                // Cut at the frame while zoomed, as a pan/zoom cuts
+                // (_panZoomClip); an authored clip stays.
+                if (!plan.marks[m.name] || m.clip === true) return;
+                var own = m.clip && typeof m.clip.signal === 'string' ? '(' + m.clip.signal + ')' : 'false';
+                m.clip = {signal: Z + ' ? true : ' + own};
+            });
+        })(vg);
+        return vg;
+    },
+    // The selected values of each colour field, from the legends' selection
+    // stores: {field: [values]}, an empty list for a legend with nothing
+    // selected; null when no legend has a selection.
+    _legendZoomSelection: function(view, legends) {
+        var out = {}, any = false;
+        legends.forEach(function(legend) {
+            var values = [];
+            try {
+                (view.data(legend.name + '_store') || []).forEach(function(t) {
+                    if (t && t.values && t.values.length) values.push(t.values[0]);
+                });
+            } catch (err) { return; }
+            if (values.length) any = true;
+            legend.fields.forEach(function(f) { if (!(f in out)) out[f] = values; });
+        });
+        return any ? out : null;
+    },
+    // Each zoomed scale's domain over the selected marks, by panel key:
+    // {key: [lo, hi]}, or null when no selected mark is drawn.
+    _legendZoomExtents: function(view, plan, sel) {
+        var self = this, ext = {}, roots = {};
+        Object.keys(plan.scales).forEach(function(n) { if (!plan.scales[n].group) roots[n] = n; });
+        (function walk(mark, keys) {
+            if (/^(axis|legend|title)/.test(mark.role || '')) return;
+            if (mark.marktype === 'group') {
+                var own = plan.groups[mark.name];
+                (mark.items || []).forEach(function(item) {
+                    var k = keys;
+                    if (own) {
+                        k = Object.assign({}, keys);
+                        own.forEach(function(n) { k[n] = self._legendZoomKey(n, plan.scales[n].facet, item.datum); });
+                    }
+                    (item.items || []).forEach(function(m) { walk(m, k); });
+                });
+                return;
+            }
+            var mp = plan.marks[mark.name];
+            if (!mp) return;
+            var field = null;
+            mp.colors.forEach(function(f) { if (field === null && sel[f]) field = f; });
+            if (field === null) return;
+            var chosen = sel[field];
+            (mark.items || []).forEach(function(item) {
+                var d = item.datum;
+                if (!d || (chosen.length && chosen.indexOf(d[field]) === -1)) return;
+                mp.chans.forEach(function(c) {
+                    var key = keys[c.scale];
+                    if (key === undefined) return;
+                    var v = c.get ? c.get(d) : c.value;
+                    v = v instanceof Date ? +v : v;
+                    if (typeof v !== 'number' || !isFinite(v)) return;
+                    if (plan.scales[c.scale].type === 'log' && !(v > 0)) return;
+                    var e = ext[key] = ext[key] || {scale:c.scale, lo:v, hi:v};
+                    if (v < e.lo) e.lo = v;
+                    if (v > e.hi) e.hi = v;
+                });
+            });
+        })(view.scenegraph().root, roots);
+        var keys = Object.keys(ext);
+        if (!keys.length) return null;
+        var out = {};
+        keys.forEach(function(key) {
+            var e = ext[key], type = plan.scales[e.scale].type;
+            out[key] = self._legendZoomMargin(type, e.lo, e.hi);
+        });
+        return out;
+    },
+    // A domain around [lo, hi] with 5 % of its span on each side, so marks
+    // at the edge are drawn whole: in decades on a log scale; a single value
+    // gets ±5 % of itself (±1 at zero, ±12 hours on a time scale).
+    _legendZoomMargin: function(type, lo, hi) {
+        if (type === 'log') {
+            var a = Math.log(lo), b = Math.log(hi), m = b > a ? (b - a) * 0.05 : Math.log(1.05);
+            return [Math.exp(a - m), Math.exp(b + m)];
+        }
+        var span = hi - lo;
+        var pad = span > 0 ? span * 0.05 : (type === 'time' || type === 'utc') ? 43200000 : (Math.abs(lo) * 0.05 || 1);
+        return [lo - pad, hi + pad];
+    },
+    // Called once per settled embed: follow each legend selection. The
+    // listener is the view's own, so it goes with the view (§R3).
+    _legendZoomWatch: function(id, view, spec, vg) {
+        var self = this;
+        delete self._legendZooms[id];
+        if (!self._legendZoomOn(spec) || !vg) return;
+        var plan = self._legendZoomPlan(vg);
+        var legends = self._legendGroups(self._legendUnits(spec));
+        if (!legends.length || !Object.keys(plan.scales).length) return;
+        try { view.signal(self._LEGEND_ZOOM); } catch (err) { return; }
+        self._legendZooms[id] = {plan:plan, legends:legends, selected:JSON.stringify(null)};
+        legends.forEach(function(legend) {
+            try {
+                view.addSignalListener(legend.name, function() {
+                    Promise.resolve().then(function() {
+                        if (self.views[id] === view) self._legendZoomApply(id, true);
+                    });
+                });
+            } catch (err) { /* no such selection: nothing to follow */ }
+        });
+    },
+    // Re-fit the zoom to the current selection. `reset` (a selection
+    // change) also clears the reader's pan/zoom, so a new selection shows
+    // whole. A selection set again to the same entries changes nothing here.
+    _legendZoomApply: function(id, reset) {
+        var self = this, view = self.views[id], st = self._legendZooms[id];
+        if (!view || !st) return Promise.resolve();
+        var sel = self._legendZoomSelection(view, st.legends), was = st.selected;
+        st.selected = JSON.stringify(sel);
+        if (reset && st.selected === was) return Promise.resolve();
+        var value = sel ? self._legendZoomExtents(view, st.plan, sel) : null;
+        if (!reset && value === null && view.signal(self._LEGEND_ZOOM) === null) return Promise.resolve();
+        if (reset) {
+            st.plan.grid.forEach(function(n) { try { view.signal(n, null); } catch (err) { /* not settable */ } });
+            // Facet cells that zoom their own axes (_facetCellZoom).
+            try { view.signal(self._CELL_ZOOM_RESET, view.signal(self._CELL_ZOOM_RESET) + 1); } catch (err) { /* no such cells */ }
+        }
+        view.signal(self._LEGEND_ZOOM, value);
+        return view.runAsync();
+    },
+
     // The raw rows of datasets changed via updateData/appendData are kept per plot, and
     // re-embeds (resize, remapEncoding) compile the spec with them in place of its own.
-    _withLiveRows: function(id, opts, gen) {
+    _withLiveRows: function(id, opts, gen, spec) {
         var self = this, patch = opts.patch;
         return Object.assign({}, opts, {patch: function(vg) {
             if (typeof patch === 'function') vg = patch(vg);
             self._passiveMarks(vg);
             self._panZoomClip(vg);
+            self._facetCellZoom(vg);
+            if (self._legendClearOn(spec)) self._legendClearPatch(vg, spec);
+            if (self._legendZoomOn(spec)) self._legendZoomPatch(vg);
+            self._bindTicks(vg);
             // An embed superseded or disposed while compiling still compiles;
             // it must not re-create the plot's state.
             if (self._gens[id] !== gen) return vg;
+            var zoom = self._mapZooms[id];
+            if (zoom) (vg.signals || []).forEach(function(s) { if (s.name === self._AOV_ZOOM) s.value = zoom; });
             var live = self._liveRows[id] || {}, specRows = self._specRows[id] = {};
             (vg.data || []).forEach(function(d) {
                 if (Array.isArray(d.values)) specRows[d.name] = d.values;
@@ -2269,7 +3656,178 @@ window.AoV = window.AoV || {
         }});
     },
 
+    // --- Map pan and zoom (Julia's `_add_map_zoom!`) ---
+    // A map's spec carries its mouse gestures (wheel, drag) as handlers of
+    // its `aov_zoom` signal, so they work in any Vega embed. The runtime adds
+    // what a spec cannot hold:
+    // - touch: two fingers pinch-zoom around their midpoint and move the map
+    //   with them (_mapPinchStart/_mapPinchMove), and one finger still
+    //   scrolls the page. Vega cannot do this from the spec: it cancels every
+    //   view event it listens to except the wheel (its default `events`
+    //   config), so a touch handler there would stop one-finger scrolls and
+    //   taps, and it cancels only once a running redraw has finished, too
+    //   late to hold off the page's own pinch zoom. The runtime cancels a
+    //   two-finger move at once, and nothing else;
+    // - a wheel over the drawing never scrolls the page, also while a heavy
+    //   map is still redrawing the previous step (Vega's own cancel waits for
+    //   that redraw);
+    // - a reset control, shown while the map is zoomed or moved, that brings
+    //   back the fitted view. Not a double-click: on a map every pixel is a
+    //   region, so a double-click is also two `aov:click`s, which a
+    //   click-to-drill map acts on;
+    // - the zoom carried into every re-embed of the same element (container
+    //   resize, fit correction, theme, update_spec, a picker or legend
+    //   restore), set as the compiled signal's starting value (_withLiveRows)
+    //   so the map is never drawn at the fitted view in between. A new
+    //   element (an htmx swap) starts at the fitted view;
+    // - marks cut at the frame once zoomed (_panZoomClip).
+    // LOCKSTEP: `_AOV_ZOOM` and `_MAP_ZOOM_MAX` in src/to_vegalite.jl.
+    _AOV_ZOOM: 'aov_zoom',
+    _MAP_ZOOM_MAX: 1000,
+    _mapZoom: function(id, view, vg) {
+        var self = this, name = self._AOV_ZOOM;
+        var has = vg && (vg.signals || []).some(function(s) { return s.name === name; });
+        if (!has) { delete self._mapZooms[id]; return; }
+        var o = view.origin(), pad = view.padding();
+        self._zoomResetControl(id, self._els[id], o[0] + pad.left, o[1] + pad.top);
+        self._mapZoomElement(id, self._els[id]);
+        // Held by the view, so it may close over it; it reaches the control
+        // by id.
+        view.addSignalListener(name, function(n, value) { self._mapZoomChanged(id, value); });
+        self._mapZoomChanged(id, view.signal(name));
+    },
+    // The live view of a plot that zooms as a map, else null.
+    _mapView: function(id) {
+        var view = this.views[id];
+        if (!view) return null;
+        try { view.signal(this._AOV_ZOOM); } catch (err) { return null; }
+        return view;
+    },
+    // The element's own listeners, attached once per element and kept across
+    // re-embeds; they reach the plot by id and hold no view (R3).
+    _mapZoomElement: function(id, el) {
+        var self = this;
+        if (!el || el._aovMapZoom) return;
+        el._aovMapZoom = true;
+        var mine = function() { return self._els[id] === el; };
+        el.addEventListener('touchstart', function(event) { if (mine()) self._mapPinchStart(id, event); }, {passive: true});
+        el.addEventListener('touchmove', function(event) { if (mine()) self._mapPinchMove(id, event); }, {passive: false});
+        var end = function(event) { if (mine()) self._mapPinchStart(id, event); };
+        el.addEventListener('touchend', end, {passive: true});
+        el.addEventListener('touchcancel', end, {passive: true});
+        el.addEventListener('wheel', function(event) {
+            var t = event.target;
+            if (mine() && t && t.closest && t.closest('canvas.marks, svg.marks') && self._mapView(id)) event.preventDefault();
+        }, {passive: false});
+    },
+    // A point given in client coordinates, in the coordinates of the facet
+    // cell it lies in (the view's own when it is not faceted), with that
+    // cell's offset: the frame Vega's `x(group())` reads for the wheel.
+    _mapPoint: function(id, view, cx, cy) {
+        var el = this._els[id], drawing = el && el.querySelector('canvas.marks, svg.marks');
+        if (!drawing) return null;
+        var r = drawing.getBoundingClientRect(), o = view.origin(), pad = view.padding();
+        var x = cx - r.left - (drawing.clientLeft || 0) - o[0] - pad.left;
+        var y = cy - r.top - (drawing.clientTop || 0) - o[1] - pad.top;
+        var ox = 0, oy = 0, scene = view.scenegraph().root, top = scene && scene.items && scene.items[0];
+        ((top && top.items) || []).forEach(function(mark) {
+            if (mark.marktype !== 'group' || mark.name !== 'cell') return;
+            (mark.items || []).forEach(function(c) {
+                if (x >= c.x && x <= c.x + c.width && y >= c.y && y <= c.y + c.height) { ox = c.x; oy = c.y; }
+            });
+        });
+        return {x: x - ox, y: y - oy, ox: ox, oy: oy};
+    },
+    _touchSpan: function(event) {
+        var a = event.touches[0], b = event.touches[1];
+        return {d: Math.max(Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), 1),
+            x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2};
+    },
+    // Two fingers down start a pinch from the map's zoom at that moment; any
+    // other count of fingers ends it (one finger is the page's, or a tap).
+    _mapPinchStart: function(id, event) {
+        delete this._mapPinches[id];
+        var view = this._mapView(id);
+        if (!view || !event.touches || event.touches.length !== 2) return;
+        var span = this._touchSpan(event), m = this._mapPoint(id, view, span.x, span.y);
+        var z = view.signal(this._AOV_ZOOM);
+        if (m && z) this._mapPinches[id] = {d: span.d, x: m.x, y: m.y, ox: m.ox, oy: m.oy, z: {k: z.k, x: z.x, y: z.y}};
+    },
+    // The point under the first midpoint stays under the current one, and
+    // the zoom follows the fingers' spread.
+    _mapPinchMove: function(id, event) {
+        var p = this._mapPinches[id], view = p && this._mapView(id);
+        if (!view || !event.touches || event.touches.length !== 2) return;
+        if (event.cancelable) event.preventDefault();
+        var span = this._touchSpan(event), m = this._mapPoint(id, view, span.x, span.y);
+        if (!m) return;
+        var mx = m.x + m.ox - p.ox, my = m.y + m.oy - p.oy;
+        var k = Math.min(Math.max(p.z.k * span.d / p.d, 1), this._MAP_ZOOM_MAX);
+        view.signal(this._AOV_ZOOM, {k: k, x: mx - k / p.z.k * (p.x - p.z.x), y: my - k / p.z.k * (p.y - p.z.y)});
+        view.runAsync();
+    },
+    _mapZoomAtRest: function(z) { return !z || (z.k === 1 && z.x === 0 && z.y === 0); },
+    _mapZoomChanged: function(id, value) {
+        var rest = this._mapZoomAtRest(value);
+        if (rest) delete this._mapZooms[id]; else this._mapZooms[id] = {k: value.k, x: value.x, y: value.y};
+        var el = this._els[id], b = el && el.querySelector('.aov-zoom-reset');
+        if (b) b.hidden = rest;
+    },
+    // Public: bring a map back to its fitted view.
+    resetZoom: function(id) {
+        var view = this.views[id];
+        delete this._mapZooms[id];
+        if (!view) return Promise.resolve();
+        try { view.signal(this._AOV_ZOOM, {k: 1, x: 0, y: 0}); } catch (err) { return Promise.resolve(); }
+        return view.runAsync();
+    },
+    // The plot element as the positioned box the reset control is placed in:
+    // vega-embed's stylesheet makes it one (`.vega-embed`), and where that
+    // does not apply the runtime does. An htmx settle can take both away;
+    // _restoreSettled gives them back.
+    _positionedBox: function(el) {
+        if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+    },
+    // The reset control, over the map's top-left corner (vega-embed empties
+    // the element on every embed, so each embed adds it again). It reads the
+    // plot by id and holds no view (view retention, R3). Its colours are the
+    // page's text on the page's background, like the tooltip's, so it is
+    // readable over any region colour and never takes a theme's primary
+    // colour; aov.css adds the focus ring.
+    _zoomResetControl: function(id, el, left, top) {
+        var self = this;
+        if (!el || el.querySelector('.aov-zoom-reset')) return;
+        self._positionedBox(el);
+        var look = self._surfaceLook(el);
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'aov-zoom-reset';
+        b.hidden = true;
+        b.textContent = self._texts(el)('reset_zoom');
+        var st = b.style;
+        st.position = 'absolute';
+        st.left = (left + 6) + 'px';
+        st.top = (top + 6) + 'px';
+        st.zIndex = '1';
+        st.width = 'auto';
+        st.margin = '0';
+        st.padding = '0.15em 0.6em';
+        st.fontSize = '0.8em';
+        st.lineHeight = '1.3';
+        st.borderRadius = '0.25rem';
+        st.border = '1px solid ' + look.border;
+        st.backgroundColor = look.surface;
+        st.color = look.color;
+        st.cursor = 'pointer';
+        b.addEventListener('click', function(event) {
+            event.stopPropagation();
+            self.resetZoom(id);
+        });
+        el.appendChild(b);
+    },
+
     onSignal: function(id, signal, callback) {
+        this._settleWaiting(id);
         // A plot disposed before its embed resolved (to_node wires signals
         // in the embed's .then) has nothing to listen to. Listeners added
         // before a plot's first embed were already dropped by that embed.
@@ -2670,7 +4228,7 @@ window.AoV = window.AoV || {
         self._cellPending.add(el);
         if (self._cellIO) self._cellIO.observe(el);
         self._cellFillSoon();
-        var td = el.closest ? el.closest('td.aov-cells') : null;
+        var td = el.closest ? el.closest('.aov-cells') : null;
         var total = td && td.querySelector(':scope > .aov-cell-total');
         if (total && !self._cellTotals.has(total)) {
             self._cellTotals.set(total, el.getAttribute('data-aov-cells'));
@@ -2708,6 +4266,7 @@ window.AoV = window.AoV || {
         groups.forEach(function(totals, i) {
             if (widths[i] > 0) totals.forEach(function(t) { t.style.minWidth = Math.ceil(widths[i]) + 'px'; });
         });
+        this._cellAlignAxes();
     },
     _takeCell: function(el) {
         if (!this._cellPending.delete(el)) return;
@@ -2753,7 +4312,7 @@ window.AoV = window.AoV || {
         var tkey = JSON.stringify(theme);
         if (col.built[tkey]) return col.built[tkey];
         var s = JSON.parse(JSON.stringify(spec));
-        if (theme) this._hostInk(s, theme);
+        if (theme) this._hostInk(s, theme, el);
         var vg = this._passiveMarks(vegaLite.compile(s, theme ? {config: theme} : {}).spec);
         var own = (spec._aov && spec._aov.cells && spec._aov.cells.own) || [];
         if (plan) (vg.scales || []).forEach(function(sc) {
@@ -2792,6 +4351,135 @@ window.AoV = window.AoV || {
         }
         return this._cellTips[theme];
     },
+    // The handler vega-embed installs for tooltip option `t` (a theme's
+    // options, the default `undefined`, or an app's own handler), obtained as
+    // _cellTooltip does; null when `t` turns tooltips off.
+    _tooltipHandler: function(t) {
+        if (t === false) return Promise.resolve(null);
+        if (typeof t === 'function') return Promise.resolve(t);
+        var opts = t && typeof t === 'object' ? t : {}, key = JSON.stringify(opts);
+        if (!this._tipHandlers[key]) {
+            this._tipHandlers[key] = vegaEmbed(document.createElement('div'), {},
+                    {mode: 'vega', renderer: 'none', actions: false, tooltip: opts})
+                .then(function(r) { var handler = r.view.tooltip(); r.finalize(); return handler; })
+                .catch(function(err) { console.error('AoV: tooltips do not name each panel\'s axis title:', err); return null; });
+        }
+        return this._tipHandlers[key];
+    },
+    // Per-panel axis titles (`config(facet=(; ylabels, xlabels))`,
+    // src/panel_labels.jl): `_aov.panelLabels` maps a channel to the column
+    // whose value titles each panel's axis, the facet fields the panels were
+    // written for, the axis titles they replace and the fields they title.
+    _panelLabelsOf: function(spec) {
+        var labels = spec && spec._aov && spec._aov.panelLabels;
+        return labels && typeof labels === 'object' && Object.keys(labels).length ? labels : null;
+    },
+    // A row's panel title on channel record `L`, or `fallback` where the row
+    // has none.
+    _panelTitle: function(L, d, fallback) {
+        var t = L && d ? d[L.field] : undefined;
+        return t === null || t === undefined || t !== t || t === '' ? fallback : String(t);
+    },
+    // The tooltip of a hovered item, its rows named by the item's panel
+    // title in place of the axis title they were written with: the estimate
+    // row `Level (cm): median (95% interval)` reads `Cmax (ng/mL): median
+    // (95% interval)`, a value row `Level (cm)` reads `Cmax (ng/mL)`. A
+    // Vega-Lite tooltip's row titles are fixed text, and a Vega expression
+    // cannot build an object key, so the rows are renamed here.
+    _panelTooltip: function(base, labels) {
+        var self = this;
+        return function(handler, event, item, value) {
+            return base.call(this, handler, event, item, self._panelTooltipValue(labels, item, value));
+        };
+    },
+    _panelTooltipValue: function(labels, item, value) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+        var self = this, d = item && item.datum, renames = [];
+        Object.keys(labels).forEach(function(ch) {
+            var L = labels[ch], t = self._panelTitle(L, d, null);
+            if (t !== null) (L.titles || []).forEach(function(from) { if (from) renames.push([String(from), t]); });
+        });
+        if (!renames.length) return value;
+        var out = {};
+        Object.keys(value).forEach(function(k) {
+            var nk = k;
+            for (var i = 0; i < renames.length; i++) {
+                var from = renames[i][0], to = renames[i][1];
+                if (k === from) { nk = to; break; }
+                if (k.indexOf(from + ': ') === 0) { nk = to + k.slice(from.length); break; }
+            }
+            // A row whose new name another row already has keeps its own.
+            if (nk !== k && (nk in value || nk in out)) nk = k;
+            out[nk] = value[k];
+        });
+        return out;
+    },
+    // After a picker remap: per-panel titles hold while their panels are the
+    // ones they were written for (their facet fields are still facets) and the
+    // axis still shows a field they were written for. Otherwise the axes read
+    // their mapping's title again, and tooltips and the readout no longer
+    // rename: an unfaceted plot has no panel, and another field's axis is not
+    // the quantity the label column names.
+    _fitPanelLabels: function(spec) {
+        var labels = this._panelLabelsOf(spec);
+        if (!labels) return spec;
+        var self = this, facets = self._specFacetFields(spec);
+        Object.keys(labels).forEach(function(ch) {
+            var L = labels[ch], titled = [];
+            self._eachEncoding(spec, ch, function(e) {
+                if (e.axis && e.axis.title && typeof e.axis.title === 'object' && e.axis.title.expr !== undefined) titled.push(e);
+            });
+            var keep = (L.facet || []).every(function(f) { return facets.indexOf(f) !== -1; }) &&
+                titled.every(function(e) { return (L.fields || []).indexOf(e.field) !== -1; });
+            if (keep) return;
+            titled.forEach(function(e) { delete e.axis.title; });
+            delete labels[ch];
+        });
+        if (!Object.keys(labels).length) delete spec._aov.panelLabels;
+        return spec;
+    },
+    // The facet fields of a spec: its facet operator's or facet encodings',
+    // and each per-column-Y child's.
+    _specFacetFields: function(spec) {
+        var out = [];
+        var push = function(d) { if (d && typeof d === 'object' && d.field !== undefined) out.push(String(d.field)); };
+        (function view(v) {
+            if (!v || typeof v !== 'object') return;
+            if (v.facet) { push(v.facet); push(v.facet.row); push(v.facet.column); }
+            else if (v.encoding) { push(v.encoding.facet); push(v.encoding.row); push(v.encoding.column); }
+            (v.hconcat || []).forEach(view);
+        })(spec);
+        // The panels of a per-row-Y stack or per-wrap-Y concat each stand
+        // for a facet value.
+        (this._panelKids(spec) || []).forEach(function(c) {
+            Object.keys(c._aovPanel).forEach(function(f) { if (out.indexOf(f) === -1) out.push(f); });
+        });
+        return out;
+    },
+    // The panels of a facet given per-panel Y scales: a row facet's stack
+    // (`vconcat`, `_per_row_y_vconcat!`) or a wrap's `concat`
+    // (`_per_wrap_y_concat!`, src/to_vegalite.jl), every child recording the
+    // facet value it shows as `_aovPanel`. Null for any other spec.
+    _panelKids: function(spec) {
+        if (!spec) return null;
+        var keys = ['vconcat', 'concat'];
+        for (var i = 0; i < keys.length; i++) {
+            var kids = spec[keys[i]];
+            if (Array.isArray(kids) && kids.length &&
+                kids.every(function(c) { return c && typeof c === 'object' && c._aovPanel; })) return kids;
+        }
+        return null;
+    },
+    // Call f(encoding) on every `ch` encoding of a spec's units.
+    _eachEncoding: function(node, ch, f) {
+        var self = this;
+        if (!node || typeof node !== 'object') return;
+        if (node.encoding && node.encoding[ch] && typeof node.encoding[ch] === 'object') f(node.encoding[ch]);
+        ['layer', 'hconcat', 'vconcat', 'concat'].forEach(function(k) {
+            if (Array.isArray(node[k])) node[k].forEach(function(n) { self._eachEncoding(n, ch, f); });
+        });
+        if (node.spec) self._eachEncoding(node.spec, ch, f);
+    },
     _cellView: function(col, colId, el, key, plan, tooltip) {
         var self = this;
         if (!el.isConnected) return;
@@ -2807,8 +4495,133 @@ window.AoV = window.AoV || {
         col.inline.forEach(function(ds) { view.data(ds.name, (ds.byKey.get(tok) || []).concat(ds.shared)); });
         view.signal(self._FRAME_PARAM, key);
         self._cellViews.set(el, {view: view, colId: colId, theme: built.theme});
-        return view.runAsync().then(function() { return view; })
+        return view.runAsync().then(function() { self._cellAxis(colId, el, view, built.theme); return view; })
             .catch(function(err) { console.error('AoV: a cell of column "' + colId + '" cannot be drawn:', err); });
+    },
+    // The column's value axis in its header cell (`cell_charts(…; axis=true)`):
+    // the x axis every cell shares, drawn once at the bottom of the column's
+    // header and aligned with the cells' plot area (_cellAlign), so the
+    // in-row charts can be read off. Its scale is the one a drawn cell uses
+    // (the frame plan's shared domain after nice/zero), so the ticks sit
+    // where the cells draw those values. Only a continuous x the cells share
+    // gets one: a categorical x, or one the figure unlinks (`own`), has no
+    // single axis. Drawn on a canvas, so the header's text, which the
+    // table's CSV export and sorting read, stays its own; the header keeps
+    // room for it in its bottom padding, below the sort caret.
+    _CELL_AXIS_TYPES: {linear: 1, log: 1, pow: 1, sqrt: 1, symlog: 1, time: 1, utc: 1},
+    _cellAxes: null,
+    _cellAxis: function(colId, el, view, themeKey) {
+        var self = this, col = self._cellCols[colId];
+        if (!col || !el.isConnected) return;
+        var cells = (col.spec._aov && col.spec._aov.cells) || {};
+        if (cells.axis === false || (cells.own || []).indexOf('x') !== -1) return;
+        var td = el.closest ? el.closest('td, th') : null, th = self._cellHeader(td);
+        if (!th) return;
+        var sc;
+        try { sc = view.scale('x'); } catch (err) { return; }
+        if (!sc || !self._CELL_AXIS_TYPES[sc.type]) return;
+        var domain = sc.domain().map(function(d) { return +d; });
+        var key = JSON.stringify([colId, sc.type, domain, themeKey]);
+        self._cellAxes = self._cellAxes || new Map();
+        var cur = self._cellAxes.get(th);
+        if (cur && cur.key === key && cur.holder.isConnected) { cur.cell = el; return; }
+        if (cur) { cur.view.finalize(); cur.holder.remove(); }
+        var spec = col.spec, enc = self._cellXEncoding(spec);
+        if (!enc) return;
+        var theme = self._themeOn(spec) ? self.hostThemeConfig(el) : null;
+        var cfg = JSON.parse(JSON.stringify(spec.config || {}));
+        cfg.axis = Object.assign({}, cfg.axis || {}, {disable: false});
+        var own = enc.axis && typeof enc.axis === 'object' ? enc.axis : {};
+        var axis = Object.assign({}, own, {orient: 'top', title: null, grid: false, labelFlush: true, domain: true, ticks: true});
+        // A header line of labels: about one per 60 px, unless the figure sets its own.
+        if (own.values === undefined && own.tickCount === undefined) axis.tickCount = Math.max(2, Math.round(spec.width / 60));
+        var vl = {width: spec.width, height: 0, padding: 0, autosize: {type: 'pad'}, data: {values: []},
+            mark: {type: 'point', opacity: 0}, config: cfg, encoding: {x: {field: enc.field, type: enc.type, axis: axis,
+                scale: {type: sc.type, domain: domain, nice: false, zero: false}}}};
+        if (theme) self._hostInk(vl, theme);
+        var holder = document.createElement('span');
+        holder.className = 'aov-cell-axis';
+        holder.setAttribute('aria-hidden', 'true');
+        holder.style.cssText = 'position:absolute;bottom:0;left:0;pointer-events:none;line-height:0';
+        if (getComputedStyle(th).position === 'static') th.style.position = 'relative';
+        if (th.dataset.aovAxisPad === undefined) th.dataset.aovAxisPad = parseFloat(getComputedStyle(th).paddingBottom) || 0;
+        if (self._cellRO) self._cellRO.observe(th);
+        th.appendChild(holder);
+        var axisView;
+        try {
+            var vg = vegaLite.compile(vl, theme ? {config: theme} : {}).spec;
+            axisView = new vega.View(vega.parse(vg), {renderer: 'canvas', container: holder});
+        } catch (err) { holder.remove(); console.error('AoV: the header axis of cell column "' + colId + '" cannot be drawn:', err); return; }
+        var rec = {key: key, holder: holder, view: axisView, cell: el, colId: colId};
+        self._cellAxes.set(th, rec);
+        axisView.runAsync().then(function() { self._cellAlignSoon(); })
+            .catch(function(err) { console.error('AoV: the header axis of cell column "' + colId + '" cannot be drawn:', err); });
+    },
+    // The x encoding a cell column's figure draws (the first unit with a
+    // continuous x): its field, type and authored axis (format, values).
+    _cellXEncoding: function(spec) {
+        var found = null;
+        (function walk(u, top) {
+            if (found || !u || typeof u !== 'object') return;
+            var enc = Object.assign({}, top || {}, u.encoding || {});
+            if (u.mark && enc.x && enc.x.field && (enc.x.type === 'quantitative' || enc.x.type === 'temporal')) { found = enc.x; return; }
+            (u.layer || []).forEach(function(l) { walk(l, enc); });
+        })(spec, null);
+        return found;
+    },
+    // The header cell above table cell `td`: the lowest header cell that
+    // covers td's column alone (column and row spans counted).
+    _cellHeader: function(td) {
+        var table = td && td.closest('table');
+        if (!table || !table.tHead) return null;
+        var tr = td.parentElement, col = 0;
+        for (var i = 0; i < tr.cells.length && tr.cells[i] !== td; i++) col += tr.cells[i].colSpan || 1;
+        var taken = [], found = null;
+        Array.prototype.forEach.call(table.tHead.rows, function(row, r) {
+            var c = 0;
+            Array.prototype.forEach.call(row.cells, function(cell) {
+                while (taken[r] && taken[r][c]) c++;
+                var span = cell.colSpan || 1, rows = cell.rowSpan || 1;
+                for (var rr = r; rr < r + rows; rr++) {
+                    taken[rr] = taken[rr] || [];
+                    for (var cc = c; cc < c + span; cc++) taken[rr][cc] = true;
+                }
+                if (span === 1 && col === c) found = cell;
+                c += span;
+            });
+        });
+        return found;
+    },
+    // Each header axis at its cells' plot area: left where a cell of its
+    // column starts in that table, its height kept free in the header's
+    // bottom padding. Run with the totals' alignment, which moves the cells.
+    _cellAlignAxes: function() {
+        var self = this;
+        if (!self._cellAxes) return;
+        var place = [];
+        self._cellAxes.forEach(function(rec, th) {
+            if (!th.isConnected || !rec.holder.isConnected) {
+                rec.view.finalize(); self._cellAxes.delete(th);
+                if (self._cellRO) self._cellRO.unobserve(th);
+                return;
+            }
+            var cell = rec.cell;
+            if (!cell || !cell.isConnected || cell.closest('table') !== th.closest('table')) {
+                cell = th.closest('table').querySelector('span.aov-cell[data-aov-cells="' + rec.colId + '"]');
+                rec.cell = cell;
+            }
+            if (cell) place.push([rec, th, cell]);
+        });
+        // Read every position, then write: one layout for all axes.
+        var at = place.map(function(p) {
+            var cr = p[2].getBoundingClientRect(), hr = p[1].getBoundingClientRect();
+            return {left: cr.left - hr.left - p[1].clientLeft, height: p[0].holder.offsetHeight, visible: cr.width > 0};
+        });
+        place.forEach(function(p, i) {
+            if (!at[i].visible) return;
+            p[0].holder.style.left = Math.round(at[i].left) + 'px';
+            p[1].style.paddingBottom = (+p[1].dataset.aovAxisPad + at[i].height + 2) + 'px';
+        });
     },
     // Redraw the cells of every column whose host theme changed (refreshTheme).
     _refreshCellThemes: function() {
@@ -2858,10 +4671,31 @@ window.AoV = window.AoV || {
     // of the point under it, whose own datum is the row. On touch input a
     // long press is the click and a tap is not (see _attachTouch), so the
     // click a browser sends after a touch is not reported here.
+    // A press whose pointer moved more than _CLICK_SLOP px (a pen's:
+    // _TOUCH_SLOP) before its release was a drag, not a click, and is not
+    // reported either. Vega sends a click whenever the release lands on the
+    // item the press picked, and a pan (a scale-bound interval, a map's
+    // projection) moves that item along with the pointer, so a drag that
+    // starts on a large mark usually ends on it again.
+    _CLICK_SLOP: 4,
     _attachClick: function(id, view) {
-        var self = this;
+        var self = this, press = null;
+        var moved = function(event) {
+            var dx = event.clientX - press.x, dy = event.clientY - press.y;
+            return dx * dx + dy * dy > press.slop * press.slop;
+        };
+        view.addEventListener('pointerdown', function(event) {
+            press = {x: event.clientX, y: event.clientY, moved: false,
+                slop: event.pointerType === 'pen' ? self._TOUCH_SLOP : self._CLICK_SLOP};
+        });
+        // A drag that wanders off and comes back before release is a drag too.
+        view.addEventListener('pointermove', function(event) {
+            if (press && !press.moved && moved(event)) press.moved = true;
+        });
         view.addEventListener('click', function(event, item) {
-            if (self._fromTouch(id, event)) return;
+            var dragged = press && (press.moved || moved(event));
+            press = null;
+            if (dragged || self._fromTouch(id, event)) return;
             if (!item || !item.mark || item.mark.role !== 'mark') return;
             var datum = item.datum;
             while (datum && datum.mark && datum.mark.marktype && datum.datum) datum = datum.datum;
@@ -2869,6 +4703,7 @@ window.AoV = window.AoV || {
             if (!datum || !el) return;
             el.dispatchEvent(new CustomEvent('aov:click', {bubbles: true,
                 detail: {id: id, datum: Object.assign({}, datum), event: event}}));
+            self._clickSelect(id, datum, event);
         });
     },
 
@@ -2919,7 +4754,8 @@ window.AoV = window.AoV || {
         // Each event carries its own copy of the row, as aov:click does.
         h = this._hovers[id] = {row: row, leaving: false, key: null};
         this._dispatch(id, 'aov:hover', {id: id, datum: Object.assign({}, row), event: event});
-        h.key = this._announce(id, row);
+        // A readout along the link key announces the x it shows itself.
+        h.key = this._readoutOwnsLink(id) ? null : this._announce(id, row);
     },
     _hoverLeave: function(id, event) {
         var self = this, h = self._hovers[id];
@@ -3051,6 +4887,7 @@ window.AoV = window.AoV || {
         this._touchOpen(id, press);
         if (el) el.dispatchEvent(new CustomEvent('aov:click', {bubbles: true,
             detail: {id: id, datum: Object.assign({}, press.row), event: press.event}}));
+        this._clickSelect(id, press.row, press.event);
     },
     // No context menu over a pressed mark. A browser that opens it before
     // _TOUCH_HOLD_MS (Android's long press) makes it the long press; one
@@ -3230,14 +5067,46 @@ window.AoV = window.AoV || {
         });
         this._highlightRegistered = true;
     },
+    // The opacity Vega-Lite draws a unit's marks at when its encoding sets
+    // none, found as Vega-Lite's `initMarkdef` finds it: the mark's own
+    // `opacity`; else the config's styles (the mark type, then each
+    // `mark.style`, a later one winning), `config.<type>` and `config.mark`,
+    // from the embed options' config under the spec's own, as vega-embed
+    // merges them; else _defaultOpacity. null when what it finds is not a
+    // number (an expression only Vega evaluates).
+    _markOpacity: function(id, spec, u, mark, enc) {
+        var opts = this._embedOpts[id], cfg = this._deepMerge((opts && opts.config) || {}, spec.config || {});
+        var def = typeof u.mark === 'object' ? u.mark : {}, v = def.opacity;
+        if (v === undefined) [mark].concat(def.style || []).forEach(function(s) {
+            var st = cfg.style && cfg.style[s];
+            if (st && st.opacity !== undefined) v = st.opacity;
+        });
+        if (v === undefined && cfg[mark]) v = cfg[mark].opacity;
+        if (v === undefined && cfg.mark) v = cfg.mark.opacity;
+        if (v === undefined) v = this._defaultOpacity(mark, enc);
+        return typeof v === 'number' ? v : null;
+    },
+    // Vega-Lite's own default: 0.7 for a point, tick, circle or square mark
+    // with no aggregate, Vega's 1 for any other.
+    _defaultOpacity: function(mark, enc) {
+        return ['point', 'tick', 'circle', 'square'].indexOf(mark) !== -1 && !Object.keys(enc).some(function(k) {
+            return enc[k] && typeof enc[k] === 'object' && enc[k].aggregate;
+        }) ? 0.7 : 1;
+    },
     // The spec a view embeds, with the highlight signal (seeded with the
     // plot's current highlight) and each data layer's dimming condition.
-    // A layer without an opacity encoding gets a condition with no else
-    // value, so an unhighlighted plot keeps Vega-Lite's own default opacity
-    // (0.7 on scatter points); a constant opacity and a legend selection's
-    // dimming are extended; a data-driven or other conditional opacity, and
-    // composite marks (boxplot, errorbar), are left alone, as the legend
-    // selection leaves them.
+    // A layer without an opacity encoding gets a condition whose else value
+    // is the opacity Vega-Lite would draw it at (_markOpacity: 0.7 on scatter
+    // points), so an unhighlighted plot looks as it would without AoV. That
+    // else value is also what keeps the legend's symbols: Vega-Lite draws a
+    // legend's symbols at the largest opacity the encoding names, and with
+    // no else value that is Math.max(undefined, …), NaN, so a filled mark's
+    // shape or size legend lost every symbol (snag `embedded-a-vega-646b8216`).
+    // A mark opacity only Vega evaluates (an expression) keeps the bare
+    // condition. A constant opacity and a legend selection's dimming are
+    // extended; a data-driven or other conditional opacity, and composite
+    // marks (boxplot, errorbar), are left alone, as the legend selection
+    // leaves them.
     _withHighlight: function(id, spec) {
         var self = this, name = self._HIGHLIGHT_PARAM, DIM = 0.15;
         self._registerHighlight();
@@ -3250,11 +5119,9 @@ window.AoV = window.AoV || {
             if (['boxplot', 'errorbar', 'errorband'].indexOf(mark) !== -1) return;
             var op = enc.opacity, next;
             if (op === undefined) {
-                var base = typeof u.mark === 'object' && typeof u.mark.opacity === 'number' ? u.mark.opacity :
-                    ['point', 'tick', 'circle', 'square'].indexOf(mark) !== -1 && !Object.keys(enc).some(function(k) {
-                        return enc[k] && typeof enc[k] === 'object' && enc[k].aggregate;
-                    }) ? 0.7 : 1;
-                next = {condition: {test: dimmed, value: DIM * base}};
+                var base = self._markOpacity(id, spec, u, mark, enc);
+                next = base === null ? {condition: {test: dimmed, value: DIM * self._defaultOpacity(mark, enc)}} :
+                    {condition: {test: dimmed, value: DIM * base}, value: base};
             } else if (u._aovLegend && u._aovLegend.dimmed && op.condition && !Array.isArray(op.condition)) {
                 next = {condition: {test: {and: [op.condition.test, {not: dimmed}]}, value: op.condition.value},
                     value: op.value};
@@ -3263,7 +5130,14 @@ window.AoV = window.AoV || {
             } else {
                 return;
             }
-            u.encoding = Object.assign({}, u.encoding, {opacity: next});
+            var extra = {opacity: next};
+            // A heatmap's cells are stroked in their own colour, reaching into
+            // their neighbours (`_heatmap_seams!`, src/to_vegalite.jl). Dimmed,
+            // that overlap would draw a lattice, so a dimmed cell drops it.
+            var style = typeof u.mark === 'object' ? u.mark.style : undefined;
+            if (enc.stroke && [].concat(style || []).indexOf('aov-heatmap') !== -1 && enc.strokeOpacity === undefined)
+                extra.strokeOpacity = {condition: {test: dimmed, value: 0}};
+            u.encoding = Object.assign({}, u.encoding, extra);
         });
         return spec;
     },
@@ -3287,9 +5161,27 @@ window.AoV = window.AoV || {
         var link = this._link(id);
         if (!link || !datum || !Object.prototype.hasOwnProperty.call(datum, link.key) ||
             datum[link.key] === null || datum[link.key] === undefined) return null;
-        var key = String(datum[link.key]);
+        var key = this._linkKeyText(link, datum[link.key]);
         this._announceKey(id, key);
         return key;
+    },
+    // A key value as the group compares it: the text Julia writes the value
+    // as, which is what a table keys its rows by (`string(x)`). Vega holds a
+    // date or date-time field as epoch milliseconds, so a temporal key
+    // (`link.temporal`, set from the key column's type) is written back:
+    // a DateTime as its wall-clock time, `2026-03-15T17:00:00`, the way Vega
+    // parsed it (local time), and a Date as `2026-03-15`, which Vega parses
+    // as UTC midnight. Every other value is its String().
+    _linkKeyText: function(link, v) {
+        var kind = link && link.temporal;
+        if (v instanceof Date) v = +v;
+        if (!kind || typeof v !== 'number' || !isFinite(v)) return String(v);
+        var d = new Date(v), p = function(n, w) { return String(n).padStart(w || 2, '0'); };
+        if (kind === 'date') return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate());
+        var s = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' +
+            p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+        // Julia writes milliseconds without trailing zeros: `…T17:00:00.5`.
+        return d.getMilliseconds() ? s + '.' + p(d.getMilliseconds(), 3).replace(/0+$/, '') : s;
     },
     _announceKey: function(id, key) {
         var link = this._link(id);
@@ -3306,14 +5198,45 @@ window.AoV = window.AoV || {
     // The latest announcement per group, {keys, source}.
     _linkState: {},
     _showLinkKeys: function(id, link, keys) {
+        // A figure whose readout runs along the key (a time series keyed by
+        // its time) shows the announced x with its readout: dimming would
+        // grey out every line and band, whose one mark spans all x values.
+        if (this._readoutOwnsLink(id)) {
+            this.clearHighlight(id);
+            if (keys.length === 1) this._readoutAtKey(id, keys[0]); else this._readoutHide(id, false);
+            if (keys.length < 2) return;
+        }
         if (!keys.length) { this.clearHighlight(id); return; }
-        var m = {};
-        m[link.key] = keys;
-        this.highlight(id, m);
+        var self = this, wanted = new Set(keys);
+        // As `AoV.highlight(id, {key: keys})`, comparing the key as the group
+        // writes it (_linkKeyText): a row without the key field stays bright.
+        this.highlight(id, function(d) {
+            if (!d || !Object.prototype.hasOwnProperty.call(d, link.key)) return true;
+            return wanted.has(self._linkKeyText(link, d[link.key]));
+        });
     },
     _joinLinkState: function(id) {
         var link = this._link(id), st = link && this._linkState[link.group];
         if (st && st.keys.length && st.source !== this._els[id]) this._showLinkKeys(id, link, st.keys);
+    },
+    // --- Rows a page computes in the browser ---
+    // An HTMXObjects `semantic_app` page that computes a property in the
+    // browser raises `htmxo:bound-columns` on each element showing rows of it
+    // (`bound(p; columns)`), with the new columns. `to_node` marks a plot drawn
+    // from such rows on its `.aov-plot-area`, the element that holds the plot
+    // and its embed script (so a static export reads the embedded rows as
+    // bound): `data-aov-bound-for` names the plot, the marker its dataset. The
+    // columns replace that dataset, as `updateData` does.
+    _watchBound: function() {
+        if (this._boundListener) return;
+        var self = this;
+        this._boundListener = function(e) {
+            var area = e.target, id = area && area.getAttribute && area.getAttribute('data-aov-bound-for');
+            if (!id) return;
+            var marker = JSON.parse(area.getAttribute('data-htmxo-bound-columns') || '{}'), d = e.detail || {};
+            self.updateData(id, {n: d.n, columns: d.columns}, marker.dataset);
+        };
+        document.addEventListener('htmxo:bound-columns', this._boundListener);
     },
     _watchLinks: function() {
         if (this._linkListener) return;
@@ -3330,6 +5253,903 @@ window.AoV = window.AoV || {
             });
         };
         document.addEventListener('htmxo:link', this._linkListener);
+    },
+
+    // --- Click selections (`config(link=(; …, on=:click))`, `config(select=(; field, group, initial))`) ---
+    // A click or long press on a mark of a plot whose link has `on: 'click'`
+    // selects that mark's key for its group: the selection replaces the
+    // group's keys, Shift-click adds or removes one, and a click on blank
+    // space leaves them (snag `click-a-map-key-a85f71a9`, design `0n1b5vy`).
+    // The runtime keeps one selection per group, `_selections[group] =
+    // {keys, source}`, and announces each change on `document` as
+    // `aov:select`, detail {group, keys, source}. A plot that follows the
+    // group (`_aov.select`) draws only the rows whose field is one of the keys:
+    // its `aov_select` parameter, which the lowering's filter reads, is set
+    // on the live view, so a selection is no re-embed, and its datasets read
+    // from a per-key address (`_aov.select.keyed`) get the selected keys'
+    // rows, fetched once per address. The clicked plot outlines its selected
+    // marks (`aov_selected`, `_withSelected`). A group starts at the keys the
+    // page address names (`?<group>=<key>`), else at the first follower's
+    // `initial`, and each change is written back to the address unless a
+    // clicked plot of the group says `address: false`.
+    _selections: {},
+    _keyedRows: {},
+    // Per plot: the keys whose rows each per-key dataset holds, by dataset
+    // (none recorded: the embedded `initial` rows).
+    _keyedShown: {},
+    _selectRev: 0,
+    _SELECTED_PARAM: 'aov_selected',
+    _follow: function(id) {
+        var cur = this._cur[id], f = cur && cur.spec && cur.spec._aov && cur.spec._aov.select;
+        return f && f.group ? f : null;
+    },
+    _clickLink: function(id) {
+        var link = this._link(id);
+        return link && link.on === 'click' ? link : null;
+    },
+    // Public: the keys a group has selected, as strings ([] for none).
+    selected: function(group) {
+        var st = this._selections[group];
+        return st ? st.keys.slice() : [];
+    },
+    // Public: select `keys` (an array of keys, [] for none) for `group`, as a
+    // click on a mark of the group does. `source` is the element that chose
+    // them (null from page script).
+    select: function(group, keys, source) {
+        var self = this, seen = {};
+        keys = [].concat(keys === null || keys === undefined ? [] : keys)
+            .filter(function(k) { return k !== null && k !== undefined; }).map(String)
+            .filter(function(k) { return seen[k] ? false : (seen[k] = true); });
+        self._selections[group] = {keys: keys, source: source || null};
+        self._selectRev++;
+        self._writeAddress(group, keys);
+        Object.keys(self._cur).forEach(function(id) {
+            var f = self._follow(id), link = self._clickLink(id);
+            if (f && f.group === group) self._showSelect(id);
+            if (link && link.group === group) self._showSelected(id);
+        });
+        document.dispatchEvent(new CustomEvent('aov:select',
+            {detail: {group: group, keys: keys.slice(), source: source || null}}));
+    },
+    _clickSelect: function(id, datum, event) {
+        var link = this._clickLink(id);
+        if (!link || !datum || !Object.prototype.hasOwnProperty.call(datum, link.key) ||
+            datum[link.key] === null || datum[link.key] === undefined) return;
+        var key = this._linkKeyText(link, datum[link.key]), keys = this.selected(link.group);
+        if (event && event.shiftKey)
+            keys = keys.indexOf(key) === -1 ? keys.concat([key]) : keys.filter(function(k) { return k !== key; });
+        else keys = [key];
+        this.select(link.group, keys, this._els[id] || null);
+    },
+    // A group's first selection: the keys the page address names, else
+    // `initial` (a follower's; a clicked plot passes null, so a map embedded
+    // before its followers does not decide that nothing is selected).
+    // Recorded quietly, with no `aov:select`: nothing changed yet; a clicked
+    // plot already on the page outlines the keys.
+    _seedSelection: function(group, initial) {
+        if (this._selections[group]) return;
+        var named = this._addressKeys(group);
+        if (named === null && (initial === null || initial === undefined)) return;
+        var self = this;
+        self._selections[group] = {keys: named !== null ? named : initial.map(String), source: null};
+        self._selectRev++;
+        Object.keys(self._cur).forEach(function(id) {
+            var link = self._clickLink(id);
+            if (link && link.group === group) self._showSelected(id);
+        });
+    },
+    _addressKeys: function(group) {
+        try {
+            var params = new URLSearchParams(window.location.search);
+            return params.has(group) ? params.getAll(group).filter(function(k) { return k !== ''; }) : null;
+        } catch (e) { return null; }
+    },
+    _addressOn: function(group) {
+        var self = this;
+        return !Object.keys(self._cur).some(function(id) {
+            var link = self._clickLink(id);
+            return link && link.group === group && link.address === false;
+        });
+    },
+    // The selection in the page address, as `?<group>=<key>` (one parameter
+    // per key), keeping the address's other parameters and its hash.
+    _writeAddress: function(group, keys) {
+        if (!this._addressOn(group)) return;
+        try {
+            var url = new URL(window.location.href);
+            url.searchParams.delete(group);
+            keys.forEach(function(k) { url.searchParams.append(group, k); });
+            if (url.href !== window.location.href) history.replaceState(history.state, '', url.href);
+        } catch (e) { /* a sandboxed frame or a page with no history: the selection stays on the page */ }
+    },
+    // The spec a following plot embeds, with `aov_select` set to the group's
+    // keys (the lowering seeds it with `initial`).
+    _withSelect: function(id, spec) {
+        var f = spec._aov && spec._aov.select;
+        if (!f || !f.group) return spec;
+        this._seedSelection(f.group, f.initial || []);
+        var keys = this.selected(f.group), name = f.param || 'aov_select';
+        (spec.params || []).forEach(function(p) { if (p && p.name === name) p.value = keys.slice(); });
+        return spec;
+    },
+    // The selection on a following plot's live view: the parameter, the rows
+    // of a per-key address, the hint, and the layout and data panes after.
+    _showSelect: function(id) {
+        var self = this, f = self._follow(id);
+        if (!f) return;
+        var keys = self.selected(f.group);
+        self.whenReady(id, function(view) {
+            if (self._follow(id) !== f) return;
+            try { view.signal(f.param || 'aov_select', keys.slice()); } catch (e) {
+                self._console.error.call(console, '[' + id + '] AoV.select:', e);
+                return;
+            }
+            self._selectHint(id, keys);
+            if (!self._syncKeyed(id, view, keys)) {
+                self._runRelayout(view);
+                self._dataChanged(id);
+            }
+        });
+    },
+    // After every embed of a plot: a follower shows the group's keys (the
+    // embed carried them, but a per-key address's rows may still have to
+    // come), and a clicked plot's outline reads the current selection.
+    _selectEmbedded: function(id, view) {
+        var f = this._follow(id);
+        if (f) {
+            this._selectHint(id, this.selected(f.group));
+            this._syncKeyed(id, view, this.selected(f.group));
+        }
+    },
+    // Swap the selected keys' rows into each dataset a per-key address
+    // fills (`_aov.select.keyed`), unless it shows them already. Returns
+    // whether rows are on their way (they then relayout when they land).
+    _syncKeyed: function(id, view, keys) {
+        var self = this, f = self._follow(id), keyed = (f && f.keyed) || [];
+        if (!keyed.length) return false;
+        var want = keys.join('\n'), shown = self._keyedShown[id] = self._keyedShown[id] || {};
+        var initial = (f.initial || []).join('\n');
+        var todo = keyed.filter(function(e) {
+            return (Object.prototype.hasOwnProperty.call(shown, e.dataset) ? shown[e.dataset] : initial) !== want;
+        });
+        if (!todo.length) return false;
+        Promise.all(todo.map(function(e) { return self._keyedFetch(e.url, f.field, keys); })).then(function(lists) {
+            // A newer selection, or a newer spec for the plot, took over.
+            if (self.selected(f.group).join('\n') !== want || self._follow(id) !== f) return;
+            self.whenReady(id, function(v) {
+                if (self._follow(id) !== f) return;
+                var vg = self._results[id] && self._results[id].vgSpec;
+                todo.forEach(function(e, i) {
+                    var d = vg && (vg.data || []).filter(function(x) { return x.name === e.dataset; })[0];
+                    var rows = d && d.format ? vega.read(lists[i], d.format) : lists[i];
+                    (self._keyedShown[id] = self._keyedShown[id] || {})[e.dataset] = want;
+                    self._applyRows(id, v, e.dataset, rows, vega.changeset().remove(function() { return true; }).insert(rows));
+                });
+            });
+        }).catch(function(err) {
+            self._console.error.call(console, '[' + id + '] AoV.select: the rows of ' + JSON.stringify(keys) + ' could not be loaded:', err);
+            // Draw what the selection leaves of the rows it has, rather than
+            // the previous selection.
+            self.whenReady(id, function(v) { self._runRelayout(v); self._dataChanged(id); });
+        });
+        return true;
+    },
+    // The rows of `keys` from the address template `url` (each key in place
+    // of `{field}`), one fetch per address and page; a saved card's preload
+    // answers first.
+    _keyedFetch: function(url, field, keys) {
+        var self = this;
+        return Promise.all(keys.map(function(k) {
+            var address = url.split('{' + field + '}').join(encodeURIComponent(k));
+            if (!self._keyedRows[address]) {
+                var text = Object.prototype.hasOwnProperty.call(self._preloaded, address) ?
+                    Promise.resolve(self._preloaded[address]) :
+                    fetch(address).then(function(r) {
+                        if (!r.ok) throw new Error(address + ' answered HTTP ' + r.status);
+                        return r.text();
+                    });
+                self._keyedRows[address] = text.then(function(t) { return JSON.parse(t); });
+                self._keyedRows[address].catch(function() { delete self._keyedRows[address]; });
+            }
+            return self._keyedRows[address];
+        })).then(function(lists) { return [].concat.apply([], lists); });
+    },
+    // A following plot with nothing selected says what a click does, in a
+    // line above its (empty) plot area.
+    _selectHint: function(id, keys) {
+        var el = this._els[id];
+        if (!el || !el.parentNode) return;
+        var host = el.parentNode, hint = host.querySelector(':scope > .aov-select-hint[data-aov-hint-for="' + id + '"]');
+        if (keys.length) { if (hint) hint.remove(); return; }
+        if (!hint) {
+            hint = document.createElement('p');
+            hint.className = 'aov-select-hint';
+            hint.setAttribute('data-aov-hint-for', id);
+            hint.setAttribute('role', 'status');
+            hint.style.cssText = 'margin:0 0 .25em;font-size:.85em;opacity:.75';
+            host.insertBefore(hint, el);
+        }
+        hint.textContent = this._texts(el)('select_hint');
+    },
+    // Whether a following plot draws row `r` while `keys` are selected: the
+    // lowering's filter (`_apply_select_group!`, src/link.jl), which keeps
+    // a row with no valid key and a row whose key's text, as Vega's
+    // `toString` writes it, is one of the keys.
+    _selectKeep: function(field, keys) {
+        var want = new Set([].concat(keys || []).map(String));
+        return function(r) {
+            var v = r ? r[field] : undefined;
+            if (v === null || v === undefined || v !== v) return true;
+            return v !== '' && want.has(String(v));
+        };
+    },
+    // The rows a plot's live view lets through its selection filter, by the
+    // keys that view filters with; null for a plot that follows none.
+    _selectKeptBy: function(id, view) {
+        var f = this._follow(id);
+        return f ? this._selectKeep(f.field, view.signal(f.param || 'aov_select')) : null;
+    },
+    // Rows a following plot's downloads and data panes give: those it draws.
+    _selectFiltered: function(id, rows) {
+        var f = this._follow(id);
+        if (!f || !rows) return rows;
+        return rows.filter(this._selectKeep(f.field, this.selected(f.group)));
+    },
+    // The outline a clicked plot draws around its selected marks: a 2 px
+    // stroke in the page's text colour (3 px on lines), the selected marks
+    // painted last. Patches the copy the view embeds, as _withHighlight does.
+    _selectedValue: function(link) {
+        return {group: link.group, key: link.key, temporal: link.temporal || null, rev: this._selectRev};
+    },
+    _registerSelected: function() {
+        if (this._selectedRegistered || typeof vega === 'undefined' || !vega.expressionFunction) return;
+        var self = this;
+        vega.expressionFunction('aovSelected', function(s, datum) {
+            var st = s && self._selections[s.group];
+            if (!st || !st.keys.length || !datum || !Object.prototype.hasOwnProperty.call(datum, s.key)) return false;
+            var v = datum[s.key];
+            return v !== null && v !== undefined && st.keys.indexOf(self._linkKeyText(s, v)) !== -1;
+        });
+        this._selectedRegistered = true;
+    },
+    _withSelected: function(id, spec) {
+        var link = spec._aov && spec._aov.link;
+        if (!link || link.on !== 'click' || !link.group) return spec;
+        var self = this, name = self._SELECTED_PARAM;
+        self._registerSelected();
+        self._seedSelection(link.group, null);
+        spec.params = (spec.params || []).filter(function(p) { return p.name !== name; })
+            .concat([{name: name, value: self._selectedValue(link)}]);
+        var test = name + ' !== null && aovSelected(' + name + ', datum)';
+        var el = self._elOf(id), ink = (el && self._themeOn(spec) && getComputedStyle(el).color) || '#333';
+        self._legendUnits(spec).forEach(function(info) {
+            var u = info.unit, enc = info.encoding;
+            var mark = typeof u.mark === 'string' ? u.mark : u.mark.type;
+            var style = typeof u.mark === 'object' ? [].concat(u.mark.style || []) : [];
+            if (style.indexOf('aov-passive') !== -1 || ['text', 'boxplot', 'errorbar', 'errorband'].indexOf(mark) !== -1) return;
+            var path = ['line', 'area', 'trail', 'rule'].indexOf(mark) !== -1, extra = {};
+            // Drawn last, so no neighbour paints over the outline. Vega-Lite
+            // sorts bars' stacks and paths' points by `order`, so only marks
+            // that stand alone take it.
+            if (['geoshape', 'rect', 'point', 'circle', 'square'].indexOf(mark) !== -1 && enc.order === undefined)
+                extra.order = {condition: {test: test, value: 1}, value: 0};
+            if (!path) {
+                var st = enc.stroke;
+                if (st === undefined) extra.stroke = {condition: {test: test, value: ink}};
+                else if (st && typeof st === 'object' && st.condition === undefined) extra.stroke = Object.assign({}, st, {condition: {test: test, value: ink}});
+            }
+            var sw = enc.strokeWidth, width = path ? 3 : 2;
+            if (sw === undefined) extra.strokeWidth = {condition: {test: test, value: width}};
+            else if (sw && typeof sw.value === 'number' && sw.condition === undefined && sw.field === undefined)
+                extra.strokeWidth = {condition: {test: test, value: Math.max(width, sw.value)}, value: sw.value};
+            if (Object.keys(extra).length) u.encoding = Object.assign({}, u.encoding, extra);
+        });
+        return spec;
+    },
+    _showSelected: function(id) {
+        var self = this, link = self._clickLink(id);
+        if (!link) return;
+        self.whenReady(id, function(view) {
+            try { view.signal(self._SELECTED_PARAM, self._selectedValue(link)).runAsync(); } catch (e) { /* embedded without the outline */ }
+        });
+    },
+
+    // --- Labels of reference lines and periods (src/ref_labels.jl) ---
+    // `mapping(:t; text=:name) * visual(VLines)` (and VSpan) labels stand
+    // just above the plot area, at their line; labels close together go into
+    // rows so they never overprint, as AP4 stacks them. After every draw that
+    // can move them (the embed, a resize, a data change, a zoom), each
+    // panel's labels are measured as drawn and, from left to right, each
+    // takes the first row where it clears the label before it; a label whose
+    // line is out of view (zoomed away) is hidden (row -1). The rows reach
+    // the labels through the `aov_ref_rows` parameter; they are set only
+    // when they change, so the redraw that follows settles.
+    _REF_ROWS: 'aov_ref_rows',
+    _REF_GAP: 6,
+    _refPending: {},
+    _refLabelsWatch: function(id, view) {
+        var self = this;
+        try { view.signal(self._REF_ROWS); } catch (err) { return; }
+        view.addResizeListener(function() { if (self.views[id] === view) self._refLabelsSoon(id); });
+        // A zoom moves the lines: AoV's zoom parameter `grid` drives one
+        // signal per zoomed field (`grid_<field>`), so follow all of them;
+        // facet cells that zoom their own axes change `aov_cell_zoom`.
+        var names = ['width', 'height'];
+        try {
+            Object.keys(view.getState({signals: vega.truthy, data: vega.falsy}).signals || {}).forEach(function(n) {
+                if (/^grid(_|$)/.test(n) || n === self._LEGEND_ZOOM || n === self._CELL_ZOOM) names.push(n);
+            });
+        } catch (err) { /* no state: size changes only */ }
+        names.forEach(function(name) {
+            try { view.addSignalListener(name, function() { if (self.views[id] === view) self._refLabelsSoon(id); }); }
+            catch (err) { /* no such signal: nothing to follow */ }
+        });
+        self._refLabelsSoon(id);
+    },
+    _refLabelsSoon: function(id) {
+        var self = this;
+        if (self._refPending[id]) return;
+        self._refPending[id] = setTimeout(function() { delete self._refPending[id]; self._layoutRefLabels(id); }, 0);
+    },
+    _layoutRefLabels: function(id) {
+        var self = this, view = self.views[id];
+        if (!view) return;
+        var current;
+        try { current = view.signal(self._REF_ROWS); } catch (err) { return; }
+        var panels = new Map();
+        (function walk(item) {
+            if (item.mark && item.mark.marktype === 'text' && item.datum && item.datum.__aov_ref_key !== undefined) {
+                var g = item.mark.group;
+                if (!panels.has(g)) panels.set(g, []);
+                panels.get(g).push(item);
+            }
+            (item.items || []).forEach(walk);
+        })(view.scenegraph().root);
+        if (!panels.size) return;
+        var rows = {};
+        panels.forEach(function(items, g) {
+            var width = g && typeof g.width === 'number' ? g.width : view.width();
+            var ends = [];
+            items.slice().sort(function(a, b) { return a.x - b.x; }).forEach(function(it) {
+                var key = it.datum.__aov_ref_key, b = it.bounds;
+                // In view: its line inside the plot (one at the right edge has no room).
+                if (!(it.x >= -0.5 && it.x < width - 0.5)) { if (!(key in rows)) rows[key] = -1; return; }
+                var r = 0;
+                while (r < ends.length && b.x1 < ends[r] + self._REF_GAP) r++;
+                ends[r] = b.x2;
+                rows[key] = Math.max(rows[key] === undefined ? -1 : rows[key], r);
+            });
+        });
+        if (JSON.stringify(rows) === JSON.stringify(current || {})) return;
+        view.signal(self._REF_ROWS, rows);
+        view.resize().runAsync().catch(function(err) { self._console.error.call(console, '[' + id + ']', err); });
+    },
+
+    // --- Readout: every series' value at the pointer's x ---
+    // A figure with a line or area layer on a continuous x (a time series, a
+    // ribbon, a curve over a sample size), and a ribbon's point-interval
+    // drawing, get a readout; `config(readout=false)` turns it off and
+    // `config(readout=true)` gives one to any figure with a continuous x.
+    // While the pointer is over a plot area, a rule marks the nearest x that
+    // has data and one box lists every series there:
+    // - a series with an interval (a ribbon's or band's widest, the rules of
+    //   its interval drawing) as its median with that interval,
+    //   `142 (138–148)`, all three rounded at the second significant digit of
+    //   the interval's width;
+    // - a line or a single point as its value, to four significant digits;
+    // - a cloud of points at one x (single runs) is left out.
+    // A layer drawn with `visual(...; inspectable=false)` (marks styled
+    // `aov-passive`) is left out, as Makie's DataInspector skips such a
+    // plot: a `Band` from 0 to a line's value is a wash under that line, not
+    // its interval, and a figure whose only line is passive gets no readout
+    // unless `config(readout=true)`.
+    // Series are named by their colour field's value, by the layer's
+    // `visual(...; label=…)` (`_aov_label`) or constant colour's legend
+    // entry (`color.datum`), or by its y title (the axis's, else the
+    // encoding's). Value layers of one name that plot different columns are
+    // a row each, and an interval goes with the value layer drawn next after
+    // it (_readoutEntries). In a faceted figure the readout follows the panel under the
+    // pointer. A `vconcat` stack's box lists every panel's series, each
+    // panel's under its y title (_readoutStackPlan). The box stands in for
+    // the mark tooltip while it shows. When
+    // the figure's link key is its x field, the readout's x is announced to
+    // the link group, and another member's announcement of one x (a table
+    // row) shows the rule and box there (_showLinkKeys).
+    // The plan is read from the spec as embedded, the values from the
+    // scenegraph, so picker remaps, data updates and drawings switches are
+    // read as drawn. Listeners on the element look the view up by id (R3).
+    _readouts: {},
+    _READOUT_PATHS: {line: 1, area: 1, trail: 1},
+    _READOUT_MARKS: {line: 1, area: 1, trail: 1, point: 1, circle: 1, square: 1, tick: 1, bar: 1, rule: 1},
+    // The units a readout reads, by the scenegraph name of their marks:
+    // mark type, x field (a ribbon interval drawing's own x, not its dodged
+    // one), y and y2 fields, colour field and y title. Null when the figure
+    // gets no readout.
+    _readoutPlan: function(spec, namePrefix) {
+        var aov = (spec && spec._aov) || {};
+        if (!spec || aov.readout === false || spec.hconcat || spec.repeat) return null;
+        if (spec.concat) return namePrefix === undefined && this._isPanelWrap(spec) ? this._readoutStackPlan(spec, aov) : null;
+        if (spec.vconcat) return namePrefix === undefined ? this._readoutStackPlan(spec, aov) : null;
+        var inner = spec.spec || spec, top = inner.encoding || {};
+        var faceted = !!(spec.facet || spec.spec || top.column || top.row || top.facet);
+        var layered = Array.isArray(inner.layer), units = layered ? inner.layer : [inner];
+        var prefix = (namePrefix || '') + (faceted ? 'child_' : ''), dodge = aov.dodgeX;
+        var plan = {units: {}, order: [], x: null, xType: null, xTitle: null, faceted: faceted, series: null,
+            panel: this._panelLabelsOf(spec)};
+        var paths = false, config = spec.config || {};
+        units.forEach(function(u, i) {
+            if (!u || u.layer) return;
+            var enc = layered ? Object.assign({}, top, u.encoding || {}) : (u.encoding || {});
+            var markDef = typeof u.mark === 'string' ? {type: u.mark} : (u.mark || {});
+            var mark = markDef.type;
+            var x = enc.x, y = enc.y;
+            if (!this._READOUT_MARKS[mark] || !x || !x.field || !y || !y.field) return;
+            if (this._isPassiveStyle(markDef.style)) return;
+            if (x.type !== 'quantitative' && x.type !== 'temporal') return;
+            // Bars on a continuous x are placed by edges AoV computes
+            // (`_bar_edges!`, src/layer_to_vl.jl): their x is their own column.
+            var edges = u._aov_edges && u._aov_edges.channel === 'x' && x.field === u._aov_edges.lo ? u._aov_edges : null;
+            var xf = edges ? edges.field : dodge && x.field === dodge.as ? dodge.field : x.field;
+            if (plan.x === null) { plan.x = xf; plan.xType = x.type; plan.xTitle = x.title || xf; }
+            if (xf !== plan.x) return;
+            if (this._READOUT_PATHS[mark]) paths = true;
+            var color = enc.color && enc.color.field;
+            if (color && plan.series === null) plan.series = color;
+            var tip = [].concat(enc.tooltip || []).filter(function(t) { return t && t.field === y.field; })[0];
+            var tipTitle = tip ? this._readoutTitleText(tip.title) : null;
+            // A unit with a point overlay (or an area with a line overlay)
+            // is drawn as a layer of its own, the mark itself first.
+            var base = prefix + (layered ? 'layer_' + i + '_' : '');
+            var name = base + (this._readoutOverlaid(markDef, enc, config) ? 'layer_0_marks' : 'marks');
+            plan.units[name] = {mark: mark, x: xf, edges: edges, y: y.field, y2: enc.y2 && enc.y2.field, color: color,
+                title: this._readoutTitleText(y.axis && y.axis.title) || this._readoutTitleText(y.title) || tipTitle || y.field,
+                tip: tipTitle, label: typeof u._aov_label === 'string' ? u._aov_label : this._readoutDatumName(color ? {} : enc),
+                index: plan.order.length};
+            plan.order.push(name);
+        }, this);
+        if (!plan.order.length || !(paths || dodge || aov.readout === true)) return null;
+        plan.paths = paths;
+        return plan;
+    },
+    // Vega-Lite draws a line, rule, trail or area with a point overlay
+    // (`mark.point`, else `config.<mark>.point` or a `shape` encoding), and an
+    // area with a line overlay (`mark.line`, else `config.area.line`), as a
+    // layer: the mark itself is then named `…layer_0_marks`, the overlays
+    // after it (its path-overlay normalizer). `visual(ScatterLines)` is such
+    // a line (`point: true`), and so is a hand-written line with points.
+    _readoutOverlaid: function(markDef, enc, config) {
+        var type = markDef.type, cfg = config[type] || {};
+        if (!{line: 1, rule: 1, trail: 1, area: 1}[type]) return false;
+        var point = markDef.point === 'transparent' || !!markDef.point ||
+            (markDef.point === undefined && !!(cfg.point || enc.shape));
+        var line = type === 'area' && (!!markDef.line || (markDef.line === undefined && !!cfg.line));
+        return point || line;
+    },
+    // A title as text: Vega-Lite writes a multi-line one as an array.
+    _readoutTitleText: function(t) {
+        if (Array.isArray(t)) t = t.join(' ');
+        return typeof t === 'string' && t ? t : null;
+    },
+    // A unit coloured by a constant (`"color": {"datum": "Observed"}`, or
+    // `fill`/`stroke`) is one entry of the colour legend, and that entry
+    // names its series, as a `label=` does.
+    _readoutDatumName: function(enc) {
+        var chans = ['color', 'fill', 'stroke'];
+        for (var i = 0; i < chans.length; i++) {
+            var e = enc[chans[i]];
+            if (e && !e.field && (typeof e.datum === 'string' || typeof e.datum === 'number')) return String(e.datum);
+        }
+        return null;
+    },
+    // A `vconcat` stack (src/vconcat.jl) reads as one figure: every panel's
+    // units (Vega-Lite names a panel's marks `concat_<k>_…`), the panels as
+    // its scopes, one rule through all of them and one box listing every
+    // panel's series at the x under the pointer. A panel with
+    // `config(readout=false)` is left out (`_aov.panels`). Each unit keeps
+    // its panel `k` and that panel's own colour field: panels show different
+    // quantities, so a name in two panels is two series (_readoutEntries),
+    // listed under each panel's y title (`panelTitles`, _readoutShow).
+    // A per-panel-Y wrap (`concat`, `_per_wrap_y_concat!`) is planned the
+    // same way, but its panels sit side by side in rows, so its readout
+    // follows the hovered panel as a wrap facet's does (`wrapped`): one rule
+    // through that panel and its series only, without a panel heading (its
+    // title above the panel names it). So does a stack whose panels keep
+    // their own x (`vconcat(…; linkxaxes=:none)`, a row stack of
+    // `linkxaxes=:none`): one x under the pointer means nothing in the
+    // other panels.
+    _readoutStackPlan: function(spec, aov) {
+        var ownX = !!(spec.resolve && spec.resolve.scale && spec.resolve.scale.x === 'independent');
+        var self = this, panels = aov.panels || [], paths = false, wrapped = !!spec.concat || ownX;
+        var plan = {units: {}, order: [], x: null, xType: null, xTitle: null, faceted: false, stacked: !wrapped,
+            wrapped: wrapped, series: null, panelTitles: {}};
+        (spec.concat || spec.vconcat).forEach(function(child, k) {
+            if ((panels[k] || {}).readout === false) return;
+            var sub = self._readoutPlan(Object.assign({}, child, {_aov: {readout: true}},
+                spec.config ? {config: spec.config} : {}), 'concat_' + k + '_');
+            if (!sub) return;
+            if (plan.x === null) { plan.x = sub.x; plan.xType = sub.xType; plan.xTitle = sub.xTitle; }
+            paths = paths || sub.paths;
+            // The panel's y title as Vega-Lite writes a layered axis's: its
+            // layers' distinct titles, joined by a comma.
+            var titles = [];
+            sub.order.forEach(function(name) {
+                var t = String(sub.units[name].title);
+                if (titles.indexOf(t) < 0) titles.push(t);
+                plan.units[name] = Object.assign({}, sub.units[name], {index: plan.order.length, panel: k, series: sub.series,
+                    xTitle: sub.xTitle, xType: sub.xType});
+                plan.order.push(name);
+            });
+            if (!wrapped) plan.panelTitles[k] = titles.join(', ');
+        });
+        if (!plan.order.length || !(paths || aov.readout === true)) return null;
+        return plan;
+    },
+    // The plot area a stack's readout spans: from its top panel's to its
+    // bottom panel's.
+    _readoutSpan: function(scopes) {
+        if (!scopes.length) return null;
+        var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        scopes.forEach(function(s) {
+            x0 = Math.min(x0, s.x); y0 = Math.min(y0, s.y);
+            x1 = Math.max(x1, s.x + s.width); y1 = Math.max(y1, s.y + s.height);
+        });
+        return {group: null, x: x0, y: y0, width: x1 - x0, height: y1 - y0};
+    },
+    _readoutAllItems: function(plan, scopes) {
+        var self = this;
+        return [].concat.apply([], scopes.map(function(s) { return self._readoutItems(plan, s); }));
+    },
+    _readoutState: function(id) {
+        return this._readouts[id] || (this._readouts[id] = {plan: null, box: null, rule: null, key: null, tip: false});
+    },
+    _readoutOwnsLink: function(id) {
+        var st = this._readouts[id], link = this._link(id);
+        return !!(st && st.plan && link && link.key === st.plan.x);
+    },
+    // Called on every embed: the plan for the spec just drawn, and (once per
+    // element) the pointer listeners.
+    _attachReadout: function(id) {
+        var self = this, el = self._els[id], st = self._readoutState(id);
+        var cur = self._cur[id];
+        st.plan = self._readoutPlan(cur && cur.spec);
+        st.box = st.rule = null;     // vega-embed emptied the element
+        if (!el || el._aovReadout) return;
+        el._aovReadout = true;
+        el.addEventListener('pointermove', function(ev) {
+            if (self._els[id] !== el || ev.pointerType === 'touch') return;
+            self._readoutPointer(id, ev);
+        });
+        el.addEventListener('pointerleave', function(ev) {
+            if (self._els[id] === el && ev.pointerType !== 'touch') self._readoutHide(id, true);
+        });
+    },
+    // Where the view's plot coordinates start, in client coordinates: its
+    // drawing's corner plus the view origin and padding, as Vega maps the
+    // pointer (see test/mark_click.js).
+    _readoutFrame: function(view) {
+        var c = view.container(), d = c && (c.querySelector('canvas') || c.querySelector('svg'));
+        if (!d) return null;
+        var r = d.getBoundingClientRect(), o = view.origin(), p = view.padding();
+        return {left: r.left + o[0] + (p.left || 0), top: r.top + o[1] + (p.top || 0)};
+    },
+    // The plot areas a readout can show in: each facet cell, or the one view.
+    _readoutScopes: function(view, plan) {
+        var root = view.scenegraph().root, frame = root && root.items && root.items[0];
+        if (!frame) return [];
+        if (plan.stacked || plan.wrapped) {
+            var panels = [];
+            (frame.items || []).forEach(function(m) {
+                if (m.marktype === 'group' && /^concat_\d+_group$/.test(m.name || '')) (m.items || []).forEach(function(g) {
+                    panels.push({group: g, x: g.x || 0, y: g.y || 0, width: g.width || 0, height: g.height || 0});
+                });
+            });
+            return panels;
+        }
+        if (!plan.faceted) return [{group: frame, x: 0, y: 0, width: view.width(), height: view.height()}];
+        var out = [];
+        (frame.items || []).forEach(function(m) {
+            if (m.marktype === 'group' && m.name === 'cell') (m.items || []).forEach(function(g) {
+                out.push({group: g, x: g.x || 0, y: g.y || 0, width: g.width || 0, height: g.height || 0});
+            });
+        });
+        return out;
+    },
+    // Every drawn item of the plan's units in a scope, with its x in view
+    // coordinates and its row's x value (a number: Vega holds dates as
+    // epoch milliseconds).
+    _readoutItems: function(plan, scope) {
+        var out = [];
+        (function walk(group, dx) {
+            (group.items || []).forEach(function(m) {
+                if (m.marktype === 'group') {
+                    if (m.role === 'scope') (m.items || []).forEach(function(g) { walk(g, dx + (g.x || 0)); });
+                    return;
+                }
+                var u = m.role === 'mark' && plan.units[m.name];
+                if (!u) return;
+                (m.items || []).forEach(function(it) {
+                    var d = it.datum, v = d && d[u.x];
+                    if (v instanceof Date) v = +v;
+                    // An edged bar's time column may be the text written; its
+                    // edges are epoch milliseconds either way.
+                    if (u.edges && d && typeof v !== 'number') v = (+d[u.edges.lo] + +d[u.edges.hi]) / 2;
+                    if (typeof v !== 'number' || !isFinite(v) || typeof it.x !== 'number') return;
+                    // An edged bar stands at its middle, not its left edge.
+                    var ix = it.x + (u.edges && typeof it.width === 'number' ? it.width / 2 : 0);
+                    out.push({unit: u, item: it, datum: d, x: dx + ix, value: v});
+                });
+            });
+        })(scope.group, scope.x);
+        return out;
+    },
+    _readoutPointer: function(id, ev) {
+        var st = this._readouts[id], view = this.views[id];
+        if (!st || !st.plan || !view) return;
+        var f = this._readoutFrame(view);
+        if (!f) return;
+        var px = ev.clientX - f.left, py = ev.clientY - f.top;
+        var inside = function(s) { return px >= s.x && px <= s.x + s.width && py >= s.y && py <= s.y + s.height; };
+        var scopes = this._readoutScopes(view, st.plan), scope, items;
+        if (st.plan.stacked) {
+            scope = this._readoutSpan(scopes);
+            items = scope && inside(scope) ? this._readoutAllItems(st.plan, scopes) : [];
+        } else {
+            scope = scopes.filter(inside)[0];
+            items = scope ? this._readoutItems(st.plan, scope) : [];
+        }
+        if (!items.length) { this._readoutHide(id, true); return; }
+        var best = items[0];
+        items.forEach(function(c) { if (Math.abs(c.x - px) < Math.abs(best.x - px)) best = c; });
+        this._readoutShow(id, view, f, scope, items.filter(function(c) { return c.value === best.value; }), items, true);
+    },
+    // Show the x a link-group member announced: the first panel that has it.
+    _readoutAtKey: function(id, key) {
+        var self = this;
+        self.whenReady(id, function(view) {
+            var st = self._readouts[id], link = self._link(id);
+            if (!st || !st.plan || !link) return;
+            var f = self._readoutFrame(view);
+            if (!f) return;
+            var scopes = self._readoutScopes(view, st.plan);
+            if (st.plan.stacked) {
+                var every = self._readoutAllItems(st.plan, scopes), span = self._readoutSpan(scopes);
+                var hit = every.filter(function(c) { return self._linkKeyText(link, c.value) === key; });
+                if (hit.length && span) self._readoutShow(id, view, f, span, hit, every, false); else self._readoutHide(id, false);
+                return;
+            }
+            for (var i = 0; i < scopes.length; i++) {
+                var all = self._readoutItems(st.plan, scopes[i]);
+                var at = all.filter(function(c) { return self._linkKeyText(link, c.value) === key; });
+                if (at.length) { self._readoutShow(id, view, f, scopes[i], at, all, false); return; }
+            }
+            self._readoutHide(id, false);
+        });
+    },
+    // One entry per series at the shown x, in the colour scale's order (the
+    // legend's), then the uncoloured layers in layer order. In a stack, one
+    // entry per panel and series, panel by panel from the top: a name shared
+    // by two panels (a scenario in each) is two series of two quantities.
+    // Within one name, each y field the value layers draw is a row of its
+    // own: layers of one title that plot different columns (an observed
+    // mean and a fitted curve) are two quantities, and neither value hides
+    // the other. Such rows take their fields' tooltip titles when those tell
+    // them apart. An interval layer (`y2`) belongs to the value layer drawn
+    // next after it (a band under its line, a rule under its point), else
+    // the one drawn last before it; with no value layer it is a row alone.
+    _readoutEntries: function(view, plan, at) {
+        var self = this, groups = {}, glist = [], list = [], stacked = !!plan.stacked;
+        at.forEach(function(c) {
+            var u = c.unit, d = c.datum, field = stacked || plan.wrapped ? u.series : plan.series;
+            // A panel with its own axis title (`config(facet=(; ylabels))`)
+            // names its uncoloured series by it.
+            var title = self._panelTitle(plan.panel && plan.panel.y, d, u.title);
+            var name = u.color ? d[u.color] : u.label !== null ? u.label :
+                (field && d[field] !== undefined ? d[field] : title);
+            name = String(name);
+            var key = stacked ? u.panel + '\u0000' + name : name;
+            var g = groups[key];
+            if (!g) { g = groups[key] = {name: name, panel: stacked ? u.panel : null, units: {}}; glist.push(g); }
+            (g.units[u.index] = g.units[u.index] || []).push(c);
+        });
+        glist.forEach(function(g) {
+            var rows = [], byField = {}, intervals = [];
+            var row = function(first) {
+                var r = {name: g.name, panel: g.panel, first: first, colour: null, indices: [], units: {}, tip: null};
+                rows.push(r);
+                return r;
+            };
+            Object.keys(g.units).map(Number).sort(function(a, b) { return a - b; }).forEach(function(k) {
+                var u = g.units[k][0].unit;
+                if (u.y2) { intervals.push(k); return; }
+                var r = byField[u.y] || (byField[u.y] = row(k));
+                r.indices.push(k);
+                r.units[k] = g.units[k];
+                if (r.tip === null) r.tip = u.tip;
+            });
+            if (!rows.length) row(intervals[0]);
+            intervals.forEach(function(k) {
+                var next = null, prev = null;
+                rows.forEach(function(r) {
+                    r.indices.forEach(function(i) {
+                        if (i > k && (next === null || i < next.i)) next = {i: i, r: r};
+                        if (i < k && (prev === null || i > prev.i)) prev = {i: i, r: r};
+                    });
+                });
+                var r = next ? next.r : prev ? prev.r : rows[0];
+                r.units[k] = g.units[k];
+                r.first = Math.min(r.first, k);
+            });
+            if (rows.length > 1) {
+                var tips = rows.map(function(r) { return r.tip; });
+                var distinct = tips.every(function(t, i) { return t && t !== g.name && tips.indexOf(t) === i; });
+                if (distinct) rows.forEach(function(r) { r.name = r.tip; });
+            }
+            rows.forEach(function(r) { list.push(r); });
+        });
+        list.forEach(function(s) {
+            // The series' colour: a line's or rule's stroke, an area's or
+            // bar's fill, else a point's (never the white of a median dot).
+            Object.keys(s.units).forEach(function(k) {
+                s.units[k].forEach(function(c) {
+                    var it = c.item, rank = {line: 0, trail: 0, rule: 0, area: 1, bar: 1}[c.unit.mark];
+                    var col = rank === 0 ? it.stroke : rank === 1 ? it.fill :
+                        (it.fill && !/^(#fff(fff)?|white)$/i.test(it.fill) ? it.fill : it.stroke);
+                    if (rank === undefined) rank = 2;
+                    if (col && (s.rank === undefined || rank < s.rank)) { s.colour = col; s.rank = rank; }
+                });
+            });
+        });
+        list.forEach(function(s) {
+            s.median = null; s.lo = null; s.hi = null; s.single = [];
+            Object.keys(s.units).forEach(function(k) {
+                var cs = s.units[k], u = cs[0].unit;
+                cs.forEach(function(c) {
+                    var a = +c.datum[u.y], b = u.y2 ? +c.datum[u.y2] : NaN;
+                    if (isFinite(a) && isFinite(b)) {
+                        var lo = Math.min(a, b), hi = Math.max(a, b);
+                        if (s.lo === null || hi - lo > s.hi - s.lo) { s.lo = lo; s.hi = hi; }
+                    }
+                });
+                // A line's value is its median; one point of a layer is a
+                // value, a cloud of them (single runs) is not read out.
+                if (u.y2) return;
+                if (this._READOUT_PATHS[u.mark]) s.median = +cs[0].datum[u.y];
+                else if (cs.length === 1) s.single.push(+cs[0].datum[u.y]);
+            }, this);
+            if (s.median === null && s.single.length) s.median = s.single[0];
+        }, this);
+        var domain = [];
+        try { domain = view.scale('color').domain().map(String); } catch (e) { domain = []; }
+        return list.filter(function(s) { return s.median !== null || s.lo !== null; }).sort(function(a, b) {
+            if (a.panel !== b.panel) return a.panel - b.panel;
+            var ia = domain.indexOf(a.name), ib = domain.indexOf(b.name);
+            if ((ia < 0) !== (ib < 0)) return ia < 0 ? 1 : -1;
+            return ia !== ib ? ia - ib : a.first - b.first;
+        });
+    },
+    // A value and its interval at the precision the interval supports: the
+    // second significant digit of its width; a lone value to four
+    // significant digits. In the plot's locale (`locale_config`).
+    _readoutText: function(view, s) {
+        var loc = view.locale ? view.locale() : null;
+        var fmt = function(spec) { return loc && loc.format ? loc.format(spec) : function(v) { return String(v); }; };
+        if (s.lo === null) return fmt('.4~r')(s.median);
+        var w = s.hi - s.lo, digits = w > 0 ? Math.min(10, Math.max(0, 1 - Math.floor(Math.log10(w)))) : 2;
+        var f = fmt(',.' + digits + 'f'), sep = s.lo < 0 || s.hi < 0 ? ' – ' : '–';
+        var range = f(s.lo) + sep + f(s.hi);
+        return s.median === null ? range : f(s.median) + ' (' + range + ')';
+    },
+    // The shown x: a date as `2026-03-15` when every x of the panel is a
+    // date (Vega reads a Julia Date as UTC midnight), else a time as
+    // `2026-03-15 17:00` in the local time Vega read it in; a number with
+    // the x axis title.
+    _readoutHeading: function(view, plan, v, dateOnly, datum) {
+        var loc = view.locale ? view.locale() : null;
+        if (loc && !loc.format) loc = null;
+        if (plan.xType === 'temporal') {
+            var d = new Date(v);
+            if (dateOnly) return loc ? loc.utcFormat('%Y-%m-%d')(d) : d.toISOString().slice(0, 10);
+            var spec = d.getSeconds() ? '%Y-%m-%d %H:%M:%S' : '%Y-%m-%d %H:%M';
+            return loc ? loc.timeFormat(spec)(d) : d.toString();
+        }
+        return this._panelTitle(plan.panel && plan.panel.x, datum, plan.xTitle) + ': ' + (loc ? loc.format('.4~r')(v) : String(v));
+    },
+    _readoutShow: function(id, view, f, scope, at, all, fromPointer) {
+        var self = this, st = self._readouts[id], el = self._els[id];
+        if (!st || !el || !at.length) return;
+        var entries = self._readoutEntries(view, st.plan, at);
+        if (!entries.length) { self._readoutHide(id, fromPointer); return; }
+        self._positionedBox(el);
+        var look = self._surfaceLook(el), er = el.getBoundingClientRect();
+        if (!st.rule || !st.rule.isConnected) {
+            st.rule = document.createElement('div');
+            st.rule.className = 'aov-readout-rule';
+            st.box = document.createElement('div');
+            st.box.className = 'aov-readout';
+            st.box.setAttribute('role', 'status');
+            el.appendChild(st.rule);
+            el.appendChild(st.box);
+        }
+        // The rule at the shown x: the drawn x of a series' mark (a ribbon's
+        // interval drawing dodges its series around it, so their middle).
+        var xs = at.map(function(c) { return c.x; });
+        var x = (Math.min.apply(null, xs) + Math.max.apply(null, xs)) / 2;
+        var left = f.left - er.left + x, top = f.top - er.top + scope.y;
+        var rs = st.rule.style;
+        rs.cssText = 'position:absolute;pointer-events:none;z-index:2;width:0;border-left:1px solid ' + look.key +
+            ';opacity:0.6;left:' + left + 'px;top:' + top + 'px;height:' + scope.height + 'px';
+        var box = st.box;
+        box.textContent = '';
+        var head = document.createElement('div');
+        head.style.fontWeight = '600';
+        var link = self._link(id), DAY = 86400000;
+        var dateOnly = link && link.key === st.plan.x && link.temporal ? link.temporal === 'date' :
+            all.every(function(c) { return c.value % DAY === 0; });
+        // A readout that follows the hovered panel heads it with that panel's
+        // own x title (its x may be its own: `vconcat(…; linkxaxes=:none)`).
+        var u0 = at[0].unit, hplan = st.plan.wrapped && u0 && u0.xTitle !== undefined ?
+            Object.assign({}, st.plan, {xTitle: u0.xTitle, xType: u0.xType}) : st.plan;
+        head.textContent = self._readoutHeading(view, hplan, at[0].value, dateOnly, at[0].datum);
+        box.appendChild(head);
+        // A stack's panels, top to bottom: a panel's rows sit indented under
+        // its y title, unless that title already names every row (one
+        // uncoloured series), which then reads as it does alone.
+        var titles = st.plan.panelTitles || {}, groups = [];
+        entries.forEach(function(s) {
+            var g = groups[groups.length - 1];
+            if (!g || g.panel !== s.panel) groups.push(g = {panel: s.panel, rows: []});
+            g.rows.push(s);
+        });
+        groups.forEach(function(g) {
+            var title = g.panel === null ? undefined : titles[g.panel];
+            var headed = title !== undefined && !g.rows.every(function(s) { return s.name === title; });
+            if (headed) {
+                var ph = document.createElement('div');
+                ph.className = 'aov-readout-panel';
+                ph.style.cssText = 'white-space:nowrap;color:' + look.key;
+                ph.textContent = title;
+                box.appendChild(ph);
+            }
+            g.rows.forEach(function(s) {
+                var row = document.createElement('div');
+                row.style.whiteSpace = 'nowrap';
+                if (headed) row.style.paddingLeft = '0.9em';
+                var sw = document.createElement('span');
+                sw.style.cssText = 'display:inline-block;width:0.6em;height:0.6em;border-radius:50%;margin-right:0.4em;' +
+                    'vertical-align:baseline;background:' + (s.colour || look.key);
+                row.appendChild(sw);
+                row.appendChild(document.createTextNode(s.name + ': ' + self._readoutText(view, s)));
+                box.appendChild(row);
+            });
+        });
+        var bs = box.style;
+        bs.cssText = 'position:absolute;pointer-events:none;z-index:3;padding:0.3em 0.55em;border-radius:4px;' +
+            'font-size:12px;line-height:1.45;font-variant-numeric:tabular-nums;box-shadow:0 1px 3px rgba(0,0,0,0.15);' +
+            'background:' + look.surface + ';color:' + look.color + ';border:1px solid ' + look.border + ';' +
+            'top:' + (top + 4) + 'px;left:' + (left + 10) + 'px';
+        // Keep the box inside the plot element: to the left of the rule
+        // when it would run past the right edge.
+        if (left + 10 + box.offsetWidth > el.clientWidth) bs.left = Math.max(0, left - 10 - box.offsetWidth) + 'px';
+        var tip = document.getElementById('vg-tooltip-element');
+        if (fromPointer && tip) { tip.style.visibility = 'hidden'; st.tip = true; }
+        if (fromPointer && self._readoutOwnsLink(id)) {
+            var key = self._linkKeyText(self._link(id), at[0].value);
+            if (key !== st.key) { st.key = key; self._announceKey(id, key); }
+        }
+    },
+    // Hide the rule and box; `fromPointer` when the pointer left, which also
+    // ends the readout's link announcement and gives the tooltip back.
+    _readoutHide: function(id, fromPointer) {
+        var st = this._readouts[id];
+        if (!st) return;
+        if (st.rule) st.rule.style.display = 'none';
+        if (st.box) st.box.style.display = 'none';
+        if (fromPointer && st.tip) {
+            var tip = document.getElementById('vg-tooltip-element');
+            if (tip) tip.style.visibility = '';
+            st.tip = false;
+        }
+        if (fromPointer && st.key !== null) { st.key = null; this._announceKey(id, null); }
     },
 
     // --- Plot data download / inline preview ---
@@ -3433,13 +6253,13 @@ window.AoV = window.AoV || {
         if (!view) return null;
         var self = this, drawn = this._drawnDatasets(id);
         if (!drawn || !drawn.length) {
-            var rows = this._plotData(id);
+            var rows = this._selectFiltered(id, this._plotData(id));
             return rows && this._splitBySource(rows);
         }
         var nonEmpty = function(g) { return g.rows.length > 0; };
         var all = [], values = [];
         drawn.forEach(function(d, i) {
-            self._splitBySource(self._withoutPads(view.data(d.name))).forEach(function(g) {
+            self._splitBySource(self._selectFiltered(id, self._withoutPads(view.data(d.name)))).forEach(function(g) {
                 var group = {label: g.label, rows: g.rows, place: i + 1};
                 all.push(group);
                 if (d.untagged || (g.label !== null && d.tags[g.label])) values.push(group);
@@ -3512,6 +6332,8 @@ window.AoV = window.AoV || {
     _downloadMenuToggle: function(menu, event) {
         if (menu._aovMenuDone) menu._aovMenuDone();
         if (event.newState !== 'open') return;
+        var csv = menu.querySelector('[data-aov-csv]');
+        if (csv) this._syncCsvEntries(csv.getAttribute('data-aov-csv'));
         var button = menu.previousElementSibling;
         var place = function() {
             if (!menu.isConnected) { menu._aovMenuDone(); return; }
@@ -3539,13 +6361,67 @@ window.AoV = window.AoV || {
         };
     },
 
-    // Public: download the plot's data as CSV, one file per group (`_plotGroups`).
+    // A captioned figure's ⬇ CSV starts one download per click. When its plot
+    // draws several datasets (`_plotGroups`), the menu, or the caption row with
+    // `download_menu=false`, holds one "⬇ CSV · <name>" entry per dataset, each
+    // giving that dataset's file. One click starting a download per dataset lost
+    // files: Chromium drops every download a page starts after the tenth within
+    // a second (Blink's kBurstDownloadLimit), and desktop Chrome asks before a
+    // second download from one click (snag intermittent-csv-4399311c). The
+    // server marks the CSV button `data-aov-csv` (the plot id), with
+    // `data-aov-csv-base` and `data-aov-labels`; the entries are rebuilt after
+    // each embed and data change and when the menu opens, so a script that
+    // clicks them in a closed menu finds them too. An entry carries its
+    // dataset's name in `data-aov-csv-part`, and its words without the name in
+    // `data-aov-csv-text`, so a saved page rebuilds them the same way.
+    _syncCsvEntries: function(id) {
+        var esc = window.CSS && CSS.escape ? CSS.escape(id) : String(id).replace(/["\\]/g, '\\$&');
+        var buttons = document.querySelectorAll('button[data-aov-csv="' + esc + '"]');
+        if (!buttons.length || !this.views[id]) return;
+        var groups = this._plotGroups(id);
+        if (!groups) return;
+        var parts = groups.length > 1 ? groups.map(function(g) { return g.label; }) : [null];
+        var have = [].map.call(buttons, function(b) {
+            return b.hasAttribute('data-aov-csv-part') ? b.getAttribute('data-aov-csv-part') : null;
+        });
+        if (JSON.stringify(have) === JSON.stringify(parts)) return;
+        var model = buttons[0];
+        var word = model.hasAttribute('data-aov-csv-text') ? model.getAttribute('data-aov-csv-text') : model.textContent;
+        var base = model.getAttribute('data-aov-csv-base') || id, labels = {};
+        try { labels = JSON.parse(model.getAttribute('data-aov-labels') || '{}'); } catch (e) { /* none */ }
+        var args = [id, base, labels].map(function(a) { return JSON.stringify(a); }).join(', ');
+        parts.forEach(function(part) {
+            var b = model.cloneNode(false);
+            b.setAttribute('data-aov-csv-text', word);
+            if (part === null) {
+                b.removeAttribute('data-aov-csv-part');
+                b.textContent = word;
+                b.setAttribute('onclick', 'AoV.downloadPlotData(' + args + ')');
+            } else {
+                b.setAttribute('data-aov-csv-part', part);
+                b.textContent = word + ' · ' + (labels[part] || part);
+                b.setAttribute('onclick', 'AoV.downloadPlotData(' + args + ', ' + JSON.stringify(part) + ')');
+            }
+            model.parentNode.insertBefore(b, model);
+        });
+        [].forEach.call(buttons, function(b) { b.remove(); });
+    },
+
+    // Public: download the plot's data as CSV (`_plotGroups`). With `part`, the
+    // name of one of its datasets (`_s1`, `_s2`, … or a merged dataset's source,
+    // as a CSV entry carries it), that dataset's file only; without it, one file
+    // per dataset, as before.
     // labels: optional {srcValue: humanLabel} override map.
-    downloadPlotData: function(id, filenameBase, labels) {
+    downloadPlotData: function(id, filenameBase, labels, part) {
         filenameBase = filenameBase || id;
         labels = labels || {};
         var groups = this._plotGroups(id);
         if (!groups) { console.warn('AoV.downloadPlotData: no data for', id); return; }
+        if (part !== undefined && part !== null) {
+            var one = groups.filter(function(g) { return g.label === part; })[0];
+            if (!one) { console.warn('AoV.downloadPlotData: no dataset', part, 'in', id); return; }
+            groups = [one];
+        }
         var self = this;
         groups.forEach(function(g) {
             var label = g.label === null ? '' : '_' + (labels[g.label] || g.label).replace(/[^A-Za-z0-9_-]+/g, '_');
@@ -3577,7 +6453,7 @@ window.AoV = window.AoV || {
         if (!view) return Promise.reject(new Error('AoV.plotImageURL: no view for ' + id));
         if (!(id in this._themeKeys)) return view.toImageURL(format || 'png');
         var prev = view.background();
-        view.background(this.hostBackground(this._els[id]));
+        view.background(this._solidBackground(prev, this._els[id]));
         var restore = function() { view.background(prev); return view.runAsync(); };
         return view.toImageURL(format || 'png').then(function(url) {
             return restore().then(function() { return url; });
@@ -3615,7 +6491,7 @@ window.AoV = window.AoV || {
     // promise that settles once the file is handed to the browser.
     downloadPlotHtml: function(id, filenameBase) {
         filenameBase = filenameBase || id;
-        var anchor = document.getElementById(id);
+        var anchor = this._elOf(id);
         if (!anchor) { console.warn('AoV.downloadPlotHtml: no element for', id); return; }
         var root = anchor.closest('[data-aov-fragment]') || anchor.closest('figure');
         if (!root) { console.warn('AoV.downloadPlotHtml: no card root for', id); return; }
@@ -3637,7 +6513,7 @@ window.AoV = window.AoV || {
         }
         // Frame players and ribbon switches: the fresh page's embed builds
         // its own controls.
-        clone.querySelectorAll('[data-aov-frame-for], [data-aov-ribbon-view-for], .aov-ribbon-view').forEach(function(c) { c.remove(); });
+        clone.querySelectorAll('[data-aov-frame-for], [data-aov-ribbon-view-for], .aov-ribbon-view, [data-aov-intervals-for], .aov-intervals, .aov-zoom-reset').forEach(function(c) { c.remove(); });
         // A download menu's place is set whenever it opens.
         clone.querySelectorAll('.aov-download-menu').forEach(function(m) { m.removeAttribute('style'); });
         // Lazy data shells: drop rendered bodies; the fresh page re-renders lazily.
@@ -3735,7 +6611,7 @@ window.AoV = window.AoV || {
     // (`plot_texts`, src/plot_texts.jl); without that attribute they are
     // English. LOCKSTEP: `_TEXTS_EN` is the English set of
     // `_RUNTIME_TEXT_NAMES` in src/plot_texts.jl; test/plot_texts.jl pins them.
-    _TEXTS_EN: {"no_data": "(no data available)", "no_summary": "(no summary data available)", "median": "Median", "interval": "{point} [{width} credible interval]", "value": "value", "untitled": "AoV plot", "lang": "en", "play": "Play", "pause": "Pause", "ribbons": "Ribbons", "intervals": "Intervals", "ribbon_view": "Drawing", "overlap": "Bands overlap {score} of the y range", "overlap_auto": "Bands overlap {score} of the y range; intervals above {threshold}", "scrollable": "Scrollable plot", "scrollable_table": "Scrollable table"},
+    _TEXTS_EN: {"no_data": "(no data available)", "no_summary": "(no summary data available)", "median": "Median", "mean": "Mean", "interval": "{point} [{width} credible interval]", "value": "value", "untitled": "AoV plot", "lang": "en", "play": "Play", "pause": "Pause", "ribbons": "Ribbons", "intervals": "Intervals", "ribbon_view": "Drawing", "overlap": "Bands overlap {score} of the y range", "overlap_auto": "Bands overlap {score} of the y range; intervals above {threshold}", "show_intervals": "Show intervals", "scrollable": "Scrollable plot", "scrollable_table": "Scrollable table", "reset_zoom": "Reset zoom", "select_hint": "Click an item to show it here", "table_rows": "Rows {from}–{to} of {total}", "table_pages": "Table pages", "previous_page": "Previous", "next_page": "Next", "table_page": "Page {page}", "table_sorts_all": "A click on a column heading sorts all {total} rows.", "table_csv": "{csv} holds every row."},
     _texts: function(el) {
         var host = el && el.closest ? el.closest('[data-aov-texts]') : null;
         var texts = host ? JSON.parse(host.dataset.aovTexts) : {};
@@ -3764,7 +6640,7 @@ window.AoV = window.AoV || {
                 h.style.margin = '0.5rem 0 0.25rem';
                 container.appendChild(h);
             }
-            container.appendChild(self._buildSortableTable(g.rows));
+            container.appendChild(self._buildSortableTable(g.rows, null, container));
         });
         this._frameTables(container);
         container.dataset.aovRendered = '1';
@@ -3816,7 +6692,14 @@ window.AoV = window.AoV || {
         });
     },
 
-    _buildSortableTable: function(rows, cols) {
+    // A data table of up to this many rows is built whole; a longer one shows
+    // them a page at a time (`_pagedTable`).
+    _TABLE_PAGE: 1000,
+
+    // The rows as a table, sortable by a click on a column heading. `host` is
+    // the element the table goes into, for the words of a paged table's pager
+    // (`_texts`); without it they are English.
+    _buildSortableTable: function(rows, cols, host) {
         var table = document.createElement('table');
         table.className = 'striped';
         table.setAttribute('role', 'grid');
@@ -3841,19 +6724,27 @@ window.AoV = window.AoV || {
             numericCols.sort();
             cols = stringCols.concat(numericCols);
         }
+        if (rows.length > this._TABLE_PAGE) return this._pagedTable(table, rows, cols, host);
+        table.appendChild(this._tableHead(cols, function(i, th) {
+            if (typeof window.sortTable === 'function') window.sortTable(i, th);
+        }));
+        table.appendChild(this._tableBody(rows, cols));
+        return table;
+    },
+    _tableHead: function(cols, sort) {
         var thead = document.createElement('thead');
         var trh = document.createElement('tr');
         cols.forEach(function(c, i) {
             var th = document.createElement('th');
             th.textContent = c;
             th.style.cursor = 'pointer';
-            th.onclick = function() {
-                if (typeof window.sortTable === 'function') window.sortTable(i, th);
-            };
+            th.onclick = function() { sort(i, th); };
             trh.appendChild(th);
         });
         thead.appendChild(trh);
-        table.appendChild(thead);
+        return thead;
+    },
+    _tableBody: function(rows, cols) {
         var tbody = document.createElement('tbody');
         rows.forEach(function(r) {
             var tr = document.createElement('tr');
@@ -3865,8 +6756,155 @@ window.AoV = window.AoV || {
             });
             tbody.appendChild(tr);
         });
-        table.appendChild(tbody);
-        return table;
+        return tbody;
+    },
+
+    // A table of more than `_TABLE_PAGE` rows: building a row per data row
+    // took a 120,802-row map's tab from 0.4 to 7.1 GiB and 20 s (snag
+    // large-captioned-ce633d40). The rows stay a JavaScript array, and the
+    // table holds one page of them, with a pager above and below it. A click
+    // on a column heading sorts the whole array, in the order HTMXObjects'
+    // `sortTable` gives a table it holds whole (`_sortPages`), and shows the
+    // first page. The table goes into its scroll frame as any other
+    // (`_frameTables`); the pagers stay outside it, in reach. The pages
+    // state lives on the wrapper (`_aovPages`): a saved page (⬇ HTML) drops
+    // the rendered preview and builds it again.
+    _pagedTable: function(table, rows, cols, host) {
+        var self = this, wrap = document.createElement('div');
+        wrap.className = 'aov-table-pages';
+        var text = this._texts(host), lang = text('lang');
+        var figure = host && host.closest ? host.closest('figure') : null;
+        var csv = figure && figure.querySelector('button[data-aov-csv]');
+        // `rows` belongs to the caller: sorting works on a copy.
+        wrap._aovPages = {rows: rows, view: rows.slice(), cols: cols, page: 0, text: text,
+            number: function(n) { return Number(n).toLocaleString(lang); }};
+        table.appendChild(this._tableHead(cols, function(i, th) { self._sortPages(wrap, i, th); }));
+        table.appendChild(document.createElement('tbody'));
+        var pager = function(live) {
+            var nav = document.createElement('nav');
+            nav.className = 'aov-table-pager';
+            nav.setAttribute('aria-label', text('table_pages'));
+            nav.addEventListener('click', function(e) {
+                var b = e.target.closest('button[data-aov-page]');
+                if (b && !b.disabled) self._turnPage(wrap, b);
+            });
+            if (live) nav.dataset.aovLive = '1';
+            return nav;
+        };
+        var note = document.createElement('p');
+        note.className = 'aov-table-pages-note';
+        var total = wrap._aovPages.number(rows.length);
+        note.textContent = text('table_sorts_all', {total: total}) + (csv ?
+            ' ' + text('table_csv', {csv: csv.getAttribute('data-aov-csv-text') || csv.textContent}) : '');
+        wrap.appendChild(pager(true));
+        wrap.appendChild(table);
+        wrap.appendChild(note);
+        wrap.appendChild(pager(false));
+        this._showPage(wrap);
+        return wrap;
+    },
+    // Fills the table with the current page and both pagers with the pages:
+    // the first and the last, two either side of the current one, and "…"
+    // for the rest. The frame scrolls back to the page's first row.
+    _showPage: function(wrap) {
+        var st = wrap._aovPages, size = this._TABLE_PAGE, text = st.text;
+        var pages = Math.ceil(st.view.length / size);
+        st.page = Math.max(0, Math.min(st.page, pages - 1));
+        var from = st.page * size, to = Math.min(from + size, st.view.length);
+        var table = wrap.querySelector('table');
+        table.replaceChild(this._tableBody(st.view.slice(from, to), st.cols), table.tBodies[0]);
+        var frame = table.closest('.aov-table-frame');
+        if (frame) frame.scrollTop = 0;
+        var shown = [];
+        for (var p = 0; p < pages; p++) {
+            if (p === 0 || p === pages - 1 || Math.abs(p - st.page) <= 2) shown.push(p);
+        }
+        wrap.querySelectorAll('.aov-table-pager').forEach(function(nav) {
+            nav.textContent = '';
+            var range = document.createElement('span');
+            range.className = 'aov-table-pager-range';
+            if (nav.dataset.aovLive) range.setAttribute('aria-live', 'polite');
+            range.textContent = text('table_rows', {from: st.number(from + 1), to: st.number(to), total: st.number(st.view.length)});
+            nav.appendChild(range);
+            var button = function(key, label, disabled) {
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.dataset.aovPage = key;
+                b.disabled = disabled;
+                label(b);
+                nav.appendChild(b);
+                return b;
+            };
+            var arrow = function(b, glyph, before) {
+                var s = document.createElement('span');
+                s.setAttribute('aria-hidden', 'true');
+                s.textContent = glyph;
+                if (before) b.insertBefore(s, b.firstChild); else b.appendChild(s);
+            };
+            button('prev', function(b) { b.textContent = text('previous_page'); arrow(b, '‹ ', true); }, st.page === 0);
+            shown.forEach(function(p, k) {
+                if (k > 0 && p > shown[k - 1] + 1) {
+                    var gap = document.createElement('span');
+                    gap.setAttribute('aria-hidden', 'true');
+                    gap.textContent = '…';
+                    nav.appendChild(gap);
+                }
+                var b = button(String(p), function(b) {
+                    b.textContent = st.number(p + 1);
+                    b.setAttribute('aria-label', text('table_page', {page: st.number(p + 1)}));
+                }, false);
+                if (p === st.page) b.setAttribute('aria-current', 'page');
+            });
+            button('next', function(b) { b.textContent = text('next_page'); arrow(b, ' ›', false); }, st.page === pages - 1);
+        });
+    },
+    // A pager button: its page, or the one before or after. The focus stays on
+    // the same button of the same pager, or on the current page's when that
+    // button is now disabled.
+    _turnPage: function(wrap, b) {
+        var st = wrap._aovPages, key = b.dataset.aovPage;
+        var navs = Array.prototype.slice.call(wrap.querySelectorAll('.aov-table-pager'));
+        var which = navs.indexOf(b.closest('.aov-table-pager'));
+        var focused = document.activeElement === b;
+        st.page = key === 'prev' ? st.page - 1 : key === 'next' ? st.page + 1 : Number(key);
+        this._showPage(wrap);
+        if (!focused) return;
+        var nav = wrap.querySelectorAll('.aov-table-pager')[which];
+        var again = nav.querySelector('button[data-aov-page="' + key + '"]');
+        if (!again || again.disabled) again = nav.querySelector('button[aria-current="page"]');
+        again.focus();
+    },
+    // Sorts every row by column `col` and shows the first page. The order is
+    // HTMXObjects' `sortTable`'s on the text a cell shows: two texts that read
+    // as numbers by their number (an equal number by the texts, numbers in
+    // them read whole), else the texts in the reader's language; a second
+    // click reverses it. LOCKSTEP: `sortTable` in HTMXObjects, which sorts a
+    // table of up to `_TABLE_PAGE` rows.
+    _sortPages: function(wrap, col, th) {
+        var st = wrap._aovPages, c = st.cols[col];
+        var asc = th.dataset.sortDir !== 'asc';
+        th.dataset.sortDir = asc ? 'asc' : 'desc';
+        th.setAttribute('aria-sort', asc ? 'ascending' : 'descending');
+        th.closest('thead').querySelectorAll('th').forEach(function(h) {
+            if (h !== th) { delete h.dataset.sortDir; h.removeAttribute('aria-sort'); }
+        });
+        var words = new Intl.Collator().compare;
+        var natural = new Intl.Collator(undefined, {numeric: true}).compare;
+        var keyed = st.rows.map(function(r) {
+            var v = r[c], s = ((v === null || v === undefined) ? '' : String(v)).trim();
+            return {row: r, text: s, number: parseFloat(s)};
+        });
+        keyed.sort(function(a, b) {
+            var d;
+            if (!isNaN(a.number) && !isNaN(b.number)) {
+                d = a.number < b.number ? -1 : a.number > b.number ? 1 : 0;
+                if (!d) d = natural(a.text, b.text);
+            } else d = words(a.text, b.text);
+            return asc ? d : -d;
+        });
+        st.view = keyed.map(function(k) { return k.row; });
+        st.page = 0;
+        this._showPage(wrap);
     },
 
     // Public: toggle between Pretty and Raw views inside a captioned plot's
@@ -3913,13 +6951,15 @@ window.AoV = window.AoV || {
     //   1. Auto-detect: looks for __point__ or __median__ as the central col,
     //      and lo_<prob>_ / hi_<prob>_ pairs for the intervals (used by
     //      pointinterval/gradient/dot/lineribbon).
-    //   2. Explicit (opts.bands): caller passes [[loCol, hiCol, label], ...]
-    //      and opts.point_col (used by lineribbon(bands=...) precomputed).
+    //   2. Explicit (opts.bands): caller passes [[loCol, hiCol, width, prob?], ...]
+    //      and opts.point_col (the bands= forms). `width` is the stated central
+    //      mass (`95%`, `prob` its number) or the bound columns (`q025–q975`).
     //
     //   opts.ci: 'outer' (default, widest band) | 'inner' | Number (closest prob)
     //   opts.sigfigs: significant figures for numeric formatting (default 2)
     //   opts.value_label: header for the formatted value column (default 'value')
-    //   opts.point_label: 'Median' (default) | 'Mean' | custom — used in caption
+    //   opts.point: 'mean' when the point is the mean (default: the median)
+    //   opts.point_label: a caption word replacing the median/mean text
     renderPrettySummary: function(id, container, opts) {
         opts = opts || {};
         if (container.dataset.aovRendered === '1') return;
@@ -3942,7 +6982,7 @@ window.AoV = window.AoV || {
             }
             var built = self._buildPrettyRows(g.rows, opts, text);
             if (!built) {
-                container.appendChild(self._buildSortableTable(g.rows));
+                container.appendChild(self._buildSortableTable(g.rows, null, container));
                 return;
             }
             if (built.caption) {
@@ -3951,7 +6991,7 @@ window.AoV = window.AoV || {
                 cap.style.cssText = 'font-size:0.85em;opacity:0.75;margin:0 0 0.25rem';
                 container.appendChild(cap);
             }
-            container.appendChild(self._buildSortableTable(built.rows, built.cols));
+            container.appendChild(self._buildSortableTable(built.rows, built.cols, container));
         });
         this._frameTables(container);
         container.dataset.aovRendered = '1';
@@ -3967,7 +7007,7 @@ window.AoV = window.AoV || {
         var hasSummary = function(g) { return self._buildPrettyRows(g.rows, opts) !== null; };
         for (var i = 0; ; i++) {
             var rows;
-            try { rows = this._withoutPads(view.data('source_' + i)); } catch (e) { break; }
+            try { rows = this._selectFiltered(id, this._withoutPads(view.data('source_' + i))); } catch (e) { break; }
             var groups = this._splitBySource(rows);
             if (groups.some(hasSummary)) return groups;
         }
@@ -3990,7 +7030,9 @@ window.AoV = window.AoV || {
             // AoV passes explicit bands outermost-first (lineribbon convention);
             // internal representation is inner→outer to match the auto-detect path.
             bands = opts.bands.slice().reverse().map(function(b) {
-                return {lo: b[0], hi: b[1], label: b[2] || (b[0] + ' / ' + b[1])};
+                var band = {lo: b[0], hi: b[1], label: b[2] || (b[0] + '–' + b[1])};
+                if (typeof b[3] === 'number') band.prob = b[3];
+                return band;
             });
         } else {
             var probMap = {};
@@ -4034,7 +7076,7 @@ window.AoV = window.AoV || {
             return parseFloat(x.toPrecision(sigfigs)).toString();
         };
         var label = opts.value_label || text('value');
-        var pointLabel = opts.point_label || text('median');
+        var pointLabel = opts.point_label || text(opts.point === 'mean' ? 'mean' : 'median');
 
         var hidden = {};
         hidden[pointCol] = 1;
@@ -4085,9 +7127,7 @@ window.AoV = window.AoV || {
             return out;
         });
 
-        var caption = pick.prob !== undefined ?
-            text('interval', {point: pointLabel, width: pick.label}) :
-            pointLabel + ' [' + pick.label + ']';
+        var caption = text('interval', {point: pointLabel, width: pick.label});
         return {rows: built, cols: orderedCols, caption: caption};
     },
 
@@ -4116,6 +7156,7 @@ window.AoV = window.AoV || {
     // (minus its data copy) so update_spec can re-apply it to a refreshed
     // spec when no picker builder is registered for the plot.
     remapEncoding: function(id, mapping) {
+        this._settleWaiting(id);
         var spec = this._remappedSpec(id, mapping);
         if (!spec) return;
         // Ribbon groups that rows sent since the first render brought.
@@ -4144,19 +7185,159 @@ window.AoV = window.AoV || {
         return enc;
     },
 
+    // `color` with the legend look AoV gave its layer (`swatch`, the layer's
+    // `_aovSwatch`: src/to_vegalite.jl `_apply_legend_swatches!`), so a
+    // coloured ribbon's swatch stays drawn like its median line whatever
+    // field the picker colours it by. Keys the colour's own legend sets win;
+    // `legend: null` stays.
+    _swatchColor: function(swatch, color) {
+        if (!swatch || !color || color.legend === null) return color;
+        return Object.assign({}, color, {legend: Object.assign({}, swatch, color.legend || {})});
+    },
+
+    // Explicit domains and category orders belong to the authored field.
+    // Each remap starts from the original spec, so choosing that field again
+    // restores them. Keep other scale settings and non-array sort policies.
+    _clearRemappedAxisDomain: function(enc, field) {
+        if (enc.field === field) return;
+        if (enc.scale && typeof enc.scale === 'object') {
+            delete enc.scale.domain;
+            if (Object.keys(enc.scale).length === 0) delete enc.scale;
+        }
+        if (Array.isArray(enc.sort)) delete enc.sort;
+        // Tick values belong to the field too (a log axis's 1-2-5 values,
+        // `_apply_log_ticks!`, are read from its rows), and with them the
+        // count the lowering states for a listed set (`_apply_listed_ticks!`).
+        if (enc.axis && typeof enc.axis === 'object') {
+            if (enc.axis.labelExpr === enc._aovCategoryLabelExpr) delete enc.axis.labelExpr;
+            var count = this._listedCount(enc.axis.values);
+            if (count !== undefined && JSON.stringify(enc.axis.tickCount) === JSON.stringify(count)) delete enc.axis.tickCount;
+            delete enc.axis.values;
+        }
+        delete enc._aovCategoryLabelExpr;
+    },
+
+    // The count of a listed set of tick values: its length, or for a list a
+    // signal computes, that length as a signal (`null`, no count, while the
+    // signal holds no list). The same as `_listed_tick_count`
+    // (src/to_vegalite.jl).
+    _listedCount: function(values) {
+        if (Array.isArray(values)) return values.length ? values.length : undefined;
+        if (values && typeof values === 'object' && typeof values.signal === 'string') {
+            return {signal: 'isArray(' + values.signal + ') ? length(' + values.signal + ') : null'};
+        }
+        return undefined;
+    },
+
+    // An axis that lists its tick `values` draws each of them. Vega halves
+    // a listed set until it fits the axis's tick count (twelve monthly
+    // values under a count of 7 leave six), and a count reaches an axis from
+    // `config`: the cap below or an authored `config.axisX`. So a listing
+    // axis states the count of its own values, which Vega takes before any
+    // `config` count; a `tickCount` written beside the values stays. The
+    // lowering states it for its own specs (`_apply_listed_ticks!`,
+    // src/to_vegalite.jl); this covers a spec that was not lowered there.
+    _listedTicks: function(node) {
+        if (!node || typeof node !== 'object') return node;
+        var self = this, enc = node.encoding;
+        if (enc && typeof enc === 'object') ['x', 'y'].forEach(function(ch) {
+            var ax = enc[ch] && enc[ch].axis;
+            var count = ax && typeof ax === 'object' && ax.tickCount === undefined ? self._listedCount(ax.values) : undefined;
+            if (count !== undefined) ax.tickCount = count;
+        });
+        ['layer', 'hconcat', 'vconcat', 'concat'].forEach(function(key) {
+            if (Array.isArray(node[key])) node[key].forEach(function(sub) { self._listedTicks(sub); });
+        });
+        self._listedTicks(node.spec);
+        return node;
+    },
+
+    // Vega-Lite asks for one axis tick per 40 px (ceil(size / 40)), so a plot
+    // 1,400 px wide gets 35 ticks and grid lines. Ask for 7 on x and 5 on y
+    // (Vega rounds to a nice step: 0–100 gets 6),
+    // from the panel size this embed draws at, unless the spec sets a tick
+    // count (`config.axis`, `config.axisX`/`axisY`). A binned axis keeps
+    // Vega-Lite's ticks at its bin edges, and an axis that lists its tick
+    // values keeps each of them (`_listedTicks`). The lowering caps an
+    // authored size the same way (`_apply_tick_cap!`, src/to_vegalite.jl).
+    _TICK_CAP: {x: 7, y: 5},
+    _capTicks: function(id, s) {
+        if (!s || typeof s !== 'object') return s;
+        this._listedTicks(s);
+        if (s.hconcat || s.concat) return s;
+        var self = this, el = self._els[id] || self._plotElement(id);
+        // A `vconcat` stack's panels share one width; its tallest panel decides y.
+        var views = s.vconcat ? s.vconcat.filter(function(c) { return c && typeof c === 'object'; }) : [s.spec || s];
+        if (!views.length) return s;
+        var size = {x: views[0].width, y: s.vconcat ? Math.max.apply(null, views.map(function(c) {
+            return typeof c.height === 'number' ? c.height : 0; })) : views[0].height};
+        if (size.x === 'container') size.x = el ? el.clientWidth : null;
+        var binned = {x: false, y: false};
+        views.forEach(function(inner) {
+            (Array.isArray(inner.layer) ? inner.layer : [inner]).forEach(function(u) {
+                var enc = Object.assign({}, inner.encoding || {}, (u && u.encoding) || {});
+                ['x', 'y'].forEach(function(ch) { if (enc[ch] && enc[ch].bin) binned[ch] = true; });
+            });
+        });
+        var cfg = s.config = s.config || {};
+        if (cfg.axis && cfg.axis.tickCount !== undefined) return s;
+        [['x', 'axisX'], ['y', 'axisY']].forEach(function(p) {
+            var n = size[p[0]], cap = self._TICK_CAP[p[0]];
+            if (binned[p[0]] || typeof n !== 'number' || Math.ceil(n / 40) <= cap) return;
+            if (cfg[p[1]] && cfg[p[1]].tickCount !== undefined) return;
+            cfg[p[1]] = Object.assign({}, cfg[p[1]] || {}, {tickCount: cap});
+        });
+        return s;
+    },
+
     // The `calculate` expression of a ribbon interval drawing's dodge on
     // the ribbon's own x axis: `field` moved by the step of the row's
     // `by` group in `domain`, added on a linear axis, multiplied in as
     // `exp` of a log step on a log one. The same formula as
     // `_ribbon_dodge_expr` (src/ribbon_view.jl); a row outside `domain`
-    // stays at its x.
-    _dodgeXExpr: function(field, by, domain, span, scale) {
+    // stays at its x. With `stepSignal`, the step between groups (span / n)
+    // is read from that signal (_bindDodge).
+    _dodgeXExpr: function(field, by, domain, span, scale, stepSignal) {
         var f = 'datum[' + JSON.stringify(field) + ']';
         var n = domain.length;
         if (!by || n < 2) return 'isValid(' + f + ') ? ' + f + ' : null';
         var k = 'indexof(' + JSON.stringify(domain) + ', datum[' + JSON.stringify(by) + '])';
-        var d = '(' + k + ' < 0 ? 0 : (' + k + ' - ' + (n - 1) / 2 + ') * ' + span / n + ')';
+        var d = '(' + k + ' < 0 ? 0 : (' + k + ' - ' + (n - 1) / 2 + ') * ' + (stepSignal || span / n) + ')';
         return 'isValid(' + f + ') ? ' + (scale === 'log' ? f + ' * exp(' + d + ')' : f + ' + ' + d) + ' : null';
+    },
+
+    // The dodge of a ribbon's interval drawing follows its x values too: its
+    // step is a share of the smallest gap between them (`_aov.dodgeX.span`),
+    // so a new dose ladder brings another step. Each embed reads the step
+    // from a signal (a top-level param of the spec it compiles), which a
+    // swap of rows sets (_swapData), and the structure key leaves the span
+    // and the expression built from it out (_structureKey).
+    _DODGE_STEP: 'aov_dodge_step',
+    // The step between dodged groups of a dodge recipe; undefined when the
+    // recipe dodges nothing (no colour, or one group).
+    _dodgeStep: function(dx) {
+        return dx && typeof dx === 'object' && dx.by && Array.isArray(dx.domain) && dx.domain.length >= 2 &&
+            typeof dx.span === 'number' ? dx.span / dx.domain.length : undefined;
+    },
+    // The spec an embed compiles (a copy), with its dodge expressions reading
+    // the step from the signal.
+    _bindDodge: function(s) {
+        var self = this, dx = s && s._aov && s._aov.dodgeX, step = self._dodgeStep(dx), found = false;
+        if (step === undefined) return s;
+        (function walk(node) {
+            if (!node || typeof node !== 'object') return;
+            (Array.isArray(node.transform) ? node.transform : []).forEach(function(t) {
+                if (!t || t.as !== dx.as || typeof t.calculate !== 'string') return;
+                t.calculate = self._dodgeXExpr(dx.field, dx.by, dx.domain, dx.span, dx.scale, self._DODGE_STEP);
+                found = true;
+            });
+            ['layer', 'hconcat', 'vconcat', 'concat'].forEach(function(key) {
+                if (Array.isArray(node[key])) node[key].forEach(walk);
+            });
+            walk(node.spec);
+        })(s);
+        if (found) s.params = (Array.isArray(s.params) ? s.params : []).concat([{name: self._DODGE_STEP, value: step}]);
+        return s;
     },
 
     // Whether a layer was given a fixed colour (`visual(...; color=...)`):
@@ -4169,7 +7350,8 @@ window.AoV = window.AoV || {
         if (!mark || typeof mark !== 'object') return false;
         var ink = function(m) {
             var style = m && typeof m === 'object' ? m.style : undefined;
-            return style === 'aov-ink' || (Array.isArray(style) && style.indexOf('aov-ink') !== -1);
+            return style === 'aov-ink' || style === 'aov-background' ||
+                (Array.isArray(style) && (style.indexOf('aov-ink') !== -1 || style.indexOf('aov-background') !== -1));
         };
         return !!mark.color || ink(mark) ||
             Object.keys(mark).some(function(k) { return ink(mark[k]); });
@@ -4190,36 +7372,54 @@ window.AoV = window.AoV || {
             else if (spec.spec && spec.spec.data) spec.spec.data = mapping._comboData;
         }
 
-        // Per-column-Y concat (`hconcat` of per-column facet views —
-        // `scales(Y=(; scale=Dict(...)))`): remap color/row/detail/axes in
-        // EVERY child, preserving each child's Y scale type and column
-        // filter. Column remapping is not supported — the per-column scale
-        // keys bind to the authored column field — so it logs and no-ops
-        // (the picker should pin the column channel on these figures).
-        if (spec.hconcat && Array.isArray(spec.hconcat)) {
+        // Per-panel-Y concat (`scales(Y=(; scale=Dict(...)))`): an `hconcat`
+        // of per-column facet views, or the panels of a row facet's stack
+        // (`vconcat`) or a wrap's `concat`, whose children record
+        // `_aovPanel` (`_per_row_y_vconcat!`, `_per_wrap_y_concat!`). Remap
+        // color/detail/axes in EVERY child (and rows of the hconcat),
+        // preserving each child's Y scale type and filter. The channel the
+        // scale keys are bound to (the column, or the panels' row or wrap)
+        // is not remappable, so it logs and no-ops (the picker should pin
+        // it); nor is a column on panels, which are not facets.
+        var panelsC = (spec.hconcat && Array.isArray(spec.hconcat)) ? null : this._panelKids(spec);
+        var stackC = !!panelsC;
+        var kidsC = (spec.hconcat && Array.isArray(spec.hconcat)) ? spec.hconcat : panelsC;
+        if (kidsC) {
             // Local title lookup — the shared `_titles`/`_fieldTitle` pair is
             // declared further down, so at this point the hoisted `var` is
             // still undefined (proven live: `_titles[f]` TypeError).
             var _titlesC = mapping._comboTitles || {};
             function _fieldTitleC(f) { return _titlesC[f] || f; }
+            // A child's layers: a facet view's inner ones, a stack panel's own.
+            function _kidLayersC(child) {
+                var layersC = child && (stackC ? child.layer : child.spec && child.spec.layer);
+                return Array.isArray(layersC) ? layersC : null;
+            }
             if ('column' in mapping) {
-                console.info('AoV.remapEncoding: column remap is not supported on per-column-scale (hconcat) figures; keeping the authored column field.');
+                console.info(stackC ?
+                    'AoV.remapEncoding: column remap is not supported on per-panel-scale (stacked or wrapped) figures; keeping the authored panels.' :
+                    'AoV.remapEncoding: column remap is not supported on per-column-scale (hconcat) figures; keeping the authored column field.');
+            }
+            if (stackC && 'row' in mapping) {
+                console.info('AoV.remapEncoding: row remap is not supported on per-panel-scale (stacked or wrapped) figures; keeping the authored panels.');
             }
             if ('color' in mapping) {
                 var cfC = mapping.color;
-                spec.hconcat.forEach(function(child) {
-                    if (!child || !child.spec || !Array.isArray(child.spec.layer)) return;
-                    child.spec.layer.forEach(function(l) {
+                kidsC.forEach(function(child) {
+                    var layersC = _kidLayersC(child);
+                    if (!layersC) return;
+                    layersC.forEach(function(l) {
                         if (!l || !l.encoding || l._keep_color || self._fixedMarkColor(l)) return;
                         if (cfC) {
-                            l.encoding.color = self._remappedColor(l.encoding.color, cfC, _fieldTitleC(cfC));
+                            l.encoding.color = self._swatchColor(l._aovSwatch,
+                                self._remappedColor(l.encoding.color, cfC, _fieldTitleC(cfC)));
                         } else {
                             delete l.encoding.color;
                         }
                     });
                 });
             }
-            if ('row' in mapping) {
+            if (!stackC && 'row' in mapping) {
                 var rfC = mapping.row;
                 spec.hconcat.forEach(function(child) {
                     if (!child || !child.facet) return;
@@ -4232,9 +7432,10 @@ window.AoV = window.AoV || {
             }
             if (mapping._dimensions) {
                 var detailFieldsC = mapping._dimensions;
-                spec.hconcat.forEach(function(child) {
-                    if (!child || !child.spec || !Array.isArray(child.spec.layer)) return;
-                    child.spec.layer.forEach(function(l) {
+                kidsC.forEach(function(child) {
+                    var layersC = _kidLayersC(child);
+                    if (!layersC) return;
+                    layersC.forEach(function(l) {
                         if (!l || !l.encoding) return;
                         if (detailFieldsC.length > 0) {
                             l.encoding.detail = detailFieldsC.length === 1 ?
@@ -4258,14 +7459,14 @@ window.AoV = window.AoV || {
                     }
                 }
                 var newTypeC = sampleC !== null ? _inferType(sampleC) : null;
-                spec.hconcat.forEach(function(child) {
-                    if (!child || !child.spec || !Array.isArray(child.spec.layer)) return;
-                    child.spec.layer.forEach(function(l) {
+                kidsC.forEach(function(child) {
+                    var layersC = _kidLayersC(child);
+                    if (!layersC) return;
+                    layersC.forEach(function(l) {
                         if (!l || l._no_axis_remap || !l.encoding) return;
                         var encC = l.encoding[axis];
                         if (!encC || typeof encC !== 'object' || encC.field === undefined) return;
                         var oldField = encC.field;
-                        encC.field = newField;
                         if (newTypeC) {
                             encC.type = newTypeC;
                             if (newTypeC !== 'quantitative' && encC.scale && encC.scale.type) {
@@ -4273,6 +7474,8 @@ window.AoV = window.AoV || {
                                 if (stC === 'log' || stC === 'sqrt' || stC === 'pow') delete encC.scale.type;
                             }
                         }
+                        self._clearRemappedAxisDomain(encC, newField);
+                        encC.field = newField;
                         encC.title = _fieldTitleC(newField);
                         if (Array.isArray(encC.tooltip)) {
                             encC.tooltip.forEach(function(t) {
@@ -4289,10 +7492,11 @@ window.AoV = window.AoV || {
             _remapConcatAxis('x');
             _remapConcatAxis('y');
 
-            // Re-broadcast cross-source layers after row mutations
-            this._broadcastCrossSource(spec);
+            // Re-broadcast cross-source layers after row mutations (a stack's
+            // panel filters keep rows without the row field themselves).
+            if (!stackC) this._broadcastCrossSource(spec);
 
-            return spec;
+            return this._fitPanelLabels(spec);
         }
 
         // Find layers in either simple or faceted structure
@@ -4359,11 +7563,20 @@ window.AoV = window.AoV || {
                     }
                 }
                 if (cf) {
+                    // The legend look the group layers carry (`_aovSwatch`),
+                    // which the template layers, lowered before any colour,
+                    // lack.
+                    var swatch = null;
+                    layers.forEach(function(l) {
+                        if (!swatch && l && l._lr_layer && l._aovSwatch) swatch = l._aovSwatch;
+                    });
                     // One group's layers per value of the new color field in the data
                     var proto = tmpl.map(function(tl) {
                         var gl = JSON.parse(JSON.stringify(tl));
                         gl.transform = srcFilter ? [srcFilter] : [];
-                        gl.encoding.color = {field: cf, type: 'nominal', title: _fieldTitle(cf)};
+                        gl.encoding.color = self._swatchColor(swatch,
+                            {field: cf, type: 'nominal', title: _fieldTitle(cf)});
+                        if (swatch) gl._aovSwatch = swatch;
                         return gl;
                     });
                     var groups = self._rowGroups(spec.data && spec.data.values || [], cf);
@@ -4404,6 +7617,13 @@ window.AoV = window.AoV || {
                     if (dodged === null && c && typeof c.field === 'string' && !l._keep_color &&
                             !self._fixedMarkColor(l)) dodged = c.field;
                 });
+                // A ribbon without a colour mapping has its interval drawing
+                // on slots tagged `_undodged` (src/ribbon_view.jl): a new
+                // colour dodges it.
+                if (dodged === null && cf) layers.forEach(function(l) {
+                    if (l && l.encoding && l._undodged && !l.encoding.xOffset)
+                        l.encoding.xOffset = {field: cf, type: 'nominal'};
+                });
                 layers.forEach(function(l) {
                     if (!l || !l.encoding || dodged === null || dodged === cf) return;
                     ['xOffset', 'yOffset'].forEach(function(ch) {
@@ -4415,9 +7635,11 @@ window.AoV = window.AoV || {
                 // A ribbon's interval drawing on the ribbon's own x axis
                 // dodges with a `calculate` (`_aov.dodgeX`,
                 // src/ribbon_view.jl): rebuilt for the new colour's groups,
-                // or undone without a colour.
+                // or undone without a colour. A ribbon without a colour
+                // mapping has an undodged recipe (`by` null), which a new
+                // colour dodges.
                 var dx = spec._aov && spec._aov.dodgeX;
-                if (dx && dodged !== null && dodged === dx.by && dodged !== cf) {
+                if (dx && dodged === (dx.by || null) && dodged !== (cf || null)) {
                     var dxRows = (spec.data && spec.data.values) || [];
                     var dxDomain = null;
                     layers.forEach(function(l) {
@@ -4445,7 +7667,8 @@ window.AoV = window.AoV || {
                     if (l._keep_color) return;  // layer-fixed color (field outside remappable dims)
                     if (self._fixedMarkColor(l)) return;
                     if (cf) {
-                        l.encoding.color = self._remappedColor(l.encoding.color, cf, _fieldTitle(cf));
+                        l.encoding.color = self._swatchColor(l._aovSwatch,
+                            self._remappedColor(l.encoding.color, cf, _fieldTitle(cf)));
                     } else {
                         delete l.encoding.color;
                     }
@@ -4455,7 +7678,8 @@ window.AoV = window.AoV || {
                             return t.type !== 'nominal' || t.field === (spec.facet && spec.facet.row && spec.facet.row.field) ||
                                    t.field === (spec.facet && spec.facet.column && spec.facet.column.field);
                         });
-                        if (cf) l.encoding.tooltip.push({field: cf, type: 'nominal'});
+                        // Named by its picker label, as the axis remap below names its row.
+                        if (cf) l.encoding.tooltip.push({field: cf, type: 'nominal', title: _fieldTitle(cf)});
                     }
                 });
             }
@@ -4555,11 +7779,12 @@ window.AoV = window.AoV || {
             facetResolve(false);
             if (!spec.layer) {
                 if (spec._aov && spec._aov.fitWidth) {
-                    // Single-view: use VL native responsive width
+                    // Restore measured complete-figure fitting, as
+                    // `_embed_spec` does; height remains the plot area's.
                     spec.width = 'container';
-                    spec.autosize = {type: 'fit', contains: 'padding'};
+                    spec.autosize = {type: 'pad', contains: 'padding'};
                     var kept = {};
-                    ['frame', 'link'].forEach(function(k) { if (spec._aov[k]) kept[k] = spec._aov[k]; });
+                    ['frame', 'link', 'readout', 'select'].forEach(function(k) { if (spec._aov[k] !== undefined) kept[k] = spec._aov[k]; });
                     delete spec._aov;
                     if (Object.keys(kept).length) spec._aov = kept;
                 }
@@ -4663,7 +7888,6 @@ window.AoV = window.AoV || {
                 if (!enc || !enc[axis] || typeof enc[axis] !== 'object') return;
                 var oldField = enc[axis].field;
                 if (oldField === undefined) return;
-                enc[axis].field = newField;
                 if (newType) {
                     enc[axis].type = newType;
                     // When the axis type flips from quantitative to nominal, a log/sqrt
@@ -4676,6 +7900,8 @@ window.AoV = window.AoV || {
                         }
                     }
                 }
+                self._clearRemappedAxisDomain(enc[axis], newField);
+                enc[axis].field = newField;
                 enc[axis].title = _fieldTitle(newField);
                 var tt = enc.tooltip;
                 if (Array.isArray(tt)) {
@@ -4696,6 +7922,6 @@ window.AoV = window.AoV || {
         // (color mutations need no broadcast — see _broadcastCrossSource).
         this._broadcastCrossSource(spec);
 
-        return spec;
+        return this._fitPanelLabels(spec);
     }
 };

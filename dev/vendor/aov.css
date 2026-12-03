@@ -22,8 +22,8 @@
        The total sits in a slot as wide as its column's widest total (set by
        the runtime, `_cellAlign`), right-aligned with equal-width digits, so
        every chart of the column starts at the same x. */
-    td.aov-cells { white-space: nowrap; }
-    td.aov-cells > .aov-cell-total { display: inline-block; text-align: end; font-variant-numeric: tabular-nums; }
+    .aov-cells { white-space: nowrap; }
+    .aov-cells > .aov-cell-total { display: inline-block; text-align: end; font-variant-numeric: tabular-nums; }
     /* config(frame=…) player after a plot: play/pause, slider, frame label. */
     .aov-frame { display: flex; align-items: center; gap: 0.5em; margin: 0.25em 0; }
     .aov-frame > .aov-frame-play { width: auto; margin: 0; padding: 0.2em 0.7em; line-height: 1.2; }
@@ -54,6 +54,13 @@
         box-shadow: var(--pico-box-shadow);
     }
     input.aov-frame-slider:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+    /* A zoomed map's reset button (the runtime's _zoomResetControl), over the
+       map's top-left corner. The runtime sets its colours inline (the page's
+       text on its background); these rules keep Pico's azure focus ring and
+       shadow off it and give it a text-colour ring instead. */
+    button.aov-zoom-reset,
+    button.aov-zoom-reset:is(:hover, :active, :focus) { --pico-box-shadow: none; box-shadow: none; }
+    button.aov-zoom-reset:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
     /* A focused or dragged Pico thumb keeps Pico's idle slate. */
     input.aov-frame-slider {
         color: inherit; accent-color: currentColor;
@@ -84,6 +91,35 @@
     }
     div.aov-ribbon-view[role="group"] > button:not(:last-child) {
         border-top-right-radius: 0; border-bottom-right-radius: 0;
+    }
+    /* The "Show intervals" switch (`_intervalControls`): one button, pressed
+       while the intervals show. In a captioned figure it sits in the action
+       row and takes its look; elsewhere it is a compact text-colour outline
+       after the plot (and its ribbon switch), painted through Pico's button
+       variables as the frame player's ▶ is: never the theme's primary colour.
+       Pressed, it is tinted as the ribbon switch's pressed button, for the
+       same AA contrast. */
+    div.aov-intervals { display: inline-flex; width: auto; margin: 0.25em 0; }
+    div.aov-ribbon-view + div.aov-intervals { margin-left: 0.5em; }
+    div.aov-intervals > button,
+    div.aov-intervals > button:is(:hover, :active, :focus) {
+        --pico-background-color: transparent;
+        --pico-color: currentColor;
+        --pico-border-color: color-mix(in srgb, currentColor 40%, transparent);
+        --pico-box-shadow: none;
+    }
+    div.aov-intervals > button:hover { --pico-background-color: color-mix(in srgb, currentColor 10%, transparent); }
+    div.aov-intervals > button:focus-visible { --pico-box-shadow: 0 0 0 2px currentColor; }
+    div.aov-intervals > button {
+        flex: none; width: auto; margin: 0; padding: 0.1rem 0.6rem; font-size: 0.85em;
+        background-color: var(--pico-background-color); color: var(--pico-color);
+        border: 1px solid var(--pico-border-color); border-radius: 0.25rem;
+        box-shadow: var(--pico-box-shadow);
+    }
+    button[data-aov-intervals-for][aria-pressed="true"] {
+        color: color-mix(in srgb, var(--pico-color, currentColor) 70%, var(--pico-contrast, currentColor));
+        background-color: color-mix(in srgb, currentColor 15%, transparent);
+        font-weight: 600;
     }
     /* A caption's download menu (`with_plot_caption`). The runtime sets its
        top and right (`_downloadMenuToggle`). With a fixed left too, the auto
@@ -179,3 +215,25 @@
     .aov-table-frame { width: 100%; max-height: 70vh; overflow: auto; contain: inline-size; }
     .aov-table-frame:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
     @media print { .aov-table-frame { max-height: none; overflow: visible; contain: none; } }
+    /* A data table longer than 1,000 rows shows a page of them, with a pager
+       above and below its frame (the runtime's `_pagedTable`). Pico lays a
+       `nav` out with space between its children and fills every `button`;
+       these rules outrank both and keep the pager one quiet line of the
+       page's colours. */
+    .aov-table-pager {
+        display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start;
+        gap: 0.25rem 0.35rem; margin: 0.35rem 0; font-size: 0.85em;
+    }
+    .aov-table-pager-range { margin-right: 0.4rem; }
+    .aov-table-pager > button {
+        width: auto; margin: 0; padding: 0.1rem 0.45rem; font-size: inherit; line-height: 1.4;
+        border: 1px solid var(--pico-muted-border-color, color-mix(in srgb, currentColor 30%, transparent));
+        border-radius: 0.2rem; box-shadow: none; background-color: transparent; color: inherit;
+    }
+    .aov-table-pager > button:is(:hover, :focus-visible):not(:disabled) {
+        background-color: color-mix(in srgb, currentColor 12%, transparent);
+    }
+    .aov-table-pager > button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+    .aov-table-pager > button[aria-current="page"] { font-weight: bold; border-color: currentColor; }
+    .aov-table-pager > button:disabled { opacity: 0.45; cursor: default; }
+    .aov-table-pages-note { margin: 0.25rem 0 0; font-size: 0.85em; color: var(--pico-muted-color, inherit); }
