@@ -76,26 +76,8 @@ _display_traced_parts(x::StanModel) = begin
     # field the display shows; resolved `dims` and `constraint_values` are not
     # shown, so they are not evaluated.
     scope = _descriptor_scope(x, datacontent)
-    outputs = vcat(
-        _block_output_rows(scope, :parameters, :parameter),
-        _block_output_rows(scope, :transformed_parameters, :transformed_parameter),
-        _block_output_rows(scope, :generated_quantities, :generated_quantity),
-    )
-
-    observed = _observed_bases(block(x, :model), Set{Symbol}())
-    for output in outputs
-        output.source === nothing || push!(observed, output.source)
-    end
-
-    inputs = _input_rows(datacontent, observed)
-
-    operations = Symbol[:transpile, :instantiate]
-    any(output -> output.kind === :parameter, outputs) &&
-        !isempty(_observed_bases(block(x, :model), Set{Symbol}())) &&
-        push!(operations, :fit)
-    any(output -> output.generative === :draw, outputs) && push!(operations, :predict)
-    any(output -> output.generative === :pointwise_loglik, outputs) &&
-        push!(operations, :pointwise_loglik)
+    inputs, outputs = _model_rows(scope)
+    operations = [op.name for op in _derive_operations(x, inputs, outputs)]
 
     (; inputs, outputs, operations, blocks=_display_block_counts(x))
 end
