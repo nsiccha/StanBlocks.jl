@@ -4,6 +4,14 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.80
+
+- Serialize Boolean data as integer `0`/`1`, matching its Stan integer type.
+  Scalars, dense arrays of any rank, bit arrays, views, ragged carriers,
+  tuple fields, table columns and rebound data share the conversion. Stan's
+  JSON reader previously rejected their `true`/`false` tokens. Ordinary
+  integer and floating-point vectors retain their existing no-copy path.
+
 ## v0.2.79
 
 - Use LogExpFunctions for the Julia implementations of `log_inv_logit`,
