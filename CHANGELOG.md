@@ -4,6 +4,13 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.82
+
+- Return a structured parse diagnostic when Julia's `Meta.ParseError` has no
+  parser details, including errors about extra input after an expression.
+  Preserve the caller's source label and error message, with unknown line and
+  column, instead of throwing while reporting the original error.
+
 ## v0.2.81
 
 - Restore native Stan `target +=` emission for circular parameters. Compiler

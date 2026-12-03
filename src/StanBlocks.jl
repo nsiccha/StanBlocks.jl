@@ -112,7 +112,8 @@ Stable SLIC codes are `:slic_parse_error`, `:slic_trace_error`, and
 diagnostic(::Any; source_part=nothing, line_offset=0) = nothing
 function diagnostic(err::Base.Meta.ParseError; source_part=nothing, line_offset=0)
     details = err.detail
-    idx = findfirst(d -> d.level === :error, details.diagnostics)
+    # Meta.parse can reject trailing input without a JuliaSyntax error record.
+    idx = isnothing(details) ? nothing : findfirst(d -> d.level === :error, details.diagnostics)
     idx === nothing && return _adjust_diagnostic(
         StanBlocksDiagnostic(
             _diagnostic_source_part(source_part), nothing, nothing,
