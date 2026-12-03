@@ -13,7 +13,7 @@ on:
       - dev
       - devibe
   pull_request:
-    types: [opened, edited]
+    types: [opened, synchronize, reopened]
 
 # needed to allow julia-actions/cache to delete old caches that it has created
 permissions:
@@ -58,17 +58,15 @@ jobs:
       # DynamicObjects.jl.
       fail-fast: false
       matrix:
-        julia-version: ['lts', '1', 'pre']
-        julia-arch: [x64]
+        julia-version: ['1.10', '1', 'pre']
         os: [ubuntu-latest, windows-latest, macOS-latest]
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
-          arch: ${{ matrix.julia-arch }}
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
       # `julia-buildpkg` instantiates the PACKAGE project (`.`), not `test/`.
       # The suite runs out of `test/Project.toml` (TestItemRunner lives there),
       # so that env needs its own instantiate with the package developed into
@@ -93,14 +91,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        julia-version: ['lts', '1']
+        julia-version: ['1.10', '1']
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: julia-actions/setup-julia@v2
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
       - name: Instantiate test environment
         run: julia --project=test test/ci_instantiate.jl
       # `instantiate` compiles each model through BridgeStan's Makefile, which
@@ -121,22 +119,22 @@ jobs:
           . /etc/os-release
           echo "NATIVE_TOOLCHAIN=${ID}${VERSION_ID}-gcc$(g++ -dumpfullversion)-glibc$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" >> "$GITHUB_ENV"
       - name: Cache BridgeStan toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.bridgestan
           key: bridgestan-v4-${{ runner.os }}-${{ env.NATIVE_TOOLCHAIN }}-${{ hashFiles('Project.toml') }}
           restore-keys: bridgestan-v4-${{ runner.os }}-${{ env.NATIVE_TOOLCHAIN }}-
       - name: Download BridgeStan
         run: julia --project=test -e 'using BridgeStan; path = BridgeStan.get_bridgestan_path(; download=true); stanc = joinpath(path, "bin", "stanc"); isfile(stanc) || run(`make -C $path bin/stanc`); isfile(stanc) || error("BridgeStan setup has no stanc binary at $stanc"); open(ENV["GITHUB_ENV"], "a") do io; println(io, "BRIDGESTAN=", path); println(io, "STANC_PATH=", stanc); end; println(path)'
-      # Compiled models land in `tmp/<hash(stan_code)>.stan` + its shared
-      # library, keyed by a hash of the GENERATED SOURCE — so a model whose Stan
-      # is unchanged reuses its build across runs. Partial hits are the norm and
-      # are still worth having; the key is per-run so each run refreshes it.
+      # Use the same explicit directory when compiling and restoring models.
+      # StanBlocks keys each build by its source, compiler and build options.
+      - name: Select the compiled-model directory
+        run: echo "STANBLOCKS_BUILD_DIR=${RUNNER_TEMP}/stanblocks" >> "$GITHUB_ENV"
       - name: Cache compiled Stan models
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
-          path: tmp
-          key: stanmodels-${{ runner.os }}-${{ matrix.julia-version }}-${{ github.sha }}
-          restore-keys: stanmodels-${{ runner.os }}-${{ matrix.julia-version }}-
+          path: ${{ env.STANBLOCKS_BUILD_DIR }}
+          key: stanmodels-v2-${{ runner.os }}-${{ env.NATIVE_TOOLCHAIN }}-${{ matrix.julia-version }}-${{ github.sha }}
+          restore-keys: stanmodels-v2-${{ runner.os }}-${{ env.NATIVE_TOOLCHAIN }}-${{ matrix.julia-version }}-
       - name: Run Stan-toolchain tests
         run: julia --project=test -e 'include("test/runtests.jl")'

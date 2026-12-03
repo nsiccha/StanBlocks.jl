@@ -1,9 +1,11 @@
 [deps]
 BridgeStan = "c88b6f0a-829e-4b0b-94b7-f06ab5908f5a"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 PosteriorDB = "1c4bc282-d2f5-44f9-b6d1-8c4424a23ad4"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 QuadGK = "1fd47b50-473d-5c70-9696-f719f8f3bcdc"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 StanBlocks = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
@@ -12,4 +14,6 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
 
 [sources]
+StanBlocks = {path = ".."}
+PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 BridgeStan = {url = "https://github.com/nsiccha/bridgestan", subdir = "julia", rev = "4c25f569aafe9e651db4c62197ad40f5f987ec47"}

@@ -4,6 +4,23 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.78
+
+- Keep descriptor metadata evaluation inside the SLIC definition read boundary,
+  so older tasks can evaluate bounds from newly published Julia-backed helpers.
+- Support OrderedCollections 2 and PosteriorDB 0.7. Declare InteractiveUtils in
+  the isolated test environment used by the existing helper inference checks.
+- Refresh the optional ReactiveKernels integration and documentation sources.
+  Documentation uses the current VitePress template and its paired Node/npm
+  provider, preserving Stan highlighting and scientific figures.
+- Adopt the current PrecompileTools fork with Julia 1.10 support in maintained
+  app, docs and test environments. Keep an explicit Julia 1.10 CI lane and cache
+  compiled models in the directory the compiler actually uses.
+- Run CI for updated and reopened pull requests, using each runner's native
+  Julia architecture, including Apple Silicon macOS runners.
+- Prepare dependency-update automation for all maintained environments on
+  `devibe`, with its registration on the GitHub default branch.
+
 ## v0.2.77
 
 - Escape reserved Stan variable names deterministically, including flattened

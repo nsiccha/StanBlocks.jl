@@ -10,6 +10,7 @@ HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 PosteriorDB = "1c4bc282-d2f5-44f9-b6d1-8c4424a23ad4"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 StanBlocks = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
 StanLogDensityProblems = "a545de4d-8dba-46db-9d34-4e41d3f07807"
@@ -19,3 +20,7 @@ Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
 [compat]
 BridgeStan = "2.9"
+
+[sources.PrecompileTools]
+rev = "e1198b45970f68eb507df5088696ce49684c7eff"
+url = "https://github.com/nsiccha/PrecompileTools.jl"

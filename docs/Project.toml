@@ -8,7 +8,8 @@ DynamicObjects = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
 HTMX = "27f3e1ef-6ef8-44dc-9e9a-2fb23ed44e83"
 HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
-NodeJS_20_jll = "c7aee132-11e1-519c-8219-0a43005e73c2"
+NodeJS = "2bd173c7-0d6d-553b-b6af-13a54713934c"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 StanBlocks = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
 Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
@@ -16,29 +17,41 @@ Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 AlgebraOfVega = "0.2.29"
 Distributions = "0.25"
 Documenter = "1"
-DocumenterVitepress = "0.2, 0.3"
+DocumenterVitepress = "0.3.14"
 LogDensityProblems = "2"
-NodeJS_20_jll = "20"
+NodeJS = "2.0.2"
 
 [sources.AlgebraOfVega]
-rev = "f96a064557589494d2a1b6ae75c16449758009fb"
+rev = "cfc84f6c00f9fb99c3d77957ddd7cbeebfd355dc"
 url = "https://github.com/nsiccha/AlgebraOfVega.jl"
 
 [sources.DynamicObjects]
-rev = "fc41273bce8b3aaf736bb0b23c36c97e773a1c7c"
+rev = "5c4b647783416c4f736c893c6d5ff9de4c270adf"
 url = "https://github.com/nsiccha/DynamicObjects.jl"
 
 [sources.HTMX]
-rev = "0b8dc2f94e879bf31237bd28e751cf2ebc8d95f6"
+rev = "a8a5076fa4f9328f8146c647c927d8a725155204"
 url = "https://github.com/nsiccha/HTMX.jl"
 
 [sources.HTMXObjects]
-rev = "0dce4099357c224236ca9b9a2f7d2dfd0e3334b7"
+rev = "95e6eeee9f9462fd73a6709e6b2a7e0330d35a2f"
 url = "https://github.com/nsiccha/HTMXObjects.jl"
 
 [sources.StanBlocks]
 path = ".."
 
 [sources.Treebars]
-rev = "e03f2c7be5579fafce38d8759b531a6e22996ba5"
+rev = "31cc2e903595c458066ecce6982b3d865f681039"
 url = "https://github.com/nsiccha/Treebars.jl"
+
+[sources.DocumenterVitepress]
+rev = "35f9df9da53662dfc20d7ee2f7dcc0d243e60073"
+url = "https://github.com/nsiccha/DocumenterVitepress.jl"
+
+[sources.NodeJS]
+rev = "0d6d10698fac72c61f7094bfbe4b65f67330d84c"
+url = "https://github.com/nsiccha/NodeJS.jl"
+
+[sources.PrecompileTools]
+rev = "e1198b45970f68eb507df5088696ce49684c7eff"
+url = "https://github.com/nsiccha/PrecompileTools.jl"
