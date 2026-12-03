@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "9755125e911cc46357d9e5156450b1cc8da531a4"
+project_hash = "9a3f7f9f5cb55a3e501ad3253cd9739a42fd6c36"
 
 [[deps.ArgCheck]]
 git-tree-sha1 = "f9e9a66c9b7be1ad7372bbd9b062d9230c30c5ce"
@@ -74,6 +74,10 @@ version = "1.0.0"
 deps = ["Printf"]
 uuid = "ade2ca70-3891-5945-98fb-dc099432e06a"
 
+[[deps.Distributed]]
+deps = ["Random", "Serialization", "Sockets"]
+uuid = "8ba89e20-285c-5b6f-9357-94700520ee1b"
+
 [[deps.DocStringExtensions]]
 git-tree-sha1 = "38ef52f18cbdfa783ec6c25acc23fb1e8525ec16"
 uuid = "ffbed154-4ef7-542d-bbb7-c09d3a79fcae"
@@ -85,12 +89,12 @@ uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 version = "1.6.0"
 
 [[deps.DynamicObjects]]
-deps = ["Mmap", "SHA", "ScopedValues", "Serialization", "Treebars"]
-git-tree-sha1 = "80097f56265624f057e110f16f44af6800002732"
-repo-rev = "bad865e9a87f29116d5cfbcf36352a0555076e09"
+deps = ["Malt", "Mmap", "OrderedCollections", "PrecompileTools", "SHA", "ScopedValues", "Serialization", "Treebars"]
+git-tree-sha1 = "0ae3028b87847761ca253579de21b68aeaf1e65d"
+repo-rev = "5c4b647783416c4f736c893c6d5ff9de4c270adf"
 repo-url = "https://github.com/nsiccha/DynamicObjects.jl.git"
 uuid = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
-version = "0.5.0"
+version = "0.5.55"
 
     [deps.DynamicObjects.extensions]
     DataFramesArrowExt = ["Arrow", "DataFrames"]
@@ -108,20 +112,20 @@ version = "1.0.7"
 uuid = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 
 [[deps.HTMX]]
-deps = ["Markdown", "OrderedCollections"]
-git-tree-sha1 = "c14e0176df5e89037acffebc175327f5bda6152f"
-repo-rev = "4ae6cd023b1db2a692d8c0612e989d7a02a0f661"
+deps = ["Markdown", "OrderedCollections", "PrecompileTools", "ScopedValues"]
+git-tree-sha1 = "4ad6df5743765bb00bb9b7ec9d1e74ec7ecaa4db"
+repo-rev = "a8a5076fa4f9328f8146c647c927d8a725155204"
 repo-url = "https://github.com/nsiccha/HTMX.jl.git"
 uuid = "27f3e1ef-6ef8-44dc-9e9a-2fb23ed44e83"
-version = "1.1.0"
+version = "1.4.5"
 
 [[deps.HTMXObjects]]
-deps = ["CodecZlib", "CommonMark", "Dates", "DynamicObjects", "HTMX", "HTTP", "LazyArtifacts", "LibGit2", "Random", "Sockets", "Tables"]
-git-tree-sha1 = "37bb3994fb5d063bd6d4d91b46c11379fe004ebd"
-repo-rev = "6ad33d8816c24881dc0eb5978c25b3dd1af05974"
+deps = ["Base64", "CodecZlib", "CommonMark", "Dates", "DynamicObjects", "HTMX", "HTTP", "IntervalSets", "JSON", "LazyArtifacts", "LibGit2", "MIMEs", "Markdown", "PrecompileTools", "REPL", "Random", "ScopedValues", "Sockets", "Tables"]
+git-tree-sha1 = "78f5d68a65fc6da9e84c503a732655d96d36796a"
+repo-rev = "95e6eeee9f9462fd73a6709e6b2a7e0330d35a2f"
 repo-url = "https://github.com/nsiccha/HTMXObjects.jl.git"
 uuid = "b12ef442-5798-4353-80f3-9562b03a0cb6"
-version = "0.1.0"
+version = "0.1.222"
 weakdeps = ["Treebars"]
 
     [deps.HTMXObjects.extensions]
@@ -146,6 +150,23 @@ version = "0.1.5"
 [[deps.InteractiveUtils]]
 deps = ["Markdown"]
 uuid = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+
+[[deps.IntervalSets]]
+git-tree-sha1 = "0db6aea5b64caa1c47e9fdd27394f0296f05e8bf"
+uuid = "8197267c-284f-5f27-9208-e0e47529a953"
+version = "0.7.15"
+
+    [deps.IntervalSets.extensions]
+    IntervalSetsMakieExt = "Makie"
+    IntervalSetsRandomExt = "Random"
+    IntervalSetsRecipesBaseExt = "RecipesBase"
+    IntervalSetsStatisticsExt = "Statistics"
+
+    [deps.IntervalSets.weakdeps]
+    Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
+    Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+    RecipesBase = "3cdcf5f2-1ef4-517c-9805-6587b60abb01"
+    Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
 [[deps.IrrationalConstants]]
 git-tree-sha1 = "d22e8bdb3f03c300a103ff23c0dd5a654c6701de"
@@ -247,6 +268,17 @@ version = "1.0.3"
 [[deps.Logging]]
 uuid = "56ddb016-857b-54e1-b83d-db4d58db5568"
 
+[[deps.MIMEs]]
+git-tree-sha1 = "c64d943587f7187e751162b3b84445bbbd79f691"
+uuid = "6c6e2e6c-3030-632d-7369-2d6c69616d65"
+version = "1.1.0"
+
+[[deps.Malt]]
+deps = ["Distributed", "Logging", "RelocatableFolders", "Serialization", "Sockets"]
+git-tree-sha1 = "3b0e05e491f2b32da90009fc6669ab8281d64533"
+uuid = "36869731-bdee-424d-aa32-cab38c994e3b"
+version = "1.5.0"
+
 [[deps.Markdown]]
 deps = ["Base64"]
 uuid = "d6f4376e-aef5-505a-96c1-9c027394607a"
@@ -312,16 +344,18 @@ uuid = "1c4bc282-d2f5-44f9-b6d1-8c4424a23ad4"
 version = "0.6.4"
 
 [[deps.PosteriorDBWeb]]
-deps = ["BridgeStan", "DynamicObjects", "HTMX", "HTMXObjects", "LinearAlgebra", "LogDensityProblems", "PosteriorDB", "Random", "StanBlocks", "StanLogDensityProblems", "Statistics", "Test", "Treebars"]
+deps = ["BridgeStan", "DynamicObjects", "HTMX", "HTMXObjects", "LinearAlgebra", "LogDensityProblems", "PosteriorDB", "PrecompileTools", "Random", "StanBlocks", "StanLogDensityProblems", "Statistics", "Test", "Treebars"]
 path = ".."
 uuid = "31c8aad0-91df-441c-b3fa-18c2cd13f2a8"
 version = "0.1.0"
 
 [[deps.PrecompileTools]]
 deps = ["Preferences"]
-git-tree-sha1 = "5aa36f7049a63a1528fe8f7c3f2113413ffd4e1f"
+git-tree-sha1 = "a1b40ef24cff779b185484e148326c914c015729"
+repo-rev = "e1198b45970f68eb507df5088696ce49684c7eff"
+repo-url = "https://github.com/nsiccha/PrecompileTools.jl.git"
 uuid = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
-version = "1.2.1"
+version = "1.4.0"
 
 [[deps.Preferences]]
 deps = ["TOML"]
@@ -341,6 +375,12 @@ uuid = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
 deps = ["SHA"]
 uuid = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 
+[[deps.RelocatableFolders]]
+deps = ["SHA", "Scratch"]
+git-tree-sha1 = "ffdaf70d81cf6ff22c2b6e733c900c3321cab864"
+uuid = "05181044-ff0b-4ac5-8273-598c1e38db00"
+version = "1.0.1"
+
 [[deps.Reseau]]
 deps = ["NetworkOptions", "OpenSSL_jll", "PrecompileTools", "Random", "SHA"]
 git-tree-sha1 = "c1332beecf9cf267e99b83ab878a3460f047964f"
@@ -356,6 +396,12 @@ deps = ["HashArrayMappedTries", "Logging"]
 git-tree-sha1 = "67a144433c4ce877ee6d1ada69a124d6b1ecf7be"
 uuid = "7e506255-f358-4e82-b7e4-beb19740aa63"
 version = "1.6.2"
+
+[[deps.Scratch]]
+deps = ["Dates"]
+git-tree-sha1 = "9b81b8393e50b7d4e6d0a9f14e192294d3b7c109"
+uuid = "6c6a2e73-6563-6170-7368-637461726353"
+version = "1.3.0"
 
 [[deps.Serialization]]
 uuid = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
@@ -384,7 +430,7 @@ version = "2.9.1"
 deps = ["BridgeStan", "FileWatching", "JSON", "LinearAlgebra", "LogDensityProblems", "Markdown", "OrderedCollections", "SHA", "SpecialFunctions", "StanLogDensityProblems", "StaticArrays", "Statistics", "Tables"]
 path = "../.."
 uuid = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
-version = "0.2.51"
+version = "0.2.78"
 
     [deps.StanBlocks.extensions]
     PosteriorDBExt = "PosteriorDB"
@@ -493,12 +539,12 @@ uuid = "3bb67fe8-82b1-5028-8e26-92a6c54297fa"
 version = "0.11.3"
 
 [[deps.Treebars]]
-deps = ["Dates", "OrderedCollections"]
-git-tree-sha1 = "69c8517562abb403c0b2a6fa18a6aad6a073789d"
-repo-rev = "2386bb179601cc61d5e5dac70a5ecaa7075ddcc0"
+deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
+git-tree-sha1 = "88d947712802a7d82c315ea1335422f77f89ec6b"
+repo-rev = "31cc2e903595c458066ecce6982b3d865f681039"
 repo-url = "https://github.com/nsiccha/Treebars.jl.git"
 uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
-version = "0.1.0"
+version = "0.1.7"
 
     [deps.Treebars.extensions]
     HTMXObjectsExt = ["HTMXObjects", "HTTP"]

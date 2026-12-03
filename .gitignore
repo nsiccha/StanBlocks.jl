@@ -27,6 +27,7 @@ docs/src/public/live-*/
 Manifest.toml
 !web/Manifest.toml
 !web/app/Manifest.toml
+!docs/Manifest.toml
 
 *.pb.gz
 .vscode
