@@ -41,7 +41,7 @@ url = "https://github.com/nsiccha/HTMXObjects.jl"
 path = ".."
 
 [sources.Treebars]
-rev = "31cc2e903595c458066ecce6982b3d865f681039"
+rev = "ca6bc934c109ce6329a39cbaff99ec6e434e92ea"
 url = "https://github.com/nsiccha/Treebars.jl"
 
 [sources.DocumenterVitepress]

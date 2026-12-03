@@ -569,11 +569,11 @@ version = "0.11.3"
 
 [[deps.Treebars]]
 deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
-git-tree-sha1 = "88d947712802a7d82c315ea1335422f77f89ec6b"
-repo-rev = "31cc2e903595c458066ecce6982b3d865f681039"
+git-tree-sha1 = "0b3155da4e891d46b38509b4d24f3267035f018e"
+repo-rev = "ca6bc934c109ce6329a39cbaff99ec6e434e92ea"
 repo-url = "https://github.com/nsiccha/Treebars.jl.git"
 uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
-version = "0.1.7"
+version = "0.1.8"
 
     [deps.Treebars.extensions]
     HTMXObjectsExt = ["HTMXObjects", "HTTP"]
