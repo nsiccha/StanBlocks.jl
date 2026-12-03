@@ -37,7 +37,13 @@ end
 stan_code(x::SlicModel) = stan_code(stan_model(x))
 prepare_for_stan(x::Dict) = Dict(key => prepare_for_stan(value) for (key, value) in x)
 prepare_for_stan(x::Number) = x
-prepare_for_stan(x::AbstractVector{<:Number}) = x
+prepare_for_stan(x::Bool) = Int(x)
+# Bool data has Stan's integer type, but Stan's JSON reader rejects Boolean
+# tokens. Normalize every numeric array whose element type can contain Bool,
+# including abstract Real/Integer arrays; concrete non-Bool arrays stay shared.
+_stan_numeric_data(x::AbstractArray{T}) where {T<:Number} =
+    Bool <: T ? map(prepare_for_stan, x) : x
+prepare_for_stan(x::AbstractVector{<:Number}) = _stan_numeric_data(x)
 prepare_for_stan(x::AbstractVector{T}) where {T >: Missing} = error(
     "prepare_for_stan: data vector has eltype $(eltype(x)) (contains Missing). " *
     "Partly-missing vectors are split by the SLIC tracer at tracing time; by the " *
@@ -45,11 +51,11 @@ prepare_for_stan(x::AbstractVector{T}) where {T >: Missing} = error(
     "sub-vector (*_obs). If you see this error, the vector was not auto-detected — " *
     "check that it was passed as a keyword argument to the SlicModel."
 )
-prepare_for_stan(x::AbstractMatrix{<:Number}) = x'
+prepare_for_stan(x::AbstractMatrix{<:Number}) = _stan_numeric_data(x)'
 # Stan's JSON nests an array by its first index (`A[i][j][k]`), while JSON.jl
 # writes a Julia array's LAST dimension outermost; reversing the dimensions puts
 # `A[i, j, k]` at `A[i][j][k]`. The matrix transpose above is the rank-2 case.
-prepare_for_stan(x::AbstractArray{<:Number}) = permutedims(x, ndims(x):-1:1)
+prepare_for_stan(x::AbstractArray{<:Number}) = permutedims(_stan_numeric_data(x), ndims(x):-1:1)
 prepare_for_stan(x::NamedTuple) = prepare_for_stan(values(x))
 prepare_for_stan(x::Tuple) = prepare_for_stan(Dict(enumerate(x)))
 # A real datum may be non-finite: an observation-shaped censoring bound holds
