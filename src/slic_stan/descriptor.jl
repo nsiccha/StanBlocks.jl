@@ -1218,7 +1218,9 @@ See also [`stan_operation`](@ref StanBlocks.stan_operation),
 `required_inputs`.
 """
 stan_descriptor(x::SlicModel; kwargs...) = stan_descriptor(stan_model(x); kwargs...)
-stan_descriptor(m::StanModel; name=nothing) = begin
+stan_descriptor(m::StanModel; name=nothing) = _with_slic_read() do
+    # Keep metadata evaluation in the same published method world as planning:
+    # data-only dimensions and constraints may call runtime-defined helpers.
     code = stan_code(m)
     data = content(block(m, :data))
 

@@ -109,6 +109,41 @@ end
     @test bundle(1.125).code == expected[1]
 end
 
+@testitem "thread safety: old tasks evaluate newly published descriptor helpers" tags=[:slic, :descriptor, :regression] begin
+    using StanBlocks
+
+    mod = Module(:OldTaskDescriptorDefinitions)
+    Core.eval(mod, :(using StanBlocks))
+    mktemp() do path, io
+        # A regular file prevents any native metadata build from masking a
+        # failure to evaluate the newly published Julia helper.
+        withenv("STANBLOCKS_BUILD_DIR" => path) do
+            ready = Channel{Nothing}(1)
+            models = Channel{Any}(3)
+            old_task = Threads.@spawn begin
+                put!(ready, nothing)
+                [stan_descriptor(take!(models); name=:runtime_metadata) for _ in 1:3]
+            end
+            take!(ready)
+            slic = slic_eval(mod, quote
+                @deffun @juliacompat bound(k::real)::real = sqrt(k)
+                @slic (; k=4.0, y=0.0) begin
+                    a ~ normal(0.0, 1.0; lower=bound(k))
+                    y ~ normal(a, 1.0)
+                end
+            end)
+            traced = stan_model(slic)
+            for model in (slic, traced, traced(; k=9.0))
+                put!(models, model)
+            end
+            descriptors = fetch(old_task)
+            @test [only(o for o in d.outputs if o.name === :a).constraint_values.lower
+                for d in descriptors] == [2.0, 2.0, 3.0]
+            @test all(d -> d.name === :runtime_metadata, descriptors)
+        end
+    end
+end
+
 @testitem "thread safety: parallel readers and exclusive publication" tags=[:slic, :regression] begin
     using StanBlocks
     entered, release = Channel{Nothing}(2), Channel{Nothing}(2)

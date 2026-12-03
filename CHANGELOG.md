@@ -6,6 +6,8 @@ breaking digit).
 
 ## v0.2.78
 
+- Keep descriptor metadata evaluation inside the SLIC definition read boundary,
+  so older tasks can evaluate bounds from newly published Julia-backed helpers.
 - Support OrderedCollections 2 and PosteriorDB 0.7. Declare InteractiveUtils in
   the isolated test environment used by the existing helper inference checks.
 - Refresh the optional ReactiveKernels integration and documentation sources.
