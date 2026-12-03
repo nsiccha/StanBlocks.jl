@@ -10,8 +10,11 @@
              ("test/a_scans.jl", "second a", [:slic]),
              ("test/b_plates.jl", "first b", [:slic, :plate]),
              ("test/c_other.jl", "first c", [:slic, :bridgestan])]
-    picked(args...) = [name for (path, name, tags) in items
-                       if item_matches(parse_test_args(collect(String, args)), path, name, tags)]
+    function picked(args...)
+        selection = parse_test_args(collect(String, args))
+        tally = SelectionTally(selection)
+        return [name for (path, name, tags) in items if record!(tally, path, name, tags)]
+    end
 
     @test picked() == ["first a", "second a", "first b", "first c"]
     @test picked("--file=test/a_scans.jl") == ["first a", "second a"]
@@ -40,9 +43,12 @@ end
         selection = parse_test_args(collect(String, args))
         tally = SelectionTally(selection)
         for (path, name, tags) in items
-            record!(tally, selection, path, name, tags; gate=gate(tags))
+            record!(tally, path, name, tags; gate=gate(tags))
         end
-        return selection_problems(selection, tally)
+        # Keep asserting the package-local diagnostics separately from the
+        # shared validator's unknown-key/empty-selection explanation.
+        return filter(p -> !startswith(p, "ArgumentError: SelectiveTests:"),
+                      selection_problems(selection, tally))
     end
 
     @test isempty(problems())
@@ -101,4 +107,96 @@ end
     @test empty_listing.ok
     @test occursin("would be refused", empty_listing.err)
     @test occursin("`--name=no test item is called this` matches no test item's name", empty_listing.err)
+
+    first_name = "test selection: repeated --file and --name values are alternatives, --tag values all apply"
+    second_name = "test selection: a selection that tests nothing is refused, naming the selectors"
+    first_key = "test/runner_selectors.jl::" * first_name
+    second_key = "test/runner_selectors.jl::" * second_name
+    exact = run_runner("--htmxo-test=" * first_key)
+    @test exact.ok
+    @test occursin(first_name, exact.out)
+    @test !occursin(second_name, exact.out)
+    batch = run_runner("--htmxo-test=" * first_key, "--htmxo-test", second_key,
+                       "--htmxo-test=" * first_key)
+    @test batch.ok
+    @test occursin(first_name, batch.out)
+    @test occursin(second_name, batch.out)
+    catalog = run_runner("--list", "--htmxo-test=" * first_key, "--htmxo-test=" * second_key)
+    @test catalog.ok
+    @test filter(line -> startswith(line, "test/"), split(catalog.out, '\n')) ==
+          [first_key * " [regression]", second_key * " [regression]"]
+    for args in (("--htmxo-test=test/missing.jl::unknown",),
+                 ("--htmxo-test=" * first_key, "--htmxo-test=test/missing.jl::unknown"),
+                 ("--htmxo-test=" * first_key, "--skip-tag=regression"))
+        bad = run_runner(args...)
+        @test !bad.ok
+        @test occursin("refused before any test item ran", bad.err)
+        @test !occursin("Test Summary", bad.out)
+    end
+    bad_catalog = run_runner("--list", "--htmxo-test=test/missing.jl::unknown")
+    @test bad_catalog.ok
+    @test occursin("would be refused", bad_catalog.err)
+    @test occursin("unknown item key", bad_catalog.err)
+
+end
+
+@testitem "test selection: exact batches use shared keys and preserve local filters" tags=[:regression] begin
+    include(joinpath(pkgdir(StanBlocks), "test", "selectors.jl"))
+    using .StanBlocksTestSelectors
+
+    items = [("test/a.jl", "same", [:slic], nothing),
+             ("test/b.jl", "same", [:slic, :native], nothing),
+             ("test/a.jl", raw"literal\name::suffix", [:slic], nothing),
+             ("test/rk.jl", "gated", [:reactivekernels], "STANBLOCKS_TEST_REACTIVEKERNELS"),
+             ("test/symbolics.jl", "gated", [:symbolics], "STANBLOCKS_TEST_SYMBOLICS")]
+    function select(args...)
+        selection = parse_test_args(collect(String, args))
+        tally = SelectionTally(selection)
+        chosen = [(path, name) for (path, name, tags, gate) in items
+                  if record!(tally, path, name, tags; gate)]
+        return (; chosen, tally, problems=selection_problems(selection, tally))
+    end
+    all = select()
+    @test all.chosen == [("test/a.jl", "same"), ("test/b.jl", "same"),
+                         ("test/a.jl", raw"literal\name::suffix")]
+    @test isempty(all.problems)
+    one = select("--htmxo-test=test/a.jl::same")
+    @test one.chosen == [("test/a.jl", "same")]
+    @test isempty(one.problems)
+    batch = select("--htmxo-test=test/b.jl::same", "--htmxo-test", "test/a.jl::same",
+                   "--htmxo-test=test/a.jl::same")
+    @test batch.chosen == [("test/a.jl", "same"), ("test/b.jl", "same")]
+    @test isempty(batch.problems)
+    @test length(batch.tally.exact.requested) == 2
+    @test length(batch.tally.exact.discovered) == 5
+    @test select(raw"--htmxo-test=test\a.jl::literal\name::suffix").chosen ==
+          [("test/a.jl", raw"literal\name::suffix")]
+    # File normalization never changes the exact, case-sensitive item name.
+    @test select("--htmxo-test=test/./a.jl::same").chosen == one.chosen
+    @test any(contains("unknown item key"), select("--htmxo-test=test/a.jl::Same").problems)
+    @test any(contains("unknown item key"), select("--htmxo-test=test/missing.jl::same").problems)
+    mixed = select("--htmxo-test=test/a.jl::same", "--htmxo-test=test/missing.jl::same")
+    @test mixed.chosen == one.chosen
+    @test any(contains("test/missing.jl::same"), mixed.problems)
+    @test select("--htmxo-test=test/a.jl::same", "--htmxo-test=test/b.jl::same",
+                 "--skip-tag=native").chosen == one.chosen
+    @test any(contains("matched zero tests"),
+              select("--htmxo-test=test/a.jl::same", "--tag=native").problems)
+    # Local validation sees the entire catalog, even outside the exact keys.
+    outside = select("--htmxo-test=test/a.jl::same", "--file=a.jl", "--file=b.jl")
+    @test isempty(outside.problems)
+    @test outside.tally.file_hits == [2, 1]
+    @test any(contains("matches no test file"),
+              select("--htmxo-test=test/a.jl::same", "--file=a.jl", "--file=missing").problems)
+    for (file, gate) in (("rk", "STANBLOCKS_TEST_REACTIVEKERNELS"),
+                         ("symbolics", "STANBLOCKS_TEST_SYMBOLICS"))
+        gated = select("--htmxo-test=test/$file.jl::gated")
+        @test isempty(gated.chosen)
+        @test any(contains("1 item(s) that run only when $gate=true"), gated.problems)
+        @test any(contains("matched zero tests"), gated.problems)
+    end
+    for args in (["--htmxo-test"], ["--htmxo-test="], ["--htmxo-test=bad"],
+                 ["--htmxo-test=::name"], ["--htmxo-test=test/a.jl::"])
+        @test_throws Exception parse_test_args(args)
+    end
 end

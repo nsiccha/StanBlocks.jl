@@ -2,11 +2,16 @@
 OutputSignatures = "86cfaae4-1704-4c69-ba62-d919d81ae5f8"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+SelectiveTests = "18e2138f-de80-4938-8692-73036667e34d"
 StanBlocks = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
 
+[compat]
+SelectiveTests = "0.1.1"
+
 [sources]
+SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "fbb9bedbd8710d3284791ab52d1df0361443bbdf"}
 ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "63157151e0b0cb290630bfdf6be6d901e4338221"}
