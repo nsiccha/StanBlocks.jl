@@ -32,6 +32,7 @@ StanBlocksSymbolicsExt = "Symbolics"
 [compat]
 BridgeStan = "2.9"
 Enzyme = "0.13"
+FileWatching = "1.10"
 JSON = "1"
 LogDensityProblems = "2.1"
 LogExpFunctions = "1.0.6"
