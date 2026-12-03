@@ -1038,7 +1038,7 @@ _block_output_rows(scope, blockname::Symbol, kind::Symbol) = begin
     end
     rows
 end
-_block_outputs(scope, blockname::Symbol, kind::Symbol) = [
+_descriptor_output(scope, row) =
     ModelOutput(
         row.name, row.kind, row.type, row.size, row.constraints, row.generative,
         row.source, row.segments, row.groups, _declared_dims(scope, "output", row.name, row.decl),
@@ -1046,8 +1046,6 @@ _block_outputs(scope, blockname::Symbol, kind::Symbol) = [
         _output_fields(scope, row.name, type(row.decl)),
         _stan_identifier(row.name),
     )
-    for row in _block_output_rows(scope, blockname, kind)
-]
 
 # One row per data input, with every `ModelInput` field except
 # `constraint_values`; the semantic display renders these rows.
@@ -1074,6 +1072,23 @@ _input_rows(data, observed) = begin
         )
         for (name, x) in pairs(data)
     ]
+end
+
+# Shared semantic projection for descriptors and display. Resolving dimensions
+# and bounds belongs to descriptor construction, never to this read-only walk.
+_model_rows(scope) = begin
+    outputs = vcat(
+        _block_output_rows(scope, :parameters, :parameter),
+        _block_output_rows(scope, :transformed_parameters, :transformed_parameter),
+        _block_output_rows(scope, :generated_quantities, :generated_quantity),
+    )
+    # Observations come from both live likelihoods and classified twins.
+    # See the two-pass note above `_observed_bases`.
+    observed = _observed_bases(block(scope.m, :model), Set{Symbol}())
+    for output in outputs
+        output.source === nothing || push!(observed, output.source)
+    end
+    (; inputs=_input_rows(scope.data, observed), outputs)
 end
 
 # --- included Stan definitions ----------------------------------------------
@@ -1226,17 +1241,8 @@ stan_descriptor(m::StanModel; name=nothing) = _with_slic_read() do
 
     scope = _descriptor_scope(m, data)
     _descriptor_native!(scope)
-    outputs = vcat(
-        _block_outputs(scope, :parameters, :parameter),
-        _block_outputs(scope, :transformed_parameters, :transformed_parameter),
-        _block_outputs(scope, :generated_quantities, :generated_quantity),
-    )
-    # Observations: pass (1) the model block's `~`, pass (2) the twins just
-    # classified. See the two-pass note above `_observed_bases`.
-    observed = _observed_bases(block(m, :model), Set{Symbol}())
-    for o in outputs
-        o.source === nothing || push!(observed, o.source)
-    end
+    rows = _model_rows(scope)
+    outputs = Tuple(_descriptor_output(scope, row) for row in rows.outputs)
 
     inputs = Tuple(
         ModelInput(
@@ -1245,18 +1251,18 @@ stan_descriptor(m::StanModel; name=nothing) = _with_slic_read() do
             _constraint_values(scope, "input", row.name, row.constraints), row.fields,
             _stan_identifier(row.name),
         )
-        for row in _input_rows(data, observed)
+        for row in rows.inputs
     )
 
     d = ModelDescriptor(
         string(hash(code); base=16),
         something(name, meta(m).name),
         get(meta(m), :docstring, ""),
-        m, inputs, Tuple(outputs), _model_definitions(m, code), (),
+        m, inputs, outputs, _model_definitions(m, code),
+        _derive_operations(m, inputs, outputs),
     )
     _assert_distinct_names(d)
-    ModelDescriptor(d.id, d.name, d.docstring, d.model, d.inputs, d.outputs,
-        d.definitions, _derive_operations(d))
+    d
 end
 
 """
@@ -1384,11 +1390,11 @@ derived.
 The data block itself is wider than this: `d.inputs` also carries the derived
 sizes, so a consumer that wants the full JSON payload can still see them.
 """
-required_inputs(d::ModelDescriptor) =
-    Tuple(i.name for i in d.inputs if !i.inlined && !i.derived)
+required_inputs(d::ModelDescriptor) = _required_inputs(d.inputs)
+_required_inputs(inputs) = Tuple(i.name for i in inputs if !i.inlined && !i.derived)
 
-_outputs_with(d::ModelDescriptor, role::Symbol) =
-    Tuple(o.name for o in d.outputs if o.generative === role)
+_outputs_with(d::ModelDescriptor, role::Symbol) = _outputs_with(d.outputs, role)
+_outputs_with(outputs, role::Symbol) = Tuple(o.name for o in outputs if o.generative === role)
 
 # A model has a likelihood iff some observation actually reaches the `model`
 # block. A cv-held-out observation routes to generated quantities ONLY, so a
@@ -1396,27 +1402,28 @@ _outputs_with(d::ModelDescriptor, role::Symbol) =
 # condition on — it can be instantiated, but calling it a "fit" would be a lie.
 # An embedded-Laplace term (`laplace.jl`) carries its observations' densities
 # into the model block without a `~` of its own.
-_has_likelihood(d::ModelDescriptor) =
-    !isempty(_observed_bases(block(d.model, :model), Set{Symbol}())) ||
-    _has_laplace_term(block(d.model, :model))
-_has_parameters(d::ModelDescriptor) = any(o -> o.kind === :parameter, d.outputs)
+_has_likelihood(m::StanModel) =
+    !isempty(_observed_bases(block(m, :model), Set{Symbol}())) ||
+    _has_laplace_term(block(m, :model))
 
 # --- operations --------------------------------------------------------------
 
-_derive_operations(d::ModelDescriptor) = begin
-    req = required_inputs(d)
-    params = Tuple(o.name for o in d.outputs if o.kind === :parameter)
+# Accept semantic rows as well as resolved descriptor fields, so display uses
+# exactly the same operation rules without evaluating any data-only metadata.
+_derive_operations(m::StanModel, inputs, outputs) = begin
+    req = _required_inputs(inputs)
+    params = Tuple(o.name for o in outputs if o.kind === :parameter)
     ops = ModelOperation[
         ModelOperation(:transpile, "Show Stan code", (), (), _run_transpile),
         ModelOperation(:instantiate, "Compile", req, (), _run_instantiate),
     ]
-    _has_parameters(d) && _has_likelihood(d) && push!(ops,
+    !isempty(params) && _has_likelihood(m) && push!(ops,
         ModelOperation(:fit, "Fit", req, params, _run_instantiate))
-    draws = _outputs_with(d, :draw)
+    draws = _outputs_with(outputs, :draw)
     isempty(draws) || push!(ops,
-        ModelOperation(:predict, "Predict", req, (draws..., _outputs_with(d, :completed)...),
+        ModelOperation(:predict, "Predict", req, (draws..., _outputs_with(outputs, :completed)...),
             _run_generated(:draw)))
-    lls = _outputs_with(d, :pointwise_loglik)
+    lls = _outputs_with(outputs, :pointwise_loglik)
     isempty(lls) || push!(ops,
         ModelOperation(:pointwise_loglik, "Pointwise log-likelihood", req, lls,
             _run_generated(:pointwise_loglik)))
