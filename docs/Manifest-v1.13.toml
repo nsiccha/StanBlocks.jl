@@ -647,10 +647,10 @@ uuid = "efe28fd5-8261-553b-a9e1-b2916fc3738e"
 version = "0.5.6+0"
 
 [[deps.OrderedCollections]]
-git-tree-sha1 = "94ba93778373a53bfd5a0caaf7d809c445292ff4"
+git-tree-sha1 = "b079a6affebde167dad8ffe0d670b53917fbcb68"
 registries = "General"
 uuid = "bac558e1-5e72-5ebc-8fee-abe8a469f55d"
-version = "1.8.2"
+version = "2.0.3"
 
 [[deps.PCRE2_jll]]
 deps = ["Artifacts", "Libdl"]
@@ -858,7 +858,7 @@ version = "2.9.2"
 deps = ["BridgeStan", "FileWatching", "JSON", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "Markdown", "OrderedCollections", "SHA", "SpecialFunctions", "StanLogDensityProblems", "StaticArrays", "Statistics", "Tables"]
 path = ".."
 uuid = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
-version = "0.2.80"
+version = "0.2.81"
 
     [deps.StanBlocks.extensions]
     PosteriorDBExt = "PosteriorDB"
@@ -886,10 +886,10 @@ version = "0.1.15"
 
 [[deps.StaticArrays]]
 deps = ["LinearAlgebra", "PrecompileTools", "Random", "StaticArraysCore"]
-git-tree-sha1 = "c8bf24c3f713c724e7bceaf9d0bb6729dbd3c8cc"
+git-tree-sha1 = "e2d2ac3446375f17ddd340b197c2ea9fffbb6daa"
 registries = "General"
 uuid = "90137ffa-7385-5640-81b9-e52037218182"
-version = "1.9.25"
+version = "1.9.26"
 
     [deps.StaticArrays.extensions]
     StaticArraysChainRulesCoreExt = "ChainRulesCore"
