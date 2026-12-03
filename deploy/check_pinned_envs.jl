@@ -32,8 +32,9 @@ ext_map(x::AbstractDict) =
     Dict{String,Set{String}}(k => Set{String}(v isa AbstractString ? [v] : v) for (k, v) in x)
 
 function tracked_manifests(root)
-    out = read(`git -C $root ls-files -z -- '*Manifest.toml'`, String)
-    sort!(filter(f -> basename(f) == "Manifest.toml", split(out, '\0'; keepempty=false)))
+    out = read(`git -C $root ls-files -z -- '*Manifest*.toml'`, String)
+    sort!(filter(f -> occursin(r"^(Julia)?Manifest(-v\d+\.\d+)?\.toml$", basename(f)),
+                 split(out, '\0'; keepempty=false)))
 end
 
 inside(root, path) = !startswith(relpath(path, root), "..")
@@ -52,8 +53,8 @@ function check_manifest(root, rel, problems)
     env = dirname(joinpath(root, rel))
     envrel = relpath(env, root)
     manifest = TOML.parsefile(joinpath(root, rel))
-    get(manifest, "manifest_format", "1.0") == "2.0" ||
-        error("$rel: manifest_format $(get(manifest, "manifest_format", "1.0")) is not supported by this check; expected 2.0")
+    get(manifest, "manifest_format", "1.0") in ("2.0", "2.1") ||
+        error("$rel: manifest_format $(get(manifest, "manifest_format", "1.0")) is not supported by this check; expected 2.0 or 2.1")
     entries = get(manifest, "deps", Dict{String,Any}())
     envproject = project_file(env)
     envproject === nothing && error("$rel: no Project.toml beside it")
@@ -103,12 +104,13 @@ function check(root=ROOT)
     for rel in manifests
         check_manifest(root, rel, problems)
     end
-    isempty(manifests) && println("pinned-envs: no tracked Manifest.toml")
+    isempty(manifests) && println("pinned-envs: no tracked manifests")
     if !isempty(problems)
         envs = join(unique(relpath(dirname(joinpath(root, p)), root) for p in manifests), " ")
         msg = join(["A committed Manifest is out of date with the in-repo packages it develops:";
                     "  - " .* problems;
                     "Re-pin and commit it in the same change (dev-reference §14):";
+                    "  For a versioned lock, select its Julia minor with JULIAUP_CHANNEL.";
                     "  ~/github/nsiccha/Claude/pin-deps.sh $envs";
                     "  git add $(join(manifests, ' '))"], "\n")
         error(msg)

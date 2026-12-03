@@ -25,6 +25,12 @@ assets under `docs/build/`. Fits are not run by the documentation build. The
 golf example reads a content-keyed summary and receipt from `research/golf/`;
 its generator and regeneration instructions live there.
 
+The docs environment carries a Julia 1.10 fallback lockfile and
+`Manifest-v1.13.toml` for Julia 1.13. Julia selects the matching lockfile
+automatically. Refresh both when updating dependencies; their standard-library
+metadata belongs to the Julia version that generated each file. The pinned
+environment check covers both lockfiles.
+
 The previous feature atlas, gallery, model catalogs, historical proposals,
 duplicated golf case and source-port inventories are removed from navigation
 and from `docs/src`. Scientific cases without a checked result are deferred;
