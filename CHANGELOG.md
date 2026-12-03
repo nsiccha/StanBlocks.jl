@@ -14,6 +14,8 @@ breaking digit).
 - Adopt the current PrecompileTools fork with Julia 1.10 support in maintained
   app, docs and test environments. Keep an explicit Julia 1.10 CI lane and cache
   compiled models in the directory the compiler actually uses.
+- Run CI for updated and reopened pull requests, using each runner's native
+  Julia architecture, including Apple Silicon macOS runners.
 - Prepare dependency-update automation for all maintained environments on
   `devibe`, with its registration on the GitHub default branch.
 

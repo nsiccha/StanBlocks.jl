@@ -13,7 +13,7 @@ on:
       - dev
       - devibe
   pull_request:
-    types: [opened, edited]
+    types: [opened, synchronize, reopened]
 
 # needed to allow julia-actions/cache to delete old caches that it has created
 permissions:
@@ -59,7 +59,6 @@ jobs:
       fail-fast: false
       matrix:
         julia-version: ['1.10', '1', 'pre']
-        julia-arch: [x64]
         os: [ubuntu-latest, windows-latest, macOS-latest]
 
     steps:
@@ -67,7 +66,6 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
-          arch: ${{ matrix.julia-arch }}
       - uses: julia-actions/cache@v3
       # `julia-buildpkg` instantiates the PACKAGE project (`.`), not `test/`.
       # The suite runs out of `test/Project.toml` (TestItemRunner lives there),
