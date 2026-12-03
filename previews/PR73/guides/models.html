@@ -9,12 +9,12 @@
     
     <link rel="preload stylesheet" href="/StanBlocks.jl/previews/PR73/assets/style.DOaa3dl6.css" as="style">
     <link rel="preload stylesheet" href="/StanBlocks.jl/previews/PR73/assets/vp-icons.139f4833.css" as="style">
-    <script type="module" src="/StanBlocks.jl/previews/PR73/assets/chunks/metadata.c3d2320a.js"></script>
-    <script type="module" src="/StanBlocks.jl/previews/PR73/assets/app.StEggB0T.js"></script>
+    <script type="module" src="/StanBlocks.jl/previews/PR73/assets/chunks/metadata.45189a51.js"></script>
+    <script type="module" src="/StanBlocks.jl/previews/PR73/assets/app.DgF6ijJt.js"></script>
     <link rel="preload" href="/StanBlocks.jl/previews/PR73/assets/inter-roman-latin.BGqfVNJZ.woff2" as="font" type="font/woff2" crossorigin="">
     <link rel="modulepreload" href="/StanBlocks.jl/previews/PR73/assets/chunks/framework.B-r9M8c3.js">
-    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR73/assets/chunks/theme.DAZQcFN7.js">
-    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR73/assets/guides_models.md.IfHrxMrg.lean.js">
+    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR73/assets/chunks/theme.Ub_JFj_V.js">
+    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR73/assets/guides_models.md.BFoLU0qI.lean.js">
     <script src="/StanBlocks.jl/versions.js"></script>
     <script src="/StanBlocks.jl/previews/PR73/siteinfo.js"></script>
     <meta name="robots" content="noindex, nofollow">
@@ -77,7 +77,7 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    real theta = circular_angle(theta_circular);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">model {</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    slic_var_target_v += circular_radius_log_density(theta_circular);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    target += circular_radius_log_density(theta_circular);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    theta ~ von_mises(mu, kappa);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    y ~ normal(cos(theta), 1.0);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>

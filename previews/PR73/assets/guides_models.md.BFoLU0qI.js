@@ -53,7 +53,7 @@ import{ht as e,kt as t,mt as n,n as r}from"./chunks/framework.B-r9M8c3.js";var i
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    real theta = circular_angle(theta_circular);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">model {</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    slic_var_target_v += circular_radius_log_density(theta_circular);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    target += circular_radius_log_density(theta_circular);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    theta ~ von_mises(mu, kappa);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    y ~ normal(cos(theta), 1.0);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
