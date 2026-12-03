@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "9a3f7f9f5cb55a3e501ad3253cd9739a42fd6c36"
+project_hash = "64fe2dd9b57f0dfc5b1a908ed56e558f22c35132"
 
 [[deps.ArgCheck]]
 git-tree-sha1 = "f9e9a66c9b7be1ad7372bbd9b062d9230c30c5ce"
@@ -188,18 +188,6 @@ version = "1.13.4"
     ArrowTypes = "31f734f8-188a-4ce0-8406-c8a06bd891cd"
     Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 
-[[deps.JSON3]]
-deps = ["Dates", "Mmap", "Parsers", "PrecompileTools", "StructTypes", "UUIDs"]
-git-tree-sha1 = "34a52631602d7233eb1dca1a358ae82b656f9f2a"
-uuid = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
-version = "1.14.4"
-
-    [deps.JSON3.extensions]
-    JSON3ArrowExt = ["ArrowTypes"]
-
-    [deps.JSON3.weakdeps]
-    ArrowTypes = "31f734f8-188a-4ce0-8406-c8a06bd891cd"
-
 [[deps.LazyArtifacts]]
 deps = ["Artifacts", "Pkg"]
 uuid = "4af54fe1-eca0-43a8-85a7-787d91b784e3"
@@ -319,10 +307,10 @@ uuid = "bac558e1-5e72-5ebc-8fee-abe8a469f55d"
 version = "2.0.3"
 
 [[deps.Parsers]]
-deps = ["Dates", "PrecompileTools", "UUIDs"]
-git-tree-sha1 = "2facd7b5863092567d54590997caf8f6db8e0b1e"
+deps = ["Dates", "PrecompileTools"]
+git-tree-sha1 = "e5ae52d1f4f19a9591d615cb0f1ef8d415b40933"
 uuid = "69de0a69-1ddd-5017-9359-2bf0b02dc9f0"
-version = "2.8.11"
+version = "3.0.6"
 
 [[deps.Pkg]]
 deps = ["Artifacts", "Dates", "Downloads", "FileWatching", "LibGit2", "Libdl", "Logging", "Markdown", "Printf", "REPL", "Random", "SHA", "Serialization", "TOML", "Tar", "UUIDs", "p7zip_jll"]
@@ -330,10 +318,12 @@ uuid = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
 version = "1.10.0"
 
 [[deps.PosteriorDB]]
-deps = ["Artifacts", "JSON3", "OrderedCollections", "ZipFile"]
-git-tree-sha1 = "d04d69cc765a5ee11d3593ec951227a4fe3f1427"
+deps = ["Artifacts", "JSON", "OrderedCollections", "ZipFile"]
+git-tree-sha1 = "1afd5a2b1b5631d527362341305cc463a81c91f5"
+repo-rev = "baad98f128b7605de5222b60d58e003349365918"
+repo-url = "https://github.com/nsiccha/PosteriorDB.jl.git"
 uuid = "1c4bc282-d2f5-44f9-b6d1-8c4424a23ad4"
-version = "0.7.1"
+version = "0.7.2"
 
 [[deps.PosteriorDBWeb]]
 deps = ["BridgeStan", "DynamicObjects", "HTMX", "HTMXObjects", "LinearAlgebra", "LogDensityProblems", "PosteriorDB", "PrecompileTools", "Random", "StanBlocks", "StanLogDensityProblems", "Statistics", "Test", "Treebars"]
@@ -467,12 +457,6 @@ version = "1.4.5"
 deps = ["LinearAlgebra", "SparseArrays"]
 uuid = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 version = "1.10.0"
-
-[[deps.StructTypes]]
-deps = ["Dates", "UUIDs"]
-git-tree-sha1 = "fd6a55e88450cb4256e49103a5a243f065c7b781"
-uuid = "856f2bd8-1eba-4b0a-8007-ebc267875bd4"
-version = "1.11.1"
 
 [[deps.StructUtils]]
 deps = ["Dates", "UUIDs"]

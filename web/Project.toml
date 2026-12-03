@@ -24,3 +24,7 @@ BridgeStan = "2.9"
 [sources.PrecompileTools]
 rev = "e1198b45970f68eb507df5088696ce49684c7eff"
 url = "https://github.com/nsiccha/PrecompileTools.jl"
+
+[sources.PosteriorDB]
+rev = "baad98f128b7605de5222b60d58e003349365918"
+url = "https://github.com/nsiccha/PosteriorDB.jl.git"
