@@ -63,8 +63,7 @@ _declare_circular!(b, x; info) = begin
     _declare!(b, free; info)
     push!(block(info, :transformed_parameters),
         CanonicalExpr(:(=), x, stan_call(circular_angle, free)); info)
-    target = StanExpr(:target, StanType(types.real; qual=:parameter))
-    push!(block(info, :model), CanonicalExpr(:+=, target, stan_call(circular_radius_log_density, free)); info)
+    push!(block(info, :model), CanonicalExpr(_target_increment, stan_call(circular_radius_log_density, free)); info)
     nothing
 end
 

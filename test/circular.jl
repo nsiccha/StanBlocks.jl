@@ -1,3 +1,22 @@
+@testitem "slic: circular target increments preserve reserved user bindings" tags=[:slic, :regression, :stanc] begin
+    using StanBlocks
+    fitted = @slic (; y=0.3, slic_var_target_v=0.25) begin
+        target::circular ~ von_mises(0.0, 2.0)
+        angles::circular[2] ~ uniform(-pi, pi)
+        y ~ normal(cos(target) + sum(sin.(angles)) + slic_var_target_v, 1.0)
+    end
+    source = stan_code(fitted)
+    @test occursin("target += circular_radius_log_density(target_circular);", source)
+    @test occursin("target += circular_radius_log_density(angles_circular);", source)
+    @test !occursin("slic_var_target_v +=", source)
+    @test occursin("real slic_var_target_v = circular_angle(target_circular);", source)
+    @test occursin("real slic_var_slic_var_target_v_v;", source)
+    @test StanBlocks.JSON.parse(stan_data_json(fitted))["slic_var_slic_var_target_v_v"] == 0.25
+    result = StanBlocks.stanc_check(source; warn_pedantic=false)
+    @test result.ok
+    result.ok || @info result.output
+end
+
 @testitem "slic: circular declarations preserve angular laws and sampling coordinates" tags=[:slic, :regression, :descriptor, :stanc, :bridgestan] begin
     using StanBlocks, Random, Statistics, StanBlocks.SpecialFunctions
     import BridgeStan
