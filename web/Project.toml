@@ -20,6 +20,7 @@ Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
 [compat]
 BridgeStan = "2.9"
+LinearAlgebra = "<0.0.1, 1"
 
 [sources.PrecompileTools]
 rev = "e1198b45970f68eb507df5088696ce49684c7eff"
