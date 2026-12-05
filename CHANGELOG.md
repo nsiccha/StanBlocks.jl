@@ -4,6 +4,19 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.84
+
+- **Fixed: a parameter named like its distribution family.** `beta ~ beta(2, 2)`,
+  `beta ~ beta(2, 2; lower=0.0, upper=1.0)` and
+  `beta ~ restricted(beta, 2, 2; lower=0.0, upper=1.0)` transpile again; 0.2.83
+  rejected them as a dependency cycle. A call head and the family slot of
+  `truncated`/`censored`/`restricted`/`weighted` name a callee, so they never
+  demand a later `~` statement, and a data input, local or parameter of the same
+  name no longer shadows the function or family there (stanc accepts a variable
+  named like a function). A family slot naming only a value is still refused by
+  the HOF's own check, as before; calling a value with no function of its name
+  reports that the value cannot be called (snag `parameter-named-c73ee917`).
+
 ## v0.2.83
 
 - **New: sampled parameters are visible before their declaring statement.** A model

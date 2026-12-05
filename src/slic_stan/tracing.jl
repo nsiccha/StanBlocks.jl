@@ -762,19 +762,55 @@ _unresolved_module_binding_error(x, mod, Mx) = begin
            "`Irrational`, or define a zero-arg Stan function and call it: " *
            "`@deffun $(x)()::$(tystr) = $(Mx)` then `$(x)()`."
 end
-forward!(x::Symbol; info) = begin
+forward!(x::Symbol; info) = _forward_symbol(x, info, false)
+# A name in CALLEE position (a call head, or the family slot of a distribution
+# HOF such as `restricted(beta, 2, 2)`) names something to call, so only a
+# binding that can be called answers it. Stan has no function-valued variables,
+# and stanc keeps a variable apart from the function of the same name
+# (`real beta; … beta ~ beta(2, 2); phi ~ beta(2, 2);` compiles). So in callee
+# position a data input, local or parameter does not shadow the builtin, module
+# function or sub-model of its name, and a later `~` statement is never demanded:
+# its sampled value is not callable either. Without that, `beta ~ beta(2, 2)`
+# found its own, still-tracing parameter in its call head and failed as a
+# dependency cycle (snag `parameter-named-c73ee917`).
+_forward_callee(x::Symbol, info) = _forward_symbol(x, info, true)
+# The family slot of a distribution HOF looks up a callee the same way, but a
+# name with no callable of its own reads as a value there, demanded like any
+# other read, so the HOF's own check still rejects it: `censored(mu; lower=lo)`
+# reports that it expected a base distribution function token.
+_forward_family_slot(x::Symbol, info) = _forward_symbol(x, info, true; value_fallback=true)
+_forward_family_slot(x, info) = _forward_head(x, info)
+# Function tokens, closures and type tokens can be called; an `anything`-typed
+# binding is not known to be a value. Every other Stan type is a value.
+_uncallable_value(v::StanExpr{<:Any,<:StanType}) = begin
+    T = center_type(v)
+    !(T === types.anything || T <: types.func || T <: types.closure || T <: types.tokenof)
+end
+_uncallable_value(_) = false
+_uncallable_callee_error(x, v, mod) = string(
+    "`", x, "` is a ", type(v), " value here and cannot be called. A call head names a ",
+    "function, a distribution family or a sub-model, and no function `", x, "` exists ",
+    "(builtin, ", mod, " or Main).")
+_forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = begin
+    # A value binding skipped in callee position, named if nothing callable is found.
+    uncallable = nothing
     # A ragged plate logical cell has no dense top-level declaration: the emit
     # context maps it straight to a certified flat-memory slice. Consult that
     # context before ordinary scope lookup so such logical names can resolve
     # while the compiler-owned loop is being traced.
     promoted = _plate_promoted_reference(x, info)
-    promoted === nothing || return promoted
+    if promoted !== nothing
+        callee && _uncallable_value(promoted) ? (uncallable = promoted) : return promoted
+    end
     _resolve_submodel_input!(info, x)
     if x in keys(info)
-        return info[x]
+        value = info[x]
+        callee && _uncallable_value(value) ? (uncallable = value) : return value
     end
-    parameter = _forward_parameter_reference(x, info)
-    parameter === nothing || return parameter
+    if !callee
+        parameter = _forward_parameter_reference(x, info)
+        parameter === nothing || return parameter
+    end
     _is_builtin_name(x) && return forward!(getproperty(builtin, x); info)
     mod = get_module(info)
     if isdefined(mod, x)
@@ -789,6 +825,8 @@ forward!(x::Symbol; info) = begin
         rv === nothing && error(_unresolved_module_binding_error(x, Main, Mx))
         return rv
     end
+    callee && value_fallback && return _forward_symbol(x, info, false)
+    uncallable === nothing || error(_uncallable_callee_error(x, uncallable, mod))
     _is_resultless_plate(info, x) && error(
         "`$(x)` names a plate whose cell collects no result: its do-block ends in a ",
         "`~`/`=` statement or `nothing`, so `$(x)` is not bound. End the cell with the ",

@@ -594,7 +594,12 @@ _forward_call_args(x::CanonicalExpr, resolved_head::StanExpr2{<:types.func}; inf
     i = spec.family_arg
     fam = i <= length(x.args) ? x.args[i] : nothing
     called = _is_canonical_expr(fam) ? _family_value_token(_forward_head(head(fam), info)) : nothing
-    isnothing(called) && return _family_values_tokenized(forward!(x.args; info))
+    # A bare family name resolves as a call head does (`_forward_family_slot`),
+    # so neither a same-named value nor the parameter being sampled captures it:
+    # `beta ~ restricted(beta, 2, 2; …)` (snag `parameter-named-c73ee917`).
+    isnothing(called) && return _family_values_tokenized(map(enumerate(x.args)) do (j, a)
+        j == i && a isa Union{Symbol,GlobalRef} ? _forward_family_slot(a, info) : forward!(a; info)
+    end)
     isempty(fam.kwargs) || error(
         "$(spec.name): the family call `$(nameof(type(called).info.value))(...)` takes " *
         "only positional arguments; keyword argument(s) " *
