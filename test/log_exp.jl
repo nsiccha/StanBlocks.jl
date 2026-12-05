@@ -6,7 +6,7 @@
 end
 
 @testitem "slic: log-exp Julia builtins preserve values and containers" tags=[:slic, :regression] setup=[LogExpJuliaFixtures] begin
-    using StaticArrays
+    using StanBlocks.StaticArrays: SVector
 
     # Independent high-precision formulas check the public Julia call path,
     # including the branch joins and tails where naive Float64 formulas fail.

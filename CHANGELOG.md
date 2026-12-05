@@ -4,6 +4,21 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.86
+
+- **Fixed: a function whose name starts like a later or earlier `~` name.** With
+  `effect ~ plate(…)`, or `effect ~ component(xs)` whose argument is computed in
+  between, 0.2.83 rejected a model that used a function such as `effect_shift`,
+  or the builtin family `beta_binomial` beside a plate `beta`. It reported
+  `Could not find plate` or `Could not find xs`. Functions now keep their names,
+  and looking ahead for a parameter no longer fails on a head it cannot resolve.
+- Reading a plate that collects no result names that reason again. A plate's
+  collected result can be read before the plate with or without a declared type;
+  0.2.83 accepted only the typed form.
+- A statement that reads its own unbound name, such as `y ~ normal(y, 1.0)` or an
+  undeclared `y ~ censored(normal(mu, 1.0); lower=y)`, reports `Could not find y`
+  again instead of a dependency cycle.
+
 ## v0.2.85
 
 - **New: ragged comprehensions in `@deffun` bodies.** A comprehension whose

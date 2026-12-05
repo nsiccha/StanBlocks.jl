@@ -125,18 +125,23 @@ _resolve_submodel_input!(info, name) = begin
     nothing
 end
 
+# The sub-model a later `~` calls, or `nothing` for anything else. This only looks
+# ahead, so a head that names nothing is not an error here: `plate` is syntax, not
+# a binding, and an unknown family is reported where its own statement is traced.
 _parameter_callee(rhs::Union{SlicModel,SubmodelFn}, info) = rhs
 _parameter_callee(rhs::Union{Symbol,GlobalRef}, info) = begin
-    callee = _forward_head(rhs, info)
+    callee = _parameter_head(rhs, info)
     callee isa SlicModel ? callee : nothing
 end
 _parameter_callee(rhs::CanonicalExpr, info) = begin
-    h = head(rhs)
-    h isa Union{Symbol,GlobalRef,SlicModel,SubmodelFn} || return nothing
-    callee = _forward_head(h, info)
+    callee = _parameter_head(head(rhs), info)
     callee isa Union{SlicModel,SubmodelFn} ? callee : nothing
 end
 _parameter_callee(rhs, info) = nothing
+_parameter_head(h::Union{SlicModel,SubmodelFn}, info) = h
+_parameter_head(h::Symbol, info) = _try_symbol_lookup(h; info, callee=true)
+_parameter_head(h::GlobalRef, info) = _globalref_value(h; info, callee=true)
+_parameter_head(h, info) = nothing
 _prepare_parameter_child(scope, i) = begin
     statement = _parameter_statement(scope.body.args[i])
     statement isa SamplingExpr{Symbol} || return false
@@ -186,6 +191,18 @@ _forward_parameter_reference(name::Symbol, info) = begin
     scope = _parameter_scope(info)
     scope === nothing && return nothing
     i = get(scope.definitions, name, 0)
+    # A statement reading its own name reads nothing a later statement declares:
+    # `y ~ normal(y, 1.0)` is an unbound `y`, not a cycle through another value.
+    i != 0 && i == scope.position && return nothing
+    # A function keeps its name against a flattened one. Testing whether
+    # `effect_shift` is a parameter of a later `effect ~ component(xs)` forwards
+    # that call's positional arguments, which may not be bound yet.
+    i == 0 && _try_symbol_lookup(name; info, callee=true) !== nothing && return nothing
+    _scope_parameter(scope, name)
+end
+_scope_parameter(scope, name::Symbol) = begin
+    info = scope.info
+    i = get(scope.definitions, name, 0)
     if i != 0
         statement = _parameter_statement(scope.body.args[i])
         if statement isa SamplingExpr
@@ -217,7 +234,7 @@ _forward_parameter_reference(name::Symbol, info) = begin
         local_name = Symbol(spelling[nextind(spelling, split):end])
         # A bound input is not a parameter declared by this instance.
         local_name in keys(child.info) && continue
-        parameter = _forward_parameter_reference(local_name, child.info)
+        parameter = _scope_parameter(child, local_name)
         parameter === nothing || return parameter
     end
     nothing
