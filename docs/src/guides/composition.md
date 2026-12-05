@@ -89,7 +89,9 @@ Named submodels select their overload using positional argument types, so
 those arguments must be resolvable before the body is chosen; keyword inputs
 can carry the feedback shown above.
 This applies at model and submodel scope; plate and scan loops retain their
-existing declaration rules.
+existing declaration rules. A later plate's collected result can be read early,
+but the names inside its cells cannot. A function keeps its name: if `effect_shift`
+is a function, it never stands for a parameter `shift` of a later `effect`.
 
 ## Replacement
 

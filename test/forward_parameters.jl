@@ -300,3 +300,123 @@ end
     end
     @test occursin("`level` is a real value here and cannot be called", message(called_value))
 end
+
+# 0.2.83 looked ahead for a flattened parameter before the function of the same
+# name, and the look-ahead itself could fail: a later `effect ~ plate(…)` has no
+# binding called `plate`, and a later `effect ~ component(xs)` needs `xs`.
+@testitem "slic: looking ahead for a parameter does not reject a function sharing its prefix" tags=[:slic, :submodel, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+    @deffun effect_shift(x::real)::real = x + 1.0
+    @deffun other_shift(x::real)::real = x + 1.0
+    @slic prefix_component(xs::vector[n]) = begin
+        weights ~ normal(0.0, 1.0; n=length(xs))
+        return dot_product(weights, xs)
+    end
+    ys = [0.1, -0.2, 0.3]
+    declare(body, data) = StanBlocks.SlicModel(body, Dict{Symbol,Any}(pairs(data)), @__MODULE__)
+    # `f` is called, or passed by name; its spelling must not change the program.
+    bodies(f) = (
+        :(begin
+            a = $f(0.5)
+            effect ~ plate(ys; outer=3) do yi
+                t ~ normal(a, 1.0)
+                yi ~ normal(t, 1.0)
+            end
+        end),
+        :(begin
+            effect ~ plate(ys; outer=3) do yi
+                t ~ normal(0.0, 1.0)
+                yi ~ normal(t, 1.0)
+                t
+            end
+            z ~ normal(sum(jmap($f, effect)), 1.0)
+        end),
+        :(begin
+            a = $f(0.5)
+            scaled = a .* ys
+            effect ~ prefix_component(scaled)
+            z ~ normal(effect, 1.0)
+        end),
+        :(begin
+            a = jmap($f, ys)
+            scaled = a .* ys
+            effect ~ prefix_component(scaled)
+            z ~ normal(effect, 1.0)
+        end),
+        :(begin
+            effect ~ prefix_component(jmap($f, ys))
+            z ~ normal(effect, 1.0)
+        end),
+    )
+    for (shared, other) in zip(bodies(:effect_shift), bodies(:other_shift))
+        m = declare(shared, (; ys, z=0.4))
+        @test stanc_compiles(m)
+        @test replace(stan_code(m), "effect_shift" => "other_shift") == stan_code(declare(other, (; ys, z=0.4)))
+    end
+    # The same for a builtin: `beta` is a plate, `beta_binomial` a family.
+    builtin = @slic (; k=2) begin
+        beta ~ plate(; outer=3) do i
+            t ~ normal(0.0, 1.0)
+            t
+        end
+        k ~ beta_binomial(5, exp(beta[1]), exp(beta[2]))
+    end
+    @test stanc_compiles(builtin)
+    @test occursin("k ~ beta_binomial(", stan_block(stan_code(builtin), "model"))
+end
+
+@testitem "slic: a later plate's collected result is a forward parameter, its cell names are not" tags=[:slic, :plate, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    message(m) = try
+        stan_code(m)
+        ""
+    catch err
+        sprint(showerror, err)
+    end
+    declare(stmts...) = StanBlocks.SlicModel(Expr(:block, stmts...),
+        Dict{Symbol,Any}(:y => [0.1, -0.2, 0.3], :z => 0.4), @__MODULE__)
+    plate(lhs, result...) = :($lhs ~ plate(y; outer=3) do yi
+        t ~ normal(0.0, 1.0)
+        yi ~ normal(t, 1.0)
+        $(result...)
+    end)
+    total, likelihood = :(total = sum(theta)), :(z ~ normal(total, 1.0))
+    for lhs in (:theta, :(theta::vector[3])), result in (:t, :(2.0 * t))
+        early = declare(total, plate(lhs, result), likelihood)
+        @test stan_code(early) == stan_code(declare(plate(lhs, result), total, likelihood))
+        @test stanc_compiles(early)
+    end
+    for stmts in ((total, plate(:theta), likelihood), (plate(:theta), total, likelihood))
+        @test occursin("names a plate whose cell collects no result", message(declare(stmts...)))
+    end
+    for name in (:theta_t, :theta_unknown)
+        @test occursin("Could not find $name in", message(declare(:(total = sum($name)), plate(:theta), likelihood)))
+    end
+end
+
+# A cycle goes through another value. A statement that reads its own name reads
+# an unbound one, usually an observation whose data was not passed.
+@testitem "slic: a statement reading its own name reports the unbound name" tags=[:slic, :submodel, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    message(body) = try
+        stan_code(StanBlocks.SlicModel(body, Dict{Symbol,Any}(), @__MODULE__))
+        ""
+    catch err
+        sprint(showerror, err)
+    end
+    independent = @slic begin
+        scale ~ std_normal(; lower=0.0)
+        return scale * supplied
+    end
+    dependent = @slic begin
+        scale ~ normal(supplied, 1.0)
+        return scale
+    end
+    for rhs in (:(normal(y, 1.0)), :(normal(0.0, 1.0; lower=y)), :($independent(; supplied=y)))
+        @test occursin("Could not find y in", message(:(y ~ $rhs)))
+    end
+    # Its own call may read a parameter the component declares, unless that
+    # parameter needs the input.
+    @test message(:(effect ~ $independent(; supplied=effect_scale + 1.0))) == ""
+    @test occursin("Cyclic parameter dependency",
+        message(:(effect ~ $dependent(; supplied=effect_scale + 1.0))))
+end
