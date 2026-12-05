@@ -6451,6 +6451,41 @@ _fundef_by_head(::typeof(jbroadcasted), x::CanonicalExpr{typeof(jbroadcasted)}, 
     )
 end
 
+# ── `comprehension_lengths_<key>(x1, …)` — a ragged comprehension's group lengths ──
+# Generated per length template (`ComprehensionLengths`, forward.jl): an
+# `array[count] int` whose entry `i - lo + 1` is the template's length for
+# `i in lo:hi`. The call's type sizes the result by its `count` argument, so a
+# caller reads `sum(comprehension_lengths_<key>(…))` in its own arguments.
+func_name(L::ComprehensionLengths) =
+    string("comprehension_lengths_", string(hash(L.key) % UInt32; base=36))
+_collect_name_callables!(acc, ::ComprehensionLengths) = nothing
+# The functions registry keys a call by `sig_expr`, which compares the head by
+# `===`. The template's traced values carry trace-specific types, so key the head
+# by its `key` alone: one definition per template, whichever trace met it first.
+sig_expr(x::CanonicalExpr{ComprehensionLengths}) = CanonicalExpr(
+    ComprehensionLengths(head(x).key, nothing, 0, nothing, nothing, nothing), sig_expr(x.args)...)
+tracetype_by_head(::ComprehensionLengths, x::CanonicalExpr{ComprehensionLengths}) = _tracetype(x, nothing)
+_tracetype_by_head(L::ComprehensionLengths, x::CanonicalExpr{ComprehensionLengths}, context) =
+    StanType(types.int, (L.count_arg == 0 ? L.count : x.args[L.count_arg],))
+fundef_by_head(::ComprehensionLengths, x::CanonicalExpr{ComprehensionLengths}) = _fundef(x, nothing)
+_fundef_by_head(L::ComprehensionLengths, x::CanonicalExpr{ComprehensionLengths}, context) = begin
+    names = [Symbol(:x, j) for j in eachindex(x.args)]
+    args = (; (names[j] => anon_expr(names[j], x.args[j]) for j in eachindex(x.args))...)
+    info = OrderedDict{Symbol,Any}(pairs(args))
+    _attach_trace_context!(info, context)
+    info[:__mod__] = parentmodule(ComprehensionLengths)
+    k = _is_literal_one(L.lo) ? :i : :(i - $(L.lo) + 1)
+    body_ast = Expr(:block,
+        :(rv :: int[$(L.count)]),
+        Expr(:for, :(i = $(L.lo):$(L.hi)), Expr(:block, :(rv[$k] = $(L.len)))),
+        :rv,
+    )
+    StanFunction3(
+        "// Group lengths of a ragged comprehension.\n", StanType(types.int, (L.count,)), L, args,
+        [forward!(canonical(ensure_xreturn(body_ast)); info)],
+    )
+end
+
 fetch_functions!(x::CanonicalExpr{<:ODEJacobianCall}; info, context=nothing) = begin
     rhs_args = _ode_rhs_call_args(x)
     fetch_functions!(CanonicalExpr(x.args[1], rhs_args...); info, context)
