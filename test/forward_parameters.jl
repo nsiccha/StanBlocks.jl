@@ -219,3 +219,84 @@ end
         @test draw(a) ≈ draw(b)
     end
 end
+
+# A call head and a distribution HOF's family slot name a callee, so a parameter
+# named like its family keeps the family there (snag `parameter-named-c73ee917`:
+# 0.2.83 resolved the head to the parameter its own `~` was tracing and reported
+# a dependency cycle). An earlier value of that name does not capture it either.
+@testitem "slic: a parameter named like its family keeps the family in call position" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+    message(m) = try
+        stan_code(m)
+        ""
+    catch err
+        sprint(showerror, err)
+    end
+    model_lines(m) = filter(!isempty, strip.(split(stan_block(stan_code(m), "model"), '\n')))
+    reference = @slic (; y=0.4) begin
+        phi ~ beta(2, 2)
+        y ~ normal(phi, 1.0)
+    end
+    same_name = [
+        @slic((; y=0.4), begin
+            beta ~ beta(2, 2)
+            y ~ normal(beta, 1.0)
+        end),
+        @slic((; y=0.4), begin
+            beta ~ beta(2, 2; lower=0.0, upper=1.0)
+            y ~ normal(beta, 1.0)
+        end),
+        @slic((; y=0.4), begin
+            beta ~ restricted(beta, 2, 2; lower=0.0, upper=1.0)
+            y ~ normal(beta, 1.0)
+        end),
+        # Read before its statement: the read demands the parameter, the
+        # demanded statement's head still names the family.
+        @slic((; y=0.4), begin
+            y ~ normal(beta, 1.0)
+            beta ~ beta(2, 2)
+        end),
+    ]
+    for m in same_name
+        @test message(m) == ""
+        @test "beta ~ beta(2, 2);" in model_lines(m)
+        @test stanc_compiles(m)
+    end
+    @test stan_code(same_name[1]) == replace(stan_code(reference), "phi" => "beta")
+
+    # A later parameter of the family's name is not demanded by a head that
+    # names the family, and an earlier one does not capture the family slot.
+    later = @slic (; y=0.4) begin
+        phi ~ beta(2, 2)
+        y ~ normal(phi + beta, 1.0)
+        beta ~ std_normal()
+    end
+    earlier = @slic (; y=0.4) begin
+        beta ~ std_normal()
+        phi ~ restricted(beta, 2, 2; lower=0.0, upper=1.0)
+        psi ~ beta(2, 2)
+        y ~ normal(phi + psi + beta, 1.0)
+    end
+    for m in (later, earlier)
+        @test message(m) == ""
+        @test "phi ~ beta(2, 2);" in model_lines(m)
+        @test "beta ~ std_normal();" in model_lines(m)
+        @test stanc_compiles(m)
+    end
+    @test "psi ~ beta(2, 2);" in model_lines(earlier)
+
+    # A data input named like a function does not shadow it either.
+    data_named = @slic (; y=0.4, exp=0.5) begin
+        mu ~ std_normal()
+        y ~ normal(mu + exp(exp), 1.0)
+    end
+    @test message(data_named) == ""
+    @test stanc_compiles(data_named)
+
+    # A value that is called, with no function of its name, says so.
+    called_value = @slic (; y=0.4) begin
+        level ~ std_normal()
+        y ~ normal(level(2.0), 1.0)
+    end
+    @test occursin("`level` is a real value here and cannot be called", message(called_value))
+end

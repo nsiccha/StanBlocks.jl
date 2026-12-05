@@ -35,8 +35,8 @@ forward!(x::Function; info) = stan_expr(_slic_callable(x))
 # GlobalRef's native module only when nothing else matches.
 # `_globalref_value` is that lookup, returning the value before it is forwarded,
 # so a call head can dispatch on it (`_forward_head(::GlobalRef)` below).
-_globalref_value(x::GlobalRef; info) = begin
-    rv = _try_symbol_lookup(x.name; info)
+_globalref_value(x::GlobalRef; info, callee::Bool=false) = begin
+    rv = _try_symbol_lookup(x.name; info, callee)
     rv === nothing || return rv
     isdefined(x.mod, x.name) || error(
         "Could not resolve $x — not in SLIC scope (model/builtin/mod/Main) and not defined in $(x.mod)."
@@ -44,11 +44,15 @@ _globalref_value(x::GlobalRef; info) = begin
     getproperty(x.mod, x.name)
 end
 forward!(x::GlobalRef; info) = forward!(_globalref_value(x; info); info)
-_try_symbol_lookup(x::Symbol; info) = begin
+# `callee=true` is the call-head lookup of `_forward_callee` (tracing.jl): a
+# value binding does not shadow a callable, and no later `~` is demanded.
+_try_symbol_lookup(x::Symbol; info, callee::Bool=false) = begin
     _resolve_submodel_input!(info, x)
-    x in keys(info) && return info[x]
-    parameter = _forward_parameter_reference(x, info)
-    parameter === nothing || return parameter
+    x in keys(info) && !(callee && _uncallable_value(info[x])) && return info[x]
+    if !callee
+        parameter = _forward_parameter_reference(x, info)
+        parameter === nothing || return parameter
+    end
     _is_builtin_name(x) && return getproperty(builtin, x)
     mod = get_module(info)
     if isdefined(mod, x)
@@ -105,6 +109,9 @@ _forward_call_args(x::CanonicalExpr, resolved_head; info) = forward!(x.args; inf
 # `mu ~ $submodel(; X=Xdat)` behaves exactly like `mu ~ named_submodel(; X=Xdat)`.
 # Snag `slicmodel-value-8e7afcdb`, reported by BayesianRegressionModels.
 _forward_head(v, info) = forward!(v; info)
+# A bare name in head position resolves to a callee (`_forward_callee`,
+# tracing.jl): a same-named value or parameter does not capture it.
+_forward_head(v::Symbol, info) = _forward_callee(v, info)
 _forward_head(v::SlicModel, info) = v
 _forward_head(v::SubmodelFn, info) = v
 # A `GlobalRef` head (a producer's `GlobalRef(Mod, :name)`, printed `Mod.name`,
@@ -115,7 +122,7 @@ _forward_head(v::SubmodelFn, info) = v
 # as before. A dotted `Mod.name(…)` written in a body is not a `GlobalRef`: it
 # reads the Module binding `Mod`, which a body does not resolve (decision `3bbtrv`).
 # Snag `globalref-submod-4e508e79`, reported by BayesianRegressionModels.
-_forward_head(v::GlobalRef, info) = _forward_head(_globalref_value(v; info), info)
+_forward_head(v::GlobalRef, info) = _forward_head(_globalref_value(v; info, callee=true), info)
 # Julia's built-in constants (`pi`, `ℯ`, …) are `Irrational`s that RESOLVE to a
 # scalar real literal (decision `3bbtrv`, `_forward_module_value(::Irrational)`),
 # so the bare constant already works: `pi` emits `3.141592653589793`. Written
