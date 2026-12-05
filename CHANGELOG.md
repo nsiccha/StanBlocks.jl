@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.85
+
+- **New: ragged comprehensions in `@deffun` bodies.** A comprehension whose
+  element is a vector builds a `RaggedVector`, as Julia's builds a vector of
+  vectors: `[[f(i, j) for j in 1:m[i]] for i in 1:n]`, `[2v for v in g]` over a
+  `RaggedVector`, `EachRow(X)`, `enumerate` and `zip` sources. A chained
+  comprehension `[f(i, j) for i in 1:n for j in 1:m[i]]` (any depth) builds the
+  flattened vector. Both work in inlined and ordinary helpers, at model scope
+  and in plate cells; an ordinary helper may return the result. Integer
+  elements keep integer memory. A vector element over several generators, a
+  chain over a multi-dimensional outer generator, a matrix element, and an
+  element length computed by reassignment are refused with the supported
+  spelling. These forms were previously refused.
+
 ## v0.2.84
 
 - **Fixed: a parameter named like its distribution family.** `beta ~ beta(2, 2)`,

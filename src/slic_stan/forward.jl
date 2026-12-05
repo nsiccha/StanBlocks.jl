@@ -918,44 +918,39 @@ _is_block_canonical(_) = false
 #
 # Keep the accepted surface intentionally narrow.  A fixed `lo:hi` range gives
 # both Stan's loop bounds and the output size without inventing collection
-# iteration semantics; scalar elements keep the output one-dimensional.  The
+# iteration semantics; scalar elements keep the output one-dimensional, and a
+# vector element makes it a RaggedVector (`_forward_ragged_comprehension!`).  The
 # dedicated errors below prevent Julia's richer generator/filter ASTs from
 # falling into the generic `forward!` error or, worse, being partly lowered.
-_contains_comprehension(::Any) = false
-_contains_comprehension(::ComprehensionExpr) = true
-_contains_comprehension(x::CanonicalExpr) = any(_contains_comprehension, x.args)
 
-# Parse one comprehension's generator into its value expression and the list of
-# `(binding, source)` iteration specs. A single symbol-bound `lo:hi` generator is
-# the base case; multi-generator (`for i in …, j in …`) forms yield several specs
-# (N-D result), and a tuple binding (`(i, xi)`) marks an enumerate/zip source.
+# Parse one comprehension's generator into its value expression, the list of
+# `(binding, source)` iteration specs, and whether the comprehension flattens. A
+# single symbol-bound `lo:hi` generator is the base case; multi-generator
+# (`for i in …, j in …`) forms yield several specs (N-D result), and a tuple
+# binding (`(i, xi)`) marks an enumerate/zip source.
+#
+# A chained comprehension `[expr for i in … for j in …]` parses as
+# `flatten(generator(generator(expr, j), i))`: Julia's flattened vector, the
+# concatenation of the inner comprehensions. It is read here as the outer
+# generator over the inner comprehension `[expr for j in …]` with `flatten`
+# set, so it lowers as the ragged comprehension `[[expr for j in …] for i in …]`
+# whose flat memory is the result (`_forward_ragged_comprehension!`). A deeper
+# chain nests the same way: its inner value is again a flatten.
 function _comprehension_generator_specs(x::ComprehensionExpr)
     length(x.args) == 1 || error(
         "@deffun array comprehension: malformed comprehension `", x, "`."
     )
-    # Chained/flattened generators `[expr for i in … for j in …]` produce a
-    # ragged/flattened 1-D result (its length depends on the inner ranges). That
-    # ragged-result path is a deferred follow-up; reject it specifically rather than
-    # via the generic "expected one generator" error.
-    x.args[1] isa CanonicalExprV{:flatten} && error(
-        "@deffun array comprehension: chained/flattened generators ",
-        "`[expr for i in … for j in …]` are not supported — they build a ragged/flattened ",
-        "result. Use the product form `[expr for i in …, j in …]` for a rectangular N-D ",
-        "result, or write explicit nested loops (or `plate`) to assemble a ragged result."
+    flatten = x.args[1] isa CanonicalExprV{:flatten}
+    generator = flatten ? only(x.args[1].args) : x.args[1]
+    generator isa GeneratorExpr || error(
+        "@deffun array comprehension: expected exactly one generator, got `", generator, "`. ",
+        "Only `[expr for i in lo:hi]` (and its enumerate/zip/N-D, nested and chained forms) is supported."
     )
-    x.args[1] isa GeneratorExpr || error(
-        "@deffun array comprehension: expected exactly one generator, got `", x.args[1], "`. ",
-        "Only `[expr for i in lo:hi]` (and its enumerate/zip/N-D forms) is supported."
-    )
-    generator = x.args[1]
     length(generator.args) >= 2 || error(
         "@deffun array comprehension: malformed generator `", generator, "`."
     )
     value = generator.args[1]
-    _contains_comprehension(value) && error(
-        "@deffun array comprehension: nested comprehensions are not supported. ",
-        "Write the nested loops explicitly."
-    )
+    flatten && (value = remake(x, value))
     specs = Tuple{Any,Any}[]
     for iteration in generator.args[2:end]
         iteration isa FilterExpr && error(
@@ -971,7 +966,12 @@ function _comprehension_generator_specs(x::ComprehensionExpr)
         )
         push!(specs, (idx, range))
     end
-    value, specs
+    flatten && length(specs) > 1 && error(
+        "@deffun array comprehension: a chained comprehension `[expr for i in …, j in … for k in …]` ",
+        "flattens a multi-dimensional outer generator. Chain single generators ",
+        "(`for i in … for j in … for k in …`) instead."
+    )
+    value, specs, flatten
 end
 
 _is_literal_one(x) = x == 1
@@ -1518,14 +1518,15 @@ function _comprehension_iter(lhs, source_raw; info)
     vi, _value_iter_count(source), Pair{Symbol,Any}[lhs => _value_iter_elem(source, vi)]
 end
 
-# Fresh, non-underscore-leading comprehension result name (`_is_trace_scratch_name`).
-_comprehension_result_name(id) = Symbol(:comprehension_result__lc_, id)
-function _fresh_comprehension_result(info)
+# Fresh, non-underscore-leading comprehension local names (`_is_trace_scratch_name`):
+# the result, and a ragged result's group lengths and ends.
+_comprehension_result_name(id, role=:result) = Symbol(:comprehension_, role, :__lc_, id)
+function _fresh_comprehension_result(info, role=:result)
     id = _next_inline_id(info)
-    name = _comprehension_result_name(id)
+    name = _comprehension_result_name(id, role)
     while name in keys(info)
         id = _next_inline_id(info)
-        name = _comprehension_result_name(id)
+        name = _comprehension_result_name(id, role)
     end
     name
 end
@@ -1549,7 +1550,7 @@ _result_index(emitted_idx, lo; info) = _is_literal_one(lo) ? emitted_idx :
 # multi-generator comprehension is exactly N nested single-index loops. SLIC scalar
 # containers are at most 2-D, so a 3-D+ comprehension rejects loudly.
 function forward!(x::ComprehensionExpr; info)
-    value_raw, specs = _comprehension_generator_specs(x)
+    value_raw, specs, flatten = _comprehension_generator_specs(x)
     pending = _get_inline_pending(info)
     pending === nothing && error(
         "@deffun array comprehension lowering requires a statement context; ",
@@ -1592,9 +1593,18 @@ function forward!(x::ComprehensionExpr; info)
             value, copy(_get_inline_pending(info))
         end
         value_type = type(value)
+        if _ragged_element_kind(value_type) !== nothing
+            ndim == 1 || error(
+                "@deffun array comprehension: a vector-valued element needs exactly one generator ",
+                "(`[v(i) for i in …]` builds a RaggedVector); got ", ndim, " generators. ",
+                "Use one generator, or a scalar element for a rectangular N-D result."
+            )
+            return _forward_ragged_comprehension!(
+                value, loop_stmts, emitted_idxs[1], ranges[1], flatten, pending; info)
+        end
         (center_type(value_type) <: types.complex && stan_ndim(value_type) == 0) || error(
-            "@deffun array comprehension: the element expression must yield one scalar numeric value; ",
-            "got Stan type `", sigtype(value_type), "`."
+            "@deffun array comprehension: the element expression must yield one scalar numeric value, ",
+            "or one vector (a RaggedVector result); got Stan type `", sigtype(value_type), "`."
         )
 
         result_name = _fresh_comprehension_result(info)
@@ -1623,6 +1633,197 @@ function forward!(x::ComprehensionExpr; info)
     finally
         _restore_scope!(info, saved)
     end
+end
+
+# ── Ragged comprehensions: vector-valued elements ─────────────────────────────
+# A one-generator comprehension whose element is a vector, as in Julia, is a
+# vector of vectors, and a vector of vectors is a `RaggedVector` (§12 of
+# stanblocks-use): the element lengths may differ per index.
+#
+#     [v(i) for i in lo:hi]
+#   →
+#     lens = comprehension_lengths_<key>(…)   # length(v(i)) for each i, below
+#     ends = cumulative_sum(lens)
+#     mem::vector[sum(lens)]
+#     for i in lo:hi
+#         <element statements>
+#         mem[(ends[k] - lens[k] + 1):ends[k]] = v(i)           # k = i - lo + 1
+#     end
+#     RaggedVector(mem, ends)        # a chained comprehension returns `mem`
+#
+# The element is traced once, in the fill loop. Its length is carried in its
+# type as an expression of the loop index (`ragged_length(g.ends, i)` for
+# `g[i]`, `m[i]` for `1:m[i]`), so no element value is computed twice. A local
+# of the element's own statements that the length reads is replaced by its
+# right-hand side when it is bound once with a plain `=` (a nested chain's
+# `lens`), and refused otherwise rather than computed twice.
+#
+# The lengths come from a generated Stan function, not a loop in the body: a
+# non-inline `@deffun` returning the RaggedVector must give its caller the
+# memory size `sum(lens)` in terms of its arguments (`forward_return!`), and a
+# loop-filled local has no such expression. `ComprehensionLengths` is that
+# function's head: the length expression with every index-free subexpression
+# lifted into a positional argument (`x1`, `x2`, …) and the index renamed `i`.
+# The lifted template is the same whichever trace builds it, the return-type
+# inference trace (placeholder arguments) or the emit trace, so both name and
+# define the same function, and the caller's size is the plain call
+# `sum(comprehension_lengths_<key>(…))` on its own arguments.
+#
+# Integer elements keep integer memory, as a RaggedVector of integer data does.
+# A real array or row vector element is stored through `to_vector`.
+_ragged_element_kind(t) = begin
+    stan_ndim(t) == 1 || return nothing
+    ct = center_type(t)
+    ct <: types.int && return :int
+    ct <: Union{types.any_vector, types.real} && return :vector
+    nothing
+end
+# The names a traced expression reads.
+_expr_symbols!(acc, _) = acc
+_expr_symbols!(acc, x::Symbol) = (push!(acc, x); acc)
+_expr_symbols!(acc, x::StanExpr) = _expr_symbols!(acc, expr(x))
+_expr_symbols!(acc, x::CanonicalExpr) = begin
+    foreach(a -> _expr_symbols!(acc, a), x.args)
+    foreach(a -> _expr_symbols!(acc, a), values(x.kwargs))
+    acc
+end
+_expr_symbols!(acc, x::Union{Tuple,AbstractVector}) = (foreach(a -> _expr_symbols!(acc, a), x); acc)
+# The head of a generated `comprehension_lengths_<key>(x1, …)` Stan function:
+# `rv[i - lo + 1] = len` for `i in lo:hi`, with `rv` sized `count`. Every field
+# is a template over the positional arguments `x<j>` and the index `i`
+# (`_comprehension_lengths_call`). `key` renders the template and is the
+# function's identity: equal keys are one Stan function, whichever trace built
+# them. Its methods (type, definition, name) live beside `jbroadcasted` in
+# builtin.jl, which loads after `types`.
+struct ComprehensionLengths <: Function
+    key::String
+    count::Any
+    count_arg::Int   # the argument that is `count`, or 0 for a literal count
+    lo::Any
+    hi::Any
+    len::Any
+end
+Base.:(==)(a::ComprehensionLengths, b::ComprehensionLengths) = a.key == b.key
+Base.hash(L::ComprehensionLengths, h::UInt) = hash(L.key, hash(ComprehensionLengths, h))
+# A template's identity: its expression tree without types. A traced value
+# renders with its type (`x1::array[n] int`), whose sizes differ between the
+# inference trace (placeholders) and the emit trace, so `show` cannot key it.
+_template_key(x) = repr(x)
+_template_key(x::StanExpr) = _template_key(expr(x))
+_template_key(x::CanonicalExpr) = string(
+    repr(getfield(x, :head)), "(", join(map(_template_key, x.args), ", "),
+    isempty(x.kwargs) ? "" : string("; ", join((string(k, "=", _template_key(v)) for (k, v) in pairs(x.kwargs)), ", ")),
+    ")")
+_template_key(x::Tuple) = string("(", join(map(_template_key, x), ", "), ")")
+# Lift every maximal subexpression of `x` that does not read the index `idx` into
+# an argument (`captures`, deduplicated by expression), and rename the index `i`.
+# Literals and inline-only values (function tokens, closures) stay in place.
+_lift_index_free!(captures, x, idx) = x
+_lift_index_free!(captures, x::CanonicalExpr, idx) = remake(x,
+    map(a -> _lift_index_free!(captures, a, idx), x.args)...;
+    map(a -> _lift_index_free!(captures, a, idx), x.kwargs)...)
+_lift_index_free!(captures, x::StanExpr, idx) = begin
+    e = expr(x)
+    e === idx && return StanExpr(:i, type(x))
+    if !(idx in _expr_symbols!(Set{Symbol}(), e))
+        (e isa Number || always_inline(x)) && return x
+        rendered = _template_key(x)
+        j = findfirst(c -> first(c) == rendered, captures)
+        j === nothing && (push!(captures, rendered => x); j = length(captures))
+        return StanExpr(Symbol(:x, j), type(x))
+    end
+    e isa CanonicalExpr || return x
+    StanExpr(_lift_index_free!(captures, e, idx), type(x))
+end
+# The call `comprehension_lengths_<key>(captures...)` whose value is the length
+# `len` of each element of a comprehension over `lo:hi` (`count` of them).
+_comprehension_lengths_call(count, lo, hi, len, idx) = begin
+    captures = Pair{String,Any}[]
+    # The count is lifted first, so when it is not a literal it is argument 1.
+    tcount = _lift_index_free!(captures, count, idx)
+    count_arg = length(captures)
+    tlo, thi, tlen = map(x -> _lift_index_free!(captures, x, idx), (lo, hi, len))
+    key = _template_key((tcount, tlo, thi, tlen))
+    CanonicalExpr(ComprehensionLengths(key, tcount, count_arg, tlo, thi, tlen), map(last, captures)...)
+end
+# A statement's plain `name = rhs` binding, or `nothing`.
+_plain_binding(_) = nothing
+_plain_binding(x::DocumentExpr) = _plain_binding(x.args[2])
+_plain_binding(x::StanExpr) = _plain_binding(expr(x))
+_plain_binding(x::AssignmentExpr) = begin
+    lhs = x.args[1]
+    name = lhs isa Symbol ? lhs : lhs isa StanExpr && expr(lhs) isa Symbol ? expr(lhs) : nothing
+    name === nothing ? nothing : name => x.args[2]
+end
+# Replace each read of an element-local plain binding by its right-hand side,
+# itself resolved the same way. Any other element local stays and is refused.
+_substitute_bindings(x, defs) = x
+_substitute_bindings(x::StanExpr, defs) = begin
+    e = expr(x)
+    e isa Symbol && haskey(defs, e) && return _substitute_bindings(defs[e], defs)
+    e isa CanonicalExpr || return x
+    StanExpr(_substitute_bindings(e, defs), type(x))
+end
+_substitute_bindings(x::CanonicalExpr, defs) = remake(x,
+    map(a -> _substitute_bindings(a, defs), x.args)...;
+    map(a -> _substitute_bindings(a, defs), x.kwargs)...)
+function _forward_ragged_comprehension!(value, loop_stmts, idx, range, flatten, pending; info)
+    kind = _ragged_element_kind(type(value))
+    # The element's own statements compute in the fill loop. Its length is needed
+    # before that loop, so a local it reads must be a plain binding, whose value
+    # is its right-hand side (the length of a nested chained comprehension is
+    # `sum(lens)` of the inner `lens = comprehension_lengths_…(…)`).
+    element_locals = Set{Symbol}()
+    written = Symbol[]
+    defs = Dict{Symbol,Any}()
+    for s in loop_stmts
+        w = _scratch_writes(s)
+        w === nothing || (union!(element_locals, w); append!(written, w))
+        b = _plain_binding(s)
+        b === nothing || (defs[first(b)] = last(b))
+    end
+    filter!(d -> count(==(first(d)), written) == 1, defs)
+    element_length = _substitute_bindings(only(stan_size(type(value))), defs)
+    read_locals = intersect(_expr_symbols!(Set{Symbol}(), element_length), element_locals)
+    isempty(read_locals) || error(
+        "@deffun array comprehension: the length of a vector-valued element must be computable ",
+        "before the element itself, but it reads `", replace(String(first(read_locals)), r"__il_\d+$" => ""),
+        "`, which the element's own statements reassign or fill. Bind it once with a plain `=`, or spell ",
+        "the length through the loop index and the enclosing bindings (`1:m[i]`), or fill the ",
+        "RaggedVector with explicit loops."
+    )
+    element = kind === :int || center_type(value) <: types.vector ? value :
+        forward!(canonical(:(to_vector($value))); info)
+    k = _result_index(idx, expr(range).args[1]; info)
+    n = stan_size(range, 1)
+    bind!(role, rhs) = begin
+        name = _fresh_comprehension_result(info, role)
+        push!(pending, _trace_scratch_wrap(forward!(CanonicalExpr(:(=), name, rhs); info); info))
+        info[name]
+    end
+    lens = bind!(:lens, _comprehension_lengths_call(n, expr(range).args..., element_length, expr(idx)))
+    ends = bind!(:ends, CanonicalExpr(cumulative_sum, lens))
+
+    total = forward!(CanonicalExpr(sum, lens); info)
+    mem_type = autotype(StanType(kind === :int ? types.int : types.vector, (total,)))
+    # At model scope (an inlined helper) a fresh declaration starts as a flat-prior
+    # parameter whose first certified fill resets its role and qualifier from
+    # the fill (decision `1dd0eww`, `forward!(::DeclExpr)`).
+    _is_model_decl_scope(info) &&
+        (mem_type = remake(mem_type; fresh_decl=true, decl_role=:unfilled, qual=:parameter))
+    mem_name = _fresh_comprehension_result(info)
+    mem = info[mem_name] = StanExpr(mem_name, mem_type)
+    push!(pending, _trace_scratch_wrap(_trace_stan_expr(CanonicalExpr(:(::), mem), info); info))
+    end_k = CanonicalExpr(getindex, ends, k)
+    span = CanonicalExpr(Colon(), CanonicalExpr(+, CanonicalExpr(-, end_k, CanonicalExpr(getindex, lens, k)), 1), end_k)
+    fill = forward!(CanonicalExpr(:(=), CanonicalExpr(getindex, mem, span), element); info)
+    push!(pending, _trace_scratch_wrap(_trace_stan_expr(CanonicalExpr(:for,
+        CanonicalExpr(:(=), idx, range), CanonicalExpr(:block, loop_stmts..., fill)), info); info))
+
+    # Read the memory back by name: the fill reclassified its declaration, and
+    # a value captured before it would carry the unfilled role on.
+    flatten && return info[mem_name]
+    forward!(canonical(:(RaggedVector($mem_name, $(expr(ends))))); info)
 end
 
 _check_assignment_rhs(name, ::SlicModel) = error(
@@ -5215,6 +5416,9 @@ end
 # distribution copies it into each block's loop that reads it (passes.jl
 # `_loop_select`), where it renders as a local declaration (show.jl).
 function _loop_scratch end
+# A ragged comprehension reads an element-local binding through its scratch wrap
+# (`_plain_binding`, defined with the comprehension lowering above).
+_plain_binding(x::CanonicalExpr{typeof(_loop_scratch)}) = _plain_binding(only(x.args))
 _loop_scratch_binding(x::StanExpr{Symbol}) = x
 _loop_scratch_binding(x::StanExpr{<:DeclExpr}) = _loop_scratch_binding(expr(x).args[1])
 _loop_scratch_binding(_) = nothing
@@ -5233,7 +5437,8 @@ end
 # ── Compiler locals of a plate cell are loop scratch (snag inline-comprehen-20e73a74) ──
 # Two producers name their locals with a per-trace id: an inlined helper's locals
 # (`<name>__il_<id>`, `_expand_inline!`) and a comprehension's result
-# (`comprehension_result__lc_<id>`, `forward!(::ComprehensionExpr)`). A plate traces
+# (`comprehension_result__lc_<id>`, `forward!(::ComprehensionExpr)`; a ragged
+# result's `comprehension_lens__lc_<id>` and `comprehension_ends__lc_<id>` too). A plate traces
 # its cell twice, the discovery probe and then the emit trace, and the two traces
 # give such a local different names. Promoted under the probe's name, it was
 # storage the emit trace never filled: a parameter nothing reads, or an `int`
@@ -5248,7 +5453,7 @@ _inline_local_name(name, id) = Symbol(name, "__il_", id)
 _is_inline_local_name(s::Symbol) = occursin(r"__il_\d+$", String(s))
 _is_inline_local_name(_) = false
 _is_trace_scratch_name(s::Symbol) =
-    _is_inline_local_name(s) || occursin(r"comprehension_result__lc_\d+$", String(s))
+    _is_inline_local_name(s) || occursin(r"comprehension_(result|lens|ends)__lc_\d+$", String(s))
 _is_trace_scratch_name(_) = false
 # The names a statement writes: a plain or typed binding's name, a declaration's,
 # a fill's base, and the bases a fill loop (`for` or `while`) writes; `nothing`

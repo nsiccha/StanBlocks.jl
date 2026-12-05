@@ -1783,16 +1783,16 @@ end
     # --- bounded array comprehensions in @deffun ---
     # A scalar expression over one or more explicit `lo:hi` ranges. Fixtures cover
     # real/int result inference, non-1 lower bounds, N-D (multi-generator) results,
-    # and the still-rejected filtered / comprehension-valued shapes.
+    # nested and chained (ragged) forms, and the still-rejected filtered shape.
     @deffun comprehension_square(x::vector[n]) = [x[i] * x[i] for i in 1:n]
     @deffun comprehension_int_shift(x::int[n]) = [x[i] + 1 for i in 1:n]
     @deffun comprehension_slice(x::vector[n], lo::int, hi::int) = [x[i] for i in lo:hi]
     @deffun comprehension_filtered(x::vector[n]) = [x[i] for i in 1:n if x[i] > 0]
     # Multi-generator (`for i …, j …`) lowers to a 2-D result (matrix[n,m] here).
     @deffun comprehension_multiple(x::vector[n], m::int) = [x[i] + j for i in 1:n, j in 1:m]
+    # A vector element builds a RaggedVector, and chained generators (`for i … for
+    # j …`) its flat memory (test/ragged_comprehensions.jl).
     @deffun comprehension_nested(x::vector[n]) = [[x[i] + j for j in 1:2] for i in 1:n]
-    # Chained/flattened generators (`for i … for j …`) build a ragged result — a
-    # deferred follow-up; rejected loudly for now.
     @deffun comprehension_flatten(x::vector[n], m::int) = [x[i] + j for i in 1:n for j in 1:m]
     # enumerate / zip destructuring + N-D / nested iteration (devibe 2eb42c2).
     @deffun iter_enum(x::vector[n]) = [i * xi for (i, xi) in enumerate(x)]                 # → vector[n]
@@ -6827,15 +6827,6 @@ Verify `slic: bounded one-dimensional @deffun comprehensions` in an isolated tes
         @test filtered !== nothing
         @test occursin("filtered generators are not supported", filtered)
 
-        nested = comprehension_error() do
-            @slic (;x=[1.0, 2.0]) begin
-                z = comprehension_nested(x)
-                mu ~ normal(z[1], 1.0)
-            end
-        end
-        @test nested !== nothing
-        @test occursin("nested comprehensions are not supported", nested)
-
         # stepped ranges stay rejected via the same (non-bounded-`lo:hi`) gate.
         stepped = comprehension_error() do
             @slic (;x=[1.0, 2.0, 3.0, 4.0]) begin
@@ -6845,16 +6836,18 @@ Verify `slic: bounded one-dimensional @deffun comprehensions` in an isolated tes
         end
         @test stepped !== nothing
         @test occursin("bounded `lo:hi` range", stepped)
+    end
 
-        # chained/flattened `for i … for j …` (ragged result) rejects specifically.
-        flattened = comprehension_error() do
-            @slic (;x=[1.0, 2.0]) begin
-                z = comprehension_flatten(x, 2)
-                mu ~ normal(z[1], 1.0)
-            end
-        end
-        @test flattened !== nothing
-        @test occursin("chained/flattened generators", flattened)
+    @testset "nested and chained comprehensions build ragged results" begin
+        # Formerly refused; the full matrix lives in test/ragged_comprehensions.jl.
+        @test stanc_compiles(@slic (;x=[1.0, 2.0]) begin
+            z = comprehension_nested(x)
+            mu ~ normal(sum(z[2]), 1.0)
+        end)
+        @test stanc_compiles(@slic (;x=[1.0, 2.0]) begin
+            z = comprehension_flatten(x, 2)
+            mu ~ normal(z[1], 1.0)
+        end)
     end
 
     @testset "multi-generator comprehensions lower to N-D results" begin
@@ -6949,7 +6942,7 @@ end
 Verify the enumerate/zip/N-D/nested iteration-protocol extensions (devibe
 `2eb42c2`): tuple-destructuring sources and multi-axis comprehensions/loops in
 `@deffun` bodies, gated on `stanc_compiles` with BridgeStan lp/gradient spot
-checks, plus the 3-D and flattened-generator rejections.
+checks, plus the 3-D rejection.
 """
 @testitem "slic: enumerate / zip / N-D comprehension iteration" tags=[:slic, :shapes, :bridgestan, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     iter_error(f) = try (f(); nothing) catch e sprint(showerror, e) end
@@ -7047,15 +7040,6 @@ checks, plus the 3-D and flattened-generator rejections.
         end
         @test d3 !== nothing
         @test occursin("dimensional comprehensions are unsupported", d3)
-
-        # chained/flattened `for i … for j …` (ragged result — deferred follow-up).
-        flat = iter_error() do
-            stan_code(@slic (;x=[1.0, 2.0]) begin
-                z = comprehension_flatten(x, 2); mu ~ normal(z[1], 1.0)
-            end)
-        end
-        @test flat !== nothing
-        @test occursin("chained/flattened generators", flat)
     end
 end
 
