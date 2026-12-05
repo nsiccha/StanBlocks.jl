@@ -774,6 +774,12 @@ forward!(x::Symbol; info) = _forward_symbol(x, info, false)
 # found its own, still-tracing parameter in its call head and failed as a
 # dependency cycle (snag `parameter-named-c73ee917`).
 _forward_callee(x::Symbol, info) = _forward_symbol(x, info, true)
+# The family slot of a distribution HOF looks up a callee the same way, but a
+# name with no callable of its own reads as a value there, demanded like any
+# other read, so the HOF's own check still rejects it: `censored(mu; lower=lo)`
+# reports that it expected a base distribution function token.
+_forward_family_slot(x::Symbol, info) = _forward_symbol(x, info, true; value_fallback=true)
+_forward_family_slot(x, info) = _forward_head(x, info)
 # Function tokens, closures and type tokens can be called; an `anything`-typed
 # binding is not known to be a value. Every other Stan type is a value.
 _uncallable_value(v::StanExpr{<:Any,<:StanType}) = begin
@@ -782,11 +788,10 @@ _uncallable_value(v::StanExpr{<:Any,<:StanType}) = begin
 end
 _uncallable_value(_) = false
 _uncallable_callee_error(x, v, mod) = string(
-    "`", x, "` is a ", type(v), " value here and cannot be called. A call head, or the ",
-    "family slot of `truncated`/`censored`/`restricted`/`weighted`, names a function, a ",
-    "distribution family or a sub-model, and no function `", x, "` exists (builtin, ",
-    mod, " or Main).")
-_forward_symbol(x::Symbol, info, callee::Bool) = begin
+    "`", x, "` is a ", type(v), " value here and cannot be called. A call head names a ",
+    "function, a distribution family or a sub-model, and no function `", x, "` exists ",
+    "(builtin, ", mod, " or Main).")
+_forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = begin
     # A value binding skipped in callee position, named if nothing callable is found.
     uncallable = nothing
     # A ragged plate logical cell has no dense top-level declaration: the emit
@@ -820,6 +825,7 @@ _forward_symbol(x::Symbol, info, callee::Bool) = begin
         rv === nothing && error(_unresolved_module_binding_error(x, Main, Mx))
         return rv
     end
+    callee && value_fallback && return _forward_symbol(x, info, false)
     uncallable === nothing || error(_uncallable_callee_error(x, uncallable, mod))
     _is_resultless_plate(info, x) && error(
         "`$(x)` names a plate whose cell collects no result: its do-block ends in a ",

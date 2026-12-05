@@ -13,8 +13,9 @@ breaking digit).
   `truncated`/`censored`/`restricted`/`weighted` name a callee, so they never
   demand a later `~` statement, and a data input, local or parameter of the same
   name no longer shadows the function or family there (stanc accepts a variable
-  named like a function). Calling a value with no function of its name reports
-  that the value cannot be called (snag `parameter-named-c73ee917`).
+  named like a function). A family slot naming only a value is still refused by
+  the HOF's own check, as before; calling a value with no function of its name
+  reports that the value cannot be called (snag `parameter-named-c73ee917`).
 
 ## v0.2.83
 
