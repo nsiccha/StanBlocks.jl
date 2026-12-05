@@ -1743,7 +1743,6 @@ end
 _plain_binding(_) = nothing
 _plain_binding(x::DocumentExpr) = _plain_binding(x.args[2])
 _plain_binding(x::StanExpr) = _plain_binding(expr(x))
-_plain_binding(x::CanonicalExpr{typeof(_loop_scratch)}) = _plain_binding(only(x.args))
 _plain_binding(x::AssignmentExpr) = begin
     lhs = x.args[1]
     name = lhs isa Symbol ? lhs : lhs isa StanExpr && expr(lhs) isa Symbol ? expr(lhs) : nothing
@@ -5410,6 +5409,9 @@ end
 # distribution copies it into each block's loop that reads it (passes.jl
 # `_loop_select`), where it renders as a local declaration (show.jl).
 function _loop_scratch end
+# A ragged comprehension reads an element-local binding through its scratch wrap
+# (`_plain_binding`, defined with the comprehension lowering above).
+_plain_binding(x::CanonicalExpr{typeof(_loop_scratch)}) = _plain_binding(only(x.args))
 _loop_scratch_binding(x::StanExpr{Symbol}) = x
 _loop_scratch_binding(x::StanExpr{<:DeclExpr}) = _loop_scratch_binding(expr(x).args[1])
 _loop_scratch_binding(_) = nothing
