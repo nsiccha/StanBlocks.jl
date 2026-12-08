@@ -5007,10 +5007,19 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
         emit_hoist!(Expr(:(=), name, e))
         cache[e] = name
     end
+    # A lag read of an enclosing `@scan`'s carried array (`z[s - 1]` in a loop
+    # nested in that scan) is the bare `z` in the scan's discovery probe
+    # (`probe_transform`), so nothing inside it is lifted there. Lifting its
+    # index here, in the emit trace, would bind a name the enclosing loop never
+    # discovered, so never stores: a local of one block's copy of the loop.
+    enclosing_lag(e) = e isa Expr && e.head === :ref && e.args[1] isa Symbol &&
+        info isa Union{StanModel,SubModel} &&
+        _scan_carried_in_context(_plate_global_name(info, e.args[1]); info)
     walk(e) = begin
         h = hoist!(e)
         h === nothing || return h
         e isa Expr || return e
+        enclosing_lag(e) && return e
         Expr(e.head, Any[walk(a) for a in e.args]...)
     end
     # A distribution call and a void call at statement position ARE the effect —
@@ -7005,8 +7014,38 @@ _data_view(v::StanExpr) = begin
     (length(e.args) >= 3 && e.args[2] isa Colon && all(index, e.args[3:end])) || return nothing
     (; base, cell=Any[e.args[3:end]...], ragged=false)
 end
+# The annotated loops (`@plate for`, `@scan begin`) written inside `e`, as the
+# kinds of the deepest chain of them, outermost first (`[:scan, :scan]`).
+_annotated_nesting(e) = begin
+    e isa Expr || return Symbol[]
+    deepest = Symbol[]
+    for a in e.args
+        chain = _annotated_nesting(a)
+        length(chain) > length(deepest) && (deepest = chain)
+    end
+    kind = e.head === :macrocall ? _annotated_loop_kind(e.args[1]) : nothing
+    kind === nothing ? deepest : pushfirst!(deepest, kind)
+end
+# Annotated loops nest two levels deep: an enclosing loop promotes the nested
+# loop's arrays and locals to its own storage and composes their indices with
+# its accessor (`h[t, j]`), one level at a time. A third level would need that
+# composition through two enclosing loops, which is not built: it failed inside
+# the tracer or emitted mis-indexed Stan (`c[i][k] = …` for the element
+# `c[i][k, j]`), so it is refused here, naming the chain.
+_reject_third_annotated_level(kind::Symbol, raw) = begin
+    inner = _annotated_nesting(raw)
+    length(inner) >= 2 || return nothing
+    kinds = Symbol[kind; inner[1:2]]
+    spell(k) = k === :plate ? "`@plate for`" : "`@scan`"
+    fold = any(i -> kinds[i] === kinds[i+1] === :plate, 1:2) ?
+        " Two adjacent `@plate for` levels fold into one loop over both axes " *
+        "(`@plate for i in 1:I, j in 1:J`), leaving two levels." : ""
+    error("@", kind, ": annotated loops nest at most two levels deep; this one nests three (",
+        join(spell.(kinds), " holding "), "), which is not supported yet.", fold)
+end
 _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     label = kind === :plate ? "@plate" : "@scan"
+    _reject_third_annotated_level(kind, raw)
     # ── 1. Split the annotated form into setup statements + the loop ─────────
     if kind === :plate
         (raw isa Expr && raw.head === :for) || error(
@@ -7366,10 +7405,16 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     # ── 8. Probe transform: what the discovery trace can type ────────────────
     # Lag / literal-index reads of a loop array → the bare element name; a
     # repeated fill of one array (setup `x[1] ~ …` then the loop's `x ~ …`) →
-    # a throwaway LHS, so the probe never re-samples a bound name.
+    # a throwaway LHS, so the probe never re-samples a bound name. A `@scan`
+    # nested in another `@scan` is traced inside the outer one's discovery
+    # probe, where the outer's throwaway names are bound already: skip them.
     probe_transform = (setup, body) -> begin
         bound = Set{Symbol}()
         n = Ref(0)
+        junk() = begin
+            name = Symbol(:__loopprobe_, n[] += 1)
+            name in keys(info) ? junk() : name
+        end
         lagfree(e) = begin
             e isa Expr || return e
             (e.head === :ref && e.args[1] isa Symbol && e.args[1] in public) && return e.args[1]
@@ -7388,7 +7433,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             rhs = lagfree(_annotated_rhs(s))
             newlhs = lhs
             if name isa Symbol && name in public
-                newlhs = name in bound ? Symbol(:__loopprobe_, n[] += 1) : name
+                newlhs = name in bound ? junk() : name
                 push!(bound, name)
                 (lhs isa Expr && lhs.head === :(::)) && (newlhs = Expr(:(::), newlhs, lhs.args[2]))
             end
@@ -7423,6 +7468,23 @@ end
 forward!(x::CanonicalExprV{:plate_loop}; info) = _forward_annotated_loop!(:plate, x.args[1]; info)
 forward!(x::CanonicalExprV{:scan_block}; info) = _forward_annotated_loop!(:scan, x.args[1]; info)
 
+# An accessor that indexes the cell's own storage directly (`f[:, s - 1]`).
+_is_storage_ref(a, name::Symbol) = a isa Expr && a.head === :ref && a.args[1] === name
+# Whether `gname` is the carried array of a `@scan` whose context encloses this
+# trace: the innermost loop's own, or, in a `@scan` nested in another `@scan`,
+# an enclosing one's (`z[s-1]` read in the inner recurrence). The innermost
+# context that knows the name decides: a cell an enclosing loop promoted
+# composes with its accessor instead.
+_scan_carried_in_context(gname::Symbol; info) = begin
+    ctx = _plate_context(info)
+    while ctx !== nothing
+        haskey(ctx, :scan_arrays) && gname in ctx.scan_arrays && return true
+        haskey(ctx.cell_types, gname) && return false
+        ctx = get(ctx, :parent, nothing)
+    end
+    false
+end
+
 # A lag read `x[i-k]` inside a `@scan` body. `_plate_promoted_reference` fires
 # on the BARE symbol only, so without this hook `x` would resolve to the current
 # cell `x[i]` and the lag would index THAT. Resolve the base against the outer
@@ -7436,9 +7498,8 @@ forward!(x::CanonicalExprV{:getindex}; info) = begin
     # return-type inference traces with a function-local `OrderedDict` and must
     # never consult ambient plate state (cf. `_plate_context_entry`).
     if base isa Symbol && info isa Union{StanModel,SubModel} && _plate_context(info) !== nothing
-        ctx = _plate_context(info)
         gname = _plate_global_name(info, base)
-        if length(x.args) == 2 && haskey(ctx, :scan_arrays) && gname in ctx.scan_arrays
+        if length(x.args) == 2 && _scan_carried_in_context(gname; info)
             # The declaration lives at the root under its flattened name (a
             # submodel's `h` is `<lhs>_h` there).
             base_decl = _with_trace_state(info, :plate_context, nothing) do
@@ -7469,8 +7530,13 @@ forward!(x::CanonicalExprV{:getindex}; info) = begin
                 end
             end
         end
-        if entry !== nothing && entry.accessor === nothing
-            raw = _plate_cell_index(entry.global_name, entry.cell_type, entry.idxs)
+        # The accessor of a cell an enclosing `@scan` promoted as a per-step local
+        # is the shifted cell index (`h[:, s - 1]` for a recurrence from `2`),
+        # which composes the same way (`h[t, s - 1]`).
+        raw = entry === nothing ? nothing :
+            entry.accessor === nothing ? _plate_cell_index(entry.global_name, entry.cell_type, entry.idxs) :
+            _is_storage_ref(entry.accessor, entry.global_name) ? entry.accessor : nothing
+        if raw !== nothing
             slots = findall(a -> a === Symbol(":"), raw.args[2:end])
             if !isempty(slots)
                 length(slots) == length(x.args) - 1 || error(
@@ -7478,7 +7544,7 @@ forward!(x::CanonicalExprV{:getindex}; info) = begin
                     "loop with ", length(x.args) - 1, " index(es), but the cell has ", length(slots),
                     " free axis(es).")
                 inner = forward!(x.args[2:end]; info)
-                composed = Any[raw.args[2:end]...]
+                composed = Any[a isa Expr ? canonical(a) : a for a in raw.args[2:end]]
                 for (s, ix) in zip(slots, inner); composed[s] = ix; end
                 return _with_trace_state(info, :plate_context, nothing) do
                     invoke(forward!, Tuple{CanonicalExpr},

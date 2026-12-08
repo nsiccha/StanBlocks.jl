@@ -4,6 +4,23 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.88
+
+- **Fixed: a `@scan` nested in another `@scan`'s recurrence.** It failed with
+  ``Sampling statement `__loopprobe_1 ~ ...` has LHS bound to a
+  parameter-qualified value``. The inner scan's arrays and stored locals are now
+  collected over the steps the outer recurrence runs (`for s in 2:S` gives
+  `matrix[3, S - 1] h`), and their indices compose into one Stan variable
+  (`h[t, s - 1] ~ …`). The inner recurrence may read the outer array at a lag
+  (`z[s - 1]`), and the outer step may read the inner result (`h[3]`).
+- **Fixed: a `@plate for` in a `@scan`, and a called submodel's `@scan` per step
+  of a `@scan`.** The first failed inside the tracer; the second emitted
+  `h[:, (s - 1)][t] = …`, which stanc rejects. Both now compose their indices
+  with the outer step (`w[k, s - 1]`, `h[t, s - 1]`).
+- Annotated loops nested three levels deep (a `@plate for` holding a `@scan`
+  holding a `@scan`, three `@plate for` levels) are refused by name. They failed
+  inside the tracer or emitted mis-indexed Stan.
+
 ## v0.2.87
 
 - **Fixed: an `elseif` condition that is a bare name, a literal or a call to an
