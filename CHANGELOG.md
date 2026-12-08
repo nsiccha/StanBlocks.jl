@@ -4,6 +4,18 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.89
+
+- **A nested `@scan`'s per-coordinate bound may read a value its loop binds per
+  cell.** Inside `@plate for j in 1:S` (or `plate(...) do j`, or several axes),
+  `c = L[j] * 2` followed by a `@scan` whose setup is
+  `h[1] ~ normal(0., 1.; lower=c)` was refused with a request to write
+  `lower=L[j] * 2` in the bound itself. The bound now reads the loop's own
+  storage of the value: `h__lower[1, j] = loop_j_c[j]` in `transformed data`,
+  after the loop stores `loop_j_c`. This works for fixed and varying-length
+  cells (`for t in 2:T[j]`). The value must still be data. A bound that depends
+  on a parameter is refused as before.
+
 ## v0.2.88
 
 - **Fixed: a `@scan` nested in another `@scan`'s recurrence.** It failed with

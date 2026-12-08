@@ -475,6 +475,25 @@ its outer declaration first`).
     @test occursin("h__lower[ragged_start(h__pl_end, j)] = 0.0;", td)
     @test occursin("h__lower[((ragged_start(h__pl_end, j) + t) - 1)] = negative_infinity();", td)
     @test stanc_compiles(mixed)
+    # The setup's bound may read a value the loop binds per cell (todo
+    # StanBlocks:scan-nested 2026-10-20T15-13-05-621-0tpsbmh).
+    celled = StanBlocks.SlicModel(quote
+        phi ~ uniform(-1, 1); s ~ exponential(1)
+        @plate for j in 1:J
+            c = L[j] + 1
+            @scan begin
+                h[1] ~ normal(0, 1; lower=c)
+                for t in 2:T[j]
+                    h[t] ~ normal(phi * h[t-1], s)
+                end
+            end
+            obs[j] ~ normal(h, 1.0)
+        end
+    end, Dict{Symbol,Any}(:T => [3, 4, 5], :J => 3, :obs => obs, :L => [0., 1., 2.]), @__MODULE__)
+    td = stan_block(stan_code(celled), "transformed data")
+    @test occursin("h__lower[ragged_start(h__pl_end, j)] = loop_j_c[j];", td)
+    @test findfirst("loop_j_c[j] = ", td)[1] < findfirst("h__lower[ragged_start(h__pl_end, j)] = loop_j_c", td)[1]
+    @test stanc_compiles(celled)
 
     # A plain varying-length plate cell keeps its family's support too.
     cell = @slic (; K = [2, 3], G = 2, obs = [randn(2), randn(3)]) begin
