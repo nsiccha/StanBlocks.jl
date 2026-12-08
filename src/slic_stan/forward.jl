@@ -4448,10 +4448,9 @@ end
 #
 # `axes` are the enclosing loop's `(index, lo, hi)`, `positions` the cell's
 # storage position per axis (the index, or `index - (lo - 1)` for a recurrence
-# starting past 1). A bound may read the loop indices and data, but not a value
-# the loop computes per cell: the records were traced in the discovery probe,
-# where such a value is spelled differently from the emitted loop.
-_plate_slice_bound_carrier!(f, key, T::StanType, outer, axes, positions, cell_names; info, pending) = begin
+# starting past 1). A bound reads data, the loop indices and values the loop
+# binds per cell (`_plate_bound_fill!`).
+_plate_slice_bound_carrier!(f, key, T::StanType, outer, axes, positions, cell_names; info, pending, deferred) = begin
     _plate_cell_shape(T, f) === :vector || error(
         "The slice statements of `", f, "` give its coordinates different `", key,
         "=` support, which a loop cell can only declare on a vector of reals; `", f,
@@ -4459,7 +4458,6 @@ _plate_slice_bound_carrier!(f, key, T::StanType, outer, axes, positions, cell_na
     records = T.info.slice_supports
     default = getproperty(T.info.slice_default, key)
     _check_slice_bounds_data(f, key, default, records)
-    _check_slice_bounds_cell_free(key, records, cell_names)
     carrier = _slice_carrier_name(f, key; info)
     fills = _slice_bound_fills(key, stan_size(T)[1], default, records, Symbol(carrier, :_i),
         i -> _plate_cell_coordinate(carrier, T, positions, i);
@@ -4468,42 +4466,72 @@ _plate_slice_bound_carrier!(f, key, T::StanType, outer, axes, positions, cell_na
     for (idx, lo, hi) in reverse(axes)
         nest = Expr(:block, Expr(:for, Expr(:(=), idx, :($lo:$hi)), nest))
     end
-    for s in (_plate_outer_decl(carrier, T, outer), only(nest.args))
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
-    end
+    emitted = forward!(canonical(_plate_outer_decl(carrier, T, outer)); info)
+    pending !== nothing && push!(pending, emitted)
+    _plate_bound_fill!(carrier, only(nest.args), key, records, cell_names; info, pending, deferred)
     info[carrier]
 end
-# The records were traced in the discovery probe, where a value the loop binds
-# per cell is spelled differently from the emitted loop: a cell bound must be
-# data or an expression of data and the loop indices.
-_check_slice_bounds_cell_free(key, records, cell_names) = begin
-    for r in records
-        _plate_depends_on(getproperty(r, key), cell_names) && error(
-            "The `", key, "=` bound of `", r.spelling, " ~ …` reads a value the loop binds ",
-            "per cell. A per-coordinate bound is data or an expression of data and the ",
-            "loop indices; write that expression in the bound itself (`", key, "=L[j]`).")
+# The fill of a nested `@scan`'s bound carrier, declared before the loop so the
+# promoted declaration can name it. A bound may read a value the loop binds per
+# cell (`c = L[j] * 2; … lower=c`, todo `0tpsbmh`). The records were traced in
+# the discovery probe, which spells that value by its bare name, while the loop
+# stores it per cell (`loop_j_c[j]`) and fills it in its own data clone. Such a
+# fill is traced after the loop (`deferred`), reading that storage
+# (`_plate_deferred_bound_fills`). The promoted declaration names the carrier
+# before that fill, so the carrier is a data fill target from its declaration
+# on (`_check_slice_bounds_data`), as `_ragged_gq_pin` pins its own: a bare
+# declaration otherwise reads as a parameter until its first fill.
+_plate_bound_fill!(carrier, fill, key, records, cell_names; info, pending, deferred) = begin
+    if any(r -> _plate_depends_on(getproperty(r, key), cell_names), records)
+        info[carrier] = remake(info[carrier]; decl_role=:fill, qual=:data)
+        push!(deferred, (; fill, info))
+    else
+        emitted = forward!(canonical(fill); info)
+        pending !== nothing && push!(pending, emitted)
     end
+    nothing
 end
+# Each deferred fill with every read of a cell binding replaced by the loop's
+# promoted storage of it, as the loop's emit trace spells it (`_plate_promoted_lhs`
+# under the loop's context `ctx`), traced after the loop.
+_plate_deferred_bound_fills(deferred, cell_names, ctx; info) = begin
+    isempty(deferred) && return Any[]
+    reads = _with_trace_state(info, :plate_context, ctx) do
+        Dict{Symbol,Any}(g => _plate_promoted_lhs(g; info) for g in cell_names)
+    end
+    Any[forward!(canonical(_plate_cell_reads(d.fill, reads)); info=d.info) for d in deferred]
+end
+# A bound read through a cell binding's name rewritten to `reads[name]`. A traced
+# expression around such a read is unwrapped to its canonical form, so tracing
+# the fill resolves it afresh.
+_plate_cell_reads(x, reads) = x
+_plate_cell_reads(x::Expr, reads) = Expr(x.head, Any[_plate_cell_reads(a, reads) for a in x.args]...)
+_plate_cell_reads(x::StanExpr, reads) = begin
+    e = expr(x)
+    e isa Symbol && return get(reads, e, x)
+    e isa CanonicalExpr && _plate_depends_on(e, keys(reads)) || return x
+    _plate_cell_reads(e, reads)
+end
+_plate_cell_reads(x::CanonicalExpr, reads) = remake(x,
+    map(a -> _plate_cell_reads(a, reads), x.args)...;
+    map(a -> _plate_cell_reads(a, reads), x.kwargs)...)
 # The per-element `key=` bound of a varying-length cell's flat memory, when a
 # nested `@scan`'s setup and recurrence give its coordinates different support:
 # a `transformed data` vector laid out like the memory, filled per cell
 # (`_slice_bound_fills`) at `ragged_start(ends, i) + t - 1`.
-_plate_ragged_bound_carrier!(plan, key, T::StanType, outer, idx, cell_names; info, pending) = begin
+_plate_ragged_bound_carrier!(plan, key, T::StanType, outer, idx, cell_names; info, pending, deferred) = begin
     f = plan.logical
     records = T.info.slice_supports
     default = getproperty(T.info.slice_default, key)
     _check_slice_bounds_data(f, key, default, records)
-    _check_slice_bounds_cell_free(key, records, cell_names)
     carrier = _slice_carrier_name(plan.mem, key; info)
     start = :(ragged_start($(plan.ends), $idx))
     fills = _slice_bound_fills(key, plan.size_expr, default, records, Symbol(carrier, :_i),
         i -> Expr(:ref, carrier, _ragged_offset(start, i)); covered=get(T.info, :slice_tiled, false))
     loop = Expr(:for, Expr(:(=), idx, :(1:$outer)), Expr(:block, fills...))
-    for s in (Expr(:(::), carrier, :(vector[sum($(plan.lens))])), loop)
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
-    end
+    emitted = forward!(canonical(Expr(:(::), carrier, :(vector[sum($(plan.lens))]))); info)
+    pending !== nothing && push!(pending, emitted)
+    _plate_bound_fill!(carrier, loop, key, records, cell_names; info, pending, deferred)
     info[carrier]
 end
 # The `key=` bound of a varying-length cell's flat memory when it depends on the
@@ -6066,6 +6094,9 @@ _forward_loop_core!(;
     # then trace ONLY the loop under promotion. `forward!(::ForExpr)` binds the
     # loop index before its body, so promoted references can resolve `f[idx]`.
     pending = _get_inline_pending(info)
+    # Bound-carrier fills that read a cell binding, traced after the loop
+    # (`_plate_bound_fill!`).
+    deferred = Any[]
     for (g, y) in shadows
         g in keys(_plate_root_info(info)) ||
             _declare_obs_shadow!(g, y; info=_plate_root_info(info), pending)
@@ -6124,7 +6155,7 @@ _forward_loop_core!(;
                 "@slic submodel does not support yet — write the plate at model scope.")
             for key in per_coordinate
                 cons = merge(cons, (; key => _plate_ragged_bound_carrier!(
-                    plan, key, T, outer_dims[1], idxs[1], keys(all_cell_types); info, pending)))
+                    plan, key, T, outer_dims[1], idxs[1], keys(all_cell_types); info, pending, deferred)))
             end
             for (key, value) in hoist
                 cons = merge(cons, (; key => _plate_ragged_cell_bound_carrier!(
@@ -6238,7 +6269,7 @@ _forward_loop_core!(;
             axes = collect(zip(idxs, outer_lo, outer_dims))
             positions = own_axes ? idxs : local_positions
             cons = merge(cons, (; (key => _plate_slice_bound_carrier!(
-                f, key, T, outer_for_f, axes, positions, keys(all_cell_types); info=tgt, pending,
+                f, key, T, outer_for_f, axes, positions, keys(all_cell_types); info=tgt, pending, deferred,
             ) for key in per_coordinate)...))
         end
         emitted = forward!(canonical(_plate_outer_decl(f, T, outer_for_f)); info=tgt)
@@ -6336,6 +6367,7 @@ _forward_loop_core!(;
     # After the loop every promoted local names its whole collection again,
     # including do-form side outputs, not only annotated loops' public arrays.
     _plate_restore_locals!(info, cell_types)
+    bound_fills = _plate_deferred_bound_fills(deferred, keys(cell_types), ctx; info)
     # After the loop a ragged binding's name reads as the `RaggedVector` view over
     # its flat memory, which has the same Stan name, for the rest of the trace.
     # The view keeps the memory's layout and observation marks, which lookups by
@@ -6367,7 +6399,8 @@ _forward_loop_core!(;
         # A `maybecv(:y)` cell's draw is `y_gen`, as the fit program's twin is.
         push!(twins, CanonicalExpr(_unbound_ragged_twin, _cv_public_name(f; info), get(storage, f, root[f])))
     end
-    isempty(twins) ? emitted_loop : CanonicalExpr(:block, emitted_loop, twins...)
+    after = Any[bound_fills..., twins...]
+    isempty(after) ? emitted_loop : CanonicalExpr(:block, emitted_loop, after...)
 end
 # ── A collecting plate nested in another loop's cell: flattened storage ─────
 # Todo `0j4f77k` (F2 of snag `emit-stan-code-f-2c7ed92c`). A one-axis do-form

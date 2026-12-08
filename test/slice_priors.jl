@@ -553,6 +553,32 @@ end
     @test occursin("h__lower[j, 1, i] = L[j];", td)
     @test occursin("h__upper[j, t, i] = U[t];", td)
     @test stanc_compiles(axes)
+
+    # A bound may read a value the loop binds per cell (todo StanBlocks:scan-nested
+    # 2026-10-20T15-13-05-621-0tpsbmh). It reads the loop's storage of that value,
+    # filled after the loop's own data; it used to be refused with a rewrite
+    # to `lower=L[j] * V[i]`.
+    cells = @slic (; y=randn(3), S=2, R=2, L=[0., 1.], U=[2., 3., 4.], V=[5., 6.]) begin
+        @plate for i in 1:R, j in 1:S
+            c = L[j] * V[i]
+            u = U[1] + V[i]
+            @scan begin
+                h[1] ~ normal(0., 1.; lower=c)
+                for t in 2:3
+                    h[t] ~ normal(h[t-1], 1.; upper=u + U[t])
+                end
+            end
+        end
+        y ~ normal(h[2][:, 1], 1.)
+    end
+    code = stan_code(cells)
+    @test occursin("array[S] matrix<lower=h__lower, upper=h__upper>[3, R] h;", stan_block(code, "parameters"))
+    td = stan_block(code, "transformed data")
+    @test occursin("h__lower[j, 1, i] = loop_i_j_c[i, j];", td)
+    @test occursin("h__upper[j, t, i] = (loop_i_j_u[i, j] + U[t]);", td)
+    # The cell value is stored before the bound reads it.
+    @test findfirst("loop_i_j_c[i, j] = ", td)[1] < findfirst("h__lower[j, 1, i] = loop_i_j_c", td)[1]
+    @test stanc_compiles(cells)
 end
 
 @testitem "slic: per-coordinate support constrains and draws natively" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
@@ -595,6 +621,41 @@ end
                 include_tp=true, include_gq=true, rng) for _ in 1:400])
             @test all(>=(0), draws)
             @test 0.6 < sum(draws[3, :]) / 400 < 0.95    # half-normal mean ≈ 0.80
+
+            # A nested @scan whose setup bound reads a value the loop binds per
+            # cell: each cell's first coordinate is bounded by its own value.
+            yn = [0.3, -0.1, 0.8, 1.9, 2.4, 2.2]
+            L = [0.5, 1.0]
+            nested = @slic (; y=yn, S=2, L) begin
+                @plate for j in 1:S
+                    c = L[j] * 2
+                    @scan begin
+                        h[1] ~ normal(0., 1.; lower=c)
+                        for t in 2:3
+                            h[t] ~ normal(h[t-1], 1.)
+                        end
+                    end
+                end
+                y ~ normal(to_vector(h), 1.)
+            end
+            nprob = stan_instantiate(nested)
+            @test LogDensityProblems.dimension(nprob) == 6
+            a, b = [0.1, -0.3, -1.2, 0.5, 0.7, -0.4], [-0.7, 0.4, 2.0, -1.1, 0.3, 0.9]
+            # Column-major `matrix[3, S]`: row 1 is `2 L[j] + exp(x)`, rows 2–3 the identity.
+            for x in (a, b)
+                h = reshape(BridgeStan.param_constrain(nprob.model, x)[1:6], 3, 2)
+                u = reshape(x, 3, 2)
+                @test h[1, :] ≈ 2 .* L .+ exp.(u[1, :])
+                @test h[2:3, :] ≈ u[2:3, :]
+            end
+            nhand(x) = begin
+                u = reshape(x, 3, 2)
+                h = copy(u)
+                h[1, :] = 2 .* L .+ exp.(u[1, :])
+                -sum(h[1, :] .^ 2) / 2 - sum((h[2:3, :] .- h[1:2, :]) .^ 2) / 2 -
+                    sum((yn .- vec(h)) .^ 2) / 2 + sum(u[1, :])
+            end
+            @test LogDensityProblems.logdensity(nprob, a) - LogDensityProblems.logdensity(nprob, b) ≈ nhand(a) - nhand(b)
         end
     end
 end
