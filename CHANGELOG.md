@@ -4,6 +4,24 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.90
+
+- **New: a `@plate for` whose cell holds a `@scan`, inside a called submodel,
+  compiles as it does at model scope.** When the scan's initial statements and
+  its loop give the carried array different support (`h[1] ~ exponential(1.)`
+  then `h[t] ~ normal(h[t-1], 1.)`), the submodel used to refuse with
+  `Per-coordinate support of hh_h … inside a called @slic submodel is not
+  supported yet`. It now declares `matrix<lower=hh_h__lower>[3, S] hh_h`, with
+  the bound filled in `transformed data` over the submodel's names
+  (`hh_h__lower[1, hh_j] = 0.0`). Bounds may read the caller's data passed by
+  keyword (`lower=L[j]`, `upper=U[t]`), and several loop axes, a scan length
+  given as a keyword and the `plate(...) do` form work too.
+- **Fixed: a scan running to a per-cell length (`for t in 2:T[j]`) in such a
+  loop inside a called submodel.** It failed with
+  `AssertionError: qual(lhs) == :data` even when every step shared one support.
+  The trajectories are now the loop's flat storage, as at model scope, with a
+  per-element bound when the supports differ.
+
 ## v0.2.89
 
 - **A nested `@scan`'s per-coordinate bound may read a value its loop binds per

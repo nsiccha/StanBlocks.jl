@@ -154,6 +154,13 @@ before it, and the completed series is an output under the data's own name,
 holding the observed values where they are given. A `missing` entry before the
 last observed one is imputed as a parameter.
 
+A `@scan` may also sit in the cell of a `@plate for`, at model scope or inside
+a called submodel. Each cell's trajectory is a column of the collected storage,
+or one segment of flat storage when the scan runs to a per-cell length such as
+`T[j]`. When the initial statements and the loop give the carried values
+different support, each coordinate keeps its own. Inside a submodel, the
+per-cell length and the differing support work from v0.2.90.
+
 The [partial-pooling example](../examples/pooling.md) uses independent cells;
 [epidemic dynamics](../examples/epidemic.md) uses a deterministic ODE function
 when a numerical solver, rather than a latent recurrence, defines the states.

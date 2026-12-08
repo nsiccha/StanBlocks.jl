@@ -646,3 +646,298 @@ mean and inline in the cell, equal to the same density computed in Julia.
         end
     end
 end
+
+"""
+A `@plate for` whose cell holds a `@scan`, written inside a called submodel,
+compiles as it does at model scope (todo
+`StanBlocks:scan-nested:submodel-scan/todos/2026-10-20T18-09-04-193-1ten1ui`).
+The storage and the per-coordinate bound carriers live at the root under the
+submodel's namespace (`hh_h`, `hh_h__lower`), filled over the flattened loop
+indices (`hh_j`, `hh_t`) and the caller's sizes and data. Before this, a setup
+and recurrence with different support was refused ("Per-coordinate support of
+`hh_h` … inside a called @slic submodel is not supported yet"), and a scan
+running to a per-cell length `T[j]` failed even with shared support
+(`AssertionError: qual(lhs) == :data`).
+"""
+@testitem "slic: a @plate for with a nested @scan runs inside a called submodel" tags=[:slic, :scan, :plate, :ragged, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+    shared = @slic begin
+        @plate for j in 1:S
+            @scan begin
+                h[1] ~ normal(0., 1.)
+                for t in 2:3
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end
+    differing = @slic begin
+        @plate for j in 1:S
+            @scan begin
+                h[1] ~ exponential(1.)
+                for t in 2:3
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end
+    y = randn(6)
+    m = @slic (; y, SS=2) begin
+        hh ~ shared(; S=SS)
+        y ~ normal(to_vector(hh), 1.)
+    end
+    code = stan_code(m)
+    @test occursin("matrix[3, SS] hh_h;", stan_block(code, "parameters"))
+    @test occursin("hh_h[hh_t, hh_j] ~ normal(hh_h[(hh_t - 1), hh_j], 1.0);", stan_block(code, "model"))
+    @test stanc_compiles(m)
+
+    m = @slic (; y, SS=2) begin
+        hh ~ differing(; S=SS)
+        y ~ normal(to_vector(hh), 1.)
+    end
+    code = stan_code(m)
+    @test occursin("matrix<lower=hh_h__lower>[3, SS] hh_h;", stan_block(code, "parameters"))
+    td = stan_block(code, "transformed data")
+    @test occursin("matrix[3, SS] hh_h__lower;", td)
+    @test occursin("hh_h__lower[1, hh_j] = 0.0;", td)
+    @test occursin("hh_h__lower[hh_t, hh_j] = negative_infinity();", td)
+    @test stanc_compiles(m)
+
+    # Bounds read the caller's data through keywords and the loop indices, and
+    # every enclosing axis gets its own coordinates.
+    axes = @slic begin
+        @plate for i in 1:R, j in 1:S
+            @scan begin
+                h[1] ~ normal(0., 1.; lower=L[j])
+                for t in 2:3
+                    h[t] ~ normal(h[t-1], 1.; upper=U[t])
+                end
+            end
+        end
+        return h
+    end
+    m = @slic (; y=randn(3), SS=2, RR=2, LL=[0., 1.], UU=[2., 3., 4.]) begin
+        hh ~ axes(; S=SS, R=RR, L=LL, U=UU)
+        y ~ normal(hh[2][:, 1], 1.)
+    end
+    code = stan_code(m)
+    @test occursin("array[SS] matrix<lower=hh_h__lower, upper=hh_h__upper>[3, RR] hh_h;", stan_block(code, "parameters"))
+    td = stan_block(code, "transformed data")
+    @test occursin("hh_h__lower[hh_j, 1, hh_i] = LL[hh_j];", td)
+    @test occursin("hh_h__upper[hh_j, hh_t, hh_i] = UU[hh_t];", td)
+    @test stanc_compiles(m)
+
+    # A scan length given as a keyword.
+    sized = @slic begin
+        @plate for j in 1:S
+            @scan begin
+                h[1] ~ exponential(1.)
+                for t in 2:T
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end
+    m = @slic (; y=randn(8), SS=2, TT=4) begin
+        hh ~ sized(; S=SS, T=TT)
+        y ~ normal(to_vector(hh), 1.)
+    end
+    code = stan_code(m)
+    @test occursin("matrix<lower=hh_h__lower>[TT, SS] hh_h;", stan_block(code, "parameters"))
+    @test occursin("for(hh_t in 2:TT) {", stan_block(code, "transformed data"))
+    @test stanc_compiles(m)
+
+    # The do-form, with the scan's array as a side output of the cells.
+    doform = @slic begin
+        r ~ plate(; outer=S) do j
+            @scan begin
+                h[1] ~ exponential(1.)
+                for t in 2:3
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+            h[3]
+        end
+        return h
+    end
+    m = @slic (; y, SS=2) begin
+        hh ~ doform(; S=SS)
+        y ~ normal(to_vector(hh), 1.)
+    end
+    code = stan_code(m)
+    @test occursin("matrix<lower=hh_h__lower>[3, SS] hh_h;", stan_block(code, "parameters"))
+    @test stanc_compiles(m)
+
+    # A per-cell length: the trajectories are the plate's flat memory, with a
+    # per-element bound laid out like it.
+    ragged(bounded) = bounded ? @slic(begin
+        @plate for j in 1:S
+            @scan begin
+                h[1] ~ exponential(1.)
+                for t in 2:T[j]
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end) : @slic(begin
+        @plate for j in 1:S
+            @scan begin
+                h[1] ~ normal(0., 1.)
+                for t in 2:T[j]
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end)
+    ys = [randn(3), randn(4), randn(2)]
+    for bounded in (false, true)
+        sub = ragged(bounded)
+        m = @slic (; SS=3, TT=[3, 4, 2], ys) begin
+            hh ~ sub(; S=SS, T=TT)
+            @plate for j in 1:SS
+                ys[j] ~ normal(hh[j], 1.)
+            end
+        end
+        code = stan_code(m)
+        @test occursin(bounded ? "vector<lower=hh_h__lower>[sum(hh_h__pl_len)] hh_h;" :
+            "vector[sum(hh_h__pl_len)] hh_h;", stan_block(code, "parameters"))
+        @test occursin("hh_h[ragged_start(hh_h__pl_end, hh_j)] ~ $(bounded ? "exponential" : "normal")(",
+            stan_block(code, "model"))
+        bounded && @test occursin("hh_h__lower[ragged_start(hh_h__pl_end, hh_j)] = 0.0;",
+            stan_block(code, "transformed data"))
+        @test stanc_compiles(m)
+    end
+
+    # The other per-coordinate supports a submodel's loop cell may hold, a
+    # `vcat(…)` prior and slice statements, take the same carrier (they were
+    # refused with the same message): a `@plate for` cell local and a do-form
+    # result.
+    cell = @slic begin
+        @plate for j in 1:S
+            tau ~ vcat(normal(0.0, 1.0), exponential(1.0))
+            z[j] ~ normal(tau[1], tau[2])
+        end
+        return z
+    end
+    m = @slic (; SS=3, y=[0.4, -0.2, 1.1]) begin
+        zz ~ cell(; S=SS)
+        y ~ normal(zz, 1.)
+    end
+    code = stan_code(m)
+    @test occursin("matrix<lower=zz_loop_j_tau__lower>[2, SS] zz_loop_j_tau;", stan_block(code, "parameters"))
+    @test occursin("zz_loop_j_tau__lower[2, zz_j] = 0.0;", stan_block(code, "transformed data"))
+    @test stanc_compiles(m)
+    strata = @slic begin
+        tau_s ~ plate(; outer=n) do s
+            tau::vector[2]
+            tau[1] ~ normal(0.0, 1.0)
+            tau[2] ~ exponential(1.0)
+            tau
+        end
+        return tau_s
+    end
+    m = @slic (; NS=3, y=[0.4, -0.2, 1.1]) begin
+        ts ~ strata(; n=NS)
+        y ~ normal(to_vector(ts[1, :]), to_vector(ts[2, :]))
+    end
+    code = stan_code(m)
+    @test occursin("matrix<lower=ts_tau_s_tau__lower>[2, NS] ts_tau_s_tau;", stan_block(code, "parameters"))
+    @test occursin("matrix<lower=ts_tau_s__lower>[2, NS] ts_tau_s;", stan_block(code, "transformed parameters"))
+    @test occursin("ts_tau_s__lower[1, ts_plate_i__pl_1] = negative_infinity();", stan_block(code, "transformed data"))
+    @test stanc_compiles(m)
+end
+
+"""
+The submodel's per-coordinate support constrains as the inline loop does: the
+same unconstrained point maps to the same values and the same log density
+(Jacobian included), for fixed and per-cell lengths.
+"""
+@testitem "slic: a @plate for with a nested @scan in a called submodel matches the inline density" tags=[:slic, :scan, :plate, :ragged, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    import BridgeStan
+    using Random
+    Random.seed!(7)
+    dense = @slic begin
+        @plate for j in 1:S
+            @scan begin
+                h[1] ~ exponential(1.)
+                for t in 2:3
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end
+    ragged = @slic begin
+        @plate for j in 1:S
+            @scan begin
+                h[1] ~ exponential(1.)
+                for t in 2:T[j]
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end
+    y = randn(6)
+    ys = [randn(3), randn(4), randn(2)]
+    cases = (
+        (@slic((; y, SS=2), begin
+            hh ~ dense(; S=SS)
+            y ~ normal(to_vector(hh), 1.)
+        end), @slic((; y, S=2), begin
+            @plate for j in 1:S
+                @scan begin
+                    h[1] ~ exponential(1.)
+                    for t in 2:3
+                        h[t] ~ normal(h[t-1], 1.)
+                    end
+                end
+            end
+            y ~ normal(to_vector(h), 1.)
+        end), 6, [1, 4]),
+        (@slic((; SS=3, TT=[3, 4, 2], ys), begin
+            hh ~ ragged(; S=SS, T=TT)
+            @plate for j in 1:SS
+                ys[j] ~ normal(hh[j], 1.)
+            end
+        end), @slic((; S=3, T=[3, 4, 2], ys), begin
+            @plate for j in 1:S
+                @scan begin
+                    h[1] ~ exponential(1.)
+                    for t in 2:T[j]
+                        h[t] ~ normal(h[t-1], 1.)
+                    end
+                end
+            end
+            @plate for j in 1:S
+                ys[j] ~ normal(h[j], 1.)
+            end
+        end), 9, [1, 4, 8]),
+    )
+    mktempdir() do dir
+        cd(dir) do
+            for (called, inline, n, firsts) in cases
+                a = stan_instantiate(called).model
+                b = stan_instantiate(inline).model
+                @test BridgeStan.param_unc_num(a) == BridgeStan.param_unc_num(b) == n
+                for _ in 1:3
+                    x = randn(n)
+                    h = BridgeStan.param_constrain(a, x)
+                    @test h[1:n] ≈ BridgeStan.param_constrain(b, x)[1:n]
+                    # Each cell's first coordinate is positive (log transform);
+                    # the recurrence's coordinates are unconstrained.
+                    @test h[firsts] ≈ exp.(x[firsts])
+                    rest = setdiff(1:n, firsts)
+                    @test h[rest] ≈ x[rest]
+                    @test BridgeStan.log_density(a, x; propto=false, jacobian=true) ≈
+                        BridgeStan.log_density(b, x; propto=false, jacobian=true)
+                end
+            end
+        end
+    end
+end
