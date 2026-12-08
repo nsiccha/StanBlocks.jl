@@ -14637,6 +14637,96 @@ tail-position `ensure_xreturn` normalisation the `return`-branch probes exercise
 end
 
 """
+Julia parses an `elseif` condition as a block holding it. A condition that is a
+bare name or literal, such as a Bool local bound before the chain, is no
+statement, and tracing the block dropped it: `stan_code` failed with "expected
+one expression in an elseif condition, got 0" (snag `deffun-elseif-co-7d5c37fa`).
+A condition that calls an `@inline` helper failed the same way ("got 2"): the
+helper's body landed in the condition. It now runs in the `else` branch, before
+an ordinary `if`, so it runs only once the earlier conditions failed, as in
+Julia; an `if` condition's still runs before the `if`.
+"""
+@testitem "slic: @deffun elseif conditions may be a bare name, a literal or an inlined call" tags=[:slic, :deffun, :regression, :stanc] setup=[StanBlocksImports] begin
+    @deffun @inline cond_sq(a::real)::real = begin
+        t = 2 * a
+        t * t
+    end
+    @deffun begin
+        cond_local(x::real, a::real, b::real)::real = begin
+            flag = (a > 1) && (b > 2)
+            if x <= 1
+                return x
+            elseif flag
+                return a
+            else
+                return b
+            end
+        end
+        cond_local_stmt(x::real, a::real, b::real)::real = begin
+            flag = (a > 1) && (b > 2)
+            r = 0.0
+            if x <= 1
+                r = x
+            elseif flag
+                r = a
+            else
+                r = b
+            end
+            r
+        end
+        cond_arg(x::real, k::int)::real = begin
+            if x <= 1
+                return x
+            elseif k
+                return 2 * x
+            else
+                return 3 * x
+            end
+        end
+        cond_literal(x::real)::real = begin
+            if x <= 1
+                return x
+            elseif true
+                return 2 * x
+            else
+                return 3 * x
+            end
+        end
+        cond_call(x::real, a::real)::real = begin
+            if x <= 1
+                return x
+            elseif cond_sq(a) > 1
+                return a
+            elseif a < -1
+                return 2 * a
+            else
+                return 3 * a
+            end
+        end
+    end
+    model = @slic (; y = 0.0, k = 1) begin
+        x ~ normal(0.0, 1.0)
+        a ~ normal(0.0, 1.0)
+        b ~ normal(0.0, 1.0)
+        y ~ normal(cond_local(x, a, b) + cond_local_stmt(x, a, b) + cond_arg(x, k) +
+            cond_literal(x) + cond_call(x, a), 1.0)
+    end
+    code = stan_code(model)
+    fn(name) = match(Regex("(?s)real $name\\(.*?\\n\\}"), code).match
+    @test occursin("} else if(flag) {\n        return a;", fn("cond_local"))
+    @test occursin("} else if(flag) {\n        r = a;", fn("cond_local_stmt"))
+    @test occursin("} else if(k) {", fn("cond_arg"))
+    @test occursin("} else if(1) {", fn("cond_literal"))
+    # The inlined helper's binding opens the `else` branch, then the rest of the
+    # chain continues inside it.
+    call = fn("cond_call")
+    @test occursin(r"\} else \{\n        real t__il_\d+ = \(2 \* a\);\n        if\(\(\(t__il_\d+ \* t__il_\d+\) > 1\)\) \{", call)
+    @test occursin("} else if((a < -1)) {", call)
+    @test count("if(", call) == 3
+    @test stanc_check(code; warn_pedantic=false).ok
+end
+
+"""
 A nested `if` DIRECTLY in the else slot (no wrapping block, no `:elseif`
 node) — the shape programmatic generators emit for K-way dispatch chains —
 must render as Stan's ordinary `else if` chain. Surface syntax cannot spell

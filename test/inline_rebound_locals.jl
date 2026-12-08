@@ -228,6 +228,35 @@ emitted `while(true)`, and `continue` threw while printing.
                 end
                 v
             end)),
+        # An `elseif` condition that is a bare local (snag `deffun-elseif-co-7d5c37fa`):
+        # a bare name is no statement, and the condition was dropped.
+        h_if_flag = (b -> b < -0.1 ? -b : b > 0.5 ? 2b : b^2, b -> b < -0.1 ? -1.0 : b > 0.5 ? 2.0 : 2b,
+            :(h_if_flag(x::vector[n], b::real)::real = begin
+                big = b > 0.5
+                v = 0.0
+                if b < -0.1
+                    v = -b
+                elseif big
+                    v = 2 * b
+                else
+                    v = b * b
+                end
+                v
+            end)),
+        # An `elseif` condition that calls a helper: inlined, the callee's loop
+        # runs in the `else` branch, before the condition reads its result.
+        h_if_call = (b -> b < -0.1 ? -b : 3b > 1.5 ? 2b : b^2, b -> b < -0.1 ? -1.0 : 3b > 1.5 ? 2.0 : 2b,
+            :(h_if_call(x::vector[n], b::real)::real = begin
+                v = 0.0
+                if b < -0.1
+                    v = -b
+                elseif h_pluseq(x, b) > 1.5
+                    v = 2 * b
+                else
+                    v = b * b
+                end
+                v
+            end)),
         # A name bound and read inside one branch.
         h_if_local = (b -> 4b, 4.0, :(h_if_local(x::vector[n], b::real)::real = begin
             acc = 0.0
