@@ -140,6 +140,7 @@ line_terminator(x::StanExpr) = line_terminator(expr(x))
 line_terminator(x) = ";\n"
 line_terminator(x::String) = endswith(rstrip(x), ";") ? "\n" : ";\n"
 line_terminator(x::IfExpr) = "\n"
+line_terminator(x::ElseIfExpr) = "\n"
 line_terminator(x::WhileExpr) = "\n"
 line_terminator(x::ForExpr) = "\n"
 block_print(io, ::StanBlock, ::LineNumberNode) = nothing
@@ -289,8 +290,17 @@ Base.show(io::IO, x::WhileExpr) = begin
     print(io, "while(", head, ")", StanBlock(Symbol(), body.args))
 end
 _else_branch(e::BlockExpr) = (" else", StanBlock(Symbol(), e.args))
-_else_branch(e::StanExpr{<:ElseIfExpr}) = (" else ", e)
-_else_branch(e::ElseIfExpr) = (" else ", e)
+_else_branch(e::StanExpr{<:ElseIfExpr}) = _elseif_branch(e, expr(e))
+_else_branch(e::ElseIfExpr) = _elseif_branch(e, e)
+# An `elseif` whose condition needs statements first (the body of an `@inline`
+# helper it calls, forward.jl `_forward_condition!`) renders as an `else` block
+# that runs them, then an ordinary `if`: like Julia, it evaluates them only once
+# every earlier condition failed.
+_elseif_branch(e, x::ElseIfExpr) = begin
+    setup, cond = _elseif_parts(x.args[1])
+    isempty(setup) && return (" else ", e)
+    (" else", StanBlock(Symbol(), Any[setup..., remake(x, CanonicalExpr(:block, cond), x.args[2:end]...)]))
+end
 # A nested `if` DIRECTLY in the else slot (no wrapping block, no `:elseif`
 # node) is the shape programmatic generators emit for K-way dispatch chains
 # (BRM's `_sb_mixture_family` RNG dispatch; snag `k-5-mixturemodel-6105de92`).
@@ -301,13 +311,19 @@ _else_branch(e::IfExpr) = (" else ", e)
 _else_branch(e) = error("if/elseif rendering: expected a BlockExpr or ElseIfExpr branch, got `$(typeof(e))`.")
 
 _if_condition(x::IfExpr) = x.args[1]
-_if_condition(x::ElseIfExpr) = _elseif_condition(x.args[1])
-_elseif_condition(x::BlockExpr) = begin
-    args = filter(a -> !(a isa LineNumberNode), x.args)
-    length(args) == 1 || error("if/elseif rendering: expected one expression in an elseif condition, got $(length(args)).")
-    only(args)
+_if_condition(x::ElseIfExpr) = begin
+    setup, cond = _elseif_parts(x.args[1])
+    isempty(setup) || error("if/elseif rendering: an elseif condition with $(length(setup)) statement(s) before it, outside an else branch.")
+    cond
 end
-_elseif_condition(x) = error("if/elseif rendering: expected a BlockExpr elseif condition, got `$(typeof(x))`.")
+# An `elseif` condition is a block (Julia's parse): the condition last, after
+# the statements it needs first.
+_elseif_parts(x::BlockExpr) = begin
+    args = filter(a -> !(a isa LineNumberNode), x.args)
+    isempty(args) && error("if/elseif rendering: an elseif condition holds no expression.")
+    args[1:end-1], args[end]
+end
+_elseif_parts(x) = error("if/elseif rendering: expected a BlockExpr elseif condition, got `$(typeof(x))`.")
 
 _show_if(io::IO, x::Union{IfExpr,ElseIfExpr}) = begin
     print(io, "if(", _if_condition(x), ")", StanBlock(Symbol(), x.args[2].args))

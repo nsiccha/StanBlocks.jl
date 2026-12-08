@@ -4,6 +4,18 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.87
+
+- **Fixed: an `elseif` condition that is a bare name, a literal or a call to an
+  `@inline` helper.** In a `@deffun` body, `elseif flag` with a Bool local `flag`
+  bound before the chain, a bare argument, or `elseif true` failed to transpile
+  with `if/elseif rendering: expected one expression in an elseif condition, got
+  0`. They now emit `else if(flag)`. An `elseif` whose condition called a
+  multi-statement `@inline` helper failed the same way (`got 2`). The helper's
+  body now runs in the `else` branch, before an ordinary `if`, so it runs only
+  once every earlier condition failed, as in Julia. Both work in Stan functions
+  and in helpers inlined at model scope or in plate cells.
+
 ## v0.2.86
 
 - **Fixed: a function whose name starts like a later or earlier `~` name.** With

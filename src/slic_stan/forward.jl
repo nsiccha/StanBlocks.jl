@@ -1277,14 +1277,15 @@ _hoisted_value(name, t; info) = StanExpr(name, remake(t, [
 # ("Branch scope" above); at model scope that is not built, and the later read
 # is refused with the remedy (`_branch_local_hint`).
 _forward_if!(x, info) = begin
-    _is_model_decl_scope(info) || return _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
+    _is_model_decl_scope(info) || return _trace_stan_expr(
+        remake(x, _forward_condition!(x.args[1]; info), forward!(x.args[2:end]; info)...), info)
     conds = Any[]
     traced = _forward_model_if!(x, conds; info)
     _settle_writes!(traced, conds; info)
     traced
 end
 _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
-    cond = forward!(x.args[1]; info)
+    cond = _forward_condition!(x.args[1]; info)
     _branch_conditions!(conds, cond)
     then = _forward_model_branch!(x.args[2]; info)
     length(x.args) == 3 || return _trace_stan_expr(remake(x, cond, then), info)
@@ -1303,9 +1304,30 @@ _forward_model_branch!(branch; info) = begin
     end
     traced
 end
-# An `elseif` condition is a block holding the condition.
+# An `elseif` condition is a block holding the condition (Julia's parse). It is
+# one expression, not a statement list: `forward!(::BlockExpr)` drops a bare
+# name or literal as an inert statement, which left `elseif flag` with no
+# condition (snag `deffun-elseif-co-7d5c37fa`). Keep every expression. The
+# statements an `@inline` helper called in the condition needs first stay in the
+# block, ahead of the condition, so they run only where Julia evaluates it
+# (show.jl `_elseif_branch`); an `if` condition's go before the `if`.
+_forward_condition!(x; info) = forward!(x; info)
+_forward_condition!(x::BlockExpr; info) = _with_trace_state(info, :inline_pending, Any[]) do
+    pending = _get_inline_pending(info)
+    args = Any[]
+    for arg in x.args
+        resolved = forward!(arg; info)
+        pending === nothing || (append!(args, pending); empty!(pending))
+        push!(args, resolved)
+    end
+    remake(x, args...)
+end
 _branch_conditions!(acc, x::StanExpr) = push!(acc, x)
-_branch_conditions!(acc, x::BlockExpr) = (foreach(a -> _branch_conditions!(acc, a), x.args); acc)
+# The statements before the condition only compute what it reads.
+_branch_conditions!(acc, x::BlockExpr) = begin
+    i = findlast(a -> !(a isa LineNumberNode), x.args)
+    i === nothing ? acc : _branch_conditions!(acc, x.args[i])
+end
 _branch_conditions!(acc, x) = acc
 _branch_local_hint(name; info) = begin
     context = _trace_context(info)
@@ -1333,7 +1355,7 @@ _forward_if!(x, info::AbstractDict) = begin
     traced
 end
 _forward_if_chain!(x::Union{IfExpr,ElseIfExpr}, scope; info) = begin
-    cond = forward!(x.args[1]; info)
+    cond = _forward_condition!(x.args[1]; info)
     then = _forward_branch!(x.args[2], scope; info)
     length(x.args) == 3 || return _trace_stan_expr(remake(x, cond, then), info)
     _trace_stan_expr(remake(x, cond, then, _forward_else!(x.args[3], scope; info)), info)
@@ -1973,6 +1995,10 @@ _inline_loop_writes!(acc, x) = acc
 _inline_loop_writes!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _inline_loop_writes!(acc, a), x); acc)
 _inline_loop_writes!(acc, x::StanExpr) = _inline_loop_writes!(acc, expr(x))
 _inline_loop_writes!(acc, x::CanonicalExpr) = _inline_loop_writes!(acc, x.args)
+# What an `elseif` condition computes first (an inlined helper's locals) is
+# declared and read where the condition is evaluated (show.jl `_elseif_branch`):
+# no write of the `if`, so it takes none of the `if`'s qualifier.
+_inline_loop_writes!(acc, x::ElseIfExpr) = _inline_loop_writes!(acc, x.args[2:end])
 _inline_loop_writes!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
     k = _base_lhs_symbol(x.args[1])
     k isa Symbol && _is_inline_local_name(k) && !(k in acc) && push!(acc, k)
