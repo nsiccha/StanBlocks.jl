@@ -820,6 +820,34 @@ running to a per-cell length `T[j]` failed even with shared support
         @test stanc_compiles(m)
     end
 
+    # A bound may read a value the loop binds per cell (v0.2.89): the fill,
+    # traced after the loop, reads the cell storage at the root under the
+    # call's prefix, with several axes and both bounds too.
+    percell = @slic begin
+        @plate for i in 1:R, j in 1:S
+            c = L[j] * V[i]
+            u = U[1] + V[i]
+            @scan begin
+                h[1] ~ normal(0., 1.; lower=c)
+                for t in 2:3
+                    h[t] ~ normal(h[t-1], 1.; upper=u + U[t])
+                end
+            end
+        end
+        return h
+    end
+    m = @slic (; y=randn(3), SS=2, RR=2, LL=[0., 1.], UU=[2., 3., 4.], VV=[5., 6.]) begin
+        hh ~ percell(; S=SS, R=RR, L=LL, U=UU, V=VV)
+        y ~ normal(hh[2][:, 1], 1.)
+    end
+    code = stan_code(m)
+    @test occursin("array[SS] matrix<lower=hh_h__lower, upper=hh_h__upper>[3, RR] hh_h;", stan_block(code, "parameters"))
+    td = stan_block(code, "transformed data")
+    @test occursin("hh_h__lower[hh_j, 1, hh_i] = hh_loop_i_j_c[hh_i, hh_j];", td)
+    @test occursin("hh_h__upper[hh_j, hh_t, hh_i] = (hh_loop_i_j_u[hh_i, hh_j] + UU[hh_t]);", td)
+    @test findfirst("hh_loop_i_j_c[hh_i, hh_j] = ", td)[1] < findfirst("hh_h__lower[hh_j, 1, hh_i] = hh_loop_i_j_c", td)[1]
+    @test stanc_compiles(m)
+
     # The other per-coordinate supports a submodel's loop cell may hold, a
     # `vcat(…)` prior and slice statements, take the same carrier (they were
     # refused with the same message): a `@plate for` cell local and a do-form
@@ -862,7 +890,8 @@ end
 """
 The submodel's per-coordinate support constrains as the inline loop does: the
 same unconstrained point maps to the same values and the same log density
-(Jacobian included), for fixed and per-cell lengths.
+(Jacobian included), for fixed and per-cell lengths, and for a bound that reads
+a value the loop binds per cell.
 """
 @testitem "slic: a @plate for with a nested @scan in a called submodel matches the inline density" tags=[:slic, :scan, :plate, :ragged, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     import BridgeStan
@@ -890,6 +919,18 @@ same unconstrained point maps to the same values and the same log density
         end
         return h
     end
+    shifted = @slic begin
+        @plate for j in 1:S
+            c = L[j] * 2
+            @scan begin
+                h[1] ~ normal(0., 1.; lower=c)
+                for t in 2:T[j]
+                    h[t] ~ normal(h[t-1], 1.)
+                end
+            end
+        end
+        return h
+    end
     y = randn(6)
     ys = [randn(3), randn(4), randn(2)]
     cases = (
@@ -906,7 +947,7 @@ same unconstrained point maps to the same values and the same log density
                 end
             end
             y ~ normal(to_vector(h), 1.)
-        end), 6, [1, 4]),
+        end), 6, [1, 4], zeros(2)),
         (@slic((; SS=3, TT=[3, 4, 2], ys), begin
             hh ~ ragged(; S=SS, T=TT)
             @plate for j in 1:SS
@@ -924,11 +965,30 @@ same unconstrained point maps to the same values and the same log density
             @plate for j in 1:S
                 ys[j] ~ normal(h[j], 1.)
             end
-        end), 9, [1, 4, 8]),
+        end), 9, [1, 4, 8], zeros(3)),
+        (@slic((; SS=3, TT=[3, 4, 2], LL=[0.5, 1.0, 1.5], ys), begin
+            hh ~ shifted(; S=SS, T=TT, L=LL)
+            @plate for j in 1:SS
+                ys[j] ~ normal(hh[j], 1.)
+            end
+        end), @slic((; S=3, T=[3, 4, 2], L=[0.5, 1.0, 1.5], ys), begin
+            @plate for j in 1:S
+                c = L[j] * 2
+                @scan begin
+                    h[1] ~ normal(0., 1.; lower=c)
+                    for t in 2:T[j]
+                        h[t] ~ normal(h[t-1], 1.)
+                    end
+                end
+            end
+            @plate for j in 1:S
+                ys[j] ~ normal(h[j], 1.)
+            end
+        end), 9, [1, 4, 8], [1.0, 2.0, 3.0]),
     )
     mktempdir() do dir
         cd(dir) do
-            for (called, inline, n, firsts) in cases
+            for (called, inline, n, firsts, lows) in cases
                 a = stan_instantiate(called).model
                 b = stan_instantiate(inline).model
                 @test BridgeStan.param_unc_num(a) == BridgeStan.param_unc_num(b) == n
@@ -936,9 +996,9 @@ same unconstrained point maps to the same values and the same log density
                     x = randn(n)
                     h = BridgeStan.param_constrain(a, x)
                     @test h[1:n] ≈ BridgeStan.param_constrain(b, x)[1:n]
-                    # Each cell's first coordinate is positive (log transform);
-                    # the recurrence's coordinates are unconstrained.
-                    @test h[firsts] ≈ exp.(x[firsts])
+                    # Each cell's first coordinate is above its own bound (log
+                    # transform); the recurrence's coordinates are unconstrained.
+                    @test h[firsts] ≈ lows .+ exp.(x[firsts])
                     rest = setdiff(1:n, firsts)
                     @test h[rest] ≈ x[rest]
                     @test BridgeStan.log_density(a, x; propto=false, jacobian=true) ≈

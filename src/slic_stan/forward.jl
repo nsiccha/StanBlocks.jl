@@ -4496,8 +4496,12 @@ end
 # under the loop's context `ctx`), traced after the loop.
 _plate_deferred_bound_fills(deferred, cell_names, ctx; info) = begin
     isempty(deferred) && return Any[]
-    reads = _with_trace_state(info, :plate_context, ctx) do
-        Dict{Symbol,Any}(g => _plate_promoted_lhs(g; info) for g in cell_names)
+    # The cell names, and the loop's context, spell a called submodel's names
+    # flattened already (`hh_c`, `hh_loop_j_c[hh_j]`): look them up at the
+    # root, which does not prefix them again (todo `1ten1ui`).
+    root = _plate_root_info(info)
+    reads = _with_trace_state(root, :plate_context, ctx) do
+        Dict{Symbol,Any}(g => _plate_promoted_lhs(g; info=root) for g in cell_names)
     end
     Any[forward!(canonical(_plate_cell_reads(d.fill, reads)); info=d.info) for d in deferred]
 end

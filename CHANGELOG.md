@@ -18,7 +18,10 @@ breaking digit).
   given as a keyword and the `plate(...) do` form work too. The same refusal
   covered a submodel loop cell with a `vcat(...)` prior
   (`tau ~ vcat(normal(0, 1), exponential(1))`) or slice statements
-  (`tau[2] ~ exponential(1)`), and both now compile as at model scope.
+  (`tau[2] ~ exponential(1)`), and both now compile as at model scope. A bound
+  that reads a value the loop binds per cell (`c = L[j] * 2; … lower=c`,
+  v0.2.89) works inside a submodel as well: the bound is filled from the loop's
+  storage under the call's prefix (`hh_h__lower[1, hh_j] = hh_loop_j_c[hh_j]`).
 - **Fixed: a scan running to a per-cell length (`for t in 2:T[j]`) in such a
   loop inside a called submodel.** It failed with
   `AssertionError: qual(lhs) == :data` even when every step shared one support.
