@@ -17344,12 +17344,15 @@ end
         (sprint(showerror, e), true)
     end
 
-    # Explicit user bounds on a redrawn (prior-only) param: the truncated-HOF
-    # rewrite has no value form in v1.
+    # Explicit user bounds on a redrawn (prior-only) param re-draw from the
+    # truncated law, as for a function family (snag `restricted-over-6703b50a`;
+    # until then the truncated-HOF rewrite had no value form), so a family built
+    # without the CDF companion names it and its constructor keyword.
     msg, threw = loud(() -> stan_model(StanBlocks.SlicModel(
             :(tau ~ vbnd(mu; lower=0.0)), Dict{Symbol,Any}(:mu => 0.0), @__MODULE__)))
     @test threw
-    @test occursin("documented follow-ups", msg)
+    @test occursin("requires companion `vbnd_lcdf`", msg)
+    @test occursin("`lcdf=`", msg)
     # A bounded HOF over a value family built without CDF companions names the
     # missing one and its constructor keyword (the slot itself takes values
     # since snag valuefamily-as-t-c50cc47d).
