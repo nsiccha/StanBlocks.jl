@@ -795,14 +795,21 @@ running to a per-cell length `T[j]` failed even with shared support
         return h
     end)
     ys = [randn(3), randn(4), randn(2)]
-    for bounded in (false, true)
-        sub = ragged(bounded)
-        m = @slic (; SS=3, TT=[3, 4, 2], ys) begin
-            hh ~ sub(; S=SS, T=TT)
-            @plate for j in 1:SS
-                ys[j] ~ normal(hh[j], 1.)
-            end
+    # A callee is looked up by its global name, so each submodel gets one.
+    ragged_free, ragged_bounded = ragged(false), ragged(true)
+    called_free = @slic (; SS=3, TT=[3, 4, 2], ys) begin
+        hh ~ ragged_free(; S=SS, T=TT)
+        @plate for j in 1:SS
+            ys[j] ~ normal(hh[j], 1.)
         end
+    end
+    called_bounded = @slic (; SS=3, TT=[3, 4, 2], ys) begin
+        hh ~ ragged_bounded(; S=SS, T=TT)
+        @plate for j in 1:SS
+            ys[j] ~ normal(hh[j], 1.)
+        end
+    end
+    for (bounded, m) in ((false, called_free), (true, called_bounded))
         code = stan_code(m)
         @test occursin(bounded ? "vector<lower=hh_h__lower>[sum(hh_h__pl_len)] hh_h;" :
             "vector[sum(hh_h__pl_len)] hh_h;", stan_block(code, "parameters"))

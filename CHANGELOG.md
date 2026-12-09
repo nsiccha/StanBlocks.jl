@@ -15,7 +15,10 @@ breaking digit).
   the bound filled in `transformed data` over the submodel's names
   (`hh_h__lower[1, hh_j] = 0.0`). Bounds may read the caller's data passed by
   keyword (`lower=L[j]`, `upper=U[t]`), and several loop axes, a scan length
-  given as a keyword and the `plate(...) do` form work too.
+  given as a keyword and the `plate(...) do` form work too. The same refusal
+  covered a submodel loop cell with a `vcat(...)` prior
+  (`tau ~ vcat(normal(0, 1), exponential(1))`) or slice statements
+  (`tau[2] ~ exponential(1)`), and both now compile as at model scope.
 - **Fixed: a scan running to a per-cell length (`for t in 2:T[j]`) in such a
   loop inside a called submodel.** It failed with
   `AssertionError: qual(lhs) == :data` even when every step shared one support.

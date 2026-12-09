@@ -403,8 +403,9 @@ end
     @test occursin("t_tau_s_tau[2, t_plate_i__pl_1] ~ lognormal(0.0, 0.5);", stan_block(code, "model"))
     @test stanc_compiles(called)
 
-    # Not built yet. Per-coordinate support in a submodel's plate (todo
-    # `StanBlocks/todos/2026-10-25T18-37-35-165-1i9cmkt`):
+    # Per-coordinate support in a submodel's plate: the carrier is declared at
+    # the root, under the call's prefix (v0.2.90; todo
+    # `StanBlocks/todos/2026-10-25T18-37-35-165-1i9cmkt`).
     mixed_scales = @slic begin
         tau_s ~ plate(; outer=n) do s
             tau ~ vcat(normal(0.0, 1.0), exponential(1.0))
@@ -412,11 +413,15 @@ end
         end
         return tau_s
     end
-    @test_broken transpiles(@slic((; n=3, y=[0.4, -0.2, 1.1]), begin
+    called = @slic (; n=3, y=[0.4, -0.2, 1.1]) begin
         t ~ mixed_scales(; n)
         y ~ normal(to_vector(t[1, :]), to_vector(t[2, :]))
-    end); re=false)
-    # A `vcat` local in a nested annotated loop, like a typed local there (todo
+    end
+    code = stan_code(called)
+    @test occursin("matrix<lower=t_tau_s_tau__lower>[2, n] t_tau_s_tau;", stan_block(code, "parameters"))
+    @test occursin("t_tau_s_tau__lower[2, t_plate_i__pl_1] = 0.0;", stan_block(code, "transformed data"))
+    @test stanc_compiles(called)
+    # Not built yet. A `vcat` local in a nested annotated loop, like a typed local there (todo
     # `StanBlocks/todos/2026-10-25T18-37-35-254-1ich1nr`):
     @test_broken transpiles(@slic((; J=2, S=3, y=randn(2, 3)), begin
         @plate for j in 1:J
