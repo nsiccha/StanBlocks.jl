@@ -909,6 +909,18 @@ form (`obs = ys[p]`) drew a one-step-ahead `ys_gen` from the observed past.
             end
         end
     end
+    # The cell parameters may keep the data's names (§28).
+    shadowed = @slic (; ys, shift) begin
+        mu ~ normal(0, 1)
+        r ~ plate(ys, shift; outer = length(ys)) do ys, shift
+            @scan begin
+                ys[1] ~ normal(mu .+ shift, 1)
+                for t in 2:length(ys)
+                    ys[t] ~ normal(mu .+ 0.2 .* ys[t-1], 1)
+                end
+            end
+        end
+    end
     vsteps = @slic begin
         @scan begin
             obs[1] ~ normal(mu, 1)
@@ -934,7 +946,7 @@ form (`obs = ys[p]`) drew a one-step-ahead `ys_gen` from the observed past.
             end
         end
     end
-    for m in (indexed, container, doform, submodel, joint)
+    for m in (indexed, container, doform, shadowed, submodel, joint)
         code = stan_code(m)
         mb = flat(stan_block(code, "model"))
         @test occursin(r"ys\.1\[ragged_start\(ys\.2, ragged_start\(ys\.3, \w+\)\):ragged_end\(ys\.2, ragged_start\(ys\.3, \w+\)\)\] ~ ", mb)
@@ -1064,6 +1076,19 @@ past would not be.
             end
         end
     end
+    # The same, as a plate do-form whose cell parameters keep the data's names.
+    reported_do = @slic (; y, shift, T = 3) begin
+        mu ~ normal(0, 1)
+        y_cell ~ plate(y, shift; outer = length(y)) do y, shift
+            @scan begin
+                y[1] ~ normal(mu .+ shift, 1)
+                for t in 2:T
+                    y[t] ~ normal(mu .+ 0.2 .* y[t-1], 1)
+                end
+            end
+            nothing
+        end
+    end
     lik(law, ys, first, rho) = sum(pairs(ys)) do (i, v)
         law(v[1], first(i)) + sum(t -> law(v[t], v[t-1] .* rho .+ first(0)), 2:length(v); init=0.0)
     end
@@ -1127,17 +1152,20 @@ past would not be.
     indep(x, m) = sum(normlpdf.(x, m, 1))
     mktempdir() do dir
         cd(dir) do
-            bm = stan_instantiate(reported).model
-            @test BridgeStan.param_unc_names(bm) == ["mu"]
-            for mu in (0.35, -1.2)
-                l = lik(indep, y, i -> i == 0 ? fill(mu, 2) : mu .+ shift[i], 0.2)
-                lp, g = BridgeStan.log_density_gradient(bm, [mu]; propto=false)
-                @test lp ≈ normlpdf(mu, 0, 1) + l atol=1e-9
-                res = [v[t][j] - (t == 1 ? mu + shift[i][j] : mu + 0.2 * v[t-1][j])
-                    for (i, v) in pairs(y) for t in eachindex(v) for j in 1:2]
-                @test only(g) ≈ sum(res) - mu atol=1e-9
-                @test sum(gq(bm, [mu], 1)[idx(bm, "y_likelihood")]) ≈ l atol=1e-9
+            rbms = [stan_instantiate(m).model for m in (reported, reported_do)]
+            for bm in rbms
+                @test BridgeStan.param_unc_names(bm) == ["mu"]
+                for mu in (0.35, -1.2)
+                    l = lik(indep, y, i -> i == 0 ? fill(mu, 2) : mu .+ shift[i], 0.2)
+                    lp, g = BridgeStan.log_density_gradient(bm, [mu]; propto=false)
+                    @test lp ≈ normlpdf(mu, 0, 1) + l atol=1e-9
+                    res = [v[t][j] - (t == 1 ? mu + shift[i][j] : mu + 0.2 * v[t-1][j])
+                        for (i, v) in pairs(y) for t in eachindex(v) for j in 1:2]
+                    @test only(g) ≈ sum(res) - mu atol=1e-9
+                    @test sum(gq(bm, [mu], 1)[idx(bm, "y_likelihood")]) ≈ l atol=1e-9
+                end
             end
+            @test gq(rbms[2], [0.35], 3)[idx(rbms[2], "y_gen")] == gq(rbms[1], [0.35], 3)[idx(rbms[1], "y_gen")]
             bms = [stan_instantiate(m).model for m in (indexed, container, submodel)]
             for mu in (0.35, -1.2)
                 l = lik(indep, ys, _ -> fill(mu, 2), 0.9)
