@@ -4,6 +4,34 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.94
+
+- **`restricted` takes a value family.** `x ~ restricted(fam(args…); lower=lo)`
+  and the token form `restricted(fam, args…; lower=lo)`, with `fam` a
+  `ValueFamily`, now emit what the same bodies emit through `@deffun`:
+  `real<lower=lo> x;` and `x ~ fam(args…);`, the family's plain kernel with no
+  CDF companion. Before, the value family was refused with `restricted: the
+  family slot takes a function family` (snag `restricted-over-6703b50a`), so a
+  scalar prior whose law integer data chooses had no spelling with a bound that
+  the same data choose (`lower=x_lower`, `0` for a lognormal branch and `-Inf`
+  for a normal one). The bounds meet the family's `support=` as a builtin's
+  bounds meet its implied support. As for a function family, a re-draw (a
+  prior-only program with a constant normaliser, or a held-out re-draw) is the
+  truncated draw and needs the family's `lccdf=`/`lcdf=` companion.
+- **A bound on a value family's call truncates it.** `y ~ fam(args…; lower=lo)`
+  with `fam` a `ValueFamily` is the `truncated` law, as for a function family
+  (stanblocks-use §8.1), on a parameter or an observation. It was a v1 boundary
+  that failed with `reached a Julia-value position`.
+- **Fixed: a `restricted` prior over a custom family without CDF companions
+  failed in a prior-only program whose normaliser moves with a parameter**
+  (`a ~ normal(0, 1); x ~ restricted(fam(m); lower=a)` with no `y`), with
+  `requires companion fam_lcdf`. Such a prior stays a sampled parameter and is
+  never drawn, but the draw it would have had was traced anyway. Function
+  families and value families alike. A kept prior's program (a moving
+  `restricted` bound, a non-exchangeable `ordered` prior) no longer carries the
+  draw's helper functions that no statement calls (`lower_conditioning_normal_rng`
+  and its tail helpers, `normal_ordered_rng`); its other blocks are unchanged.
+
 ## v0.2.93
 
 - **A `@scan` that is not observed may have vector steps.** The prior-predictive

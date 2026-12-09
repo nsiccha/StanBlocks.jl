@@ -3672,7 +3672,13 @@ fetch_functions!(x::SamplingExpr; info, context=nothing) = begin
     lpxf = isnothing(lpmf) ? lpxf_expr(lhs, rhs) : lpmf
     _check_lpxf_resolves(lpxf)
     fetch_functions!(expr(lpxf); info, context)
-    if qual(lhs) == :data || lqual(lhs) == :undefined
+    # A prior that no likelihood reaches but that cannot be re-drawn stays a
+    # sampled parameter (`_gq_redrawable`, passes.jl): it has no draw, so none
+    # is fetched. Fetching it traced a `restricted` prior's truncated draw, which
+    # demanded a CDF companion that its plain kernel never needs (snag
+    # `restricted-over-6703b50a`).
+    kept = qual(lhs) == :parameter && !_gq_redrawable(lhs, rhs)
+    if qual(lhs) == :data || (lqual(lhs) == :undefined && !kept)
         fetch_functions!(expr(likelihood_expr(lhs, rhs)); info, context)
         # Mirror the gq push: wrap `lhs` into a tokenof token so the per-shape
         # `*_rng` @deffun overloads dispatch. Without this, `rng_expr` misses

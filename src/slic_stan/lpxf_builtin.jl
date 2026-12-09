@@ -638,7 +638,10 @@ end
 # `autotype` puts the bounds on the declaration, and a re-draw in generated
 # quantities is the truncated draw (`_user_bounded_redraw`), the law of the
 # restricted variable given its arguments. The key is not a writable keyword,
-# so the marker cannot be spelled on a base family directly.
+# so the marker cannot be spelled on a base family directly. A value family
+# (`ValueFamily`, valuefamily.jl) lowers the same way: its call takes the bounds
+# as a function family's does, and they meet its `support=` as they meet a
+# builtin's implied support (snag `restricted-over-6703b50a`).
 const _RESTRICTED_KEY = Symbol("#restricted")
 _is_restricted(rhs::StanExpr) = _is_restricted(expr(rhs))
 _is_restricted(rhs::CanonicalExpr) = haskey(rhs.kwargs, _RESTRICTED_KEY)
@@ -650,10 +653,6 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(builtin.restricted)}; info) = beg
     family = _family_function(x.args[spec.family_arg])
     nested = _distribution_hof(family)
     isnothing(nested) || _check_nestable(spec, nested)
-    family isa Function || error(
-        "restricted: the family slot takes a function family; a value family ",
-        "declares its support with `support=` instead",
-    )
     any(in(keys(x.kwargs)), BOUND_KEYS) || error(
         "restricted: provide at least one of `lower=` or `upper=`",
     )
@@ -1133,10 +1132,17 @@ _truncation_bounds(rhs::CanonicalExpr) = begin
     ]...)
 end
 # The implementation call an authored `truncated(family, args...; bounds...)`
-# lowers to (`expand_inline_or_trace`), built from a base-family call.
+# lowers to (`expand_inline_or_trace`), built from a base-family call. Its
+# family slot is the family's token: a function family's `stan_expr`, a value
+# family's `_family_value_token` (valuefamily.jl), as the HOF's own family-slot
+# reader builds them (`_forward_call_args`).
+_family_slot_token(family) = begin
+    token = _family_value_token(family)
+    isnothing(token) ? stan_expr(family) : token
+end
 _truncated_impl_call(rhs::CanonicalExpr, bounds; kwargs...) = begin
     spec = _distribution_hof(builtin.truncated)
-    call = CanonicalExpr(builtin.truncated, stan_expr(head(rhs)), rhs.args...; bounds...)
+    call = CanonicalExpr(builtin.truncated, _family_slot_token(head(rhs)), rhs.args...; bounds...)
     CanonicalExpr(_hof_variant(spec, call).head, _hof_call_args(spec, call)...; kwargs...)
 end
 # When that symbol is RE-DRAWN in generated quantities — prior-only lowering with

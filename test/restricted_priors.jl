@@ -231,3 +231,201 @@ end
         end
     end
 end
+
+"""
+`restricted` takes a value family (`ValueFamily`, stanblocks-use §8.5) in its
+family slot exactly as it takes a function family: the bounds go on the
+declaration, the model block keeps the family's plain kernel, and no CDF
+companion is needed unless the prior is re-drawn. A downstream module lowers a
+scalar prior whose law integer data chooses to one generated value family and a
+declaration bound that the same data chooses (`lower=x_lower`: 0 for the
+lognormal branch, `-Inf` for the normal one), so one compiled program serves
+every choice. Before, the value family was refused with `restricted: the family
+slot takes a function family` (snag `restricted-over-6703b50a`).
+"""
+@testitem "slic: restricted takes a value family as it takes a function family" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles, eval_state
+    strip_value_comments(code) = replace(code, r"^// value UDF .*\n"m => "")
+    loud(f) = try
+        f()
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+    kw(ps...) = Expr(:parameters, (Expr(:kw, k, v) for (k, v) in ps)...)
+
+    # A law that integer data chooses: lognormal for 1, normal otherwise.
+    dens = :(rvpick_lpdf(y::real, k::int, a::real, b::real)::real =
+        k == 1 ? lognormal_lpdf(y, a, b) : normal_lpdf(y, a, b))
+    ptws = :(rvpick_lpdfs(y::real, k::int, a::real, b::real)::real = rvpick_lpdf(y, k, a, b))
+    rng = :(rvpick_rng(k::int, a::real, b::real)::real =
+        k == 1 ? lognormal_rng(a, b) : normal_rng(a, b))
+    cdf = :(rvpick_lcdf(y::real, k::int, a::real, b::real)::real =
+        k == 1 ? lognormal_lcdf(y, a, b) : normal_lcdf(y, a, b))
+    ccdf = :(rvpick_lccdf(y::real, k::int, a::real, b::real)::real =
+        k == 1 ? lognormal_lccdf(y, a, b) : normal_lccdf(y, a, b))
+    # Scaffolding twin: the same bodies through the method-registration surface.
+    Core.eval(@__MODULE__, :(@deffun @stanonly begin
+        @lpxf @lhs $dens
+        $ptws
+        $rng
+        $cdf
+        $ccdf
+    end))
+    vpick = ValueFamily(:rvpick, :lpdf, dens, ptws, rng, @__MODULE__; lcdf=cdf, lccdf=ccdf)
+
+    data = Dict{Symbol,Any}(:k => 1, :x_lower => 0.0, :y => 0.7)
+    code_of(stmts...; data=data) = stan_code(stan_model(StanBlocks.SlicModel(
+        Expr(:block, stmts...), data, @__MODULE__)))
+    call(F, args...) = Expr(:call, F, args...)
+    # name => statements built from a family F (value or function twin)
+    shapes(F) = [
+        "call form, data bound" => (
+            Expr(:call, :~, :x, Expr(:call, :restricted, kw(:lower => :x_lower), call(F, :k, 0.2, 0.5))),
+            :(y ~ normal(x, 1.0))),
+        "token form, data bound" => (
+            Expr(:call, :~, :x, Expr(:call, :restricted, kw(:lower => :x_lower), F, :k, 0.2, 0.5)),
+            :(y ~ normal(x, 1.0))),
+        "parameter bound" => (:(a ~ normal(0.0, 1.0)),
+            Expr(:call, :~, :x, Expr(:call, :restricted, kw(:lower => :a), call(F, :k, 0.2, 0.5))),
+            :(y ~ normal(x, 1.0))),
+        "two-sided, parameter argument" => (:(m ~ normal(0.0, 1.0)),
+            Expr(:call, :~, :x, Expr(:call, :restricted, kw(:lower => -0.5, :upper => 2.0), call(F, :k, :m, 0.5))),
+            :(y ~ normal(x, 1.0))),
+        "prior only, re-drawn" => (
+            Expr(:call, :~, :x, Expr(:call, :restricted, kw(:lower => :x_lower), call(F, :k, 0.2, 0.5))),),
+    ]
+    for ((name, sv), (_, sf)) in zip(shapes(vpick), shapes(:rvpick))
+        @testset "$name" begin
+            d = name == "prior only, re-drawn" ? Dict{Symbol,Any}(:k => 1, :x_lower => 0.0) : data
+            @test strip_value_comments(code_of(sv...; data=d)) == code_of(sf...; data=d)
+        end
+    end
+
+    # The reported shape: the data-chosen bound on the declaration, the plain
+    # kernel in the model block.
+    m = StanBlocks.SlicModel(Expr(:block, last(first(shapes(vpick)))...), data, @__MODULE__)
+    code = stan_code(m)
+    @test occursin("real<lower=x_lower> x;", stan_block(code, "parameters"))
+    @test occursin("x ~ rvpick(k, 0.2, 0.5);", stan_block(code, "model"))
+    @test !occursin("conditioning", stan_block(code, "model"))
+    @test stanc_compiles(m)
+    pm = StanBlocks.SlicModel(Expr(:block, last(shapes(vpick)[3])...), data, @__MODULE__)
+    @test occursin("x ~ rvpick(k, 0.2, 0.5);", stan_block(stan_code(pm), "model"))
+    @test stanc_compiles(pm)
+
+    # Prior only with a constant normaliser it is drawn, from the truncated law.
+    prior = code_of(last(shapes(vpick)[5])...; data=Dict{Symbol,Any}(:k => 1, :x_lower => 0.0))
+    @test occursin("real x = lower_conditioning_rvpick_rng(x_lower, k, 0.2, 0.5);", stan_block(prior, "generated quantities"))
+
+    # The plain kernel needs no CDF companion; the re-draw names the one it needs.
+    bare = ValueFamily(:rvpick, :lpdf, dens, ptws, rng, @__MODULE__)
+    fitted = code_of(last(first(shapes(bare)))...)
+    @test occursin("x ~ rvpick(k, 0.2, 0.5);", stan_block(fitted, "model"))
+    msg = loud(() -> code_of(last(shapes(bare)[5])...; data=Dict{Symbol,Any}(:k => 1, :x_lower => 0.0)))
+    @test occursin("requires companion `rvpick_lcdf`", msg)
+    @test occursin("`lcdf=`", msg)
+
+    # Prior only with a moving normaliser it stays a sampled parameter and is not
+    # drawn, so no spelling asks for a CDF companion. Before, a custom family's
+    # `restricted` prior here failed with `requires companion …_lcdf`: the draw
+    # it never gets was traced anyway (function families too).
+    Core.eval(@__MODULE__, :(@deffun @stanonly begin
+        @lpxf @lhs rvplain_lpdf(y::real, k::int, a::real, b::real)::real = rvpick_lpdf(y, k, a, b)
+        rvplain_lpdfs(y::real, k::int, a::real, b::real)::real = rvpick_lpdf(y, k, a, b)
+        rvplain_rng(k::int, a::real, b::real)::real = rvpick_rng(k, a, b)
+    end))
+    moving(F) = (:(a ~ normal(0.0, 1.0)),
+        Expr(:call, :~, :x, Expr(:call, :restricted, kw(:lower => :a), call(F, :k, 0.2, 0.5))))
+    for (F, label) in ((bare, "rvpick"), (:rvplain, "rvplain"))
+        mm = StanBlocks.SlicModel(Expr(:block, moving(F)...), Dict{Symbol,Any}(:k => 1), @__MODULE__)
+        c = stan_code(mm)
+        @test occursin("real<lower=a> x;", stan_block(c, "parameters"))
+        @test occursin("x ~ $label(k, 0.2, 0.5);", stan_block(c, "model"))
+        @test !occursin("conditioning", c)
+        @test stanc_compiles(mm)
+    end
+
+    # The same bound written on the value family's call is the truncated law, as
+    # on a function family's (stanblocks-use §8.1); before, it reached the v1
+    # boundary `reached a Julia-value position`.
+    kwarg(F) = (:(a ~ normal(0.0, 1.0)),
+        Expr(:call, :~, :x, Expr(:call, F, kw(:lower => :a), :k, 0.2, 0.5)), :(y ~ normal(x, 1.0)))
+    kc = code_of(kwarg(vpick)...)
+    @test strip_value_comments(kc) == code_of(kwarg(:rvpick)...)
+    @test occursin("real<lower=a> x;", stan_block(kc, "parameters"))
+    @test occursin("x ~ lower_conditioning_rvpick(a, k, 0.2, 0.5);", stan_block(kc, "model"))
+    observed(F) = (:(m ~ normal(0.0, 1.0)), Expr(:call, :~, :y, Expr(:call, F, kw(:lower => 0.0), :k, :m, 0.5)))
+    oc = code_of(observed(vpick)...)
+    @test strip_value_comments(oc) == code_of(observed(:rvpick)...)
+    @test occursin("y ~ lower_conditioning_rvpick(0.0, k, m, 0.5);", stan_block(oc, "model"))
+
+    # The bounds meet the family's `support=` as they meet a builtin's implied
+    # support: a value lognormal restricted above is the builtin's declaration.
+    vpos = ValueFamily(:rvpos, :lpdf,
+        :(rvpos_lpdf(y::real, a::real)::real = lognormal_lpdf(y, a, 1.0)),
+        :(rvpos_lpdfs(y::real, a::real)::real = lognormal_lpdf(y, a, 1.0)),
+        :(rvpos_rng(a::real)::real = lognormal_rng(a, 1.0)), @__MODULE__; support=(; lower=0.0))
+    pos = code_of(Expr(:call, :~, :x, Expr(:call, :restricted, kw(:upper => 2.0), call(vpos, 0.2))),
+        :(y ~ normal(x, 1.0)))
+    builtin_pos = code_of(:(x ~ restricted(lognormal(0.2, 1.0); upper=2.0)), :(y ~ normal(x, 1.0)))
+    @test stan_block(pos, "parameters") == stan_block(builtin_pos, "parameters")
+    @test occursin("x ~ rvpos(0.2);", stan_block(pos, "model"))
+
+    # Still a prior, still refused on an observation.
+    msg = loud(() -> code_of(:(mu ~ normal(0.0, 1.0)),
+        Expr(:call, :~, :y, Expr(:call, :restricted, kw(:lower => 0.0), call(vpick, :k, :mu, 0.5)))))
+    @test occursin("restricted: `y` is an observation", msg)
+
+    # Construction and tracing still define no bindings or methods.
+    vfam2 = code2 = s1 = s0 = nothing
+    s0 = eval_state(@__MODULE__, StanBlocks)
+    vfam2 = ValueFamily(:rvpick, :lpdf, dens, ptws, rng, @__MODULE__; lcdf=cdf, lccdf=ccdf)
+    code2 = code_of(last(first(shapes(vfam2)))...)
+    s1 = eval_state(@__MODULE__, StanBlocks)
+    @test s0 == s1
+    @test code2 == code
+end
+
+"""
+The value-family restricted prior of the item above has Stan's plain-kernel log
+density for each choice of its law, with the data-chosen bound on the
+declaration: `real<lower=0> x` under the lognormal, `real<lower=-inf> x` (no
+bound) under the normal.
+"""
+@testitem "slic: a value-family restricted prior has the plain-kernel log density" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using LogDensityProblems
+    kw(ps...) = Expr(:parameters, (Expr(:kw, k, v) for (k, v) in ps)...)
+    vpick = ValueFamily(:rvpick, :lpdf,
+        :(rvpick_lpdf(y::real, k::int, a::real, b::real)::real =
+            k == 1 ? lognormal_lpdf(y, a, b) : normal_lpdf(y, a, b)),
+        :(rvpick_lpdfs(y::real, k::int, a::real, b::real)::real = rvpick_lpdf(y, k, a, b)),
+        :(rvpick_rng(k::int, a::real, b::real)::real =
+            k == 1 ? lognormal_rng(a, b) : normal_rng(a, b)),
+        @__MODULE__)
+    body = Expr(:block,
+        Expr(:call, :~, :x, Expr(:call, :restricted, kw(:lower => :x_lower), Expr(:call, vpick, :k, 0.2, 0.5))),
+        :(y ~ normal(x, 1.0)))
+    y = 0.7
+    lognormal_kernel(x) = -log(x) - (log(x) - 0.2)^2 / (2 * 0.5^2)
+    normal_kernel(x) = -(x - 0.2)^2 / (2 * 0.5^2)
+    # Unconstrained u: x = exp(u) with Jacobian u under the lognormal, x = u under the normal.
+    hands = (
+        (1, 0.0, u -> (x = exp(u); lognormal_kernel(x) - (y - x)^2 / 2 + u)),
+        (2, -Inf, u -> normal_kernel(u) - (y - u)^2 / 2),
+    )
+    points = ([-0.4], [0.3], [1.1])
+    mktempdir() do dir
+        cd(dir) do
+            for (k, lower, hand) in hands
+                m = StanBlocks.SlicModel(body, Dict{Symbol,Any}(:k => k, :x_lower => lower, :y => y), @__MODULE__)
+                prob = stan_instantiate(m)
+                @test LogDensityProblems.dimension(prob) == 1
+                for (p, q) in zip(points, points[2:end])
+                    @test LogDensityProblems.logdensity(prob, p) - LogDensityProblems.logdensity(prob, q) ≈
+                        hand(p[1]) - hand(q[1])
+                end
+            end
+        end
+    end
+end

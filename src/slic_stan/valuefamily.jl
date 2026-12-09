@@ -31,13 +31,14 @@
 #   and the family by label; the constructor splices the companion VALUES
 #   (self-contained families, no module bindings).
 # - a family stands in a distribution HOF's family slot (`weighted`,
-#   `truncated`, `censored`, `interval_censored`; token or call form) as a
-#   family TOKEN (`_family_token`), and carries optional `_lcdf`/`_lccdf`
-#   companions for the bounded forms to select.
+#   `truncated`, `censored`, `interval_censored`, `restricted`; token or call
+#   form) as a family TOKEN (`_family_value_token`), and carries optional
+#   `_lcdf`/`_lccdf` companions for the bounded forms to select. A bound on
+#   its call (`y ~ fam(…; lower=lo)`) truncates it as a function family's does
+#   (`_truncated_impl_call`, lpxf_builtin.jl).
 # - NOT in v1 (each names its follow-up in the `ValueFamily` docstring):
-#   explicit user bounds at a value `~` site (put bounds in intrinsic
-#   `support=`), companion-selector and `@deffun` function-argument positions,
-#   data-dict carriage, ragged observations, and `:void` companions.
+#   companion-selector and `@deffun` function-argument positions, data-dict
+#   carriage, ragged observations, and `:void` companions.
 
 # --- Representation ------------------------------------------------------
 
@@ -436,7 +437,11 @@ the distribution HOFs — `weighted`, `truncated`, `censored`,
 form (`censored(family(args…); lower=lo)`) — exactly like an `@lpxf` family;
 left censoring needs a log-CDF, right censoring a log-CCDF, and interval
 censoring or truncation the relevant tail probabilities. Weighting needs
-no additional companion.
+no additional companion. `restricted(family(args…); lower=lo)` (or the token
+form) bounds a parameter's declaration and keeps the family's plain kernel,
+as for an `@lpxf` family: it needs a companion only where the prior is
+re-drawn, which is the truncated draw. Its bounds meet `support=` as a
+builtin's bounds meet its implied support.
 
 Companion bodies spell sibling labels bare (`density` calling `pointwise`,
 RNG recursing across overloads, a CCDF calling the CDF, …) exactly as in
@@ -446,10 +451,13 @@ constructor. Splice the family into a generated body
 (`Expr(:call, family, args…)`) or bind it in a module and reference it by
 name.
 
-Unsupported operations: explicit user bounds at a value `~`
-site (put bounds in `support=`, or write `truncated(family, …)`),
-companion selectors (`density(family, …)`) and `@deffun` function-argument
-positions, data-dict carriage, ragged observations.
+A `lower=`/`upper=` bound on the family's call (`y ~ family(…; lower=lo)`)
+truncates it as it truncates a function family (the `truncated` law, with its
+companions); intrinsic bounds go in `support=`.
+
+Unsupported operations: companion selectors (`density(family, …)`) and
+`@deffun` function-argument positions, data-dict carriage, ragged
+observations.
 """
 ValueFamily(
     label::Symbol, kind::Symbol, density_defs, pointwise_defs, rng_defs,
@@ -687,9 +695,9 @@ _value_position_error(v, where::String) = error(
     _value_kind_str(v), " `", _value_label(v), "` ", where, " — v1 supports ",
     "value families/companions in call-head and `~` positions (spliced or ",
     "module-bound) and value families in a distribution HOF's family slot ",
-    "only. Selector and `@deffun` function-argument positions, explicit user ",
-    "bounds, data-dict carriage, and ragged generated-quantities are ",
-    "documented follow-ups (see the `ValueFamily` docstring).",
+    "only. Selector and `@deffun` function-argument positions, data-dict ",
+    "carriage, and ragged generated-quantities are documented follow-ups (see ",
+    "the `ValueFamily` docstring).",
 )
 
 _value_kind_str(::ValueFamily) = "ValueFamily"
