@@ -1789,6 +1789,8 @@ _indexed_obs_twin_target(lhs; info) = begin
     k === nothing || return (; kind=:scan, base=k)
     k = _indexed_obs_gen_base(lhs; info)
     k === nothing || return (; kind=:dense, base=k)
+    layout = _ragged_entry_layout(lhs; info)
+    layout === nothing || return (; kind=:ragged_entry, layout...)
     spec = _indexed_ragged_obs_slice(lhs; info)
     spec === nothing || return (; kind=:ragged, base=spec.base)
     k = _ragged_obs_element_base(lhs; info)
@@ -1797,7 +1799,8 @@ end
 # One element `ys.mem[pos]` of ragged data observed in a loop (a plate nested in a
 # plate cell over `ys`, todo `0j4f77k`): its draw is element `pos` of a flat
 # `ys_gen` laid out like `ys.mem`, and, as for a dense per-cell observation, it
-# has no pointwise likelihood.
+# has no pointwise likelihood — unless it is the same entry of every group
+# (`_ragged_entry_obs` below), which has one.
 _ragged_obs_element_base(lhs; info) = begin
     k = _ragged_mem_element_base(lhs)
     (k isa Symbol && k in keys(info)) || return nothing
@@ -1806,6 +1809,93 @@ _ragged_obs_element_base(lhs; info) = begin
     qual(base) == :data && T isa Type && (T <: RaggedVector || T <: NestedRaggedVector) || return nothing
     stan_ndim(type(lhs)) == 0 ? k : nothing
 end
+# The same entry `c` of every group of ragged data, observed in a loop over the
+# groups (snag `pointwise-likeli-481f9d83`): `y[e][c]` with `e` the loop's index
+# and `c` a literal, an inner vector of nested-vector data or an element of a
+# RaggedVector. Laid out like the data, `y_likelihood` would hold a NaN for every
+# entry no cell observes (nested data), or not exist (an element), so this twin
+# holds one log density per observed entry: per group `e`, one for each entry the
+# model observes, in the data's order (`_push_ragged_entry_decls!`). Returns
+# `(; base, inner, group, offset)` with `inner` `:vector` or `:element`, else
+# `nothing`. A group the LHS names by a literal (`y[1][1]`) is not a loop's.
+_ragged_entry_obs(lhs; info) = begin
+    spec = _indexed_ragged_obs_slice(lhs; info)
+    if spec !== nothing
+        center_type(info[spec.base]) <: NestedRaggedVector || return nothing
+        at = _ragged_start_entry(spec.group, spec.base, 3)
+        return at === nothing ? nothing : (; base=spec.base, inner=:vector, at...)
+    end
+    k = _ragged_obs_element_base(lhs; info)
+    (k !== nothing && center_type(info[k]) <: RaggedVector) || return nothing
+    at = _ragged_start_entry(expr(lhs).args[2], k, 2)
+    at === nothing ? nothing : (; base=k, inner=:element, at...)
+end
+# `ragged_start(<k>.<field>, e)`, plus literal integers: `(; group=e, offset)`,
+# `offset` the 1-based entry of group `e` it names (field 3 of a
+# NestedRaggedVector counts inner vectors, field 2 of a RaggedVector elements).
+_ragged_start_entry(x, k::Symbol, field::Int) = begin
+    x isa StanExpr || return nothing
+    e = expr(x)
+    e isa CanonicalExpr && length(e.args) == 2 || return nothing
+    if head(e) === (+)
+        c = _literal_int(e.args[2])
+        c === nothing && return nothing
+        at = _ragged_start_entry(e.args[1], k, field)
+        return at === nothing ? nothing : (; group=at.group, offset=at.offset + c)
+    end
+    head(e) === builtin.ragged_start && _ragged_field_base(e.args[1], field) === k || return nothing
+    g = e.args[2]
+    (g isa StanExpr && expr(g) isa Symbol && !hasvalue(g)) || return nothing
+    (; group=g, offset=1)
+end
+# The entries a `_ragged_entry_obs` twin holds per group, `nothing` for any
+# other declaration.
+_obs_twin_entries(x::StanExpr) = get(type(x).info, :obs_twin_entries, nothing)
+# Which bases get that twin is decided for the whole model before any statement
+# is distributed (`_ragged_entry_layouts`, tracing.jl): a base qualifies when
+# every observation of it is a `_ragged_entry_obs`, in one loop or several, and
+# its twin holds every entry they observe. A base observed any other way as well
+# (`y[i][1] ~ …` beside a sweep `y[i][t] ~ …`) keeps the layout it had: one
+# density per inner vector, or none per element. `(; base, inner, offsets)` for
+# an observation of a qualifying base, else `nothing`.
+_ragged_entry_layout(lhs; info) = begin
+    entry = _ragged_entry_obs(lhs; info)
+    entry === nothing && return nothing
+    layouts = get(meta(info), :_ragged_entry_layouts, nothing)
+    layouts === nothing && return nothing
+    offsets = get(layouts, entry.base, nothing)
+    offsets === nothing ? nothing : (; base=entry.base, inner=entry.inner, offsets)
+end
+# Every `~` statement of the lowered model, in loops, branches and blocks alike.
+_sampling_stmts!(acc, x) = acc
+_sampling_stmts!(acc, x::StanExpr) = _sampling_stmts!(acc, expr(x))
+_sampling_stmts!(acc, x::Union{Tuple,AbstractVector}) = (foreach(s -> _sampling_stmts!(acc, s), x); acc)
+_sampling_stmts!(acc, x::CanonicalExpr) = _sampling_stmts!(acc, x.args)
+_sampling_stmts!(acc, x::SamplingExpr) = (push!(acc, x); acc)
+# base => the entries (a sorted tuple) its `_ragged_entry_obs` observations
+# name, for each base no other observation reads.
+_ragged_entry_layouts(lowered; info) = begin
+    entries = Dict{Symbol,Vector{Int}}()
+    other = Set{Symbol}()
+    for x in _sampling_stmts!(Any[], lowered)
+        qual(x) == :data || continue
+        lhs = x.args[1]
+        entry = _scan_obs_base(lhs; info) === nothing ? _ragged_entry_obs(lhs; info) : nothing
+        if entry === nothing
+            _data_symbols!(other, lhs; info)
+        else
+            push!(get!(entries, entry.base, Int[]), entry.offset)
+        end
+    end
+    Dict(k => Tuple(sort!(unique!(v))) for (k, v) in entries if !(k in other))
+end
+_data_symbols!(acc, x; info) = acc
+_data_symbols!(acc, x::StanExpr; info) = begin
+    e = expr(x)
+    e isa Symbol && e in keys(info) && qual(info[e]) == :data && push!(acc, e)
+    _data_symbols!(acc, e; info)
+end
+_data_symbols!(acc, x::CanonicalExpr; info) = (foreach(a -> _data_symbols!(acc, a; info), x.args); acc)
 # Rebuild an indexed LHS against a different base symbol, preserving every index
 # expression and the cell type (`y[i, j]` ⇒ `y_gen[i, j]`).
 # The twin is a gq OUTPUT, so drop the base's data value (else `fetch_data!`
@@ -1833,7 +1923,7 @@ end
 # uses the existing sized-token RNG protocol; the likelihood uses the aggregate
 # family density, never the elementwise `_lpdfs`, so joint families retain their
 # meaning. Dense per-cell observations continue to produce only the draw.
-_indexed_ragged_obs_assignments(x::SamplingExpr, spec; info) = begin
+_indexed_ragged_obs_assignments(x::SamplingExpr, spec; info, lik_index=spec.group) = begin
     lhs, rhs = x.args
     rhs_expr = expr(rhs)
     rhs_expr isa CanonicalExpr || error(
@@ -1856,13 +1946,46 @@ _indexed_ragged_obs_assignments(x::SamplingExpr, spec; info) = begin
     )
     lik = info[Symbol(spec.base, "_likelihood")]
     lik_lhs = StanExpr(
-        CanonicalExpr(getindex, lik, spec.group),
+        CanonicalExpr(getindex, lik, lik_index),
         remake(type(density); value=missing, qual=:quantities),
     )
     Any[
         CanonicalExpr(:(=), gen_lhs, draw),
         CanonicalExpr(:(=), lik_lhs, density),
     ]
+end
+# The draw of one element `ys.mem[pos]` of ragged data into its flat `ys_gen`.
+_ragged_element_gen_assignment(x::SamplingExpr, k::Symbol; info) = begin
+    lhs, rhs = x.args
+    lhs_ct = center_type(lhs)
+    token = StanExpr(lhs_ct, StanType(types.tokenof{lhs_ct}, (); value=lhs_ct, qual=:data))
+    target = StanExpr(CanonicalExpr(getindex, info[_gen_twin_name(k)], expr(lhs).args[2]),
+        remake(type(lhs); value=missing, qual=:quantities))
+    CanonicalExpr(:(=), target, rng_expr(token, rhs))
+end
+# A `_ragged_entry_obs` observation: the draw as for any inner vector or element,
+# and its log density at its slot of `<base>_likelihood`, entry `j` of the `m`
+# the twin holds per group: `(e - 1) * m + j`, `e` when `m` is 1.
+_ragged_entry_obs_assignments(x::SamplingExpr, layout; info) = begin
+    lhs, rhs = x.args
+    entry = _ragged_entry_obs(lhs; info)
+    lik = info[Symbol(entry.base, "_likelihood")]
+    offsets = layout.offsets
+    j = _obs_twin_entries(lik) == offsets ? findfirst(==(entry.offset), offsets) : nothing
+    j === nothing && error(
+        "internal: the observation of entry ", entry.offset, " of every group of `", entry.base,
+        "` reached generated quantities without its `", expr(lik), "` slot.")
+    m = length(offsets)
+    lit(v) = StanExpr(v, StanType(types.int; value=v, qual=:data))
+    slot = m == 1 ? entry.group : _trace_stan_call(+,
+        _trace_stan_call(*, _trace_stan_call(-, entry.group, lit(1); info), lit(m); info), lit(j); info)
+    entry.inner === :vector && return _indexed_ragged_obs_assignments(x,
+        _indexed_ragged_obs_slice(lhs; info); info, lik_index=slot)
+    density = lpxf_expr(lhs, rhs)
+    _check_lpxf_resolves(density)
+    lik_lhs = StanExpr(CanonicalExpr(getindex, lik, slot),
+        remake(type(density); value=missing, qual=:quantities))
+    Any[_ragged_element_gen_assignment(x, entry.base; info), CanonicalExpr(:(=), lik_lhs, density)]
 end
 _indexed_gq_assignments(x::SamplingExpr; info) = begin
     expr(x.args[1]) isa Symbol && qual(x) == :data && error(
@@ -1895,17 +2018,13 @@ _indexed_gq_assignments(x::SamplingExpr; info) = begin
     end
     k = _indexed_obs_gen_base(x.args[1]; info)
     k === nothing || return Any[_indexed_obs_gen_assignment(x, k)]
+    layout = _ragged_entry_layout(x.args[1]; info)
+    layout === nothing || return _ragged_entry_obs_assignments(x, layout; info)
     spec = _indexed_ragged_obs_slice(x.args[1]; info)
     spec === nothing || return _indexed_ragged_obs_assignments(x, spec; info)
     k = _ragged_obs_element_base(x.args[1]; info)
     k === nothing && return Any[_indexed_rng_assignment(x; info)]
-    lhs, rhs = x.args
-    lhs_ct = center_type(lhs)
-    token = StanExpr(lhs_ct, StanType(types.tokenof{lhs_ct}, (); value=lhs_ct, qual=:data))
-    gen = info[_gen_twin_name(k)]
-    target = StanExpr(CanonicalExpr(getindex, gen, expr(lhs).args[2]),
-        remake(type(lhs); value=missing, qual=:quantities))
-    Any[CanonicalExpr(:(=), target, rng_expr(token, rhs))]
+    Any[_ragged_element_gen_assignment(x, k; info)]
 end
 
 # Walk a (possibly nested) compiler-owned loop for the bases needing twins.
@@ -1947,6 +2066,7 @@ _push_ragged_obs_decls!(b, k::Symbol; info) = begin
     if !isempty(existing)
         certified = length(existing) == 2 &&
             all(name -> _obs_twin_source(info[name]) === k, names)
+        certified && _obs_twin_entries(info[lik]) !== nothing && _ragged_entry_conflict(k, lik)
         certified && return
         error(
             "Ragged plate observation `", k, "[…] ~ …` needs compiler-owned names `",
@@ -1990,7 +2110,45 @@ _push_ragged_element_gen_decl!(b, k::Symbol; info) = begin
     info[gen] = decl
     push!(b, StanExpr(CanonicalExpr(:(::), decl), type(decl)); info)
 end
+# A `_ragged_entry_obs` twin: `<k>_gen` flat over the data's memory, as for any
+# observed inner vector or element, and `<k>_likelihood` with `m` log densities
+# per group of `k` for the `m` entries the model observes of each (`offsets`, in
+# the data's order, decided for the whole model by `_ragged_entry_layouts`). The
+# stamp `obs_twin_entries` records them, so each observation, in whichever loop,
+# finds its slot.
+_push_ragged_entry_decls!(b, target; info) = begin
+    k = target.base
+    _push_ragged_element_gen_decl!(b, k; info)
+    lik = Symbol(k, "_likelihood")
+    offsets = target.offsets
+    if lik in keys(info)
+        decl = info[lik]
+        if _obs_twin_source(decl) === k
+            _obs_twin_entries(decl) == offsets && return lik
+            _ragged_entry_conflict(k, lik)
+        end
+        _assert_twin_free(k, "_likelihood", info)
+    end
+    base = info[k]
+    field, name = target.inner === :vector ? (3, :groups) : (2, :ends)
+    table = StanExpr(CanonicalExpr(Base.getfield, base,
+        StanExpr(field, StanType(types.int; value=field, qual=:data))), getfield(type(base).info.arg_types, name))
+    n = _trace_stan_call(builtin.num_elements, table; info)
+    m = length(offsets)
+    m == 1 || (n = _trace_stan_call(*, StanExpr(m, StanType(types.int; value=m, qual=:data)), n; info))
+    t = StanType(types.vector, (n,); qual=:quantities, obs_twin_source=k, obs_twin_entries=offsets)
+    decl = StanExpr(lik, t)
+    info[lik] = decl
+    push!(b, StanExpr(CanonicalExpr(:(::), decl), t); info)
+    lik
+end
+# `_ragged_entry_layouts` gives a base one layout for the whole model, so a
+# second, different declaration of its twin is a compiler bug.
+_ragged_entry_conflict(k, lik) = error(
+    "internal: `", lik, "` was declared twice with different layouts, once as one log ",
+    "density per observed entry of every group of `", k, "` and once otherwise.")
 _push_indexed_obs_twin_decls!(b, target; info) =
+    target.kind === :ragged_entry ? _push_ragged_entry_decls!(b, target; info) :
     target.kind === :dense ? _push_obs_gen_decl!(b, target.base; info) :
     target.kind === :ragged ? _push_ragged_obs_decls!(b, target.base; info) :
     target.kind === :ragged_element ? _push_ragged_element_gen_decl!(b, target.base; info) :

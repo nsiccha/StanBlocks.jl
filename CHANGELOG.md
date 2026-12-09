@@ -4,6 +4,26 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.92
+
+- **Fixed: a loop over the groups of ragged data that observes the same entry
+  of every group had no usable pointwise likelihood** (snag
+  `pointwise-likeli-481f9d83`). With three-level data (`y[i][1] ~ normal(mu .+
+  s[i], 1)`, `y::Vector{Vector{Vector{Float64}}}`), `y_likelihood` held one slot
+  per inner vector, so every entry no cell observes read `NaN`; with
+  nested-vector data (`y[i][1] ~ normal(mu, 1)`, `y::Vector{Vector{Float64}}`)
+  there was no `y_likelihood` at all. Now `y_likelihood` holds one log density
+  per observed entry: for each group, one for each entry the model observes of
+  it, in the data's order (`y[i][1]` and `y[i][2]` give two per group), a vector
+  entry's margins summed by its family's `_lpdf`. The model density and `y_gen`
+  are unchanged, and the descriptor's `segments` and `groups` still describe the
+  data. A base also observed any other way, as the seed and steps of an
+  observed `@scan` are, keeps the layout it had.
+- `@plate for i in eachindex(y)` accepts the observation `y[i][1] ~ …` of an
+  entry of a group; it used to be refused as `unsupported statement LHS
+  (y[i])[1]`. The do-form (`plate(y) do yi; yi[1] ~ …`) already accepted it and
+  emits the same program. `y[i][1] = …` is refused as a write to the data.
+
 ## v0.2.91
 
 - **An observed `@scan` may read back steps that are vectors.** In a plate
