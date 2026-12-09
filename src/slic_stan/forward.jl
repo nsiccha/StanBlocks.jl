@@ -3213,11 +3213,9 @@ _forward_indexed_sampling!(x; info, user_slice::Bool=false) = begin
     if !(k in keys(info)) && k isa Symbol && info isa Union{StanModel,SubModel} &&
             lhs_raw isa CanonicalExprV{:getindex} && length(lhs_raw.args) == 2
         entry = _plate_context_entry(k; info)
-        parts = entry === nothing ? nothing : _ragged_accessor_parts(entry.accessor)
-        ix = parts === nothing ? nothing : forward!(lhs_raw.args[2]; info)
+        ix = _ragged_cell_element(entry, 1) === nothing ? nothing : forward!(lhs_raw.args[2]; info)
         if ix !== nothing && stan_ndim(ix) == 0 && center_type(ix) <: types.int
-            pos = _ragged_offset(:(ragged_start($(parts.ends), $(parts.idx))), ix)
-            flat = canonical(Expr(:ref, parts.mem, pos))
+            flat = _ragged_cell_reference(entry, ix)
             # In a called submodel the flat memory, its ends and the cell index
             # are root names: sample at the root, the right-hand side traced
             # first in the submodel's own scope.
@@ -4228,7 +4226,11 @@ _plate_is_ragged_cell(T::StanType, idxs) =
         (center_type(T) <: types.vector || center_type(T) === types.int)) ||
     # A matrix cell whose row or column count depends on the cell.
     (center_type(T) === types.matrix && stan_ndim(T) == 2 &&
-        any(s -> _plate_depends_on(s, idxs), stan_size(T)))
+        any(s -> _plate_depends_on(s, idxs), stan_size(T))) ||
+    # An `array[T] vector[K]` cell (a nested `@scan`'s steps, each a vector)
+    # whose step count or step length depends on the cell (`_plate_ragged_plan`).
+    (_plate_is_entries_cell(T) && any(s -> _plate_depends_on(s, idxs), stan_size(T)))
+_plate_is_entries_cell(T::StanType) = center_type(T) === types.vector && stan_ndim(T) == 2
 
 # Flat position of element `i` of a group starting at `start`: `start + i - 1`,
 # folded for a literal `i`.
@@ -4247,6 +4249,35 @@ _ragged_accessor_parts(a) = begin
     (hi isa Expr && hi.head === :call && hi.args[1] === :ragged_end && hi.args[2:3] == lo.args[2:3]) || return nothing
     (; mem=a.args[1], ends=lo.args[2], idx=lo.args[3])
 end
+# The parts of a ragged steps cell accessor `NestedRaggedVector(mem, ends, groups)[i]`
+# (`_plate_ragged_plan` on an `array[T] vector[K]` cell), or `nothing`.
+_ragged_steps_accessor_parts(a) = begin
+    (a isa Expr && a.head === :ref && length(a.args) == 2) || return nothing
+    v = a.args[1]
+    (v isa Expr && v.head === :call && length(v.args) == 4 && v.args[1] === :NestedRaggedVector) ||
+        return nothing
+    (; mem=v.args[2], ends=v.args[3], groups=v.args[4], idx=a.args[2])
+end
+# Element `ix` (an int) of the varying-size cell of an enclosing loop's `entry`,
+# as one reference into that loop's flat memory, readable and assignable: the
+# scalar `mem[ragged_start(ends, j) + ix - 1]` of a `vector[T[j]]` cell, or the
+# span `mem[ragged_start(ends, k):ragged_end(ends, k)]` of step `ix` of an
+# `array[T] vector[K[j]]` cell, with `k = ragged_start(groups, j) + ix - 1`. Any
+# other entry: `nothing`.
+_ragged_cell_element(entry, ix) = begin
+    entry === nothing && return nothing
+    parts = _ragged_accessor_parts(entry.accessor)
+    parts === nothing || return Expr(:ref, parts.mem, _ragged_offset(:(ragged_start($(parts.ends), $(parts.idx))), ix))
+    _plate_is_entries_cell(entry.cell_type) || return nothing
+    steps = _ragged_steps_accessor_parts(entry.accessor)
+    steps === nothing && return nothing
+    k = _ragged_offset(:(ragged_start($(steps.groups), $(steps.idx))), ix)
+    Expr(:ref, steps.mem, :(ragged_start($(steps.ends), $k):ragged_end($(steps.ends), $k)))
+end
+# `_ragged_cell_element`, canonicalised. The `::Expr` is load-bearing: on Julia
+# 1.10 a `canonical` call whose argument infers as `Union{Nothing, Expr}` was
+# observed to return `nothing` for an `Expr` (fine on 1.12).
+_ragged_cell_reference(entry, ix) = canonical(_ragged_cell_element(entry, ix)::Expr)
 # Once the model is traced, each ragged plate binding's name goes back to its
 # flat-memory declaration: the lowering passes and `stan_descriptor` look a
 # variable up by its Stan name, and no statement refers to the view.
@@ -4280,6 +4311,12 @@ _plate_ragged_plan(f, T::StanType, outer, idxs, taken; info, mem=f, idx=nothing)
         "`outer`; got $(length(outer)) axes for `$f`."
     )
     matrix = center_type(T) === types.matrix
+    steps = _plate_is_entries_cell(T)
+    steps && get(T.info, :scan_loop, nothing) === nothing && error(
+        "plate: `$f::$(sigtype(T))` is an array of vectors whose size varies from cell to ",
+        "cell, which a plate stores only as a nested `@scan`'s carried array (one vector per ",
+        "step). Give every cell the same size, or collect a `vector` per cell."
+    )
     (center_type(T) === types.vector || center_type(T) === types.int || matrix) || error(
         "plate: ragged constrained cell `$f::$(sigtype(T))` needs the constrained-",
         "parameter transform path and is not represented as unconstrained flat memory. ",
@@ -4299,13 +4336,27 @@ _plate_ragged_plan(f, T::StanType, outer, idxs, taken; info, mem=f, idx=nothing)
     push!(taken, ends)
     idx = something(idx, only(idxs))
     span = _plate_ragged_span(mem, ends, idx)
-    matrix || return (; logical=f, cell_type=T, mem, lens, ends,
+    matrix || steps || return (; logical=f, cell_type=T, mem, lens, ends,
         size_expr=expr(stan_size(T)[1]), accessor=span, fill=span, shape=nothing)
     rows = _plate_fresh_name!(Symbol(mem, :__pl_rows), taken; info)
     push!(taken, rows)
     cols = _plate_fresh_name!(Symbol(mem, :__pl_cols), taken; info)
     push!(taken, cols)
     nr, nc = expr.(stan_size(T))
+    if steps
+        # `rows` steps of `cols` elements per cell, laid out like three-level
+        # data (cell, step, element) and read as a `NestedRaggedVector`: the
+        # inclusive end of every step's vector (`vends`, one per step of every
+        # cell) and of every cell counted in steps (`groups`). A step `y[t]` of
+        # cell `j` is its span of the memory (`_ragged_cell_element`).
+        vends = _plate_fresh_name!(Symbol(mem, :__pl_vend), taken; info)
+        push!(taken, vends)
+        groups = _plate_fresh_name!(Symbol(mem, :__pl_grp), taken; info)
+        push!(taken, groups)
+        return (; logical=f, cell_type=T, mem, lens, ends, size_expr=canonical(:($nr * $nc)),
+            accessor=:(NestedRaggedVector($mem, $vends, $groups)[$idx]), fill=nothing,
+            shape=(; rows, cols, size_exprs=(nr, nc), steps=(; ends=vends, groups)))
+    end
     # Canonical, so `stan_descriptor` can evaluate it as the layout's cell size.
     (; logical=f, cell_type=T, mem, lens, ends, size_expr=canonical(:($nr * $nc)),
        accessor=:(to_matrix($span, $rows[$idx], $cols[$idx])), fill=span,
@@ -4325,11 +4376,32 @@ _plate_ragged_sizing(plan, shape::NamedTuple, idx) = (
     :($(shape.cols)[$idx] = $(shape.size_exprs[2])),
     :($(plan.lens)[$idx] = $(shape.rows)[$idx] * $(shape.cols)[$idx]),
 )
+# Whether a ragged plan stores a nested `@scan`'s vector steps
+# (`_plate_ragged_plan` on an `array[T] vector[K[i]]` cell).
+_plate_is_steps_plan(plan) = plan.shape !== nothing && haskey(plan.shape, :steps)
 # The value a ragged binding names after its loop: a view over the flat memory.
 _plate_ragged_view(plan) = _plate_ragged_view(plan, plan.shape)
 _plate_ragged_view(plan, ::Nothing) = :(RaggedVector($(plan.mem), $(plan.ends)))
-_plate_ragged_view(plan, shape::NamedTuple) =
+_plate_ragged_view(plan, shape::NamedTuple) = _plate_is_steps_plan(plan) ?
+    :(NestedRaggedVector($(plan.mem), $(shape.steps.ends), $(shape.steps.groups))) :
     :(RaggedMatrix($(plan.mem), $(plan.ends), $(shape.rows), $(shape.cols)))
+# A steps cell's per-step ends and per-cell groups (transformed data, after its
+# `ends`): `groups = cumulative_sum(rows)`, and step `s` of cell `idx` ends at
+# `ragged_start(ends, idx) - 1 + s * cols[idx]`.
+_plate_ragged_steps_tables(plan, idx, outer) = begin
+    _plate_is_steps_plan(plan) || return Any[]
+    shape = plan.shape
+    (; ends, groups) = shape.steps
+    s = Symbol(plan.mem, :__pl_s)
+    Any[
+        :($groups = cumulative_sum($(shape.rows))),
+        Expr(:(::), ends, Expr(:ref, :int, :(sum($(shape.rows))))),
+        Expr(:for, Expr(:(=), idx, :(1:$outer)), Expr(:block,
+            Expr(:for, Expr(:(=), s, :(1:$(shape.rows)[$idx])), Expr(:block,
+                :($ends[ragged_start($groups, $idx) + $s - 1] =
+                    ragged_start($(plan.ends), $idx) - 1 + $s * $(shape.cols)[$idx]))))),
+    ]
+end
 
 # Outer collection decl + per-cell accessor from DISCOVERED StanTypes. The
 # shipped 1-D shapes stay dense (`vector[N]`, `matrix[K,N]`). Additional outer
@@ -4391,6 +4463,15 @@ _plate_outer_decl(f, T::StanType, outer) = begin
     sizes = Any[outer[2:end]...; K; outer[1]]
     Expr(:(::), f, _plate_type_expr(:matrix, sizes))
 end
+# A `@scan`'s carried array whose steps are vectors (`y[1] ~ normal(m, 1)` with
+# `m::vector[K]`; snag `observed-scan-wi-fdb54a0b`) is stored one entry per step,
+# `array[T] vector[K]`, so the step `y[t]`, a lag `y[t - 1]` and a setup fill
+# `y[1]` each read or write a whole vector, as in Julia, where the array is a
+# vector of vectors. (A `@plate for` vector cell is packed into the columns of a
+# `matrix[K, N]` instead, read as `v[:, i]`.) An enclosing loop collects it as an
+# `array[…, T] vector[K]` cell (`:array_vector`).
+_scan_vector_steps_decl(f, T::StanType, outer) =
+    Expr(:(::), f, _plate_type_expr(:vector, Any[outer...; stan_size(T)[1]]))
 
 # `lower`/`upper`/`offset`/`multiplier` live in a cell StanType's `info`, not in
 # its center type — so unlike the native-constrained centers (simplex/ordered/…)
@@ -5643,6 +5724,7 @@ _forward_loop_core!(;
     scan_arrays, info, ns=nothing, hygiene=Dict{Symbol,Symbol}(),
     spellings=Dict{Symbol,Symbol}(), cv_params=Dict{Symbol,_CVCell}(),
     scratch=Set{Symbol}(), shadow=Set{Symbol}(), label=string(kind), flatten_nested=false,
+    column_cells=Set{Symbol}(),
 ) = begin
     # Proven length mismatches between positionals and their outer axes (or
     # between siblings) are ill-typed — refuse before any renaming/hoisting.
@@ -6015,7 +6097,8 @@ _forward_loop_core!(;
         # Sampling a varying-size matrix cell would target its `to_matrix`
         # reader, which neither a `~` nor a generated-quantities re-draw can
         # assign to yet.
-        (ragged_plans[f].shape !== nothing && f !== rv && _decl_role(T) === :sampled) && error(
+        (ragged_plans[f].shape !== nothing && !_plate_is_steps_plan(ragged_plans[f]) &&
+            f !== rv && _decl_role(T) === :sampled) && error(
             "plate: sampled matrix cell `", f, "::", sigtype(T), "` has a size that varies ",
             "by cell, which is not supported yet. Sample a `vector` cell of length rows * cols ",
             "and reshape it (`Z = to_matrix(z, rows, cols)`), or give the matrix a fixed size."
@@ -6031,7 +6114,8 @@ _forward_loop_core!(;
         # Name the actual ragged centers so the refusal stays precise for both
         # the vector shape the contract pins and the newer int shape.
         kinds = sort!(unique!([center_type(plan.cell_type) === types.int ? "int" :
-                               plan.shape !== nothing ? "matrix" : "vector"
+                               plan.shape === nothing ? "vector" :
+                               _plate_is_steps_plan(plan) ? "array-of-vector" : "matrix"
                                for plan in values(ragged_plans)]))
         # Inside a one-axis loop's cell the plate is flattened instead
         # (`_forward_flat_nested!`); a multi-axis loop or a `@scan` keeps this.
@@ -6053,7 +6137,7 @@ _forward_loop_core!(;
     # A ragged matrix cell is written through its flat span, not its reader.
     cell_fills = Dict{Symbol,Any}(
         f => plan.fill for (f, plan) in ragged_plans
-        if haskey(cell_types, f) && plan.shape !== nothing
+        if haskey(cell_types, f) && plan.fill !== nothing && plan.shape !== nothing
     )
     # A two-level cell binding reads as group `e` of its `NestedRaggedVector` and
     # is written through that group's flat span (its memory, `_forward_plate_assignment!`).
@@ -6141,6 +6225,10 @@ _forward_loop_core!(;
         for plan in values(ragged_plans)
             emitted = forward!(canonical(:($(plan.ends) = cumulative_sum($(plan.lens)))); info=rinfo)
             pending !== nothing && push!(pending, emitted)
+            for s in _plate_ragged_steps_tables(plan, ragged_idx, ragged_outer)
+                emitted = forward!(canonical(s); info=rinfo)
+                pending !== nothing && push!(pending, emitted)
+            end
             # Flat storage follows the cell center: `vector[total]` for a
             # continuous cell, `array[total] int` for a sampled integer cell.
             mem_ct = center_type(plan.cell_type) === types.int ? :int : :vector
@@ -6191,16 +6279,26 @@ _forward_loop_core!(;
             # the per-group length array the flat memory is sized by
             # (`sum(lens)`), so the descriptor can resolve that size too (snag
             # `stan-descriptor-aa56f7f3`).
-            rinfo[plan.mem] = remake(rinfo[plan.mem]; ragged_plate_layout=(;
-                logical=plan.logical,
-                ends=plan.ends,
-                lens=plan.lens,
-                outer=_plate_as_canonical(ragged_outer),
-                index=ragged_idx,
-                cell_size=plan.size_expr,
-            ))
+            rinfo[plan.mem] = if _plate_is_steps_plan(plan)
+                # A nested `@scan`'s vector steps: laid out as three-level data
+                # is, `segments` the ends of every step's vector and `groups`
+                # each cell's ends counted in steps (the observed twin's layout).
+                remake(rinfo[plan.mem]; ragged_observation_ends=plan.shape.steps.ends,
+                    ragged_observation_groups=plan.shape.steps.groups)
+            else
+                remake(rinfo[plan.mem]; ragged_plate_layout=(;
+                    logical=plan.logical,
+                    ends=plan.ends,
+                    lens=plan.lens,
+                    outer=_plate_as_canonical(ragged_outer),
+                    index=ragged_idx,
+                    cell_size=plan.size_expr,
+                ))
+            end
             foreach(bind_carrier!, (plan.mem, plan.ends, plan.lens))
             plan.shape === nothing || foreach(bind_carrier!, (plan.shape.rows, plan.shape.cols))
+            _plate_is_steps_plan(plan) &&
+                foreach(bind_carrier!, (plan.shape.steps.ends, plan.shape.steps.groups))
         end
     end
     # Outer collection declarations. FRESH cell collections carry GLOBAL names, so
@@ -6290,7 +6388,16 @@ _forward_loop_core!(;
                 keys(all_cell_types); info=root, pending, deferred,
             ) for key in per_coordinate)...))
         end
-        emitted = forward!(canonical(_plate_outer_decl(f, T, outer_for_f)); info=tgt)
+        decl = if scan_carried(f) && !(public_local[f] in column_cells) && _plate_cell_shape(T, f) === :vector
+            # A carried array whose steps are vectors keeps one entry per step,
+            # read and written whole (`_scan_vector_steps_decl`); one written
+            # as a column (`x[:, t] ~ …`) keeps its matrix.
+            cell_accessors[f] = Expr(:ref, f, global_idxs...)
+            _scan_vector_steps_decl(f, T, outer_for_f)
+        else
+            _plate_outer_decl(f, T, outer_for_f)
+        end
+        emitted = forward!(canonical(decl); info=tgt)
         emitted = _plate_constrain_decl(f, emitted, cons; info=tgt)
         f in unbound_cells && _is_cv_observation(f; info) &&
             (tgt[f] = remake(tgt[f]; unbound_observation=f, cv=true))
@@ -7029,6 +7136,31 @@ _nested_scan_containers(stmts, params, iterables, idxs; info) = begin
     isempty(subst) && return stmts
     Any[_is_scan_macrocall(s) ? _subst_syms(s, subst) : s for s in stmts]
 end
+# Inside a nested `@scan`, a fresh series spelled through the plate's index
+# (`y[i][t] ~ …`, `y` bound nowhere) is the cell's own series, as `y[t] ~ …`
+# is: the prior-predictive twin of an observed `ys[i][t]` scan whose data was
+# left out (snag `observed-scan-wi-fdb54a0b`). Every `y[i]` of the plate body
+# then names the cell `y`. A name bound outside the loop keeps its spelling.
+_nested_scan_cell_series(stmts, idxs; info) = begin
+    bound(b) = b in keys(info) &&
+        !(_plate_context(info) !== nothing && _plate_context_entry(b; info) !== nothing)
+    cell_ref(e) = e isa Expr && e.head === :ref && e.args[1] isa Symbol && e.args[2:end] == idxs
+    names = Set{Symbol}()
+    collect!(e) = begin
+        e isa Expr || return
+        lhs = (e.head === :call && length(e.args) == 3 && e.args[1] === :~) ? e.args[2] :
+            e.head === :(=) ? e.args[1] : nothing
+        lhs = _annotated_untyped(lhs)
+        (lhs isa Expr && lhs.head === :ref && cell_ref(lhs.args[1]) && !bound(lhs.args[1].args[1])) &&
+            push!(names, lhs.args[1].args[1])
+        foreach(collect!, e.args)
+    end
+    foreach(s -> _is_scan_macrocall(s) && collect!(s), stmts)
+    isempty(names) && return stmts
+    rewrite(e) = !(e isa Expr) ? e :
+        (cell_ref(e) && e.args[1] in names) ? e.args[1] : Expr(e.head, Any[rewrite(a) for a in e.args]...)
+    Any[rewrite(s) for s in stmts]
+end
 # A called submodel's keyword bound to a VIEW of the caller's data, a column
 # `obs = Y[:, j]` or a nested-vector group `obs = ys[j]` (also the column or
 # group a `plate(EachCol(Y)) do y` / `plate(ys) do y` / `@plate for y in ys`
@@ -7225,6 +7357,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     end
     body_raw = _nested_scan_containers(Any[s for s in body.args if !(s isa LineNumberNode)],
         params, iterables, idxs; info)
+    kind === :plate && (body_raw = _nested_scan_cell_series(body_raw, idxs; info))
     isempty(body_raw) && error(label, ": empty loop body.")
     is_data(name) = name in keys(info) && qual(info[name]) == :data
     obs_twins = Dict{Symbol,Symbol}(); obs_cover = Dict{Symbol,Set{Int}}(); obs_lags = Dict{Symbol,Int}()
@@ -7268,6 +7401,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     public = Set{Symbol}()            # model-scope arrays this loop declares
     owned_arrays = Set{Symbol}()      # arrays an enclosing loop already promoted
     filled_in_body = Set{Symbol}()
+    column_cells = Set{Symbol}()      # filled as a column, `x[:, i]`
     locals = Symbol[]
     scratch_locals = Set{Symbol}()    # the `=` ones: loop-local scratch (`1rgglep`)
     for s in body_raw
@@ -7288,6 +7422,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             base in filled_in_body && error(
                 label, ": `", base, "[…]` is assigned twice in the loop body — every element exactly once.")
             push!(owned(base) ? owned_arrays : public, base); push!(filled_in_body, base)
+            tl.args[2:end] == idxs || push!(column_cells, base)
         elseif tl isa Symbol
             if tl in params
                 tl in shadow && error(
@@ -7564,7 +7699,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
         params, iterables, input_subst, body_stmts, ret_expr=nothing,
         setup_stmts, public, probe_transform, probe_exclude=setup_plain,
         scan_arrays=(kind === :scan ? public : Set{Symbol}()), info,
-        ns, hygiene, shadow, label,
+        ns, hygiene, shadow, label, column_cells,
         # A local an enclosing loop promoted is that loop's storage, not scratch.
         # A `laplace_marginal` do block's `=` bindings replay in the cell as
         # locals of it too, so the integrated latent keeps the sampled
@@ -7644,14 +7779,14 @@ forward!(x::CanonicalExprV{:getindex}; info) = begin
         # `T[j]`) is stored as the enclosing loop's flat memory; element `ix` of
         # cell `j` is `mem[ragged_start(ends, j) + ix - 1]`, again one assignable
         # Stan variable.
-        # (A slice or index array keeps the generic `mem[start:end][ix]`.)
-        ragged = entry === nothing ? nothing : _ragged_accessor_parts(entry.accessor)
-        if ragged !== nothing && length(x.args) == 2
+        # (A slice or index array keeps the generic `mem[start:end][ix]`.) A
+        # step of an `array[T] vector[K[j]]` cell (a nested `@scan`'s vector
+        # steps) is likewise the span of its vector in the flat memory.
+        if length(x.args) == 2 && _ragged_cell_element(entry, 1) !== nothing
             inner = forward!(x.args[2]; info)
             if stan_ndim(inner) == 0 && center_type(inner) <: types.int
-                pos = _ragged_offset(:(ragged_start($(ragged.ends), $(ragged.idx))), inner)
                 return _with_trace_state(info, :plate_context, nothing) do
-                    forward!(canonical(Expr(:ref, ragged.mem, pos)); info=_plate_root_info(info))
+                    forward!(_ragged_cell_reference(entry, inner); info=_plate_root_info(info))
                 end
             end
         end
