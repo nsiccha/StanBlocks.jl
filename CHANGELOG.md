@@ -4,6 +4,31 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.93
+
+- **A `@scan` that is not observed may have vector steps.** The prior-predictive
+  twin of an observed vector-step scan (the response left out of the data), and
+  a latent state whose steps are vectors, failed to transpile with ``tracetype`
+  not defined for ::matrix[::int]::anything`` (snag
+  `observed-scan-wi-fdb54a0b`): each step was stored as a column of a matrix
+  that the recurrence read back one index at a time. Each step is now one whole
+  vector, sized like its law's arguments: `array[T] vector[K]` at model scope,
+  with the plate's axes leading in a dense plate cell. When the vector's length
+  depends on the cell (`y[i][1] ~ normal(mu .+ shift[i], 1)`, `shift`
+  nested-vector data), each step is a span of flat memory laid out as
+  three-level data is, and the descriptor reports it with one segment per step
+  and one group per cell, as for the observed twin's `y_gen`. Draws and latent
+  densities match a reference computation.
+- **Fixed: a response spelled through the plate index inside a nested `@scan`
+  (`y[i][t] ~ …` with `y` absent from the data) was refused with `@scan:
+  unsupported statement LHS (y[i])[t]`.** It is the cell's own series, exactly
+  as `y[t] ~ …` is, so the omitted twin of an observed `ys[i][t]` scan
+  transpiles from the same source. Scalar steps included.
+- A plate cell that is an array of vectors whose sizes depend on the cell is
+  stored this way only as a nested `@scan`'s steps; any other such cell is
+  refused with a message instead of emitting a declaration that names the cell
+  index outside its loop.
+
 ## v0.2.92
 
 - **Fixed: a loop over the groups of ragged data that observes the same entry

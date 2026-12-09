@@ -168,6 +168,16 @@ the data, and the pointwise log likelihood holds one density per step, the
 family's density of that step's vector, so a joint family such as
 `multi_normal_cholesky` keeps its meaning.
 
+The same holds when the stepped variable is not observed (from v0.2.93): a
+latent state whose steps are vectors, or a response left out of the data to
+draw from the prior predictive. Each step is drawn or sampled whole, sized like
+the arguments of its law. At model scope it is an array of vectors, one per
+step; in a plate cell the cells lead. When the vector's length depends on the
+cell (`y[i][1] ~ normal(mu .+ shift[i], 1)` with `shift` nested-vector data),
+the trajectories are laid out as three-level data is, and the descriptor
+reports one segment per step and one group per cell. A response spelled through
+the plate index, `y[i][t]`, is the cell's own series `y[t]`.
+
 The [partial-pooling example](../examples/pooling.md) uses independent cells;
 [epidemic dynamics](../examples/epidemic.md) uses a deterministic ODE function
 when a numerical solver, rather than a latent recurrence, defines the states.
