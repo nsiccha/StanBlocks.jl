@@ -6717,6 +6717,11 @@ _ragged_mem_base(tl) =
     (tl isa Expr && tl.head === :ref && length(tl.args) == 2 && tl.args[1] isa Expr &&
         tl.args[1].head === :. && tl.args[1].args[1] isa Symbol && tl.args[1].args[2] == QuoteNode(:mem)) ?
         tl.args[1].args[1] : nothing
+# `y[i][1]`, an entry of a group of nested data (snag `pointwise-likeli-481f9d83`):
+# `y`, the base of a chain of at least two indexings, else `nothing`.
+_ref_chain_base(tl) =
+    (tl isa Expr && tl.head === :ref && tl.args[1] isa Expr && tl.args[1].head === :ref) ?
+        (tl.args[1].args[1] isa Symbol ? tl.args[1].args[1] : _ref_chain_base(tl.args[1])) : nothing
 
 _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     ragged_data(x) = center_type(info[x]) <: RaggedVector
@@ -7245,11 +7250,15 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     # the flat `ys.mem[k] ~ …` an observed group element is rewritten to), or the
     # shadow of an observed array, which the trajectory declaration owns.
     is_obs_or_shadow(tl, base) = base !== nothing ? (is_data(base) || base in obs_gens) :
-        ((b = _ragged_mem_base(tl)) !== nothing && is_data(b))
+        ((b = _ragged_mem_base(tl)) !== nothing && is_data(b)) ||
+        ((b = _ref_chain_base(tl)) !== nothing && is_data(b))
     # Only a `~` observes data; an `=` fill of a data name would rebind it.
-    reject_data_fill(s, base) = (s.head === :(=) && base !== nothing && is_data(base)) && error(
-        label, ": `", base, "[…] = …` writes to the data input `", base, "` — SB models never ",
-        "mutate; give the loop's array another name.")
+    reject_data_fill(s, base) = begin
+        base === nothing && (base = _ref_chain_base(_annotated_untyped(_plate_stmt_lhs(s))))
+        (s.head === :(=) && base !== nothing && is_data(base)) && error(
+            label, ": `", base, "[…] = …` writes to the data input `", base, "` — SB models never ",
+            "mutate; give the loop's array another name.")
+    end
     # NESTED loops: this loop is traced twice by an enclosing plate / annotated
     # loop — first in its discovery probe (no enclosing context: we declare our
     # arrays and locals as usual, the enclosing loop discovers and promotes them
