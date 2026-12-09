@@ -850,3 +850,319 @@ written with the local inlined: an AR(1) over irregular time gaps `k`.
         end
     end
 end
+
+"""
+An observed `@scan` whose steps are vectors (snag `observed-scan-wi-31b56d0f`,
+reported by a downstream module): three-level data `ys[p][t]`, one vector per
+step of each cell, or nested-vector data `y[t]` at model scope. Each step is a
+span of the data's flat memory. The twin `ys_gen` simulates the whole trajectory
+in that layout, and `ys_likelihood` holds ONE density per step, the family's own
+`_lpdf` over the step's vector, so a joint family keeps its meaning. Before this
+the three-level form refused (`@scan: unsupported statement LHS (ys[p])[t]`),
+the model-scope form compiled with no twins at all, and the submodel-keyword
+form (`obs = ys[p]`) drew a one-step-ahead `ys_gen` from the observed past.
+"""
+@testitem "slic: an observed @scan's steps may be vectors" tags=[:slic, :scan, :plate, :ragged, :regression, :descriptor, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+    import StanBlocks.stan: maybecv
+    # The emitted Stan on one line, as the printer would write it unwrapped.
+    flat(s) = replace(replace(s, r"\s+" => " "), "[ " => "[", " ]" => "]", "( " => "(", " )" => ")")
+    refusal(f) = try
+        stan_code(f()); ""
+    catch err
+        sprint(showerror, err)
+    end
+    ys = [[[0.1, 0.8], [-0.3, -0.2], [0.7, 1.1]], [[0.4, -0.5], [1.2, 0.1], [-0.5, 0.4], [0.0, 0.9]]]
+    shift = [[0.2, -0.1], [0.3, 0.6]]
+    # Each cell's series runs to its own length; the first step reads a
+    # per-cell vector.
+    indexed = @slic (; ys, shift) begin
+        mu ~ normal(0, 1)
+        @plate for p in eachindex(ys)
+            @scan begin
+                ys[p][1] ~ normal(mu .+ shift[p], 1)
+                for t in 2:length(ys[p])
+                    ys[p][t] ~ normal(mu .+ 0.2 .* ys[p][t-1], 1)
+                end
+            end
+        end
+    end
+    container = @slic (; ys) begin
+        mu ~ normal(0, 1)
+        @plate for y in ys
+            @scan begin
+                y[1] ~ normal(mu, 1)
+                for t in 2:length(y)
+                    y[t] ~ normal(mu .+ 0.2 .* y[t-1], 1)
+                end
+            end
+        end
+    end
+    doform = @slic (; ys) begin
+        mu ~ normal(0, 1)
+        r ~ plate(ys; outer = length(ys)) do y
+            @scan begin
+                y[1] ~ normal(mu, 1)
+                for t in 2:length(y)
+                    y[t] ~ normal(mu .+ 0.2 .* y[t-1], 1)
+                end
+            end
+        end
+    end
+    vsteps = @slic begin
+        @scan begin
+            obs[1] ~ normal(mu, 1)
+            for t in 2:n
+                obs[t] ~ normal(mu .+ 0.2 .* obs[t-1], 1)
+            end
+        end
+    end
+    submodel = @slic (; ys) begin
+        mu ~ normal(0, 1)
+        @plate for p in eachindex(ys)
+            node ~ vsteps(; obs = ys[p], mu, n = length(ys[p]))
+        end
+    end
+    joint = @slic (; ys, L = [1.0 0.0; 0.3 1.0]) begin
+        mu ~ normal(0, 1)
+        @plate for p in eachindex(ys)
+            @scan begin
+                ys[p][1] ~ multi_normal_cholesky(rep_vector(mu, 2), L)
+                for t in 2:length(ys[p])
+                    ys[p][t] ~ multi_normal_cholesky(mu .+ 0.2 .* ys[p][t-1], L)
+                end
+            end
+        end
+    end
+    for m in (indexed, container, doform, submodel, joint)
+        code = stan_code(m)
+        mb = flat(stan_block(code, "model"))
+        @test occursin(r"ys\.1\[ragged_start\(ys\.2, ragged_start\(ys\.3, \w+\)\):ragged_end\(ys\.2, ragged_start\(ys\.3, \w+\)\)\] ~ ", mb)
+        gq = flat(stan_block(code, "generated quantities"))
+        @test occursin("vector[num_elements(ys.1)] ys_gen;", gq)
+        @test occursin("vector[num_elements(ys.2)] ys_likelihood;", gq)   # one per step
+        @test occursin(r"ys_likelihood\[ragged_start\(ys\.3, \w+\)\] = \w+_lpdf\(ys\.1\[", gq)
+        @test occursin("0.2 .* ys_gen[", gq)                # the trajectory reads its own draws
+        @test !occursin(r"_rng\([^;]*0\.2 \.\* ys\.1\[", gq)  # no one-step-ahead draw
+        @test stanc_compiles(m)
+        d = stan_descriptor(m)
+        @test :pointwise_loglik in Set(o.name for o in d.operations)
+        out = Dict(o.name => o for o in d.outputs)
+        @test (out[:ys_gen].generative, out[:ys_gen].dims) == (:draw, (14,))
+        @test (out[:ys_gen].segments, out[:ys_gen].groups) == ([2, 4, 6, 8, 10, 12, 14], [3, 7])
+        @test (out[:ys_likelihood].generative, out[:ys_likelihood].dims) == (:pointwise_loglik, (7,))
+        @test (out[:ys_likelihood].segments, out[:ys_likelihood].groups) == ([2, 4, 6, 8, 10, 12, 14], [3, 7])
+    end
+
+    # Held out: the densities leave the model; both twins stay.
+    held = @slic (; ys = maybecv(:ys, ys)) begin
+        mu ~ normal(0, 1)
+        @plate for p in eachindex(ys)
+            @scan begin
+                ys[p][1] ~ normal(mu, 1)
+                for t in 2:length(ys[p])
+                    ys[p][t] ~ normal(mu .+ 0.2 .* ys[p][t-1], 1)
+                end
+            end
+        end
+    end
+    hcode = stan_code(held)
+    @test !occursin("ys.1[", stan_block(hcode, "model"))
+    @test occursin("0.2 .* ys_gen[", flat(stan_block(hcode, "generated quantities")))
+    @test stanc_compiles(held)
+
+    # At model scope a series of vectors is nested-vector data, one vector per step.
+    series = @slic (; y = ys[2], T = 4) begin
+        mu ~ normal(0, 1)
+        @scan begin
+            y[1] ~ normal(mu, 1)
+            for t in 2:T
+                y[t] ~ normal(mu .+ 0.2 .* y[t-1], 1)
+            end
+        end
+    end
+    code = stan_code(series)
+    @test occursin("y.1[ragged_start(y.2, t):ragged_end(y.2, t)] ~ normal((mu + (0.2 .* y.1[ragged_start(y.2, (t - 1)):ragged_end(y.2, (t - 1))])), 1);",
+        stan_block(code, "model"))
+    gq = flat(stan_block(code, "generated quantities"))
+    @test occursin("y_likelihood[t] = normal_lpdf(y.1[ragged_start(y.2, t):ragged_end(y.2, t)] | ", gq)
+    @test occursin("0.2 .* y_gen[ragged_start(y.2, (t - 1)):ragged_end(y.2, (t - 1))]", gq)
+    @test stanc_compiles(series)
+    out = Dict(o.name => o for o in stan_descriptor(series).outputs)
+    @test (out[:y_gen].dims, out[:y_gen].segments, out[:y_gen].groups) == ((8,), [2, 4, 6, 8], nothing)
+    @test (out[:y_likelihood].dims, out[:y_likelihood].segments) == ((4,), [2, 4, 6, 8])
+
+    # A per-step observation never read back keeps its per-cell twin, as before.
+    ssm = @slic begin
+        @scan begin
+            h[1] ~ normal(0, 1)
+            obs[1] ~ normal(h[1], 1)
+            for t in 2:n
+                h[t] ~ normal(0.5 * h[t-1], 1)
+                obs[t] ~ normal(h[t], 1)
+            end
+        end
+    end
+    @test stanc_compiles(@slic (; ys) begin
+        @plate for p in eachindex(ys)
+            node ~ ssm(; obs = ys[p], n = length(ys[p]))
+        end
+    end)
+
+    @test occursin("the scan runs to `T` = 3 but `y` has 4 vectors", refusal(() -> @slic (; y = ys[2], T = 3) begin
+        mu ~ normal(0, 1)
+        @scan begin
+            y[1] ~ normal(mu, 1)
+            for t in 2:T
+                y[t] ~ normal(mu .+ 0.2 .* y[t-1], 1)
+            end
+        end
+    end))
+    ym = Vector{Union{Missing,Float64}}[[0.1, 0.8], [missing, -0.2], [0.7, 1.1]]
+    @test occursin("holds `missing` entries and each of its steps is a vector", refusal(() -> @slic (; y = ym, T = 3) begin
+        mu ~ normal(0, 1)
+        @scan begin
+            y[1] ~ normal(mu, 1)
+            for t in 2:T
+                y[t] ~ normal(mu .+ 0.2 .* y[t-1], 1)
+            end
+        end
+    end))
+end
+
+"""
+The vector-step programs evaluate the densities they claim, against analytic
+Julia references, and their twins are trajectories: under the same seed every
+spelling of the cell draws the same `ys_gen`, and a step's draw is correlated
+with the previous step's draw, where a one-step-ahead draw from the observed
+past would not be.
+"""
+@testitem "slic: an observed @scan over vector steps matches reference densities" tags=[:slic, :scan, :plate, :ragged, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using Statistics
+    import BridgeStan
+    normlpdf(x, m, s) = -0.5 * log(2pi) - log(s) - 0.5 * ((x - m) / s)^2
+    # A bivariate normal with Cholesky factor `L = [a 0; b c]`.
+    mvn2(x, m, (a, b, c)) = begin
+        z1 = (x[1] - m[1]) / a
+        z2 = (x[2] - m[2] - b * z1) / c
+        -log(2pi) - log(a) - log(c) - 0.5 * (z1^2 + z2^2)
+    end
+    gq(bm, th, seed) = BridgeStan.param_constrain(bm, th; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(bm, seed))
+    idx(bm, prefix) = findall(n -> startswith(n, prefix * "."), BridgeStan.param_names(bm; include_tp=true, include_gq=true))
+    # The shape the snag reported: two cells, three steps of two margins each,
+    # the first step centred on a per-cell vector.
+    y = [[[0.1, 0.8], [-0.3, -0.2], [0.7, 1.1]], [[0.4, -0.5], [1.2, 0.1], [-0.5, 0.4]]]
+    shift = [[0.2, -0.1], [0.3, 0.6]]
+    reported = @slic (; y, shift, T = 3) begin
+        mu ~ normal(0, 1)
+        @plate for i in eachindex(y)
+            @scan begin
+                y[i][1] ~ normal(mu .+ shift[i], 1)
+                for t in 2:T
+                    y[i][t] ~ normal(mu .+ 0.2 .* y[i][t-1], 1)
+                end
+            end
+        end
+    end
+    lik(law, ys, first, rho) = sum(pairs(ys)) do (i, v)
+        law(v[1], first(i)) + sum(t -> law(v[t], v[t-1] .* rho .+ first(0)), 2:length(v); init=0.0)
+    end
+    ys = [[[0.1, 0.8], [-0.3, -0.2], [0.7, 1.1]], [[0.4, -0.5], [1.2, 0.1], [-0.5, 0.4], [0.0, 0.9]]]
+    indexed = @slic (; ys, rho = 0.9) begin
+        mu ~ normal(0, 1)
+        @plate for p in eachindex(ys)
+            @scan begin
+                ys[p][1] ~ normal(mu, 1)
+                for t in 2:length(ys[p])
+                    ys[p][t] ~ normal(mu .+ rho .* ys[p][t-1], 1)
+                end
+            end
+        end
+    end
+    container = @slic (; ys, rho = 0.9) begin
+        mu ~ normal(0, 1)
+        @plate for y in ys
+            @scan begin
+                y[1] ~ normal(mu, 1)
+                for t in 2:length(y)
+                    y[t] ~ normal(mu .+ rho .* y[t-1], 1)
+                end
+            end
+        end
+    end
+    vsteps = @slic begin
+        @scan begin
+            obs[1] ~ normal(mu, 1)
+            for t in 2:n
+                obs[t] ~ normal(mu .+ rho .* obs[t-1], 1)
+            end
+        end
+    end
+    submodel = @slic (; ys, rho = 0.9) begin
+        mu ~ normal(0, 1)
+        @plate for p in eachindex(ys)
+            node ~ vsteps(; obs = ys[p], mu, rho, n = length(ys[p]))
+        end
+    end
+    joint = @slic (; ys, L = [1.0 0.0; 0.3 1.2]) begin
+        mu ~ normal(0, 1)
+        @plate for p in eachindex(ys)
+            @scan begin
+                ys[p][1] ~ multi_normal_cholesky(rep_vector(mu, 2), L)
+                for t in 2:length(ys[p])
+                    ys[p][t] ~ multi_normal_cholesky(mu .+ 0.2 .* ys[p][t-1], L)
+                end
+            end
+        end
+    end
+    series = @slic (; y = ys[2], T = 4) begin
+        mu ~ normal(0, 1)
+        @scan begin
+            y[1] ~ normal(mu, 1)
+            for t in 2:T
+                y[t] ~ normal(mu .+ 0.2 .* y[t-1], 1)
+            end
+        end
+    end
+    indep(x, m) = sum(normlpdf.(x, m, 1))
+    mktempdir() do dir
+        cd(dir) do
+            bm = stan_instantiate(reported).model
+            @test BridgeStan.param_unc_names(bm) == ["mu"]
+            for mu in (0.35, -1.2)
+                l = lik(indep, y, i -> i == 0 ? fill(mu, 2) : mu .+ shift[i], 0.2)
+                lp, g = BridgeStan.log_density_gradient(bm, [mu]; propto=false)
+                @test lp ≈ normlpdf(mu, 0, 1) + l atol=1e-9
+                res = [v[t][j] - (t == 1 ? mu + shift[i][j] : mu + 0.2 * v[t-1][j])
+                    for (i, v) in pairs(y) for t in eachindex(v) for j in 1:2]
+                @test only(g) ≈ sum(res) - mu atol=1e-9
+                @test sum(gq(bm, [mu], 1)[idx(bm, "y_likelihood")]) ≈ l atol=1e-9
+            end
+            bms = [stan_instantiate(m).model for m in (indexed, container, submodel)]
+            for mu in (0.35, -1.2)
+                l = lik(indep, ys, _ -> fill(mu, 2), 0.9)
+                for bm in bms
+                    @test BridgeStan.log_density(bm, [mu]; propto=false) ≈ normlpdf(mu, 0, 1) + l atol=1e-9
+                    @test sum(gq(bm, [mu], 1)[idx(bm, "ys_likelihood")]) ≈ l atol=1e-9
+                end
+            end
+            @test gq(bms[2], [0.35], 3)[idx(bms[2], "ys_gen")] == gq(bms[1], [0.35], 3)[idx(bms[1], "ys_gen")]
+            @test gq(bms[3], [0.35], 3)[idx(bms[3], "ys_gen")] == gq(bms[1], [0.35], 3)[idx(bms[1], "ys_gen")]
+            draws = reduce(hcat, [gq(bms[1], [0.0], k)[idx(bms[1], "ys_gen")] for k in 1:4000])
+            @test cor(draws[1, :], draws[3, :]) > 0.5      # step 2 reads step 1's draw (0.9 / sqrt(1.81) ≈ 0.67)
+            @test abs(cor(draws[1, :], draws[2, :])) < 0.1  # the margins are independent
+
+            bm = stan_instantiate(joint).model
+            for mu in (0.35, -1.2)
+                l = lik((x, m) -> mvn2(x, m, (1.0, 0.3, 1.2)), ys, _ -> fill(mu, 2), 0.2)
+                @test BridgeStan.log_density(bm, [mu]; propto=false) ≈ normlpdf(mu, 0, 1) + l atol=1e-9
+                @test sum(gq(bm, [mu], 1)[idx(bm, "ys_likelihood")]) ≈ l atol=1e-9
+            end
+
+            bm = stan_instantiate(series).model
+            l = lik(indep, [ys[2]], _ -> fill(0.35, 2), 0.2)
+            @test BridgeStan.log_density(bm, [0.35]; propto=false) ≈ normlpdf(0.35, 0, 1) + l atol=1e-9
+            @test sum(gq(bm, [0.35], 1)[idx(bm, "y_likelihood")]) ≈ l atol=1e-9
+        end
+    end
+end

@@ -6669,7 +6669,10 @@ end
 # `c...` the cell of an enclosing loop (none at top level) — or `ys[c][i]` for
 # a group of nested-vector data, which reads its flat memory
 # `ys.mem[ragged_start(ys.ends, c) + i - 1]` and is shadowed in the flat
-# `ys_gen`. The observations themselves stay (the model-block likelihood); their
+# `ys_gen`. A step may itself be a vector (snag `observed-scan-wi-31b56d0f`):
+# `y[i]` of nested-vector data `y`, or `ys[c][i]` of three-level data
+# (`NestedRaggedVector`), each a span of the data's flat memory, shadowed at the
+# same span of `y_gen` / `ys_gen`. The observations themselves stay (the model-block likelihood); their
 # default per-cell twin is replaced by a per-element `y_likelihood`
 # (`scan_observed`, passes.jl).
 _scan_stmt_lhs_name(s) = begin
@@ -6698,6 +6701,17 @@ _value_syms!(acc, x::Expr) = begin
 end
 # The flat-memory element of observed group `c` of nested-vector data `ys`.
 _ragged_element(ys, c, i, mem=:($ys.mem)) = Expr(:ref, mem, _ragged_offset(:(ragged_start($ys.ends, $c)), i))
+# The flat-memory span of vector `k` of nested-vector data `ys`.
+_ragged_span(ys, k, mem=:($ys.mem)) = Expr(:ref, mem, :(ragged_start($ys.ends, $k):ragged_end($ys.ends, $k)))
+# The flat form of observed element `o` (`_observed_scan_shadow`'s `obs_ref`) at
+# `step`, in `mem` (the data's own memory, or its shadow's): a scalar of group `c`
+# of nested-vector data; or a vector step, the data's vector `step` at top level
+# or, of three-level data (a `NestedRaggedVector`), group `c`'s innermost vector
+# `ragged_start(ys.groups, c) + step - 1`.
+_observed_flat_ref(o, step, mem) =
+    !o.vstep ? _ragged_element(o.name, only(o.cell), step, mem) :
+    isempty(o.cell) ? _ragged_span(o.name, step, mem) :
+    _ragged_span(o.name, _ragged_offset(:(ragged_start($(o.name).groups, $(only(o.cell)))), step), mem)
 # `ys.mem[k]`, the flat form an observed group element is rewritten to: `ys`.
 _ragged_mem_base(tl) =
     (tl isa Expr && tl.head === :ref && length(tl.args) == 2 && tl.args[1] isa Expr &&
@@ -6706,22 +6720,29 @@ _ragged_mem_base(tl) =
 
 _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     ragged_data(x) = center_type(info[x]) <: RaggedVector
-    # `(; name, step, cell, ragged)` for a reference to an element of observed
-    # data, else `nothing`.
+    nested_data(x) = center_type(info[x]) <: NestedRaggedVector
+    # `(; name, step, cell, ragged, vstep)` for a reference to an element of
+    # observed data, else `nothing`. `ragged`: read from the data's flat memory
+    # (`_observed_flat_ref`); `vstep`: the step is a vector (`y[i]` with
+    # `y::Vector{Vector}`, `ys[c][i]` with `ys::Vector{Vector{Vector}}`).
     obs_ref(e) = begin
         (e isa Expr && e.head === :ref) || return nothing
         b = e.args[1]
         if b isa Symbol
-            (is_data(b) && !ragged_data(b) && length(e.args) >= 2) || return nothing
-            return (; name=b, step=e.args[2], cell=e.args[3:end], ragged=false)
+            (is_data(b) && !nested_data(b) && length(e.args) >= 2) || return nothing
+            ragged_data(b) && return length(e.args) == 2 ?
+                (; name=b, step=e.args[2], cell=Any[], ragged=true, vstep=true) : nothing
+            return (; name=b, step=e.args[2], cell=e.args[3:end], ragged=false, vstep=false)
         end
         (b isa Expr && b.head === :ref && length(b.args) == 2 && b.args[1] isa Symbol &&
-            length(e.args) == 2 && is_data(b.args[1]) && ragged_data(b.args[1])) || return nothing
-        (; name=b.args[1], step=e.args[2], cell=Any[b.args[2]], ragged=true)
+            length(e.args) == 2 && is_data(b.args[1])) || return nothing
+        vstep = nested_data(b.args[1])
+        (vstep || ragged_data(b.args[1])) || return nothing
+        (; name=b.args[1], step=e.args[2], cell=Any[b.args[2]], ragged=true, vstep)
     end
     obs_lhs(s) = _is_tilde_stmt(s) ? obs_ref(_annotated_untyped(s.args[2])) : nothing
     observed = Set{Symbol}(o.name for o in (obs_lhs(s) for s in Iterators.flatten((setup, body))) if o !== nothing)
-    none = (setup, body, Dict{Symbol,Symbol}(), Dict{Symbol,Set{Int}}(), Dict{Symbol,Int}())
+    none = (setup, body, Dict{Symbol,Symbol}(), Dict{Symbol,Set{Int}}(), Dict{Symbol,Int}(), Dict{Symbol,Any}())
     isempty(observed) && return none
     # Every element reference of an observed array inside `e`.
     refs!(acc, e) = begin
@@ -6839,12 +6860,16 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             "observe it in the loop too (`", y, "[", t, "] ~ …`).")
     end
     # The shadow of an observed element, and the flat form of a ragged one.
-    gen_ref(o) = o.ragged ? _ragged_element(o.name, only(o.cell), o.step, twins[o.name]) :
+    gen_ref(o) = o.ragged ? _observed_flat_ref(o, o.step, twins[o.name]) :
         Expr(:ref, twins[o.name], o.step, o.cell...)
     flat(e) = begin
         e isa Expr || return e
         o = obs_ref(e)
-        o !== nothing && o.ragged && return _ragged_element(o.name, only(o.cell), flat(o.step))
+        # A vector step is flattened only where it is observed: any other
+        # `x[i]` of nested-vector data (a covariate, a group selection
+        # `x[1:2]`) keeps its ordinary lowering.
+        o !== nothing && o.ragged && (!o.vstep || o.name in observed) &&
+            return _observed_flat_ref(o, flat(o.step), :($(o.name).mem))
         Expr(e.head, Any[flat(a) for a in e.args]...)
     end
     replay(e) = begin
@@ -6895,9 +6920,15 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # observations are rewritten per role, and its completed series is drawn
     # beside each shadow.
     partly = Dict{Symbol,Any}()
+    vsteps = Set{Symbol}(o.name for o in (obs_lhs(s) for s in stmts) if o !== nothing && o.vstep)
     for y in carried
         ms = _missing_series(info[y])
-        ms === nothing || (partly[y] = ms)
+        ms === nothing && continue
+        y in vsteps && error(
+            label, ": `", y, "` holds `missing` entries and each of its steps is a vector — ",
+            "an observed scan completes missing entries only in a series of scalars, not yet ",
+            "one of vectors. Pass complete data, or observe each margin as its own scalar series.")
+        partly[y] = ms
     end
     mrw = isempty(partly) ? nothing :
         _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flat; info)
@@ -6930,7 +6961,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         out
     end
     obs = Dict{Symbol,Symbol}(y => twins[y] for y in carried)
-    expand(setup), expand(body), obs, cover, lags
+    expand(setup), expand(body), obs, cover, lags, cells
 end
 _obs_shadow_of(x::StanExpr) = _obs_shadow_of(type(x))
 _obs_shadow_of(x::StanType) = get(x.info, :obs_shadow_of, nothing)
@@ -6968,7 +6999,7 @@ _declare_obs_shadow!(g::Symbol, y::Symbol; info, pending) = begin
             # Laid out like the series' position codes, as reals.
             ms.ragged ? Expr(:(::), g_root, :(vector[num_elements($(ms.codes).mem)])) :
                 Expr(:(::), g_root, Expr(:ref, :vector, stan_size(base)...))
-        elseif center_type(base) <: RaggedVector
+        elseif center_type(base) <: Union{RaggedVector,NestedRaggedVector}
             mem_ct = center_type(type(base).info.arg_types.mem)
             Expr(:(::), g_root, Expr(:ref, mem_ct === types.int ? :int : :vector, :(num_elements($y_root.mem))))
         else
@@ -6986,11 +7017,15 @@ end
 # through the data (`y` ⇒ `ys[i]`), in both traces of the enclosing loop. An
 # observed scan over it then reads `ys[i][t]` in each (`_observed_scan_shadow`),
 # where the per-cell slice substituted only into the emit trace would hide it.
+# A group of three-level data (`ys::Vector{Vector{Vector}}`, a vector per step)
+# is spelled the same way.
 _is_scan_macrocall(s) = s isa Expr && s.head === :macrocall && s.args[1] === Symbol("@scan")
+_nested_scan_container(T) = _plate_is_ragged_iterable(T) ||
+    (T isa StanType && center_type(T) <: NestedRaggedVector)
 _nested_scan_containers(stmts, params, iterables, idxs; info) = begin
     length(idxs) == 1 || return stmts
     subst = Dict{Symbol,Any}(a => Expr(:ref, it, only(idxs)) for (a, it) in zip(params, iterables)
-        if _plate_is_ragged_iterable(_plate_iterable_type(it, info)))
+        if _nested_scan_container(_plate_iterable_type(it, info)))
     isempty(subst) && return stmts
     Any[_is_scan_macrocall(s) ? _subst_syms(s, subst) : s for s in stmts]
 end
@@ -7002,8 +7037,22 @@ end
 # observes `Y[t, j]` / `ys[j][t]`: its trajectory is `Y_gen` / `ys_gen`, its
 # likelihood `Y_likelihood` / `ys_likelihood`. Each element reference `obs[s]`
 # of an observed view is rewritten to that spelling, over fresh locals bound to
-# the traced data and cell index.
-_scan_data_views(setup, body; info) = begin
+# the traced data and cell index. A group of three-level data, whose steps are
+# vectors, is rewritten only when the scan reads it back: observed per step and
+# never read back, it stays the group's ordinary per-cell observation.
+_scan_reads_back(b::Symbol, setup, body, t) = begin
+    found = Ref(false)
+    walk(e, in_setup) = begin
+        e isa Expr || return
+        (e.head === :ref && length(e.args) == 2 && e.args[1] === b && (in_setup || e.args[2] !== t)) &&
+            (found[] = true)
+        foreach(a -> walk(a, in_setup), e.args)
+    end
+    foreach(s -> walk(_annotated_rhs(s), true), setup)
+    foreach(s -> walk(_annotated_rhs(s), false), body)
+    found[]
+end
+_scan_data_views(setup, body, t; info) = begin
     info isa SubModel || return setup, body
     observed = Set{Symbol}()
     for s in Iterators.flatten((setup, body))
@@ -7017,6 +7066,7 @@ _scan_data_views(setup, body; info) = begin
         b in keys(info) || continue
         view = _data_view(info[b])
         view === nothing && continue
+        get(view, :vstep, false) && !_scan_reads_back(b, setup, body, t) && continue
         vb = Symbol(b, "__view")
         _plate_bind_local!(info, vb, view.base)
         cells = Symbol[]
@@ -7047,6 +7097,15 @@ _data_view(v::StanExpr) = begin
     qual(v) == :data || return nothing
     index(c) = c isa StanExpr && stan_ndim(c) == 0 && center_type(c) <: types.int
     named_data(b) = b isa StanExpr && expr(b) isa Symbol && qual(b) == :data
+    # Group `j` of three-level data `ys` (builtin.jl `_nested_ragged_group`): a
+    # RaggedVector construction that records `ys` and `j`.
+    nr = _nested_ragged_record(v)
+    if nr !== nothing
+        m = expr(nr.mem)
+        x = m isa CanonicalExpr && head(m) === Base.getfield ? m.args[1] : nothing
+        (named_data(x) && center_type(x) <: NestedRaggedVector && index(nr.group)) || return nothing
+        return (; base=x, cell=Any[nr.group], ragged=true, vstep=true)
+    end
     g = _ragged_group_projection(v)
     if g !== nothing
         (qual(g.base) == :data && center_type(g.base) <: RaggedVector && index(g.group)) || return nothing
@@ -7169,9 +7228,10 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     isempty(body_raw) && error(label, ": empty loop body.")
     is_data(name) = name in keys(info) && qual(info[name]) == :data
     obs_twins = Dict{Symbol,Symbol}(); obs_cover = Dict{Symbol,Set{Int}}(); obs_lags = Dict{Symbol,Int}()
+    obs_cells = Dict{Symbol,Any}()
     if kind === :scan
-        setup_raw, body_raw = _scan_data_views(setup_raw, body_raw; info)
-        setup_raw, body_raw, obs_twins, obs_cover, obs_lags =
+        setup_raw, body_raw = _scan_data_views(setup_raw, body_raw, idxs[1]; info)
+        setup_raw, body_raw, obs_twins, obs_cover, obs_lags, obs_cells =
             _observed_scan_shadow(label, setup_raw, body_raw, idxs[1], is_data; info)
         # The shadow is declared once, before the outermost loop: here at model
         # scope, or by the enclosing loop that discovers it in its probe
@@ -7349,14 +7409,18 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
                 label, ": `", y, "[", idxs[1], " - ", k, "]` reads before the setup — the setup ",
                 "observes `", y, "[1:", m, "]`, so only lags up to ", m, " are covered.")
             # A provably shorter or longer scan would leave elements of a 1-D `y`
-            # unobserved or read past its end.
+            # (or vectors of nested-vector `y`, each a step) unobserved or read past
+            # its end. A group of a plate cell runs to its own length, unchecked.
             yv = info[y]
             hi = _slice_int(forward!(canonical(outer_dims[1]); info); values=true)
-            if hi !== nothing && stan_ndim(yv) == 1 && !(center_type(yv) <: RaggedVector) &&
-                    hasvalue(yv) && hi != length(getvalue(yv))
+            n, unit = !hasvalue(yv) || !isempty(get(obs_cells, y, Any[])) ? (nothing, "") :
+                center_type(yv) <: RaggedVector ? (length(getvalue(yv).ends), "vectors") :
+                center_type(yv) <: NestedRaggedVector || stan_ndim(yv) != 1 ? (nothing, "") :
+                (length(getvalue(yv)), "elements")
+            if hi !== nothing && n !== nothing && hi != n
                 error(label, ": the scan runs to `", outer_dims[1], "` = ", hi, " but `", y,
-                    "` has ", length(getvalue(yv)), " elements — a scan that reads `", y,
-                    "` back observes every element of it.")
+                    "` has ", n, " ", unit, " — a scan that reads `", y,
+                    "` back observes every ", unit == "vectors" ? "vector" : "element", " of it.")
             end
         end
         for f in arrays
@@ -7514,7 +7578,14 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
         # A partly missing series' observations are of its `<y>_obs` values,
         # marked when the scan was rewritten (`_missing_scan_rewrite`).
         _missing_series(info[y]) === nothing || continue
-        info[y] = remake(info[y]; scan_observed=_gen_twin_name(_observed_root_name(y; info)))
+        # Steps that are vectors (`_observed_scan_shadow`): three-level data, or
+        # nested-vector data observed whole per step (no cell).
+        yv = info[y]
+        vsteps = center_type(yv) <: NestedRaggedVector ||
+            (center_type(yv) <: RaggedVector && isempty(get(obs_cells, y, Any[])))
+        info[y] = vsteps ?
+            remake(yv; scan_observed=_gen_twin_name(_observed_root_name(y; info)), scan_vector_steps=true) :
+            remake(yv; scan_observed=_gen_twin_name(_observed_root_name(y; info)))
     end
     emitted
 end
