@@ -161,6 +161,13 @@ or one segment of flat storage when the scan runs to a per-cell length such as
 different support, each coordinate keeps its own. Inside a submodel, the
 per-cell length and the differing support work from v0.2.90.
 
+A step may itself be a vector: nested-vector data observed as `y[t]`, or, in a
+plate cell, three-level data observed as `ys[i][t]`, one vector per step of
+each cell (several measures at each time). The predictive twin is laid out like
+the data, and the pointwise log likelihood holds one density per step, the
+family's density of that step's vector, so a joint family such as
+`multi_normal_cholesky` keeps its meaning.
+
 The [partial-pooling example](../examples/pooling.md) uses independent cells;
 [epidemic dynamics](../examples/epidemic.md) uses a deterministic ODE function
 when a numerical solver, rather than a latent recurrence, defines the states.

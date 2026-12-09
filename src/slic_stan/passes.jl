@@ -1760,6 +1760,11 @@ _indexed_ragged_obs_slice(lhs; info) = begin
     (; base=k, mem=p.mem, group=p.group, slice=p.slice)
 end
 _scan_observed(x::StanExpr) = get(type(x).info, :scan_observed, nothing)
+# A carried data array whose scan steps are vectors (forward.jl,
+# `_observed_scan_shadow`): each step's likelihood is ONE density, the family's
+# own `_lpdf` over the step's vector, so a joint family (`multi_normal`) keeps its
+# meaning. A scalar step's per-element density is the same thing.
+_scan_vector_steps(x::StanExpr) = get(type(x).info, :scan_vector_steps, false)
 # A carried data array a `@scan` observes and reads back (forward.jl,
 # `_observed_scan_shadow`): its `<base>_gen` is the shadow trajectory the scan
 # itself simulates, so each observation contributes only its pointwise
@@ -1867,7 +1872,20 @@ _indexed_gq_assignments(x::SamplingExpr; info) = begin
     expr(x.args[1]) isa Symbol && error(
         "Compiler-owned loop contains a non-indexed generated-quantities sample. Plate locals must use an outer declaration and indexed sampling.")
     k = _scan_obs_base(x.args[1]; info)
-    if k !== nothing
+    if k !== nothing && _scan_vector_steps(info[k])
+        lhs, rhs = x.args
+        # The step's span `y.mem[ragged_start(y.ends, k):ragged_end(y.ends, k)]`:
+        # its density is entry `k` of `y_likelihood`, one per vector of `y`.
+        p = _ragged_group_projection(lhs)
+        p === nothing && error(
+            "internal: an observed @scan vector step of `", k, "` reached generated quantities ",
+            "as `", expr(lhs), "`, not a span of its flat memory.")
+        density = lpxf_expr(lhs, rhs)
+        _check_lpxf_resolves(density)
+        target = StanExpr(CanonicalExpr(getindex, info[Symbol(k, "_likelihood")], p.group),
+            remake(type(density); value=missing, qual=:quantities))
+        return Any[CanonicalExpr(:(=), target, density)]
+    elseif k !== nothing
         lhs, rhs = x.args
         lik = Symbol(k, "_likelihood")
         target = _getindex_chain_base(lhs) === k ? _rename_lhs_base(lhs, lik) : StanExpr(
@@ -1979,9 +1997,10 @@ _push_indexed_obs_twin_decls!(b, target; info) =
     target.kind === :scan ? _push_scan_obs_likelihood_decl!(b, target.base; info) :
     target.kind === :missing_completed ? _push_missing_completed_decl!(b, target.base; info) :
     error("internal: unknown indexed observation twin kind `", target.kind, "`.")
-# One real log density per observed element, laid out like the observation: a
+# One real log density per observed step, laid out like the observation: a
 # `vector` for a 1-D array (or the flat memory of nested-vector data), a
-# `matrix` for a 2-D one.
+# `matrix` for a 2-D one; one entry per vector of nested-vector or three-level
+# data whose steps are vectors.
 _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
     lik = Symbol(k, "_likelihood")
     if lik in keys(info)
@@ -1989,7 +2008,12 @@ _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
         _assert_twin_free(k, "_likelihood", info)
     end
     base = info[k]
-    sz = if center_type(base) <: RaggedVector
+    sz = if _scan_vector_steps(base)
+        # One density per step: per vector of the data (its `ends`).
+        ends = StanExpr(CanonicalExpr(Base.getfield, base,
+            StanExpr(2, StanType(types.int; value=2, qual=:data))), type(base).info.arg_types.ends)
+        (_trace_stan_call(builtin.num_elements, ends; info),)
+    elseif center_type(base) <: RaggedVector
         mem = StanExpr(CanonicalExpr(Base.getfield, base,
             StanExpr(1, StanType(types.int; value=1, qual=:data))), type(base).info.arg_types.mem)
         (_trace_stan_call(builtin.num_elements, mem; info),)

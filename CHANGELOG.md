@@ -4,6 +4,31 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.91
+
+- **An observed `@scan` may read back steps that are vectors.** In a plate
+  cell, three-level data (`ys::Vector{Vector{Vector{Float64}}}`, one vector per
+  step of each cell) observed as `ys[i][1] ~ …; for t in 2:T; ys[i][t] ~
+  normal(mu .+ rho .* ys[i][t-1], 1); end` was refused with `@scan: unsupported
+  statement LHS (ys[i])[t]` (snag `observed-scan-wi-31b56d0f`). It now emits
+  each step's density in `model`, a whole simulated trajectory `ys_gen` laid out
+  like the data, and `ys_likelihood` with one density per step, the family's
+  `_lpdf` of the step's vector, so a joint family (`multi_normal_cholesky`)
+  works too. The container clause (`@plate for y in ys`), the do-form
+  (`plate(ys) do y`) and a called submodel's keyword (`obs = ys[p]`) emit the
+  same program. The descriptor reports `ys_gen` and `ys_likelihood` with the
+  data's `segments` and `groups`.
+- **Fixed: an observed `@scan` over nested-vector data read back one vector per
+  step at model scope (`y[t]`, `y::Vector{Vector{Float64}}`) had no predictive
+  twin or pointwise likelihood.** It now has both, as above, and a scan that
+  runs over fewer or more steps than `y` has vectors is refused, naming both
+  counts.
+- **Fixed: a called submodel that reads back a three-level group it observes
+  (`obs = ys[p]`) drew `ys_gen` one step ahead from the observed past.** It now
+  draws the whole trajectory, as the inline scan does.
+- A series whose steps are vectors and that holds `missing` entries is refused
+  with a message; completing missing entries still needs scalar steps.
+
 ## v0.2.90
 
 - **New: a `@plate for` whose cell holds a `@scan`, inside a called submodel,
