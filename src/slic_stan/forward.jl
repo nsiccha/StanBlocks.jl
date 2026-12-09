@@ -4496,8 +4496,12 @@ end
 # under the loop's context `ctx`), traced after the loop.
 _plate_deferred_bound_fills(deferred, cell_names, ctx; info) = begin
     isempty(deferred) && return Any[]
-    reads = _with_trace_state(info, :plate_context, ctx) do
-        Dict{Symbol,Any}(g => _plate_promoted_lhs(g; info) for g in cell_names)
+    # The cell names, and the loop's context, spell a called submodel's names
+    # flattened already (`hh_c`, `hh_loop_j_c[hh_j]`): look them up at the
+    # root, which does not prefix them again (todo `1ten1ui`).
+    root = _plate_root_info(info)
+    reads = _with_trace_state(root, :plate_context, ctx) do
+        Dict{Symbol,Any}(g => _plate_promoted_lhs(g; info=root) for g in cell_names)
     end
     Any[forward!(canonical(_plate_cell_reads(d.fill, reads)); info=d.info) for d in deferred]
 end
@@ -6149,13 +6153,15 @@ _forward_loop_core!(;
             # bound vector filled per cell (`_plate_ragged_cell_bound_carrier!`).
             T, per_coordinate = _plate_fold_inner_slices(plan.logical, plan.cell_type, index_aliases)
             cons, hoist = _plate_promoted_constraints(plan.logical, T, index_aliases)
-            sub_ragged && !(isempty(per_coordinate) && isempty(hoist)) && error(
+            sub_ragged && !isempty(hoist) && error(
                 "plate: `", get(spellings, plan.logical, plan.logical), "` has a support that ",
-                "differs by coordinate or depends on the cell, which a ragged cell inside a called ",
-                "@slic submodel does not support yet — write the plate at model scope.")
+                "depends on the cell, which a ragged cell inside a called @slic submodel does ",
+                "not support yet — write the plate at model scope.")
+            # The flat memory's per-element bound sits beside it (at the root in a
+            # called submodel), filled over the same flattened index as its sizes.
             for key in per_coordinate
                 cons = merge(cons, (; key => _plate_ragged_bound_carrier!(
-                    plan, key, T, outer_dims[1], idxs[1], keys(all_cell_types); info, pending, deferred)))
+                    plan, key, T, ragged_outer, ragged_idx, keys(all_cell_types); info=rinfo, pending, deferred)))
             end
             for (key, value) in hoist
                 cons = merge(cons, (; key => _plate_ragged_cell_bound_carrier!(
@@ -6239,8 +6245,21 @@ _forward_loop_core!(;
     # whole array — `x[1] ~ exponential(1.)` silently truncated an unbounded
     # recurrence to `vector<lower=0.0>[T] x`.
     scan_carried(f) = kind === :scan && f in public_global && length(idxs) == 1
+    # The emit trace forwards each promoted cell accessor at the root, where the
+    # loop index is bound under its flattened name; key the context idxs to match.
+    global_idxs = Symbol[_plate_global_name(info, idx) for idx in idxs]
+    # A per-coordinate bound carrier is declared at the root beside the storage
+    # it bounds, so its fill loops run over the flattened indices, between
+    # bounds resolved in this scope as `plate_outer` is: inside a called
+    # submodel a loop's `lo` or size may name the submodel's keywords, which
+    # the root does not bind. At model scope these are the loop's own spellings.
+    root_lo = info isa SubModel ?
+        _with_trace_state(info, :plate_context, nothing) do
+            Any[lo isa Integer ? lo : forward!(canonical(lo); info) for lo in outer_lo]
+        end : outer_lo
     # Storage position of a cell per axis, for a carrier laid out like the cell.
-    local_positions = Any[lo == 1 ? idx : :($idx - $(lo_offset(lo))) for (idx, lo) in zip(idxs, outer_lo)]
+    local_positions = Any[lo == 1 ? idx : :($idx - $(lo_offset(rlo)))
+                          for (idx, lo, rlo) in zip(global_idxs, outer_lo, root_lo)]
     for (f, T) in all_cell_types
         haskey(ragged_plans, f) && continue
         (vectorized_sample !== nothing && f === vectorized_sample.global_name) && continue
@@ -6261,15 +6280,14 @@ _forward_loop_core!(;
             )
         end
         if !isempty(per_coordinate) && !scan_carried(f)
-            info isa SubModel && error(
-                "Per-coordinate support of `", f, "` (different bounds per coordinate of a ",
-                "cell, from slice statements, `vcat(…)` blocks or a @scan's setup and ",
-                "recurrence) inside a called @slic submodel is not supported yet — write ",
-                "the loop at model scope.")
-            axes = collect(zip(idxs, outer_lo, outer_dims))
-            positions = own_axes ? idxs : local_positions
+            # Traced at the root under the storage's flattened name (a cell's
+            # name is flattened already; a do-form result's is the submodel's
+            # local spelling), todo `1ten1ui`.
+            axes = collect(zip(global_idxs, root_lo, plate_outer))
+            positions = own_axes ? global_idxs : local_positions
             cons = merge(cons, (; (key => _plate_slice_bound_carrier!(
-                f, key, T, outer_for_f, axes, positions, keys(all_cell_types); info=tgt, pending, deferred,
+                f === rv ? _plate_global_name(info, f) : f, key, T, outer_for_f, axes, positions,
+                keys(all_cell_types); info=root, pending, deferred,
             ) for key in per_coordinate)...))
         end
         emitted = forward!(canonical(_plate_outer_decl(f, T, outer_for_f)); info=tgt)
@@ -6320,9 +6338,6 @@ _forward_loop_core!(;
         emitted = forward!(canonical(s); info)
         pending !== nothing && push!(pending, emitted)
     end
-    # The emit trace forwards each promoted cell accessor at the root, where the
-    # loop index is bound under its flattened name; key the context idxs to match.
-    global_idxs = Symbol[_plate_global_name(info, idx) for idx in idxs]
     if vectorized_sample !== nothing
         cell_accessors[vectorized_sample.global_name] =
             Expr(:ref, vectorized_sample.global_name, global_idxs...)
@@ -6375,7 +6390,13 @@ _forward_loop_core!(;
     # which the lowering passes key by Stan name (`_restore_ragged_storage!`).
     storage = Dict{Symbol,Any}()
     for plan in values(ragged_plans)
-        mem = storage[plan.logical] = info[plan.mem]
+        # Inside a called submodel the memory is a root declaration the emit
+        # trace has re-typed since the submodel bound its name (a nested
+        # `@scan` samples it there): read it, and rebind the name, at the root.
+        # A stale binding restored a declaration that was never sampled
+        # (todo `1ten1ui`).
+        foreach(bind_carrier!, (plan.mem, plan.ends, plan.lens))
+        mem = storage[plan.logical] = rinfo[plan.mem]
         view = forward!(canonical(_plate_ragged_view(plan)); info)
         marks = (; (k => v for (k, v) in pairs(type(mem).info)
                     if k in (:ragged_plate_layout, :unbound_observation))...)
