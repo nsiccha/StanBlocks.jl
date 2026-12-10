@@ -1840,6 +1840,46 @@ end
         rv
     end
     ordinary_return_type_probe(x) = x
+    # Keyword and `@inline` callables for the keyword return-type query (snag
+    # `return-type-of-c-58a2f9e9`): defaults, a required keyword, a result a
+    # keyword sizes, overloads chosen by positional shape with an untyped keyword
+    # a helper dispatches on, and a function-valued argument.
+    @deffun return_type_kw_scalar(x::real; by::real=1.0)::real = by * x
+    @deffun return_type_kw_pair(x::vector[n]; by::real=1.0, shift::real=0.0)::vector[n] = by * x .+ shift
+    @deffun return_type_kw_required(x::vector[n]; by::real)::vector[n] = by * x
+    @deffun return_type_kw_sized(x::real; k::int)::vector[k] = rep_vector(x, k)
+    @deffun return_type_int_sized(x::real, k::int)::vector[k] = rep_vector(x, k)
+    @deffun return_type_kw_cell(w::real, g::int)::real = w
+    @deffun return_type_kw_cell(w::vector[P], g::int)::real = w[g]
+    @deffun return_type_kw_shape(a::vector[G], b::vector[T]; w = 1.0)::vector[T] =
+        (a[1] * return_type_kw_cell(w, 1)) * b
+    @deffun return_type_kw_shape(a::vector[G], b::vector[N], c::matrix[H, P]; w = 1.0)::vector[N] = begin
+        out::vector[N]
+        for i in 1:N
+            out[i] = a[1] * b[i] * c[1, 1] * return_type_kw_cell(w, 1)
+        end
+        out
+    end
+    @deffun return_type_kw_shape(f, b::vector[T], G::int; w::real = 1.0)::vector[T] = begin
+        out::vector[T]
+        for t in 1:T
+            out[t] = w * b[t] * f(G)
+        end
+        out
+    end
+    @deffun @inline return_type_inline_twice(x::vector[n])::vector[n] = begin
+        twice = 2.0 * x
+        twice
+    end
+    @deffun @stanonly copy_via_keyword_return_type(x::vector[n]) = begin
+        rv::return_type_of(return_type_kw_scalar, x[1]; by=2.0)[n]
+        doubled::return_type_of(return_type_inline_twice, x)
+        doubled = return_type_inline_twice(x)
+        for i in 1:n
+            rv[i] = return_type_kw_scalar(doubled[i]; by=2.0)
+        end
+        rv
+    end
 
     # Determinism regression: an inline UDF whose locals are renamed `<name>__il_<id>`.
     @deffun @inline det_polish(x::vector[n])::vector[n] = begin
@@ -7070,7 +7110,65 @@ both as a direct public query and as a computed `@deffun` type annotation.
         e
     end
     @test err isa ArgumentError
-    @test occursin("Only non-inline @deffun functions and @defsig-registered SLIC callables are supported", sprint(showerror, err))
+    @test occursin("Only @deffun functions (keyword and @inline ones included) and @defsig-registered SLIC callables are supported", sprint(showerror, err))
+end
+
+"""
+Verify `return_type_of(f, args...; kwargs...)` types a keyword call as a SLIC call
+site does (snag `return-type-of-c-58a2f9e9`): omitted keywords take their declared
+defaults, an undeclared or a missing required keyword is refused rather than
+dropped, an integer that sizes the result gives the size its value, overloads are
+chosen by their positional shapes, and the in-body token takes keywords too.
+"""
+@testitem "slic: return_type_of types keyword and @inline calls" tags=[:slic, :shapes, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    x = [1.0, 2.0, 3.0]
+    shown(rt) = sprint(show, rt)
+    message(f) = try
+        f()
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+
+    # Defaults, explicit values, and one keyword of two.
+    @test shown(return_type_of(return_type_kw_scalar, 1.0)) == "real"
+    @test shown(return_type_of(return_type_kw_scalar, 1.0; by=2.0)) == "real"
+    @test shown(return_type_of(return_type_kw_pair, x)) == "vector[3]"
+    @test shown(return_type_of(return_type_kw_pair, x; shift=1.0)) == "vector[3]"
+    @test shown(return_type_of(return_type_kw_pair, x; by=2.0, shift=1.0)) == "vector[3]"
+    @test shown(return_type_of(return_type_kw_required, x; by=2.0)) == "vector[3]"
+    # An integer keyword or argument that sizes the result gives the size its value.
+    @test shown(return_type_of(return_type_kw_sized, 1.0; k=4)) == "vector[4]"
+    @test shown(return_type_of(return_type_int_sized, 1.0, 4)) == "vector[4]"
+    # Overloads by positional shape; the untyped keyword is a scalar or a vector.
+    a, b, c = [0.2, 0.5, 0.3], ones(5), ones(4, 2)
+    @test shown(return_type_of(return_type_kw_shape, a, b)) == "vector[5]"
+    @test shown(return_type_of(return_type_kw_shape, a, b; w=10.0)) == "vector[5]"
+    @test shown(return_type_of(return_type_kw_shape, a, ones(10), c)) == "vector[10]"
+    @test shown(return_type_of(return_type_kw_shape, a, ones(10), c; w=[1.0, 2.0])) == "vector[10]"
+    # A function-valued argument, a closure or a named function.
+    @test shown(return_type_of(return_type_kw_shape, s -> exp(-s), b, 3)) == "vector[5]"
+    @test shown(return_type_of(return_type_kw_shape, exp, b, 3; w=2.0)) == "vector[5]"
+    # A plain `@inline` UDF.
+    @test shown(return_type_of(return_type_inline_twice, x)) == "vector[3]"
+
+    # Keywords the call cannot take are refused, never dropped.
+    @test occursin("unknown kwarg `nope`", message(() -> return_type_of(return_type_kw_pair, x; nope=1.0)))
+    @test occursin("required keyword argument `by`", message(() -> return_type_of(return_type_kw_required, x)))
+    @test occursin("has no keyword argument `by`", message(() -> return_type_of(return_type_vector, x; by=2.0)))
+
+    # The in-body token takes keywords too; the queried @inline body leaves no
+    # statement in the emitted function.
+    model = @slic (;x=[1.0, 2.0, 3.0]) begin
+        y = copy_via_keyword_return_type(x)
+        mu ~ std_normal()
+        mu
+    end
+    @test check_type(model, :y, "vector")
+    code = stan_code(model)
+    @test occursin("kwcall_return_type_kw_scalar(2.0, doubled[i])", code)
+    @test count("2.0 * x", code) == 1
+    @test stanc_compiles(model)
 end
 
 """

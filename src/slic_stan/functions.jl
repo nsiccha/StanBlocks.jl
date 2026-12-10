@@ -244,47 +244,82 @@ _tracetype(x::CanonicalExpr, context) = _tracetype_by_head(getfield(x, :head), x
 _tracetype_by_head(_, x::CanonicalExpr, context) = tracetype(x)
 
 """
-    return_type_of(f, args...) -> StanType
+    return_type_of(f, args...; kwargs...) -> StanType
 
 Infer the Stan return type and shape of a SLIC-callable function for the given
-representative Julia arguments. The result is the same `StanType` used
-by the transpiler and prints as Stan syntax, for example `real`, `vector[3]`,
-or `matrix[2, 4]`.
+representative Julia arguments, typed as SLIC types the call
+`f(args...; kwargs...)` in a model or `@deffun` body. The result is the same
+`StanType` used by the transpiler and prints as Stan syntax, for example
+`real`, `vector[3]`, or `matrix[2, 4]`.
+
+Keyword arguments are those a keyword `@deffun` declares
+(`f(x::vector[n]; by::real=1.0)`): an omitted keyword takes its declared
+default, a keyword declared without a default must be given, and a keyword the
+function does not declare is an error, as at a call site. An integer argument or
+keyword that sizes the result gives that size its value:
+`f(x::real; k::int)::vector[k]` queried with `k=4` is `vector[4]`.
 
 Inside an `@deffun` body, `return_type_of(f, args...)` is a transpile-time type
 token and may be used in a computed type annotation.
 
-The query is intentionally bounded to non-inline `@deffun` functions and
+The query covers `@deffun` functions, keyword and `@inline` ones included, and
 `@defsig`-registered SLIC callables whose result is a scalar or sized Stan
-container. Inline functions, closures, sub-models, arbitrary Julia functions,
-and tuple/user-defined-type results require a full call-site trace and are not
-queryable through this API. Inside a UDF, spell symbolic output dimensions
-explicitly (`return_type_of(f, x)[n]`) when they are already bound by the
-surrounding signature.
+container. Closures, sub-models, arbitrary Julia functions, and
+tuple/user-defined-type results are not queryable through this API. Inside a
+UDF, spell symbolic output dimensions explicitly (`return_type_of(f, x)[n]`)
+when they are already bound by the surrounding signature.
 """
 function return_type_of end
 
+_return_type_query_name(i::Integer) = Symbol(:arg, i)
+_return_type_query_name(name::Symbol) = name
 _return_type_query_arg(i, x::StanExpr) = x
-_return_type_query_arg(i, x) = begin
-    name = Symbol(:arg, i)
+# A scalar integer stands for its value, as a container's dimensions do below,
+# so a result it sizes (`f(x::real, k::int)::vector[k]`) reads `vector[4]`.
+_return_type_query_arg(i, x::Integer) = x isa Bool ? _return_type_query_named(i, x) : stan_expr(x)
+_return_type_query_arg(i, x) = _return_type_query_named(i, x)
+_return_type_query_named(i, x) = begin
+    name = _return_type_query_name(i)
     sx = stan_expr(name, x)
     concrete_size = map(stan_size(sx)) do dim
         hasvalue(dim) ? stan_expr(getvalue(dim), getvalue(dim)) : dim
     end
     StanExpr(name, remake(type(sx), concrete_size...))
 end
+_return_type_query_kwargs(kwargs) =
+    (; (k => _return_type_query_arg(k, v) for (k, v) in pairs(kwargs))...)
 
-_return_type_signature(args) = join((sprint(show, type(arg)) for arg in args), ", ")
+_return_type_signature(args, kwargs=(;)) = begin
+    positional = join((sprint(show, type(arg)) for arg in args), ", ")
+    isempty(kwargs) && return positional
+    positional * "; " * join(("$k::$(sprint(show, type(v)))" for (k, v) in pairs(kwargs)), ", ")
+end
 _supported_return_type(rt::StanType) = begin
     ct = center_type(rt)
     ct <: types.complex || ct <: types.any_vector || ct <: types.matrix
 end
-_checked_return_type(f, args, context=nothing) = begin
-    rt = type(_stan_expr(CanonicalExpr(f, args...), context))
+# Type the call as a SLIC call site types it. A keyword `@deffun` registers an
+# `@inline` shim (functions.jl `deffun`): its expansion fills each omitted
+# keyword from its declared default, refuses an undeclared or missing required
+# one, and calls the `Core.kwcall` method. That expansion, like any `@inline`
+# body's, is traced in a scope of its own, so the statements it traces bind only
+# there and none joins the enclosing trace's pending statements. Any other call
+# keeps its keywords on the node, where `_reject_call_kwargs` refuses them.
+_return_type_call(call::CanonicalExpr, context) = begin
+    isnothing(inline_body(call)) && return _stan_expr(call, context)
+    scope = OrderedDict{Symbol,Any}()
+    _attach_trace_context!(scope, context)
+    rv = _with_trace_state(scope, :inline_pending, nothing) do
+        expand_inline_or_trace(call; info=scope)
+    end
+    rv isa StanExpr ? rv : stan_expr(rv)
+end
+_checked_return_type(f, args, context=nothing; kwargs=(;)) = begin
+    rt = type(_return_type_call(CanonicalExpr(f, args...; kwargs...), context))
     center_type(rt) === types.anything && throw(ArgumentError(
         "return_type_of could not infer a SLIC return type for $(f)(" *
-        _return_type_signature(args) * "). Only non-inline @deffun functions and " *
-        "@defsig-registered SLIC callables are supported."
+        _return_type_signature(args, kwargs) * "). Only @deffun functions (keyword and " *
+        "@inline ones included) and @defsig-registered SLIC callables are supported."
     ))
     _supported_return_type(rt) || throw(ArgumentError(
         "return_type_of inferred unsupported result `$(sprint(show, rt))` for $(f). " *
@@ -293,13 +328,14 @@ _checked_return_type(f, args, context=nothing) = begin
     rt
 end
 
-return_type_of(f::Function, args...) = _checked_return_type(
+return_type_of(f::Function, args...; kwargs...) = _checked_return_type(
     f,
     ntuple(i -> _return_type_query_arg(i, args[i]), length(args)),
-    TraceContext(),
+    TraceContext();
+    kwargs=_return_type_query_kwargs(kwargs),
 )
-return_type_of(f, args...) = throw(ArgumentError(
-    "return_type_of expects a non-inline @deffun or @defsig-registered Function " *
+return_type_of(f, args...; kwargs...) = throw(ArgumentError(
+    "return_type_of expects a @deffun or @defsig-registered Function " *
     "as its first argument, got $(typeof(f))."
 ))
 
@@ -307,15 +343,22 @@ tracetype_by_head(::typeof(return_type_of), x::CanonicalExpr{typeof(return_type_
     _tracetype(x, nothing)
 _tracetype_by_head(::typeof(return_type_of), x::CanonicalExpr{typeof(return_type_of),<:Tuple{<:StanExpr2{<:types.func},Vararg{Any}}}, context) = begin
     farg = x.args[1]
-    rt = _checked_return_type(getvalue(farg), x.args[2:end], context)
+    kwargs = map(v -> v isa StanExpr ? v : stan_expr(v), x.kwargs)
+    rt = _checked_return_type(getvalue(farg), x.args[2:end], context; kwargs)
     ct = center_type(rt)
     StanType(types.tokenof{ct}, stan_size(rt); value=ct, qual=:data)
 end
 tracetype_by_head(::typeof(return_type_of), x::CanonicalExpr{typeof(return_type_of)}) = error(
-    "return_type_of expects a non-inline @deffun or @defsig-registered function " *
-    "as its first argument; closures, inline functions, and sub-models require a " *
-    "full call-site trace and are not supported by this query."
+    "return_type_of expects a @deffun or @defsig-registered function as its first " *
+    "argument; closures and sub-models are not supported by this query."
 )
+# The in-body token (`out::return_type_of(f, x; k=v)`) types the keyword call as the
+# public query does: the node keeps its keywords for `_checked_return_type`, and the
+# anonymised node `_stan_expr` traces carries them too (`anon_canonical` builds a
+# node from the positional arguments only).
+_keeps_call_kwargs(::typeof(return_type_of)) = true
+anon_canonical(x::CanonicalExpr{typeof(return_type_of)}, tok) =
+    remake(x, Any[anon_arg(x.args[i], i, tok) for i in 1:length(x.args)]...; x.kwargs...)
 
 # Stan has no arithmetic operators on plain scalar arrays (`array[] int` /
 # `array[] real` / `array[] complex`). Supported elementwise forms are lowered to
