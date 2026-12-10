@@ -544,7 +544,6 @@ breaking digit).
   same list as `"unconstrained"`. A program without parameters gives no names,
   where BridgeStan lists `[""]` (snag `build-brm-s-coor-a2964345`).
 
-
 ## v0.2.66
 
 - **Fix: a `maybecv` mark holds out an observation of a sub-model keyword
