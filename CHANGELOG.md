@@ -4,6 +4,22 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.96
+
+- **`return_type_of` types keyword calls.** `return_type_of(f, args...; kwargs...)`
+  types `f(args...; kwargs...)` as a SLIC call site does. An omitted keyword
+  takes its declared default. A keyword the function does not declare, or a
+  required one left out, is refused with the call site's own message, never
+  dropped. Before, a keyword call had no method (`MethodError`), and even a
+  keyword `@deffun` queried with its defaults was refused as `could not infer`.
+  That is because a keyword `@deffun` registers an `@inline` shim, and the query
+  took only non-inline callables. A plain `@inline` `@deffun` is now queryable
+  too. An integer argument or keyword that sizes the result now gives the size
+  its value: `f(x::real; k::int)::vector[k]` queried with `k=4` is `vector[4]`,
+  where a positional `k` used to print as the placeholder `vector[arg2]`. The
+  in-body token takes keywords as well, as in
+  `out::return_type_of(f, x[1]; by=2.0)[n]` (snag `return-type-of-c-58a2f9e9`).
+
 ## v0.2.95
 
 - **Descriptors resolve literal vector constraints supplied by a family.**
