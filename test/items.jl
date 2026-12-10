@@ -883,9 +883,11 @@ family, while no `Nothing` value or selector call survives code generation.
         y ~ truncated(normal, theta, 1.0; lower = 1.0, upper = -1.0)
         theta
     end))
-    # BridgeStan represents a Stan `reject` during log-density evaluation as
-    # NaN. This exercises the runtime guard rather than merely matching text.
-    @test isnan(LogDensityProblems.logdensity(invalid_bound_problem, [0.0]))
+    # The runtime guard raises Stan's `reject`, a rejection, so the target
+    # answers -Inf as Stan's samplers do, and BridgeStan itself raises the
+    # guard's message. This exercises the guard rather than merely matching text.
+    @test LogDensityProblems.logdensity(invalid_bound_problem, [0.0]) == -Inf
+    @test_throws "lower bound must be less than upper bound" BridgeStan.log_density(invalid_bound_problem.model, [0.0])
 
     # Predictive twins exercise both sized RNG specialisations. Truncated
     # draws remain inside the interval; censored draws can land on either atom
@@ -10507,8 +10509,11 @@ with no elementwise meaning keep the actionable rejection.
         end
     end
     # Rebinding data does not re-trace, so Stan checks the group ends itself.
+    # The check is a `@stan_assert`, Stan's `reject`: BridgeStan raises its
+    # message, and the target answers -Inf in either `nan_on_error` mode.
     p_bad = instantiate(stan_model(arith)(; x2 = xbad); nan_on_error = false)
-    @test_throws "different group ends" LogDensityProblems.logdensity(p_bad, [0.1, -0.2, 0.3])
+    @test_throws "different group ends" BridgeStan.log_density(p_bad.model, [0.1, -0.2, 0.3])
+    @test LogDensityProblems.logdensity(p_bad, [0.1, -0.2, 0.3]) == -Inf
 end
 
 """
