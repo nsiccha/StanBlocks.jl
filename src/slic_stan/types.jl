@@ -714,7 +714,9 @@ end
 _constraint_value(x) = x
 _constraint_vector_literal(xs) = begin
     vect = CanonicalExpr(:vect, xs...)
-    StanExpr(vect, tracetype(vect))
+    # These entries are numeric literals, so the bound is data even though it
+    # was constructed outside the forward pass that normally qualifies it.
+    StanExpr(vect, remake(tracetype(vect); qual=:data))
 end
 _constraint_value(x::AbstractVector{<:Real}) = _constraint_vector_literal(x)
 _constraint_value(x::AbstractMatrix{<:Real}) = begin
