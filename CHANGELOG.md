@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.97
+## v0.2.98
 
 - **`stan_interface` writes `stanblocks-interface/2`: current output shapes
   come from BridgeStan's output metadata.** A service that runs the emitted
@@ -27,9 +27,42 @@ breaking digit).
   compiles; `"program_id"` remains the descriptor `id`. A consumer must refuse a
   library or Python package without the capability rather than fall back to
   `"dims"`. The test environment takes BridgeStan.jl from that dogfood commit,
-  and new items check, against libraries it builds, that the metadata of each
-  bound instance matches the interface and the rebound descriptor (todo
-  `079r6ex`, design decision `13a06mp`).
+  which contains the v0.2.97 pin `361a8f9`. New items check, against libraries
+  the tests build, that the metadata of each bound instance matches the
+  interface and the rebound descriptor (todo `079r6ex`, design decision
+  `13a06mp`).
+
+## v0.2.97
+
+- **The `stan_instantiate` target answers `-Inf` where Stan's own samplers
+  reject a proposal.** `instantiate` / `stan_instantiate`, and the descriptor
+  operations `:instantiate` and `:fit`, return a `StanBlocks.StanTarget`. It
+  keeps `target.model` (the `BridgeStan.StanModel`) and the `LogDensityProblems`
+  interface of the `StanLogDensityProblems.StanProblem` they returned before.
+  - **What changed.** An evaluation that raises a `std::domain_error` (a failed
+    argument check, or `reject()`, including `@stan_assert` and StanBlocks'
+    own guards) answers `-Inf` with a `NaN`-filled gradient and Hessian, in
+    both `nan_on_error` modes, because Stan's samplers treat it as a rejected
+    proposal.
+  - **The case that prompted it.** A positive parameter whose unconstrained
+    value makes `exp` overflow to `Inf`, as at a sampler's far leapfrog point,
+    used to answer `NaN`, which a sampler counts as a bug in the target. With a
+    Gamma prior `gamma_lpdf` raised there; with an exponential or lognormal
+    prior the likelihood's location check did.
+  - **What did not change.** Any other failure (an index out of range, a size
+    mismatch) answers `NaN` under the default `nan_on_error=true` and is thrown
+    with `nan_on_error=false`, as before. Values, gradients and Hessians at
+    points Stan evaluates are unchanged, bit for bit.
+  - **Breaking.** With `nan_on_error=false` a rejection used to be thrown;
+    BridgeStan called on `target.model` still raises it. The first rejection a
+    target meets is logged at info level with Stan's message, later ones at
+    debug level.
+  - **Requirement.** Telling a rejection apart needs BridgeStan.jl from
+    BridgeStan's dogfood line (`nsiccha/bridgestan`, branch `dogfood`, at the
+    commit `test/Project.toml` pins or later), which raises it as
+    `BridgeStan.StanDomainError`. With another BridgeStan.jl every failure
+    follows `nan_on_error` as before. The test environment and CI take
+    BridgeStan.jl from that line (snag `gamma-prior-targ-e39e35b8`).
 
 ## v0.2.96
 

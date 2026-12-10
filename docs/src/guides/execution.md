@@ -29,8 +29,21 @@ check that method's diagnostics before using its draws.
 
 Native compilation needs a C++ toolchain and BridgeStan. The first compilation
 can take longer than subsequent calls because generated libraries are cached
-by their source and build inputs. Build errors propagate; use
-`nan_on_error=false` when diagnosing invalid density evaluations.
+by their source and build inputs. Build errors propagate.
+
+Where Stan's own samplers reject a proposal, the problem answers `-Inf` with a
+`NaN`-filled gradient: an evaluation that raises a `std::domain_error`, from a
+failed argument check or from `reject()`. For example, a positive parameter's
+`exp` of a very large unconstrained value overflows to `Inf`, and the first
+distribution that checks it raises. A sampler treats `-Inf` as a point outside
+the support. Any other evaluation failure, such as an index out of range,
+answers `NaN` by default and is thrown with `nan_on_error=false`; use that
+when diagnosing invalid density evaluations. Telling a rejection apart needs
+BridgeStan.jl from BridgeStan's dogfood line (below); with another BridgeStan.jl
+every failure is treated as a non-rejection. The first rejection a problem
+meets is logged at info level with Stan's message, later ones at debug level
+(`JULIA_DEBUG=StanBlocks`), and BridgeStan raises it when called directly on
+`problem.model`.
 
 A gradient is recorded in the evaluating thread's autodiff memory. Stan keeps
 that memory, about twice the largest gradient the thread has evaluated, for as

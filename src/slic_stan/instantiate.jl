@@ -67,15 +67,118 @@ prepare_for_stan(x::Tuple) = prepare_for_stan(Dict(enumerate(x)))
 # (snag `stan-json-infini-725445b0`).
 bridgestan_data(x::Dict) = JSON.json(prepare_for_stan(x);
     allownan=true, inf="Infinity", ninf="-Infinity", nan="NaN")
-"""
-    instantiate(model; nan_on_error=true, make_args=["STAN_THREADS=true"], warn=false, path=…) -> StanProblem
-    stan_instantiate(model; ...) -> StanProblem
 
-Compile `model` (a `SlicModel` or
-`StanModel`) via BridgeStan and return a
-`StanLogDensityProblems.StanProblem`. The returned value implements the
+# Stan's samplers reject a proposal exactly when evaluating its density raises a
+# `std::domain_error` (`stan/mcmc/hmc/hamiltonians/base_hamiltonian.hpp`): a
+# failed argument check, such as a positive parameter's `exp(u)` overflowing to
+# `Inf` before `gamma_lpdf` or a likelihood's location check sees it, or
+# `reject()`. Every other exception ends the run. BridgeStan.jl from BridgeStan's
+# dogfood line raises that class as its own exception type (snag
+# `bridgestan-repor-a8186a3d`); a BridgeStan.jl without it reports every failure
+# alike, and then no failure counts as a rejection.
+const _STAN_REJECTION = isdefined(BridgeStan, :StanDomainError) ?
+    getfield(BridgeStan, :StanDomainError) : Union{}
+
+"""
+    StanBlocks.StanTarget(model::BridgeStan.StanModel; nan_on_error=true)
+
+The log-density target `instantiate` returns: a compiled Stan program with its
+data, implementing the `LogDensityProblems` interface on the unconstrained
+scale (`propto=true`, `jacobian=true`). `target.model` is the
+`BridgeStan.StanModel`. For Stan text compiled with `stan_library`, construct
+it as `StanBlocks.StanTarget(BridgeStan.StanModel(library, stan_json))`.
+
+An evaluation that Stan rejects, as its own samplers do, answers `-Inf` with a
+`NaN`-filled gradient (and Hessian): a `std::domain_error`, raised by a failed
+argument check or by `reject()`. Any other failure answers `NaN` when the target
+was built with `nan_on_error=true` and is thrown otherwise. Telling a rejection
+apart needs BridgeStan.jl from BridgeStan's dogfood line; with another
+BridgeStan.jl every failure is treated as a non-rejection. The first rejection a
+target meets is logged at info level with Stan's message, later ones at debug
+level (`JULIA_DEBUG=StanBlocks`); calling BridgeStan on `target.model` raises it.
+"""
+struct StanTarget{nan_on_error,M<:BridgeStan.StanModel,P<:StanLogDensityProblems.StanProblem}
+    model::M
+    problem::P
+    rejection_reported::Threads.Atomic{Bool}
+    function StanTarget(model::M; nan_on_error::Bool=true) where {M<:BridgeStan.StanModel}
+        problem = StanLogDensityProblems.StanProblem(model; nan_on_error=false)
+        new{nan_on_error,M,typeof(problem)}(model, problem, Threads.Atomic{Bool}(false))
+    end
+end
+
+Base.show(io::IO, ::MIME"text/plain", target::StanTarget) =
+    print(io, "StanTarget: ", BridgeStan.name(target.model))
+LogDensityProblems.capabilities(::Type{<:StanTarget}) = LogDensityProblems.LogDensityOrder{2}()
+LogDensityProblems.dimension(target::StanTarget) = LogDensityProblems.dimension(target.problem)
+
+_stan_rejected(err) = err isa _STAN_REJECTION
+# One info line per target keeps a long run's log bounded and still names the
+# reason, which is all that is visible when a defect rejects every point.
+_rejected_answer(target::StanTarget, err, answer) = begin
+    if Threads.atomic_xchg!(target.rejection_reported, true)
+        @debug "Stan rejected an evaluation point; the target answers -Inf" reason = sprint(showerror, err)
+    else
+        @info string("Stan rejected an evaluation point of ", BridgeStan.name(target.model),
+            ", so the target answers -Inf there, as Stan's samplers do. Later rejections ",
+            "are logged at debug level.") reason = sprint(showerror, err)
+    end
+    answer
+end
+
+function LogDensityProblems.logdensity(target::StanTarget{nan_on_error}, x) where {nan_on_error}
+    try
+        LogDensityProblems.logdensity(target.problem, x)
+    catch err
+        _stan_rejected(err) && return _rejected_answer(target, err, -Inf)
+        nan_on_error || rethrow()
+        NaN
+    end
+end
+
+function LogDensityProblems.logdensity_and_gradient(target::StanTarget{nan_on_error}, x) where {nan_on_error}
+    try
+        LogDensityProblems.logdensity_and_gradient(target.problem, x)
+    catch err
+        n = LogDensityProblems.dimension(target)
+        _stan_rejected(err) && return _rejected_answer(target, err, (-Inf, fill(NaN, n)))
+        nan_on_error || rethrow()
+        (NaN, fill(NaN, n))
+    end
+end
+
+function LogDensityProblems.logdensity_gradient_and_hessian(target::StanTarget{nan_on_error}, x) where {nan_on_error}
+    try
+        LogDensityProblems.logdensity_gradient_and_hessian(target.problem, x)
+    catch err
+        n = LogDensityProblems.dimension(target)
+        _stan_rejected(err) && return _rejected_answer(target, err, (-Inf, fill(NaN, n), fill(NaN, n, n)))
+        nan_on_error || rethrow()
+        (NaN, fill(NaN, n), fill(NaN, n, n))
+    end
+end
+
+"""
+    instantiate(model; nan_on_error=true, make_args=["STAN_THREADS=true"], warn=false, path=…) -> StanTarget
+    stan_instantiate(model; ...) -> StanTarget
+
+Compile `model` (a `SlicModel` or `StanModel`) via BridgeStan and return its
+log-density target, a `StanBlocks.StanTarget`. It implements the
 `LogDensityProblems` interface — call `LogDensityProblems.dimension`,
-`logdensity`, and `logdensity_and_gradient` on it.
+`logdensity`, `logdensity_and_gradient` and
+`logdensity_gradient_and_hessian` on it — and `target.model` is the
+`BridgeStan.StanModel`.
+
+Where Stan's own samplers reject a proposal, the target answers `-Inf` with a
+`NaN`-filled gradient: an evaluation that raises a `std::domain_error`, from a
+failed argument check or from `reject()`. One example is a positive parameter
+whose unconstrained value is so large that `exp` overflows to `Inf`. Any other
+failure (an index out of range, a size mismatch) follows `nan_on_error` below.
+Telling a rejection apart needs BridgeStan.jl from BridgeStan's dogfood line
+(`nsiccha/bridgestan`, branch `dogfood`); with another BridgeStan.jl every
+failure follows `nan_on_error`. The first rejection a target meets is logged
+at info level with Stan's message, later ones at debug level. Values and
+gradients at points Stan evaluates are BridgeStan's own.
 
 `stan_instantiate` is an exported alias for `instantiate`.
 
@@ -90,8 +193,9 @@ Compile `model` (a `SlicModel` or
   configuration, and the state of every toolchain path the build names.
   Every call resolves this identity, including identical-source calls after an
   earlier program was loaded. Published libraries are never overwritten.
-- `nan_on_error::Bool = true` — make BridgeStan return `NaN` instead of
-  throwing on evaluation failures.
+- `nan_on_error::Bool = true` — answer `NaN` (with a `NaN`-filled gradient)
+  instead of throwing when an evaluation fails for a reason other than a Stan
+  rejection. A rejection answers `-Inf` either way.
 - `make_args::Vector{String} = ["STAN_THREADS=true"]` — extra arguments
   forwarded to Stan's `make`. An argument whose value names an existing file
   or directory (`STAN=`, `MATH=`, `STANC=`, `USER_HEADER=`, …; relative to the
