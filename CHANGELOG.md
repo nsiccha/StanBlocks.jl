@@ -35,6 +35,7 @@ breaking digit).
     `BridgeStan.StanDomainError`. With another BridgeStan.jl every failure
     follows `nan_on_error` as before. The test environment and CI take
     BridgeStan.jl from that line (snag `gamma-prior-targ-e39e35b8`).
+
 ## v0.2.96
 
 - **`return_type_of` types keyword calls.** `return_type_of(f, args...; kwargs...)`

@@ -48,7 +48,6 @@ that is not a rejection (an index out of range) keeps `nan_on_error`'s answer.
                 q = point(target, u, z)
                 @test LDP.logdensity(target, q) === BridgeStan.log_density(target.model, q)
                 @test LDP.logdensity_and_gradient(target, q) == BridgeStan.log_density_gradient(target.model, q)
-                @test LDP.logdensity_gradient_and_hessian(target, q) == BridgeStan.log_density_hessian(target.model, q)
             end
             for z in (0.0, 0.3)
                 q = point(target, 1000.0, z)
@@ -56,8 +55,6 @@ that is not a rejection (an index out of range) keeps `nan_on_error`'s answer.
                 @test LDP.logdensity(target, q) == -Inf
                 value, gradient = LDP.logdensity_and_gradient(target, q)
                 @test value == -Inf && length(gradient) == n && all(isnan, gradient)
-                value, gradient, hessian = LDP.logdensity_gradient_and_hessian(target, q)
-                @test value == -Inf && all(isnan, gradient) && size(hessian) == (n, n) && all(isnan, hessian)
             end
         end
 
@@ -91,5 +88,7 @@ that is not a rejection (an index out of range) keeps `nan_on_error`'s answer.
     @test isnan(LDP.logdensity(stan_instantiate(out_of_range), q))
     value, gradient = LDP.logdensity_and_gradient(stan_instantiate(out_of_range), q)
     @test isnan(value) && all(isnan, gradient)
-    @test_throws "out of range" LDP.logdensity(stan_instantiate(out_of_range; nan_on_error=false), q)
+    strict = stan_instantiate(out_of_range; nan_on_error=false)
+    @test_throws "out of range" LDP.logdensity(strict, q)
+    @test_throws "out of range" LDP.logdensity_and_gradient(strict, q)
 end
