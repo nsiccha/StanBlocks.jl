@@ -91,4 +91,49 @@ that is not a rejection (an index out of range) keeps `nan_on_error`'s answer.
     strict = stan_instantiate(out_of_range; nan_on_error=false)
     @test_throws "out of range" LDP.logdensity(strict, q)
     @test_throws "out of range" LDP.logdensity_and_gradient(strict, q)
+
+    # A finite target can survive a positive transform rounding to zero.
+    # Reject only the typed Stan error, never a blanket representability check.
+    boundary_scale = @slic (; y=0.25) begin
+        tau ~ exponential(1.0)
+        z ~ std_normal()
+        y ~ normal(tau * z, 1.0)
+    end
+    stationary_ar = @slic (; obs=[0.2, -0.1], time=[1, 3]) begin
+        eta ~ std_normal()
+        phi = tanh(eta)
+        @scan begin
+            obs[1] ~ normal(0, 1 / sqrt(1 - phi^2))
+            for t in 2:2
+                gap = time[t] - time[t-1]
+                obs[t] ~ normal(phi^gap * obs[t-1], sqrt((1 - phi^(2gap)) / (1 - phi^2)))
+            end
+        end
+    end
+    with_logger(NullLogger()) do
+        for nan_on_error in (true, false)
+            for (model, coordinate, finite_points, rejected_points) in (
+                (boundary_scale, "tau", (-750.0, 0.0, 709.0), (710.0,)),
+                (stationary_ar, "eta", (-19.0, 0.0, 19.0), (-30.0, 30.0)),
+            )
+                target = stan_instantiate(model; nan_on_error)
+                n = LDP.dimension(target)
+                index = only(findall(==(coordinate), BridgeStan.param_unc_names(target.model)))
+                for value in (finite_points..., rejected_points...)
+                    q = zeros(n)
+                    q[index] = value
+                    density, gradient = LDP.logdensity_and_gradient(target, q)
+                    @test length(gradient) == n
+                    if value in finite_points
+                        @test isfinite(density) && all(isfinite, gradient)
+                        @test (density, gradient) == BridgeStan.log_density_gradient(target.model, q)
+                    else
+                        @test_throws BridgeStan.StanDomainError BridgeStan.log_density_gradient(target.model, q)
+                        @test density == -Inf && all(isnan, gradient)
+                        @test LDP.logdensity(target, q) == -Inf
+                    end
+                end
+            end
+        end
+    end
 end
