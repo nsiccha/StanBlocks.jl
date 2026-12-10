@@ -4,6 +4,17 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.95
+
+- **Descriptors resolve literal vector constraints supplied by a family.**
+  Numeric vectors, their adjoint/transpose wrappers, and numeric vector
+  expressions supplied through `autokwargs` or `ValueFamily` support now retain
+  their data qualifier when converted into Stan literals. `stan_descriptor`
+  reports their per-coordinate `constraint_values`, including infinite bounds,
+  instead of rejecting an undefined qualifier. The same correction applies to
+  vector offsets and multipliers. Emitted Stan is unchanged; bounds that read
+  parameters still report `nothing` (snag `read-brm-descrip-3c2967c1`).
+
 ## v0.2.94
 
 - **`restricted` takes a value family.** `x ~ restricted(fam(args…); lower=lo)`
