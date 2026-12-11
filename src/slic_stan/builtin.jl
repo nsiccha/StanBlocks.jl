@@ -4107,6 +4107,19 @@ expand_inline_or_trace(x::CanonicalExpr{<:_ArrayReduction,<:Tuple{<:StanExpr2{<:
     stan_ndim(only(x.args)) >= 2 && isnothing(inline_body(x)) ?
         forward!(CanonicalExpr(head(x), CanonicalExpr(builtin.to_array_1d, only(x.args))); info) :
         invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
+# Julia's two-argument `min`/`max` of scalars. Stan's `min`/`max` take two
+# integers only; for any real operand it has `fmin`/`fmax`, so `min(d[t], a)`
+# traced as `real` and stanc rejected the program ("Ill-typed arguments supplied
+# to function min: (real, real)"; snag deterministic-sc-bcbb5d7f). They differ
+# from Julia's only on a NaN operand, where they return the other one
+# (`_julia_fmin`, the Julia twin the descriptor evaluates).
+const _ScalarMinMax = Union{typeof(min),typeof(max)}
+_fminmax(::typeof(min)) = builtin.fmin
+_fminmax(::typeof(max)) = builtin.fmax
+expand_inline_or_trace(x::CanonicalExpr{<:_ScalarMinMax,<:Tuple{<:StanExpr2{<:types.real,0},<:StanExpr2{<:types.real,0}}}; info) =
+    isnothing(inline_body(x)) && !all(a -> center_type(a) <: types.int, x.args) ?
+        forward!(CanonicalExpr(_fminmax(head(x)), x.args...); info) :
+        invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
 # `length(rv)` / `lastindex(rv)` → number of groups = `num_elements(ends)`.
 expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:RaggedVector}}}; info) = begin
     rv = only(x.args)

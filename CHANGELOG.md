@@ -4,6 +4,40 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.98
+
+- **A deterministic `@scan` whose steps read a parameter compiles.** A carried
+  array filled with `=` (`x[1] = d[1]`, then `x[t] = x[t - 1] * (1 - p) + d[t]`)
+  is a transformed parameter as soon as any step reads a parameter, also when
+  its seed reads data alone; a scan over data alone is still computed once in
+  transformed data. Before, a data seed put the whole scan, its declaration and
+  every fill, in transformed data, where the parameter is out of scope, and
+  stanc refused the program (`Identifier ... not in scope`). This held at model
+  scope and in `plate(...) do` and `@plate for` cells, for scalar and vector
+  steps. The forward pass qualified the array across all its fills; the
+  backward pass then rebound it to the lag read `x[t - 1]`, traced between the
+  data seed and the parameter step. A fill target now keeps the qualifier its
+  fills give it, as a rebound inline local already did (snag
+  `deterministic-sc-bcbb5d7f`).
+- **Every read of a carried array inside its `@scan` takes the qualifier of all
+  its fills.** The array is one Stan variable, but a lag read used to take the
+  qualifier of the fills traced before it, which is the seed's. So a step-local
+  that reads only a lag and data (`r = 0.5 * x[t - 1] + d[t]`) was stored once in
+  transformed data, where `x` is out of scope. So was an array filled from
+  another one's lag (`u[t] = v[t - 1] + d[t]`). Discovery now traces the body
+  again until no carried array's qualifier rises (a scan whose seeds already
+  carry it, such as any stochastic one, is traced once, as before), and the
+  scratch is a loop local of the block that needs it. Activity analysis also
+  reaches a fill that a recurrence reads before the statement that fills it:
+  `u[t] = v[t - 1]` ahead of `v[t] = v[t - 1] * p` used to move `v` to
+  generated quantities and leave `u` reading it out of scope.
+- **Julia's `min(a, b)` / `max(a, b)` of two scalars emit Stan's `fmin` /
+  `fmax` when either is real.** Stan's `min` / `max` take two integers only, so
+  `min(d[t], a)` with a real operand was refused by stanc ("Ill-typed arguments
+  supplied to function min: (real, real)"). Two integers keep `min` / `max`.
+  Like C's, `fmin` / `fmax` return the other operand for a NaN, where Julia
+  returns NaN.
+
 ## v0.2.97
 
 - **The `stan_instantiate` target answers `-Inf` where Stan's own samplers

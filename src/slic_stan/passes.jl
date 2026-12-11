@@ -444,10 +444,22 @@ end
 _backward_loop_body!(body; info) = begin
     updated = _reassigned_updates!(Symbol[], body; info)
     reached() = count(k -> lqual(info[k]) == :affects_likelihood, updated)
+    # An array the body fills element by element is read by a recurrence before
+    # the statement that fills it (`u[t] = v[t - 1]`, then `v[t] = v[t - 1] * p`).
+    # A pass meets that fill first, finds it prior-only and moves the array to
+    # generated quantities (`backward!(::AssignmentExpr)`); reached later in the
+    # same pass, it takes that back and the body runs again, now reaching what
+    # the fill reads (snag deterministic-sc-bcbb5d7f).
+    fills = setdiff(_loop_fill_targets!(Symbol[], body; info), updated)
+    quals = Dict(k => qual(info[k]) for k in fills)
     while true
         before = reached()
         rv = backward!(body; info)
-        reached() == before && return rv
+        late = Symbol[k for k in fills if lqual(info[k]) == :affects_likelihood && qual(info[k]) !== quals[k]]
+        for k in late
+            info[k] = remake(info[k]; qual=quals[k])
+        end
+        reached() == before && isempty(late) && return rv
     end
 end
 # An inlined helper's `while` loop is one unit (todo 13n9w1n): its condition
@@ -484,6 +496,19 @@ backward!(x::StanExpr{<:IfExpr}; info) = begin
         end
     end
     StanExpr(backward!(expr(x); info), type(x))
+end
+# The fill targets (`_is_fill_target`) a loop body assigns elements of, at any depth.
+_loop_fill_targets!(acc, x; info) = acc
+_loop_fill_targets!(acc, x::Union{Tuple,Vector}; info) =
+    (foreach(a -> _loop_fill_targets!(acc, a; info), x); acc)
+_loop_fill_targets!(acc, x::CanonicalExpr; info) = _loop_fill_targets!(acc, x.args; info)
+_loop_fill_targets!(acc, x::StanExpr; info) = _loop_fill_targets!(acc, expr(x); info)
+_loop_fill_targets!(acc, x::AssignmentExpr; info) = begin
+    lhs = x.args[1]
+    key = _base_lhs_symbol(lhs)
+    (lhs isa StanExpr && !(expr(lhs) isa Symbol) && key isa Symbol && key in keys(info) &&
+        _is_fill_target(info[key]) && !(key in acc)) && push!(acc, key)
+    acc
 end
 # The rebound inline locals a statement updates, at any depth.
 _reassigned_updates!(acc, x; info) = acc
@@ -527,8 +552,16 @@ backward!(x::StanExpr{Symbol}; info) = begin
     # marked after its loop is traced, likewise (`scan_observed`).
     # A rebound inline local's earlier occurrences predate its later writes'
     # qualifier (forward.jl `_mark_reassigned!`): keep the current entry too.
+    # So do a fill target's (a fresh `x::T` declaration filled element by element,
+    # `distribution_blocks`): its qualifier is the largest over ALL its fills. A
+    # recurrence reads it between two of them: in `x[1] = d[1]` then
+    # `x[t] = x[t - 1] * p`, the occurrence `x[t - 1]` was forwarded after the data
+    # seed and before the parameter step, so it reads `:data`. Rebinding to it
+    # sent the declaration and every fill to transformed data, where `p` is out of
+    # scope (snag deterministic-sc-bcbb5d7f: a deterministic `@scan` with a data
+    # seed and a parameter-dependent step, at model scope or in a plate cell).
     certified = key in keys(info) && (get(type(info[key]).info, :ragged_density, false) ||
-        _is_reassigned(key; info) ||
+        _is_reassigned(key; info) || _is_fill_target(info[key]) ||
         !isempty(_slice_records(info[key])) || !isempty(_slice_observations(info[key])) ||
         _scan_observed(info[key]) !== nothing)
     source = certified ? info[key] : x
