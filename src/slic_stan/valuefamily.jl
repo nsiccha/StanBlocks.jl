@@ -153,9 +153,9 @@ _value_strip_markers(def, role::Symbol, label::Symbol, source) = begin
                 "`@deffun`, whose `@lpxf` derives the family from the `_lpdf` name.",
             )
         end
-        length(def.args) >= 3 || error(
+        length(def.args) == 3 || error(
             "ValueUDF `", label, "`: malformed marker `", def.args[1], "` — expected ",
-            "one annotated definition.",
+            "one annotated definition. Pass multiple overloads as a vector of definitions.",
         )
         source = _macrocall_source(def.args[2], source)
         def = def.args[3]
