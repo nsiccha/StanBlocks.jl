@@ -452,12 +452,35 @@ _control_flow_kind(::ContinueExpr) = "continue"
 _control_flow_kind(::ComprehensionExpr) = "comprehension"
 _reject_model_control_flow(x) = x
 _reject_model_control_flow(x::CanonicalExpr) = (foreach(_reject_model_control_flow, x.args); x)
-_reject_model_control_flow(x::Union{ForExpr,WhileExpr,IfExpr,TernaryExpr,LogicalAndExpr,LogicalOrExpr,ElseIfExpr,BreakExpr,ContinueExpr,ComprehensionExpr}) = error(
+_reject_model_control_flow(x::Union{ForExpr,WhileExpr,IfExpr,ElseIfExpr,BreakExpr,ContinueExpr,ComprehensionExpr}) = error(
     "`$(_control_flow_kind(x))` control flow is not supported in @slic model bodies — ",
     "move the logic into an @deffun function body, or use a vectorised form. ",
+    x isa Union{IfExpr,ElseIfExpr} ? "To choose a value, write the expression `x = cond ? a : b`. " : "",
     "A top-level loop that introduces parameters is written `@plate for i in 1:N … end` ",
     "(independent cells) or `@scan begin <setup>; for i in lo:hi … end end` (a recurrence)."
 )
+# A value conditional — the ternary `cond ? a : b` and the short-circuit `a && b`
+# / `a || b` — is an EXPRESSION, as in an @deffun body: it lowers to Stan's own
+# operator, legal in every block, which evaluates and differentiates only the
+# operand it selects. So it stands wherever a value does: at model scope, in a
+# plate cell and in a scan step (snag `scan-step-local-f116f0d2`). It chooses a
+# value, never whether a statement runs, so an operand that samples, assigns or
+# returns is refused. A scan step's lag read inside either branch still counts
+# toward the scan's lag bounds (`check_reads!` walks every operand; `1ntdzr8`).
+_conditional_statement(x) = false
+_conditional_statement(::Union{SamplingExpr,AssignmentExpr,UpdatingExpr,ReturnExpr}) = true
+_reject_model_control_flow(x::Union{TernaryExpr,LogicalAndExpr,LogicalOrExpr}) = begin
+    for a in x.args
+        _conditional_statement(a) && error(
+            "`", _control_flow_kind(x), "` in a @slic model body chooses a value, but its operand `", a,
+            "` is a statement: a model body cannot run a statement conditionally. Choose the value ",
+            "(`z = cond ? a : b`) and write the statement unconditionally, or move the branching ",
+            "into an @deffun function body."
+        )
+        _reject_model_control_flow(a)
+    end
+    x
+end
 # The annotated loops are compiler-owned: the annotation licenses the loop and
 # the inliner (`_forward_annotated_loop!`) re-checks the BODY statements itself.
 _reject_model_control_flow(x::CanonicalExprV{:plate_loop}) = x

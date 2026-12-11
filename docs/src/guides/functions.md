@@ -68,7 +68,9 @@ parallel list of helper names.
 A function body may use conditional branches, loops, local buffers and indexed
 assignment. A model body instead describes probability statements and uses the
 [annotated loops](arrays.md). This distinction keeps a numerical algorithm's
-local work separate from inferential parameters.
+local work separate from inferential parameters. Both bodies accept a value
+choice, `cond ? a : b`, `a && b` or `a || b`, as an ordinary expression; a
+statement `if` belongs in a function body.
 
 ```@example functions
 @deffun absolute_sum(x::vector[n])::real = begin
