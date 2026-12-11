@@ -2083,6 +2083,15 @@ begin
     _is_doc_head(h::Expr) = h.head === :. && length(h.args) == 2 &&
         h.args[2] isa QuoteNode && h.args[2].value === Symbol("@doc")
     _is_doc_head(_) = false
+    # Reserved markers bypass Julia's macro argument checks. Both the block
+    # scan and the recursive lowering must see the entire annotated expression.
+    _deffun_marker_body(x) = begin
+        length(x.args) == 3 || error(
+            "@deffun: `$(x.args[1])` expects one argument, got $(length(x.args) - 2). ",
+            "Wrap one definition or put several in a single `begin … end` block."
+        )
+        x.args[3]
+    end
     _peel_macros(x) = begin
         is_lhs = false
         is_lpxf = false
@@ -2096,7 +2105,7 @@ begin
             is_lhs    |= _is_lhs_macrocall(cur)
             is_lpxf   |= _is_lpxf_macrocall(cur)
             is_inline |= _is_at_inline_macrocall(cur)
-            cur = cur.args[3]
+            cur = _deffun_marker_body(cur)
         end
         (cur, is_lhs, is_lpxf, is_inline)
     end
@@ -3023,7 +3032,7 @@ begin
         new_is_inline = is_inline || _is_at_inline_macrocall(x)
         new_is_juliacompat = is_juliacompat || _is_juliacompat_macrocall(x)
         new_is_stanonly = is_stanonly || _is_stanonly_macrocall(x)
-        deffun(x.args[3]; docstring, source=inner_source, is_lhs=new_is_lhs, is_lpxf=new_is_lpxf, is_inline=new_is_inline, is_juliacompat=new_is_juliacompat, is_stanonly=new_is_stanonly, emit_julia, _shim_kwarg_specs, def_mod)
+        deffun(_deffun_marker_body(x); docstring, source=inner_source, is_lhs=new_is_lhs, is_lpxf=new_is_lpxf, is_inline=new_is_inline, is_juliacompat=new_is_juliacompat, is_stanonly=new_is_stanonly, emit_julia, _shim_kwarg_specs, def_mod)
     elseif x.head == :macrocall
         _is_doc_macrocall(x) || error(
             "@deffun: unexpected macrocall head `$(x.args[1])` (expected `@doc` / `@inline` / `@juliacompat` / `@stanonly` / `@lpxf` / `@lhs`). ",
