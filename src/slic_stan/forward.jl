@@ -262,6 +262,12 @@ _lower_scalar_array_broadcast(x::CanonicalExpr; info) = begin
     length(x.args) == 2 || return nothing
     l, r = x.args
     (_is_scalar_array(type(l)) || _is_scalar_array(type(r))) || return nothing
+    # Beside a row vector or a matrix, Julia broadcasts a scalar array (a
+    # column) to a matrix, which the element loop cannot express: pairing the
+    # entries one by one would be a different result. The arithmetic operators
+    # expand it first (`_lower_container_broadcast`); any other operator is
+    # rejected at trace time.
+    any(a -> _native_container_kind(a) in (:row_vector, :matrix), x.args) && return nothing
     forward!(CanonicalExpr(builtin.jbroadcasted, _broadcast_op(head(x)), l, r); info)
 end
 _is_numeric_scalar(t::StanType) = center_type(t) <: types.complex && stan_ndim(t) == 0
@@ -272,6 +278,97 @@ _lower_scalar_array_scale(x::CanonicalExpr; info) = begin
      (_is_numeric_scalar(type(l)) && _is_scalar_array(type(r)))) || return nothing
     forward!(CanonicalExpr(builtin.jbroadcasted, *, l, r); info)
 end
+# ── Shape-expanding broadcasts between native containers ──
+# Julia broadcasts a `vector[m]` (an m×1 column), a `row_vector[n]` (a 1×n row)
+# and a `matrix[m, n]` against one another by repeating each operand along its
+# singleton axis: `X .* v` scales every column of `X` by `v`, `X ./ rv` divides
+# every row by `rv`, and `v .* rv` is the m×n outer product. Stan's elementwise
+# operators and vectorised builtins take operands of ONE container kind (or a
+# scalar), so operands that mix kinds are written out with `rep_matrix` to the
+# common `matrix[m, n]`: `m` is the length of the column operands, `n` that of
+# the row operands (snag `slic-outer-produ-79489225`, todo `18g5sfz`). The sizes
+# come from the operand types; a disagreement between them is Stan's runtime
+# size check, as it is between two operands of one kind. Linear in the element
+# count of the result. `.+` / `.-` trace as plain `+` / `-` (`broadcast_callee`),
+# which in SLIC already broadcast (a scalar over a container, scalar arrays
+# elementwise), so they expand the same way.
+_native_container_kind(t::StanType) = begin
+    l_ndim(t) == 0 || return nothing
+    ct = center_type(t)
+    ct <: types.matrix && return :matrix
+    ct <: types.row_vector && return :row_vector
+    ct <: types.vector && return :vector
+    nothing
+end
+_native_container_kind(x::StanExpr) = _native_container_kind(type(x))
+_native_container_kind(_) = nothing
+_broadcast_scalar_operand(x::StanExpr) = _is_numeric_scalar(type(x))
+_broadcast_scalar_operand(x) = x isa Number
+# A 1-D scalar array is a column, as a Julia `Vector` is. The arithmetic
+# operators let it join an expansion as a `vector` (`to_vector`): the result is
+# real either way, because the row or matrix beside it is. A dotted call keeps
+# refusing it there (`_broadcast_call_container`), since its element type, an
+# `int`, reaches the callee.
+_is_column_array(x::StanExpr) = stan_ndim(type(x)) == 1 && _is_scalar_array(type(x))
+_is_column_array(_) = false
+# The common `(m, n)` of operands that mix native container kinds (scalars join
+# any of them; with `arrays`, a 1-D scalar array counts as a column), or
+# `nothing` when they share one kind, or when any operand is something else (a
+# RaggedVector, an array of containers), which keeps its own lowering or
+# rejection.
+_container_broadcast_shape(args; arrays::Bool=false) = begin
+    kinds = Symbol[]
+    sizes = Dict{Symbol,Any}()
+    for a in args
+        _broadcast_scalar_operand(a) && continue
+        k = arrays && _is_column_array(a) ? :vector : _native_container_kind(a)
+        isnothing(k) && return nothing
+        push!(kinds, k)
+        # The square matrix families declare one size for both axes.
+        haskey(sizes, k) || (sizes[k] = k === :matrix && length(stan_size(type(a))) == 1 ?
+            (only(stan_size(type(a))), only(stan_size(type(a)))) : Tuple(stan_size(type(a))))
+    end
+    length(unique(kinds)) > 1 || return nothing
+    haskey(sizes, :matrix) && return sizes[:matrix]
+    (only(sizes[:vector]), only(sizes[:row_vector]))
+end
+_expand_broadcast_operand(a, (m, n); info) = begin
+    k = _native_container_kind(a)
+    k === :vector && return _trace_stan_call(builtin.rep_matrix, a, n; info)
+    k === :row_vector && return _trace_stan_call(builtin.rep_matrix, a, m; info)
+    a
+end
+# The elementwise operators Stan has for two matrices; a dotted comparison or
+# `.÷` has none, and keeps its trace-time rejection unexpanded.
+_expands_broadcast(f) = _broadcast_op(f) in (+, -, *, /, ^)
+_lower_container_broadcast(x::CanonicalExpr; info) = begin
+    (length(x.args) == 2 && _expands_broadcast(head(x))) || return nothing
+    shape = _container_broadcast_shape(x.args; arrays=true)
+    isnothing(shape) && return nothing
+    l, r = (_is_column_array(a) ? _trace_stan_call(builtin.to_vector, a; info) : a for a in x.args)
+    kinds = (_native_container_kind(l), _native_container_kind(r))
+    # `v .* rv`, in either order, is Stan's own outer product `v * rv`.
+    if _broadcast_op(head(x)) === (*) && kinds in ((:vector, :row_vector), (:row_vector, :vector))
+        v, rv = kinds[1] === :vector ? (l, r) : (r, l)
+        return forward!(CanonicalExpr(*, v, rv); info)
+    end
+    forward!(CanonicalExpr(head(x), _expand_broadcast_operand(l, shape; info),
+        _expand_broadcast_operand(r, shape; info)); info)
+end
+_lower_elementwise_broadcast(x::CanonicalExpr; info) = begin
+    rv = _lower_container_broadcast(x; info)
+    isnothing(rv) ? _lower_scalar_array_broadcast(x; info) : rv
+end
+# Julia's `vec` flattens a matrix column-major and makes a column of a row,
+# which is what Stan's `to_vector` does (snag `slic-outer-produ-79489225`). It
+# lowers to that builtin rather than being spelled `to_vector` itself: a second
+# Julia function emitted under one Stan name would make `_emission_names` give
+# the builtin a `to_vector__2` alias. Any other argument keeps the untyped-call
+# rejection.
+expand_inline_or_trace(x::CanonicalExpr{typeof(vec)}; info) =
+    length(x.args) == 1 && !isnothing(_native_container_kind(only(x.args))) ?
+        forward!(CanonicalExpr(builtin.to_vector, only(x.args)); info) :
+        invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
 # Elementwise arithmetic with a `RaggedVector` operand lowers to a new
 # RaggedVector over the same group `ends` (snag raggedvector-ari-19d214fa).
 # `builtin.jl` supplies the expansion once the usertype exists, like
@@ -285,11 +382,11 @@ _lower_arithmetic(x::CanonicalExpr, lower; info) = begin
     isnothing(rv) ? fold_shape_query(_trace_stan_expr(x, info)) : rv
 end
 expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
-    _lower_arithmetic(x, _lower_scalar_array_broadcast; info)
+    _lower_arithmetic(x, _lower_elementwise_broadcast; info)
 expand_inline_or_trace(x::CanonicalExpr{typeof(*)}; info) =
     _lower_arithmetic(x, _lower_scalar_array_scale; info)
 expand_inline_or_trace(x::CanonicalExpr{<:Base.BroadcastFunction}; info) =
-    _lower_arithmetic(x, _lower_scalar_array_broadcast; info)
+    _lower_arithmetic(x, _lower_elementwise_broadcast; info)
 # `/` and `^` had no method of their own: an `@inline` overload still takes the
 # generic route first.
 expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(/),typeof(^)}}; info) =
@@ -7977,6 +8074,10 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     any(_broadcast_call_iterated, fwd) ||
         return forward!(CanonicalExpr(f, fwd...); info)
     _reject_broadcast_call_density(f)
+    # Arguments of different native container kinds expand to their common
+    # matrix shape first, as Julia broadcasts them (`fmax.(M, v)`).
+    shape = _container_broadcast_shape(fwd)
+    isnothing(shape) || (fwd = Any[_expand_broadcast_operand(a, shape; info) for a in fwd])
     kind = _broadcast_call_container(f, fwd)
     # A Stan builtin that applies elementwise over this container (`exp`,
     # `log1p`, `inv_logit`, `fmax`, … — builtin.jl `_ELEMENTWISE_*`) IS the
@@ -7994,10 +8095,11 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
 end
 # The container a dotted call broadcasts over: `:flat` (a `vector` or a 1-D
 # scalar array, which the element loop indexes alike), `:row_vector`, or
-# `:matrix`. Julia broadcasts same-shape arguments elementwise; arguments of
-# different containers would EXPAND to a common shape (`M .+ v` adds `v` to every
-# column), which these lowerings do not express, so they are refused (todo
-# `18g5sfz` tracks shape-expanding broadcasts between native containers).
+# `:matrix`. Julia broadcasts same-shape arguments elementwise. Native
+# containers of different kinds have already been expanded to their common
+# matrix shape (`_container_broadcast_shape`); a scalar array beside a
+# `row_vector` or `matrix` is still refused: its element type (an `int` array
+# stays int) would not survive the conversion to a `vector` the expansion needs.
 _broadcast_call_kind(t::StanType) = begin
     ct = center_type(t)
     l_ndim(t) == 0 && ct <: types.matrix && return :matrix
@@ -8021,9 +8123,9 @@ _broadcast_call_container(f, fwd) = begin
         error(
             "SLIC: dotted call `", short_expr(f), ".(...)` mixes a `",
             sigtype(type(first(iterated))), "` and a `", sigtype(type(a)), "` argument — ",
-            "Julia broadcasting would expand them to a common shape, which SLIC does not ",
-            "lower yet. Pass arguments of one container kind (scalars may mix with any), ",
-            "e.g. expand a vector explicitly with `rep_matrix(v, n)`.",
+            "Julia broadcasting would expand them to a common shape, which SLIC lowers ",
+            "for `vector`, `row_vector` and `matrix` arguments but not for a scalar ",
+            "array. Convert the array first, e.g. `to_vector(a)`.",
         )
     end
     kind
