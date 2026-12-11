@@ -77,12 +77,29 @@ the `jbroadcasted` element loop, a matrix flattened column-major and folded back
     @test occursin(r"array\[M_m, M_n\] int S = reshape\(jbroadcasted_dotted_positive_flag\(to_vector\(M\)\), M_m, M_n\);", code)
     @test stanc_compiles(int_cells)
 
-    # Arguments of different containers would expand in Julia; refused with the
-    # tracking todo's shape named, not lowered with the wrong meaning.
+    # Arguments of different native containers expand to their common matrix,
+    # as Julia broadcasts them (snag `slic-outer-produ-79489225`): the vector
+    # repeats across the columns, the row vector down the rows.
+    expanded = @slic (; M = [1.0 2.0; 3.0 4.0]) begin
+        V::vector[2] ~ normal(0, 1)
+        R::row_vector[2] ~ normal(0, 1)
+        Y = fmax.(M, V)
+        P = log_sum_exp.(V, R)
+        z ~ normal(sum(Y) + sum(P), 1)
+    end
+    code = stan_code(expanded)
+    @test occursin("matrix[2, M_n] Y = fmax(M, rep_matrix(V, M_n));", code)
+    @test occursin(r"to_matrix\(jbroadcasted_log_sum_exp\(to_vector\(rep_matrix\(V, 2\)\), to_vector\(rep_matrix\(R, 2\)\)\)", code)
+    @test stanc_compiles(expanded)
+
+    # A scalar array beside a matrix is refused, not lowered with the wrong
+    # meaning: converting it to the vector the expansion needs would change an
+    # `int` element's type.
     err = try
-        stan_code(@slic (; M = [1.0 2.0; 3.0 4.0], v = [1.0, 2.0]) begin
+        stan_code(@slic (; M = [1.0 2.0; 3.0 4.0]) begin
             V::vector[2] ~ normal(0, 1)
-            Y = fmax.(M, V)
+            a = to_array_1d(V)
+            Y = fmax.(M, a)
             z ~ normal(sum(Y), 1)
         end)
         nothing

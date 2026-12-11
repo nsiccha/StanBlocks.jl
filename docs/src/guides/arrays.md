@@ -12,7 +12,13 @@ a scalar or a matrix of that shape.
 
 A numeric Julia vector binds as a Stan vector when the family expects real
 values; an integer count response retains its integer carrier. Matrix products
-use `*`, while `.*`, `./` and `.+` request elementwise arithmetic.
+use `*`, while `.*`, `./` and `.+` request elementwise arithmetic. From
+v0.2.101, `.*`, `./`, `.^`, `.+`, `.-` and dotted calls broadcast a vector, a
+row vector and a matrix against one another as Julia does: `v .* transpose(w)`
+is the outer product, `X ./ rv` divides every row of `X` by `rv`, and
+`fmax.(X, v)` compares every column with `v`. The operators treat a
+one-dimensional array as a column too. `vec(M)` flattens a matrix
+column-major.
 
 ```@example arrays
 using StanBlocks

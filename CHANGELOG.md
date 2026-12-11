@@ -4,6 +4,33 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.101
+
+- **Vectors, row vectors and matrices broadcast against one another as in
+  Julia.** `.*`, `./`, `.^`, `.+` and `.-` between a `vector[m]` (a column), a
+  `row_vector[n]` (a row) and a `matrix[m, n]` repeat each operand along its
+  singleton axis to the common `matrix[m, n]`, in either operand order:
+  `X .* v` scales every column of `X` by `v`, `X ./ rv` divides every row by
+  `rv`, and `v .* transpose(w)` is the outer product. The repeated operand is
+  written out with `rep_matrix` (`X .* rep_matrix(v, n)`), and `v .* rv` emits
+  Stan's own outer product `v * rv`. A dotted call over such arguments expands
+  the same way (`fmax.(X, v)` emits `fmax(X, rep_matrix(v, n))`). Before, each
+  stopped at trace time with `tracetype not defined for (::vector .* ::row_vector)::anything!`,
+  and a dotted call was refused (snag `slic-outer-produ-79489225`, todo `18g5sfz`).
+  - **A scalar array is a column.** Beside a row vector or a matrix, an
+    `array[] real` or `array[] int` operand of these operators now expands
+    the same way after `to_vector`. Before, `ks .* rv` and `ks .+ rv` paired
+    the entries one by one into a vector, a different result from Julia's
+    matrix. A dotted comparison or `.÷` there is refused at trace time
+    instead of being paired, and so is a scalar array beside a row vector or
+    matrix in a dotted call: convert it with `to_vector` first.
+  - **`.+` and `.-` trace as plain `+` and `-`**, so the undotted `X + v`
+    expands too, as SLIC's `+` already broadcasts a scalar over a container.
+- **`vec` flattens a matrix.** `vec(M)` emits Stan's `to_vector(M)`, which
+  reads a matrix column-major as Julia's `vec` does, and `vec` of a vector or
+  a row vector is a `vector`. It used to stop at trace time with
+  `tracetype not defined for vec(::matrix)::anything!`.
+
 ## v0.2.100
 
 - **A value conditional is an expression in a `@slic` model body.** The

@@ -426,10 +426,12 @@ else
 end
 # Broadcast `.* ./ .^` route to `Base.BroadcastFunction` (unlike `.+`/`.-`, which
 # `broadcast_callee` rewrites to plain `+`/`-` above). The native-container operand
-# combinations Stan supports are tabulated in builtin.jl; reject scalar-array and
-# RaggedVector operands with an actionable message, and leave any other untabulated
-# combination (`vector .* row_vector`, `matrix .* vector`, `.÷`) to the generic
-# `anything` floor, which errors as soon as the result is used.
+# combinations Stan supports are tabulated in builtin.jl, and operands of
+# different container kinds (`vector .* row_vector`, `matrix .* vector`) are
+# expanded to that table's matrix rows before tracing (forward.jl
+# `_lower_container_broadcast`). Reject scalar-array and RaggedVector operands
+# with an actionable message, and leave any other untabulated combination (`.÷`)
+# to the generic `anything` floor, which errors as soon as the result is used.
 tracetype_by_head(::Base.BroadcastFunction, x::CanonicalExpr{<:Base.BroadcastFunction}) = begin
     _reject_scalar_array_elementwise(x)
     _reject_ragged_vector_arithmetic(x)

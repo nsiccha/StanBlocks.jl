@@ -50,18 +50,152 @@ into the program, and now stop at trace time.
         @test stanc_compiles(m)
     end
 
-    # Not built yet: Julia broadcasts these by expanding the lower-dimensional
-    # operand, Stan has no such operator, and they stop at trace time
-    # (todo `StanBlocks/todos/2026-10-21T10-01-20-936-18g5sfz`).
-    for rhs in (:(X .* v), :(X ./ rv), :(v .* rv))
-        @test_broken transpiles(model(rhs); re=false)
-    end
-    # Not built yet: no Stan operator for elementwise integer division or a
+    # Operands of different container kinds expand to a common matrix: the next
+    # item. Not built yet: no Stan operator for elementwise integer division or a
     # comparison; they stop at trace time instead of rendering
     # `BroadcastFunction(div)(…)` (todo `StanBlocks/todos/2026-10-21T10-01-22-097-1o15myu`).
     for rhs in (:(v .÷ s), :(X .÷ s), :(v .== w), :(s .< s))
         @test_broken transpiles(model(rhs); re=false)
     end
+end
+
+"""
+Julia broadcasts a `vector[m]` (a column), a `row_vector[n]` (a row) and a
+`matrix[m, n]` against one another by repeating each along its singleton axis:
+`v .* transpose(w)` is the outer product and `X ./ rv` divides every row by `rv`.
+Stan's elementwise operators take one container kind, so these stopped at trace
+time with `tracetype not defined for (::vector .* ::row_vector)::anything!`, and
+`vec(M)` with `tracetype not defined for vec(::matrix)::anything!` (snag
+`slic-outer-produ-79489225`, todo `18g5sfz`). The operands now expand to the
+common matrix with `rep_matrix`, `v .* rv` is Stan's outer product `v * rv`, and
+`vec` is Stan's column-major `to_vector`. A scalar array is a column too: beside
+a row vector it used to be paired with it entry by entry (`ks .* rv` emitted
+`jbroadcasted_mul(ks, rv)`, a vector), where Julia gives the matrix.
+"""
+@testitem "slic: elementwise operators expand vector, row_vector and matrix operands" tags=[:slic, :regression, :shapes, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+
+    # The reported shapes, in a downstream module's spelling: an outer product
+    # of a column and a transposed column, and a flattened matrix as a location.
+    k = 3
+    reported = @slic (; k, z = rand(k), y_flat = rand(10)) begin
+        scale2::vector[k] ~ lognormal(0.0, 1.0)
+        w::vector[k] ~ normal(0.0, 1.0)
+        outer = sqrt.(scale2) .* transpose(w)
+        M::matrix[5, 2] ~ normal(0.0, 1.0)
+        z ~ normal(outer * w, 1.0)
+        y_flat ~ normal(vec(M), 1.0)
+    end
+    code = stan_code(reported)
+    @test occursin("matrix[k, k] outer = (sqrt(scale2) * transpose(w));", code)
+    @test occursin("y_flat ~ normal(to_vector(M), 1.0);", code)
+    @test stanc_compiles(reported)
+
+    # Every operand order, for each operator. All operands are parameters that
+    # reach the likelihood, so each result is a transformed parameter.
+    data = (; m = 4, n = 3, y = 0.3, ks = [1, 2, 3, 4])
+    model(rhs) = StanBlocks.stan.SlicModel(quote
+        u::vector[m] ~ normal(0.0, 1.0)
+        rv::row_vector[n] ~ normal(0.0, 1.0)
+        X::matrix[m, n] ~ normal(0.0, 1.0)
+        L::cholesky_factor_corr[n] ~ lkj_corr_cholesky(2.0)
+        a = to_array_1d(u)
+        out = $rhs
+        y ~ normal(sum(out) + sum(u) + sum(rv) + sum(X) + sum(L), 1.0)
+    end, data, @__MODULE__)
+    # `.+` / `.-` trace as Stan's `+` / `-`.
+    for dotted in (:.*, :./, :.^, :.+, :.-)
+        op = get(Dict(:.+ => :+, :.- => :-), dotted, dotted)
+        cases = [
+            (:X, :u) => "matrix[m, n] out = (X $op rep_matrix(u, n));",
+            (:u, :X) => "matrix[m, n] out = (rep_matrix(u, n) $op X);",
+            (:X, :rv) => "matrix[m, n] out = (X $op rep_matrix(rv, m));",
+            (:rv, :X) => "matrix[m, n] out = (rep_matrix(rv, m) $op X);",
+            (:u, :rv) => dotted === :.* ? "matrix[m, n] out = (u * rv);" :
+                "matrix[m, n] out = (rep_matrix(u, n) $op rep_matrix(rv, m));",
+            (:rv, :u) => dotted === :.* ? "matrix[m, n] out = (u * rv);" :
+                "matrix[m, n] out = (rep_matrix(rv, m) $op rep_matrix(u, n));",
+            # A square matrix family declares one size for both axes.
+            (:L, :rv) => "matrix[n, n] out = (L $op rep_matrix(rv, n));",
+            # A 1-D scalar array is a column, converted to a vector first.
+            (:X, :a) => "matrix[m, n] out = (X $op rep_matrix(to_vector(a), n));",
+            (:ks, :rv) => dotted === :.* ? "matrix[ks_n, n] out = (to_vector(ks) * rv);" :
+                "matrix[ks_n, n] out = (rep_matrix(to_vector(ks), n) $op rep_matrix(rv, ks_n));",
+        ]
+        for ((a, b), emitted) in cases
+            m = model(Expr(:call, dotted, a, b))
+            @test occursin(emitted, stan_block(stan_code(m), "transformed parameters"))
+            @test stanc_compiles(m)
+        end
+    end
+    # A scalar array beside a vector is the same column shape: the element loop,
+    # as before.
+    @test occursin("vector[m] out = jbroadcasted_mul(a, u);",
+                   stan_block(stan_code(model(:(a .* u))), "transformed parameters"))
+    # A comparison has no Stan operator to expand into; beside a row it is
+    # refused instead of pairing the entries one by one.
+    @test_throws "Scalar-array arithmetic was not lowered" stan_code(model(:(ks .== rv)))
+
+    # `vec` of each native container is Stan's `to_vector`.
+    for (arg, emitted) in (:X => "vector[(m * n)] out = to_vector(X);",
+                           :rv => "vector[n] out = to_vector(rv);",
+                           :u => "vector[m] out = to_vector(u);")
+        m = model(:(vec($arg)))
+        @test occursin(emitted, stan_block(stan_code(m), "transformed parameters"))
+        @test stanc_compiles(m)
+    end
+end
+
+"""
+The expansion has Julia's meaning, checked on the values: BridgeStan evaluates
+the emitted program's transformed parameters at a random point, and each must
+equal what Julia's own broadcasting computes from that point's parameters.
+"""
+@testitem "slic: shape-expanding broadcasts and vec evaluate as Julia's" tags=[:slic, :regression, :shapes, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    import BridgeStan, LogDensityProblems, Random
+
+    @deffun expand_affine(a::real, b::real)::real = a * b + 1.0
+    ks = [2, -1, 3, 5]
+    model = @slic (; y = 0.3, ks) begin
+        u::vector[3] ~ normal(0.0, 1.0)
+        rv::row_vector[2] ~ normal(0.0, 1.0)
+        X::matrix[3, 2] ~ normal(0.0, 1.0)
+        A = X .* u
+        B = u ./ exp.(X)
+        C = exp.(X) .^ rv
+        D = rv .* u
+        E = u ./ rv
+        F = fmax.(X, u)
+        G = expand_affine.(rv, u)
+        H = fma.(u, rv, 2.0)
+        P = u .+ rv
+        Q = rv .- X
+        K = ks .* rv
+        V = vec(X)
+        W = vec(rv)
+        y ~ normal(sum(A) + sum(B) + sum(C) + sum(D) + sum(E) + sum(F) + sum(G) +
+                   sum(H) + sum(P) + sum(Q) + sum(K) + sum(V) + sum(W), 1.0)
+    end
+    p = StanBlocks.instantiate(model; nan_on_error=false)
+    names = BridgeStan.param_names(p.model; include_tp=true)
+    theta = randn(Random.Xoshiro(20261211), LogDensityProblems.dimension(p))
+    draw = Dict(zip(names, BridgeStan.param_constrain(p.model, theta; include_tp=true)))
+    column(name, n) = [draw["$name.$i"] for i in 1:n]
+    grid(name, r, c) = [draw["$name.$i.$j"] for i in 1:r, j in 1:c]
+    u, rv, X = column("u", 3), permutedims(column("rv", 2)), grid("X", 3, 2)
+    @test grid("A", 3, 2) ≈ X .* u
+    @test grid("B", 3, 2) ≈ u ./ exp.(X)
+    @test grid("C", 3, 2) ≈ exp.(X) .^ rv
+    @test grid("D", 3, 2) ≈ rv .* u
+    @test grid("E", 3, 2) ≈ u ./ rv
+    @test grid("F", 3, 2) ≈ max.(X, u)
+    @test grid("G", 3, 2) ≈ rv .* u .+ 1.0
+    @test grid("H", 3, 2) ≈ u .* rv .+ 2.0
+    @test grid("P", 3, 2) ≈ u .+ rv
+    @test grid("Q", 3, 2) ≈ rv .- X
+    @test grid("K", 4, 2) ≈ ks .* rv
+    @test column("V", 6) ≈ vec(X)
+    @test column("W", 2) ≈ vec(rv)
 end
 
 """
