@@ -24,4 +24,4 @@ PosteriorDB = {url = "https://github.com/nsiccha/PosteriorDB.jl.git", rev = "baa
 SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
 StanBlocks = {path = ".."}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-BridgeStan = {url = "https://github.com/nsiccha/bridgestan", subdir = "julia", rev = "d77bc8a04c16ece4dd397190a130ad4a9a96a85e"}
+BridgeStan = {url = "https://github.com/nsiccha/bridgestan", subdir = "julia", rev = "3a68c2496c89800202f26c1167f9114774fa3623"}

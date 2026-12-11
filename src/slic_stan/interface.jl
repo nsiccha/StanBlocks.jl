@@ -77,7 +77,8 @@ that runs the program on other data reads current output shapes from
 - `"format"` — `"bridgestan-output-metadata/1"`, the envelope that query returns.
 - `"c_symbols"` — `["bs_output_metadata", "bs_free_output_metadata"]`, the C
   functions that query and release it; `"python_method"` — `"output_metadata"`,
-  the method of BridgeStan's Python `StanModel`.
+  the method of BridgeStan's Python `StanModel`. In Julia,
+  `BridgeStan.output_metadata(sm)` (BridgeStan.jl 2.9.2) reads it.
 - `"since"` — `"2.9.1"`, the BridgeStan release (its dogfood line,
   `nsiccha/bridgestan`) that added it. A library built from older sources lacks
   both symbols; a consumer checks the symbols (or method) and the envelope's

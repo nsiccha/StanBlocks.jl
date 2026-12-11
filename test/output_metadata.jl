@@ -92,39 +92,15 @@ supplies the physical shapes by position.
     matrix_rows(values, dims) = [collect(row) for row in eachrow(reshape(values, dims...))]
 end
 
-# The C query (BridgeStan.jl wraps neither function; its 2.9.1 adds them to C
-# and Python): `bs_output_metadata` hands out a string the caller releases with
-# `bs_free_output_metadata`, or an error message released with
-# `bs_free_error_msg`.
+# BridgeStan.jl's `output_metadata` (2.9.2) queries an instance and frees the
+# result; for a library built without the capability it throws, naming the
+# missing C functions (BridgeStan.jl's own tests cover that refusal).
 @testsnippet NativeOutputMetadata begin
     using Libdl: Libdl
-    struct OutputMetadataUnavailable <: Exception
-        msg::String
-    end
-    output_metadata_symbols(lib) = begin
-        query = Libdl.dlsym(lib, :bs_output_metadata; throw_error=false)
-        free = Libdl.dlsym(lib, :bs_free_output_metadata; throw_error=false)
-        (query === nothing || free === nothing) && throw(OutputMetadataUnavailable(
-            "the library exports no bs_output_metadata/bs_free_output_metadata: build it from " *
-            "BridgeStan 2.9.1 sources (nsiccha/bridgestan dogfood) or later"))
-        (query, free)
-    end
-    native_output_metadata(model) = begin
-        query, free = output_metadata_symbols(model.lib)
-        out, err = Ref{Ptr{UInt8}}(C_NULL), Ref{Ptr{UInt8}}(C_NULL)
-        rc = ccall(query, Cint, (Ptr{Cvoid}, Ref{Ptr{UInt8}}, Ref{Ptr{UInt8}}), model.stanmodel, out, err)
-        if rc != 0
-            msg = err[] == C_NULL ? "no message" : unsafe_string(err[])
-            err[] == C_NULL || ccall(Libdl.dlsym(model.lib, :bs_free_error_msg), Cvoid, (Ptr{UInt8},), err[])
-            error("bs_output_metadata returned ", rc, ": ", msg)
-        end
-        text = try
-            unsafe_string(out[])
-        finally
-            ccall(free, Cvoid, (Ptr{UInt8},), out[])
-        end
-        StanBlocks.JSON.parse(text)
-    end
+    native_output_metadata(model) = StanBlocks.JSON.parse(BridgeStan.output_metadata(model))
+    # Whether a library exports every C function the interface requires.
+    exports_runtime_metadata(lib, iface) =
+        all(s -> Libdl.dlsym(lib, Symbol(s); throw_error = false) !== nothing, iface["runtime_metadata"]["c_symbols"])
 end
 
 @testitem "slic: stan_interface/2 names its runtime shape metadata and nests tuple fields" tags=[:slic, :descriptor, :interface, :regression] setup=[StanBlocksImports, OutputMetadataConsumer] begin
@@ -273,6 +249,8 @@ where the interface's export `dims` differ and where no expanded name exists.
     # Each instance keeps its own shapes.
     @test current_shapes(iface, native_output_metadata(instances[1])) == shapes[1]
 
-    # A library without the capability is refused, never read as empty.
-    @test_throws OutputMetadataUnavailable output_metadata_symbols(Libdl.dlopen(Base.libm_name))
+    # The built library provides what `runtime_metadata` names; a library
+    # without it is told apart.
+    @test exports_runtime_metadata(Libdl.dlopen(library), iface)
+    @test !exports_runtime_metadata(Libdl.dlopen(Base.libm_name), iface)
 end
