@@ -110,7 +110,8 @@ The interface file is a snapshot of the data bound when it was written: its
 of each request reads the current shapes from the model instance BridgeStan
 built for that request, through BridgeStan's output metadata
 (`StanModel.output_metadata()` in Python, `bs_output_metadata` in C; BridgeStan
-2.9.1 of the `nsiccha/bridgestan` dogfood line). The interface names that
+2.9.1 of the `nsiccha/bridgestan` dogfood line; `BridgeStan.output_metadata(sm)`
+in Julia, from BridgeStan.jl 2.9.2). The interface names that
 requirement under `"runtime_metadata"`. That metadata keeps every axis, so a
 `matrix[N, 0]` output still has `N` empty rows, and sizes computed in
 transformed data follow the request. The interface's output `"fields"` label
