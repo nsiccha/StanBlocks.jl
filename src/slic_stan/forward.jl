@@ -5724,7 +5724,7 @@ _forward_loop_core!(;
     scan_arrays, info, ns=nothing, hygiene=Dict{Symbol,Symbol}(),
     spellings=Dict{Symbol,Symbol}(), cv_params=Dict{Symbol,_CVCell}(),
     scratch=Set{Symbol}(), shadow=Set{Symbol}(), label=string(kind), flatten_nested=false,
-    column_cells=Set{Symbol}(),
+    column_cells=Set{Symbol}(), scan_floors=Dict{Symbol,@NamedTuple{qual::Symbol, cv::Bool}}(),
 ) = begin
     # Proven length mismatches between positionals and their outer axes (or
     # between siblings) are ill-typed — refuse before any renaming/hoisting.
@@ -5812,8 +5812,19 @@ _forward_loop_core!(;
     # Trace once in isolation to discover EVERY fresh binding — including
     # submodel-internal flattened names — and the cell result type. The emit
     # trace below uses these StanTypes rather than re-parsing LHS syntax.
-    probe_body = probe_transform === nothing ? body_stmts :
-        probe_transform(setup_stmts, body_stmts)
+    #
+    # A `@scan`'s carried array is one Stan variable, qualified by the join over
+    # all its fills, but the probe reads a lag `x[t - 1]` at its setup binding's
+    # qualifier: in `x[1] = d[1]` then `x[t] = x[t - 1] * p`, every lag reads data,
+    # so a scratch `tmp = f(x[t - 1], d[t])` was stored once in transformed data,
+    # reading the parameter `x` (snag deterministic-sc-bcbb5d7f). `floors` holds
+    # each carried array's join (`_scan_raise_floors!`): the probe and the emit
+    # trace read its lags at it, and the probe runs again until no join rises.
+    # Each rerun raises some floor, so it ends; a chain `u[t] = v[t - 1]`,
+    # `v[t] = v[t - 1] * p` takes one rerun per link, and a scan whose seeds
+    # already carry the join (any stochastic one) is probed once, as before.
+    # An array an enclosing loop owns comes with its floor (`scan_floors`).
+    floors = Dict{Symbol,@NamedTuple{qual::Symbol, cv::Bool}}(scan_floors)
     # A plate nested in this loop's cell learns this loop's index and count here,
     # and leaves the declarations of its flattened storage as `recipes`: they are
     # traced at the root before this loop's own, so this loop's sizes may read them.
@@ -5826,9 +5837,8 @@ _forward_loop_core!(;
         end, info, :inline_pending, Any[])),
         recipes=Any[], flat_owner,
     )
-    discovered = _with_trace_state(info, :plate_enclosing, child_enclosing) do
-        _plate_discover(probe_body, ret_expr, params, iterables, idxs; info, hide_owner=flat_owner)
-    end
+    discovered = _plate_discover_scan(body_stmts, ret_expr, setup_stmts, params, iterables, idxs,
+        probe_transform, scan_arrays, floors, child_enclosing; info, hide_owner=flat_owner)
     if child_enclosing !== nothing && !isempty(child_enclosing.recipes)
         recipe_pending = _get_inline_pending(info)
         recipe_root = _plate_root_info(info)
@@ -6459,6 +6469,8 @@ _forward_loop_core!(;
     ctx = (
         idxs=global_idxs, cell_types=cell_types, cell_accessors=cell_accessors,
         cell_fills=cell_fills, kind=kind, scan_arrays=Set{Symbol}(_plate_global_name(info, a) for a in scan_arrays),
+        # The qualifier a carried array's lag reads take (`floors` above).
+        scan_floors=Dict(_plate_global_name(info, a) => f for (a, f) in floors),
         parent=_plate_context(info),      # an enclosing loop's context, for nested loops
         # Names a nested loop may not choose (`_plate_fresh_name!`): this loop's
         # own carriers and arrays from the start, then each nested loop's choice.
@@ -7670,7 +7682,12 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     # a throwaway LHS, so the probe never re-samples a bound name. A `@scan`
     # nested in another `@scan` is traced inside the outer one's discovery
     # probe, where the outer's throwaway names are bound already: skip them.
-    probe_transform = (setup, body) -> begin
+    # A read of a carried array whose fills join to a higher qualifier than its
+    # setup binding's reads at that join (`floors`, `_forward_loop_core!`); one
+    # an enclosing loop owns keeps its indexed read, which composes with that
+    # loop's accessor. Each throwaway name of a repeated `=` fill is recorded in
+    # `aliases` against its array.
+    probe_transform = (setup, body, floors, aliases) -> begin
         bound = Set{Symbol}()
         n = Ref(0)
         junk() = begin
@@ -7679,8 +7696,13 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
         end
         lagfree(e) = begin
             e isa Expr || return e
-            (e.head === :ref && e.args[1] isa Symbol && e.args[1] in public) && return e.args[1]
-            Expr(e.head, Any[lagfree(a) for a in e.args]...)
+            if e.head === :ref && e.args[1] isa Symbol && e.args[1] in public
+                a = e.args[1]
+                return haskey(floors, a) ? Expr(:scan_lag_read, a, floors[a]) : a
+            end
+            read = Expr(e.head, Any[lagfree(a) for a in e.args]...)
+            (e.head === :ref && e.args[1] isa Symbol && haskey(floors, e.args[1])) ?
+                Expr(:scan_lag_read, read, floors[e.args[1]]) : read
         end
         out = Any[]
         for s in Iterators.flatten((setup, body))
@@ -7696,6 +7718,10 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             newlhs = lhs
             if name isa Symbol && name in public
                 newlhs = name in bound ? junk() : name
+                # Only a deterministic fill joins into the array's qualifier: the
+                # probe samples a repeated `x ~ …` (an observed series' step) as
+                # a parameter under its throwaway name.
+                name in bound && !is_tilde && (aliases[newlhs] = name)
                 push!(bound, name)
                 (lhs isa Expr && lhs.head === :(::)) && (newlhs = Expr(:(::), newlhs, lhs.args[2]))
             end
@@ -7703,11 +7729,21 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
         end
         out
     end
+    # In an enclosing loop's emit trace this scan's arrays are that loop's cells
+    # (`owned`), already qualified by the join over their fills that its
+    # discovery traced: their reads take it (`floors`, `_forward_loop_core!`).
+    owned_floors = Dict{Symbol,@NamedTuple{qual::Symbol, cv::Bool}}()
+    if kind === :scan
+        for f in owned_arrays
+            T = _plate_context_entry(f; info).cell_type
+            owned_floors[f] = (qual=qual(T), cv=cv(T))
+        end
+    end
     emitted = _forward_loop_core!(;
         kind, rv=nothing, rv_ct=nothing, id, idxs, outer_dims, outer_lo,
         params, iterables, input_subst, body_stmts, ret_expr=nothing,
         setup_stmts, public, probe_transform, probe_exclude=setup_plain,
-        scan_arrays=(kind === :scan ? public : Set{Symbol}()), info,
+        scan_arrays=(kind === :scan ? public : Set{Symbol}()), scan_floors=owned_floors, info,
         ns, hygiene, shadow, label, column_cells,
         # A local an enclosing loop promoted is that loop's storage, not scratch.
         # A `laplace_marginal` do block's `=` bindings replay in the cell as
@@ -7761,7 +7797,79 @@ end
 # does) and index it with the forwarded lag; everything else takes the generic
 # call path unchanged. The syntactic lag/window contract was already checked by
 # the pre-pass; current-index accesses never arrive here (desugared to bare).
-forward!(x::CanonicalExprV{:getindex}; info) = begin
+forward!(x::CanonicalExprV{:getindex}; info) = _scan_floor_read(x.args[1], _forward_getindex(x; info); info)
+
+# The qualifier (and cv taint) a carried array's fills join to, or `nothing`:
+# the innermost context that knows `gname` decides, as `_scan_carried_in_context`
+# (a scan's floors name its own arrays and those an enclosing loop owns).
+_scan_carried_floor(gname::Symbol; info) = begin
+    ctx = _plate_context(info)
+    while ctx !== nothing
+        floors = get(ctx, :scan_floors, nothing)
+        floors === nothing || haskey(floors, gname) && return floors[gname]
+        haskey(ctx, :scan_arrays) && gname in ctx.scan_arrays && return nothing
+        haskey(ctx.cell_types, gname) && return nothing
+        ctx = get(ctx, :parent, nothing)
+    end
+    nothing
+end
+# A read of a carried array inside its recurrence: the declaration's qualifier
+# so far is that of the fills traced before it (the seed's, at a lag read), but
+# the array is declared, and filled, at the join over all of them.
+_scan_floor_read(base, e; info) = begin
+    (base isa Symbol && e isa StanExpr && info isa Union{StanModel,SubModel} &&
+        _plate_context(info) !== nothing) || return e
+    floor = _scan_carried_floor(_plate_global_name(info, base); info)
+    floor === nothing ? e : _raise_to_floor(e, floor)
+end
+_raise_to_floor(e::StanExpr, floor) =
+    remake(e; qual=_promote_qual(qual(e), floor.qual), cv=cv(e) || floor.cv)
+# The discovery probe's spelling of such a read (`probe_transform`).
+forward!(x::CanonicalExprV{:scan_lag_read}; info) = _raise_to_floor(forward!(x.args[1]; info), x.args[2])
+
+# `_plate_discover` on the probe's spelling of the body (`probe_transform`),
+# again while a `@scan`'s floors rise (`_scan_raise_floors!`).
+_plate_discover_scan(body_stmts, ret_expr, setup_stmts, params, iterables, idxs,
+        probe_transform, carried, floors, child_enclosing; info, hide_owner) = begin
+    aliases = Dict{Symbol,Symbol}()
+    discover() = _with_trace_state(info, :plate_enclosing, child_enclosing) do
+        probe_body = probe_transform === nothing ? body_stmts :
+            probe_transform(setup_stmts, body_stmts, floors, empty!(aliases))
+        _plate_discover(probe_body, ret_expr, params, iterables, idxs; info, hide_owner)
+    end
+    discovered = discover()
+    while _scan_raise_floors!(floors, discovered, aliases, carried; info)
+        # Keep the declarations of the last probe's nested plates only.
+        child_enclosing === nothing || empty!(child_enclosing.recipes)
+        discovered = discover()
+    end
+    discovered
+end
+# Raise `floors[a]` for each carried array `a` whose fills, the setup binding and
+# each throwaway repeated fill (`aliases`), join above what its reads saw.
+# Whether any rose: the probe then runs again.
+_scan_raise_floors!(floors, discovered, aliases, carried; info) = begin
+    fresh = Dict{Symbol,Any}(discovered.fresh)
+    raised = false
+    for a in carried
+        setup = get(fresh, _plate_global_name(info, a), nothing)
+        setup === nothing && continue
+        fills = Any[setup]
+        for (j, b) in aliases
+            b === a && haskey(fresh, _plate_global_name(info, j)) && push!(fills, fresh[_plate_global_name(info, j)])
+        end
+        floor = get(floors, a, (qual=:undefined, cv=false))
+        seen = (qual=_promote_qual(qual(setup), floor.qual), cv=cv(setup) || floor.cv)
+        joined = (qual=foldl((q, T) -> _promote_qual(q, qual(T)), fills; init=seen.qual),
+            cv=seen.cv || any(cv, fills))
+        joined == seen && continue
+        floors[a] = joined
+        raised = true
+    end
+    raised
+end
+
+_forward_getindex(x::CanonicalExprV{:getindex}; info) = begin
     base = x.args[1]
     # Only a model/submodel scope carries a promotion context; a registered UDF's
     # return-type inference traces with a function-local `OrderedDict` and must

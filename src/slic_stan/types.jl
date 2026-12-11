@@ -741,6 +741,9 @@ qual(x::StanType) = get(info(x), :qual, :undefined)
 _is_fresh_decl(x::StanExpr) = get(info(type(x)), :fresh_decl, false)
 _decl_role(x::StanExpr) = get(info(type(x)), :decl_role, :none)
 _decl_role(x::StanType) = get(info(x), :decl_role, :none)
+# A fresh declaration that its indexed fills define: its qualifier is promoted
+# across every fill (forward.jl `forward!(::AssignmentExpr)`).
+_is_fill_target(x::StanExpr) = _is_fresh_decl(x) && _decl_role(x) === :fill
 lqual(x) = :undefined
 lqual(x::StanExpr) = lqual(type(x))
 lqual(x::StanType) = get(info(x), :lqual, :undefined) 
