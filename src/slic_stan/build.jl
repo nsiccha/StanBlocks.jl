@@ -627,11 +627,14 @@ function _artifact_library(sc; filename="model.stan", make_args, stanc_args=Stri
     library
 end
 
-function _instantiate_artifact(sc, data; path, make_args, nan_on_error, warn)
+# The `BridgeStan.StanModel` of `sc`'s published library with `data`. The
+# log-density target around it (`StanTarget`, instantiate.jl) is not part of
+# this layer, so this file also loads alone (test/fixtures/native_build_worker.jl).
+function _instantiate_artifact(sc, data; path, make_args, warn)
     library = _artifact_library(sc; filename=_source_alias(path, sc),
         make_args=String[arg for arg in make_args])
     # A published library is immutable, so constructing from it needs no build lock.
     lock(_native_constructor_lock) do
-        StanTarget(BridgeStan.StanModel(library, data; warn); nan_on_error)
+        BridgeStan.StanModel(library, data; warn)
     end
 end

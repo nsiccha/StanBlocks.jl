@@ -257,7 +257,7 @@ function instantiate(x::StanModel; nan_on_error=true, make_args=["STAN_THREADS=t
     sc = stan_code(x)
     _guard_ragged_stan_version(sc)
     data = bridgestan_data(stan_data(x))
-    _instantiate_artifact(sc, data; path, make_args, nan_on_error, warn)
+    StanTarget(_instantiate_artifact(sc, data; path, make_args, warn); nan_on_error)
 end
 
 """

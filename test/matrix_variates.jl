@@ -163,9 +163,10 @@ end
             draw = BridgeStan.param_constrain(pp.model, Float64[]; include_gq=true,
                 rng=BridgeStan.StanRNG(pp.model, 7))
             @test maximum(abs.(reshape(draw, 3, 2) .- 100.0 .* M)) < 0.01
-            # A matrix argument of the wrong shape is rejected at run time.
+            # A matrix argument of the wrong shape is rejected at run time:
+            # Stan raises it as a domain error, so its samplers reject the point.
             bad = stan_instantiate(obs_matrix(; M=permutedims(M)))
-            @test_throws ErrorException BridgeStan.log_density(bad.model, [0.2])
+            @test_throws BridgeStan.StanDomainError BridgeStan.log_density(bad.model, [0.2])
         end
     end
 end

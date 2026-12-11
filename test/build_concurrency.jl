@@ -717,7 +717,7 @@ end
             # corrupt an already published library or cache a mutable problem.
             invalid = StanBlocks.JSON.json(merge(StanBlocks.stan_data(a), Dict(:y => "bad")))
             @test_throws Exception StanBlocks._instantiate_artifact(stan_code(a), invalid;
-                path=nothing, make_args=["STAN_THREADS=true"], nan_on_error=true, warn=false)
+                path=nothing, make_args=["STAN_THREADS=true"], warn=false)
             @test logdensity(stan_instantiate(a), [0.0]) == densities[1]
 
             # Failed compilation must release locks and discard private staging.
@@ -725,7 +725,7 @@ end
             invalid_source = "parameters { this is not Stan; }"
             for _ in 1:2
                 @test_throws Exception StanBlocks._instantiate_artifact(invalid_source, "{}";
-                    path=nothing, make_args=["STAN_THREADS=true"], nan_on_error=true, warn=false)
+                    path=nothing, make_args=["STAN_THREADS=true"], warn=false)
             end
             @test !any(startswith("build-"), [name for (_, dirs, _) in walkdir(dir) for name in dirs])
             @test logdensity(stan_instantiate(a), [0.0]) == densities[1]
