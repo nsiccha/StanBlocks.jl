@@ -105,6 +105,19 @@ level of a two-level one; for container shapes, use
 the bound model and can change when inputs are rebound. A source hash alone
 does not identify the data or a posterior fit.
 
+The interface file is a snapshot of the data bound when it was written: its
+`"dims"` are that binding's shapes. A service that runs the program on the data
+of each request reads the current shapes from the model instance BridgeStan
+built for that request, through BridgeStan's output metadata
+(`StanModel.output_metadata()` in Python, `bs_output_metadata` in C; BridgeStan
+2.9.1 of the `nsiccha/bridgestan` dogfood line). The interface names that
+requirement under `"runtime_metadata"`. That metadata keeps every axis, so a
+`matrix[N, 0]` output still has `N` empty rows, and sizes computed in
+transformed data follow the request. The interface's output `"fields"` label
+the components of a tuple output, nested as deep as the tuple; the metadata
+gives their shapes by position. `"source_sha256"` identifies the program file
+the interface belongs to.
+
 ## Diagnostics
 
 `StanBlocksError` records the phase of a failure. `diagnostic` extracts a

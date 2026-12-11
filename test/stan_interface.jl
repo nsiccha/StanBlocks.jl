@@ -31,7 +31,7 @@ knows only the interface and its own raw values writes that same file.
         tab.a ~ normal(a, sigma)
     end
     iface = stan_interface(m)
-    @test iface["format"] == "stanblocks-interface/1"
+    @test iface["format"] == "stanblocks-interface/2"
     @test iface["program_id"] == stan_descriptor(m).id
     @test iface["parameters"] == ["b", "a", "sigma"]
     # The interface is plain JSON data.

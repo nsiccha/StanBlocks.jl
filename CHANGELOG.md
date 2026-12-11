@@ -4,6 +4,34 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.99
+
+- **`stan_interface` writes `stanblocks-interface/2`: current output shapes
+  come from BridgeStan's output metadata.** A service that runs the emitted
+  program on the data of each request could not rebuild a `matrix[N, 0]`
+  output: it has no coordinates, and the interface's `"dims"` are the shapes
+  for the data bound at export. Version 2 names, under `"runtime_metadata"`,
+  the capability a consumer reads current shapes from: the output metadata of
+  the model instance BridgeStan built for that data (`StanModel.output_metadata()`
+  in Python, `bs_output_metadata` / `bs_free_output_metadata` in C, format
+  `bridgestan-output-metadata/1`), added in BridgeStan 2.9.1 of the
+  `nsiccha/bridgestan` dogfood line (`d77bc8a`). That metadata keeps every axis,
+  sizes computed in transformed data included, and lists the interface's outputs
+  in the same order under the same names. `"dims"`, `"segments"`, `"groups"`,
+  `"unconstrained"` and evaluated constraints keep their meaning: the export
+  binding's values. An output's `"fields"` now nest as deep as the tuple (a
+  record inside a record, an array of records), each component with its label,
+  position `"key"`, type, size, `dims` and own `"fields"`; before, only the first
+  level was written. `"source_sha256"`, the SHA-256 of `stan_code(model)`, lets a
+  consumer outside Julia check that an interface belongs to the program file it
+  compiles; `"program_id"` remains the descriptor `id`. A consumer must refuse a
+  library or Python package without the capability rather than fall back to
+  `"dims"`. The test environment takes BridgeStan.jl from that dogfood commit,
+  which contains the v0.2.97 pin `361a8f9`. New items check, against libraries
+  the tests build, that the metadata of each bound instance matches the
+  interface and the rebound descriptor (todo `079r6ex`, design decision
+  `13a06mp`).
+
 ## v0.2.98
 
 - **A deterministic `@scan` whose steps read a parameter compiles.** A carried

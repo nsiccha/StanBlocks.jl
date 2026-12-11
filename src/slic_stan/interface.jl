@@ -10,8 +10,24 @@
 # those facts as plain JSON data, projected from the descriptor (todo `0gr4e02`,
 # user decision `0soyu1b`, prong `interface`); `stan_data_json` writes the exact
 # data file a program receives. Nothing here traces or emits.
+#
+# Version 2 (todo `079r6ex`, design decision `13a06mp`) adds what a consumer
+# serving other data than the exported binding needs: the runtime capability it
+# reads current output shapes from (BridgeStan's output metadata of the model
+# instance bound to that data), a portable identity of the program file, and
+# output `fields` nested as deep as the descriptor's. Integer `dims` stay what
+# they were: the shapes for the data bound at export.
 
-const _INTERFACE_FORMAT = "stanblocks-interface/1"
+const _INTERFACE_FORMAT = "stanblocks-interface/2"
+# The capability every version-2 interface requires, as BridgeStan's dogfood
+# line (`nsiccha/bridgestan`, 2.9.1) names it in `docs/output-metadata.rst`.
+_interface_runtime_metadata() = OrderedDict{String,Any}(
+    "provider" => "bridgestan",
+    "format" => "bridgestan-output-metadata/1",
+    "c_symbols" => ["bs_output_metadata", "bs_free_output_metadata"],
+    "python_method" => "output_metadata",
+    "since" => "2.9.1",
+)
 const _INTERFACE_BLOCKS = Dict(
     :parameter => "parameters",
     :transformed_parameter => "transformed_parameters",
@@ -31,17 +47,51 @@ supported runtime; see "Running a program outside Julia" in the authoring guide.
 
 Top level:
 
-- `"format"` — `"stanblocks-interface/1"`.
-- `"program_id"` — the descriptor `id`, a hash of the emitted Stan source.
+- `"format"` — `"stanblocks-interface/2"`.
+- `"program_id"` — the descriptor `id`, a hash of the emitted Stan source. It
+  identifies the program, not the data bound to it, and is computed by Julia's
+  `hash`, so compare it only with another descriptor's `id`.
+- `"source_sha256"` — the SHA-256 of the program file, `stan_code(model)` as
+  UTF-8 bytes, in lowercase hex. A consumer outside Julia compares it with the
+  file it compiles before it trusts this interface for that program.
+- `"runtime_metadata"` — the capability a consumer reads each output's current
+  shape from (below).
 - `"name"` — the model name.
 - `"data"` — one entry per data-block variable, in data-block order (below).
 - `"parameters"` — the parameter variables in the order BridgeStan's
   `param_unc_names` / `param_names` list their coordinates.
 - `"unconstrained"` — the program's unconstrained coordinate names for the
-  bound data, as BridgeStan's `param_unc_names` lists them:
+  data bound at export, as BridgeStan's `param_unc_names` lists them:
   [`stan_unc_names`](@ref StanBlocks.stan_unc_names).
 - `"outputs"` — one entry per parameter, transformed parameter and generated
   quantity (below).
+
+Everything resolved against data (`"dims"`, `"segments"`, `"groups"`,
+`"unconstrained"`, `"constraints"` values) describes the data bound when the
+interface was made: a snapshot, not the shape of a later request. A consumer
+that runs the program on other data reads current output shapes from
+`"runtime_metadata"`:
+
+- `"provider"` — `"bridgestan"`: the model instance BridgeStan built for that
+  data, queried once per instance.
+- `"format"` — `"bridgestan-output-metadata/1"`, the envelope that query returns.
+- `"c_symbols"` — `["bs_output_metadata", "bs_free_output_metadata"]`, the C
+  functions that query and release it; `"python_method"` — `"output_metadata"`,
+  the method of BridgeStan's Python `StanModel`.
+- `"since"` — `"2.9.1"`, the BridgeStan release (its dogfood line,
+  `nsiccha/bridgestan`) that added it. A library built from older sources lacks
+  both symbols; a consumer checks the symbols (or method) and the envelope's
+  format, not the version, and refuses when either is missing: it never falls
+  back to `"dims"`.
+
+The metadata lists the same outputs as `"outputs"`, in the same order, with the
+same `"name"` and `"block"`. An output's metadata type has `length(dims)` axes
+before a tuple or scalar: each `array` node contributes its `length`, a
+`vector` its `length`, a `matrix` its `rows` and `cols` (a constrained square
+matrix included). Those integers are the output's current `dims`. Where that
+walk reaches a `tuple`, its `element_types` are the entries of `"fields"` in
+order (`"key"` is the 1-based position), each matched the same way, so
+`"fields"` names what the metadata only numbers.
 
 A `"data"` entry:
 
@@ -68,8 +118,9 @@ A `"data"` entry:
 - `"observed"`, `"held_out"` and `"constraints"` (each declared bound's value).
 
 An `"outputs"` entry: `"name"` (the Stan name; a container's coordinates are
-`name.i.j…`, first index fastest), `"block"`, `"type"`, `"size"` (Stan text),
-`"dims"` (resolved for the bound data), `"generative"` and `"source"` as for
+`name.i.j…`, first index fastest), `"block"`, `"type"`, `"size"` (Stan text,
+descriptive: never evaluate it), `"dims"` (resolved for the data bound at
+export), `"generative"` and `"source"` as for
 [`ModelOutput`](@ref StanBlocks.ModelOutput), `"segments"` (a ragged output's
 inclusive group ends for the bound data, else `nothing`), and
 `"segments_rule"` — where those ends come from, so a consumer can rebuild them
@@ -88,9 +139,13 @@ for the bound data (`nothing` for every other output). No rule for rebuilding
 `"segments"` or `"groups"` from other data is published for a two-level output
 yet; both read `nothing` in `"segments_rule"` there.
 
-A tuple-typed output also lists its components in `"fields"`.
-Each output's `"slic_name"` is its logical descriptor name. `"name"`,
-`"source"` and names in computed rules use emitted Stan spellings.
+A tuple-typed output, or an array of tuples, lists the tuple's components in
+`"fields"` (`[]` for any other output), in tuple order, each with `"key"` (its
+position), `"name"` (its label: a record's field name, or the position of a
+positional tuple), `"type"`, `"size"`, `"dims"` and its own `"fields"`, nested
+as deep as the tuple. Each output's `"slic_name"` is its logical descriptor
+name. `"name"`, `"source"` and names in computed rules use emitted Stan
+spellings.
 
 The JSON a program receives is [`stan_data_json`](@ref
 StanBlocks.stan_data_json); a consumer that encodes its own values from this
@@ -106,6 +161,8 @@ stan_interface(d::ModelDescriptor) = begin
     OrderedDict{String,Any}(
         "format" => _INTERFACE_FORMAT,
         "program_id" => d.id,
+        "source_sha256" => bytes2hex(SHA.sha256(stan_code(d.model))),
+        "runtime_metadata" => _interface_runtime_metadata(),
         "name" => string(d.name),
         "data" => Any[_interface_input(i, rules) for i in inputs],
         "parameters" => String[string(o.stan_name) for o in d.outputs if o.kind === :parameter],
@@ -304,14 +361,18 @@ _interface_output(d::ModelDescriptor, o::ModelOutput, ragged, ints) = OrderedDic
     "segments" => o.segments,
     "segments_rule" => _interface_segments_rule(d, o, ragged, ints),
     "groups" => o.groups,
-    "fields" => Any[
-        OrderedDict{String,Any}(
-            "key" => string(k), "name" => string(name), "type" => string(f.type),
-            "size" => String[_interface_text(s) for s in f.size], "dims" => collect(Int, f.dims),
-        )
-        for (k, (name, f)) in enumerate(pairs(o.fields))
-    ],
+    "fields" => _interface_output_fields(o.fields),
 )
+
+# A tuple output's components, as deep as `ModelOutput.fields` nests them.
+_interface_output_fields(fields) = Any[
+    OrderedDict{String,Any}(
+        "key" => string(k), "name" => string(name), "type" => string(f.type),
+        "size" => String[_interface_text(s) for s in f.size], "dims" => collect(Int, f.dims),
+        "fields" => _interface_output_fields(f.fields),
+    )
+    for (k, (name, f)) in enumerate(pairs(fields))
+]
 
 # Where a ragged output's group ends come from. An observation's twin has the
 # observed input's groups. A ragged plate value records, on its flat-memory
