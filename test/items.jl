@@ -5688,21 +5688,15 @@ the ordinary function-head resolver (which used to fail with `Could not find &&`
     @test_throws ErrorException short_circuit_julia_or(-1.0)
     @test_throws ErrorException short_circuit_julia_and(-1.0)
 
-    # `@slic` remains straight-line: the same expression is supported only in
-    # a UDF body, and now rejects at the structural gate instead of symbol lookup.
-    bad = @slic (;) begin
+    # A `@slic` model body takes the same operators as value expressions (snag
+    # `scan-step-local-f116f0d2`, `model_conditionals.jl`), lowered to Stan's
+    # `&&` directly, never through the function-head resolver.
+    slic_code = stan_code(@slic (;) begin
         z = 1 < 2 && 2 < 3
         y ~ normal(z, 1.0)
-    end
-    bad_error = try
-        stan_code(bad)
-        nothing
-    catch e
-        sprint(showerror, e)
-    end
-    @test bad_error !== nothing
-    @test occursin("`&&` control flow is not supported in @slic model bodies", bad_error)
-    @test !occursin("Could not find &&", bad_error)
+    end)
+    @test occursin(" && ", slic_code)
+    @test stanc_check(slic_code; warn_pedantic=false).ok
 end
 
 """

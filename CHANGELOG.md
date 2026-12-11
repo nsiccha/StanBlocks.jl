@@ -4,6 +4,26 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.100
+
+- **A value conditional is an expression in a `@slic` model body.** The
+  ternary `cond ? a : b` and the short-circuit `a && b` / `a || b` work
+  wherever a value does: at model scope, in a plate cell and in a `@scan`
+  step. They emit Stan's own operators, as they already did in a `@deffun`
+  body, so only the selected operand is evaluated and differentiated, and the
+  result type is the join of the branches. A choice that reads only data is
+  computed in `transformed data`. Before, a model body refused them as control
+  flow, so a scan step's scalar choice (`asked = stock[t-1] > 1.0 ? need[t] :
+  0.5 * need[t]`) had no spelling inside the scan (snag
+  `scan-step-local-f116f0d2`).
+  - **Still refused.** Statement control flow (`if`/`elseif`, `for`, `while`,
+    comprehensions) is refused as before, and the `if` message now names the
+    value form. An operand that samples, assigns or returns
+    (`c ? (z ~ normal(0, 1)) : 0.0`) is refused: a conditional chooses a
+    value, never whether a statement runs. A lag read in either branch of a
+    scan step still counts toward the scan's lag bounds, so a ternary cannot
+    stand in for the scan's setup.
+
 ## v0.2.99
 
 - **`stan_interface` writes `stanblocks-interface/2`: current output shapes
