@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.102
+
+- **`stan_descriptor` resolves a size that contains a value conditional.** A
+  data-only size with a ternary `cond ? a : b`, or with `a && b` / `a || b`,
+  now has `dims` (and `constraint_values` for such a bound), as any other
+  data-only size has. Examples are a `@deffun` result declared
+  `vector[D > 0 ? D : A + B - 1]` and a model-scope `n = K > 0 ? K : N` that
+  sizes a parameter. The descriptor evaluates these operators lazily, as
+  Stan does: only the operands Stan evaluates run, so a branch that is not
+  selected, such as `ks[1]` of an empty `ks`, is never read. Before, the
+  descriptor stopped with `cannot evaluate ragged plate layout function
+  'ternary'`, although the emitted program compiled and ran (snag
+  `stan-descriptor-031aa848`).
+
 ## v0.2.101
 
 - **Vectors, row vectors and matrices broadcast against one another as in

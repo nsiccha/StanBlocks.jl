@@ -639,6 +639,19 @@ _plate_layout_value(x::CanonicalExpr, env, mod) = begin
     kwargs = (; (k => _plate_layout_value(v, env, mod) for (k, v) in pairs(x.kwargs))...)
     _plate_layout_call(head(x), mod, args...; kwargs...)
 end
+# A value conditional (`cond ? a : b`, `a && b`, `a || b`) is Stan's own lazy
+# operator, not a function: evaluate only the operands Stan evaluates, so an
+# unselected branch that would fail on this data (`ks[1]` of an empty `ks`) is
+# never run. A condition is true when nonzero, as Stan's `int` comparisons
+# give, and `&&` / `||` give an `int` (snag `stan-descriptor-031aa848`: a
+# `@deffun` result sized `vector[D > 0 ? D : A + B - 1]` had no dims).
+_plate_layout_truthy(x, env, mod) = _plate_layout_value(x, env, mod) != 0
+_plate_layout_value(x::TernaryExpr, env, mod) =
+    _plate_layout_value(_plate_layout_truthy(x.args[1], env, mod) ? x.args[2] : x.args[3], env, mod)
+_plate_layout_value(x::LogicalAndExpr, env, mod) =
+    Int(_plate_layout_truthy(x.args[1], env, mod) && _plate_layout_truthy(x.args[2], env, mod))
+_plate_layout_value(x::LogicalOrExpr, env, mod) =
+    Int(_plate_layout_truthy(x.args[1], env, mod) || _plate_layout_truthy(x.args[2], env, mod))
 
 # A recipe may read ANOTHER ragged plate carrier rather than data: a plate that
 # iterates an earlier plate's ragged result `loc` records `outer = length(loc)`
