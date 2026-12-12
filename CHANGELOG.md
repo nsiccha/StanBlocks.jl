@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.103
+
+- **`stan_descriptor` preserves row orientation when evaluating broadcasts.**
+  Bounds and dimensions derived from `X .+ to_row_vector(w)` or `X .+ X[1, :]`
+  now use the value for each column. Previously, a square matrix could silently
+  give the wrong bound and unconstrained draw length, and a rectangular matrix
+  could raise a dimension error. This also covers explicit `rep_matrix` calls
+  with row vectors. The emitted Stan program is unchanged.
+
 ## v0.2.102
 
 - **`stan_descriptor` resolves a size that contains a value conditional.** A
