@@ -637,7 +637,14 @@ end
 _plate_layout_value(x::CanonicalExpr, env, mod) = begin
     args = map(a -> _plate_layout_value(a, env, mod), x.args)
     kwargs = (; (k => _plate_layout_value(v, env, mod) for (k, v) in pairs(x.kwargs))...)
-    _plate_layout_call(head(x), mod, args...; kwargs...)
+    f = head(x)
+    # Both to_row_vector(w) and X[i, :] can evaluate to plain Julia vectors.
+    # Recover the traced orientation only when rep_matrix repeats a row.
+    if f === builtin.rep_matrix && length(args) == 2 && args[1] isa AbstractVector &&
+            _native_container_kind(x.args[1]) === :row_vector
+        args = (_julia_as_row(args[1]), args[2])
+    end
+    _plate_layout_call(f, mod, args...; kwargs...)
 end
 # A value conditional (`cond ? a : b`, `a && b`, `a || b`) is Stan's own lazy
 # operator, not a function: evaluate only the operands Stan evaluates, so an
