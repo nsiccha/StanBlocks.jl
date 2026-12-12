@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "64fe2dd9b57f0dfc5b1a908ed56e558f22c35132"
+project_hash = "9a3f7f9f5cb55a3e501ad3253cd9739a42fd6c36"
 
 [[deps.ArgCheck]]
 git-tree-sha1 = "f9e9a66c9b7be1ad7372bbd9b062d9230c30c5ce"
@@ -319,9 +319,7 @@ version = "1.10.0"
 
 [[deps.PosteriorDB]]
 deps = ["Artifacts", "JSON", "OrderedCollections", "ZipFile"]
-git-tree-sha1 = "1afd5a2b1b5631d527362341305cc463a81c91f5"
-repo-rev = "baad98f128b7605de5222b60d58e003349365918"
-repo-url = "https://github.com/nsiccha/PosteriorDB.jl.git"
+git-tree-sha1 = "48dcd96ad21b35a2f9a84e61d43de65db7237771"
 uuid = "1c4bc282-d2f5-44f9-b6d1-8c4424a23ad4"
 version = "0.7.2"
 
@@ -412,7 +410,7 @@ version = "2.9.2"
 deps = ["BridgeStan", "FileWatching", "JSON", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "Markdown", "OrderedCollections", "SHA", "SpecialFunctions", "StanLogDensityProblems", "StaticArrays", "Statistics", "Tables"]
 path = "../.."
 uuid = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
-version = "0.2.81"
+version = "0.2.103"
 
     [deps.StanBlocks.extensions]
     PosteriorDBExt = "PosteriorDB"
