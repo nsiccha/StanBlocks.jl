@@ -17,9 +17,10 @@ breaking digit).
   keyword works too; that failed even as the single keyword.
   - **Each keyword is a parameter of the emitted function.** Several keywords
     travelled as one Stan tuple, which cannot hold a function; now
-    `kwcall_f(tuple(real, real) kw, vector x)` is `kwcall_f(real a, real b,
-    vector x)`, in declaration order. Programs whose functions have at most one
-    keyword are unchanged.
+    `kwcall_f(tuple(real, real) kw, vector x)` is `kwcall2_f(real a, real b,
+    vector x)`, in declaration order. The number keeps methods with different
+    keyword counts apart. Programs whose functions have at most one keyword are
+    unchanged.
   - **Annotations apply however many keywords there are.** The tuple dropped
     them: the `m` of `b::vector[m]` was unbound in the body, and `a::real` took
     a vector, which is now refused as it is for a single keyword or a positional

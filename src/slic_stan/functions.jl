@@ -301,7 +301,7 @@ end
 # Type the call as a SLIC call site types it. A keyword `@deffun` registers an
 # `@inline` shim (functions.jl `deffun`): its expansion fills each omitted
 # keyword from its declared default, refuses an undeclared or missing required
-# one, and calls the `Core.kwcall` method. That expansion, like any `@inline`
+# one, and calls the `_KwCall` method. That expansion, like any `@inline`
 # body's, is traced in a scope of its own, so the statements it traces bind only
 # there and none joins the enclosing trace's pending statements. Any other call
 # keeps its keywords on the node, where `_reject_call_kwargs` refuses them.
@@ -611,6 +611,15 @@ autotype(x::StanType; kwargs...) = begin
         (cons = _transform_only_constraints(ct, cons; label="A `$(nameof(ct))` declaration"))
     StanType(ct, size; cons...)
 end
+
+# The function a `@deffun` with `N` keyword arguments defines its body on:
+# `_KwCall{N}()(kwargs..., f, args...)`, after Julia's `Core.kwcall`. `N` is part
+# of the emitted name (`kwcall_f`, `kwcall2_f`, `kwcall3_f`) because Stan tells
+# overloads apart by argument types alone: `f(x; a, b)` and `f(x, y; a)` would
+# both be `kwcall_f(real, real, real)`.
+struct _KwCall{N} <: Function end
+Base.nameof(::_KwCall) = :kwcall
+Base.show(io::IO, ::_KwCall) = print(io, "kwcall")
 
 struct StanFunction3
     docstring::AbstractString
@@ -3053,7 +3062,7 @@ begin
         # Kwargs (`f(x; sigma=1.0, alpha=2.0) = body`) mirror Julia's own
         # lowering: emit a canonical body method in which each kwarg is a
         # parameter of its own, in declaration order, ahead of the function:
-        # `Core.kwcall(sigma, alpha, ::typeof(f), x)::T = body`. They are not
+        # `_KwCall{2}()(sigma, alpha, ::typeof(f), x)::T = body`. They are not
         # packed into one named tuple: a Stan tuple cannot hold a function, so
         # a function-valued kwarg beside another one lost its identity there
         # (snag `function-valued-3d11a3cb`), a kwarg's annotation was dropped,
@@ -3065,8 +3074,9 @@ begin
         # call-site expansion errors if it is omitted. The shim's positional
         # signature (no `:parameters` block) is what gets registered for
         # dispatch; kwargs don't participate in dispatch (Julia's rule).
-        # Stan-side the canonical name auto-mangles to `kwcall_f` via
-        # `func_name` since the function arg is `always_inline`.
+        # Stan-side the canonical name auto-mangles to `kwcall2_f` (`kwcall_f`
+        # for one kwarg) via `func_name` since the function arg is
+        # `always_inline`.
         if !isempty(all_args) && Meta.isexpr(all_args[1], :parameters)
             _is_symbol(f) || error("@deffun: kwargs require a bare-Symbol fname, got `$f`.")
             ismissing(body) && error("@deffun: kwargs require a body.")
@@ -3097,20 +3107,19 @@ begin
             end
 
             # Positional defaults are Julia surface syntax only.  The
-            # canonical `kwcall` method receives every positional argument;
+            # canonical method receives every positional argument;
             # defaults are represented by the inline shim/trampolines below.
             canonical_positional = [Meta.isexpr(p, :kw) ? p.args[1] : p for p in positional]
             positional_names = [_name_of(p) for p in canonical_positional]
             rv_part = rv === :anything ? () : (rv,)
 
-            # Canonical body method. `Core.kwcall` is spliced as a bare
-            # Function value at args[1] of the inner `:call` Expr; SLIC
-            # resolves it via `forward!(::Function)`.
-            # Stan-side `func_name(::typeof(Core.kwcall))` mangles call sites
-            # to `kwcall_<f>` via the type-token of `f`.
+            # Canonical body method. Its head is spliced as a bare Function
+            # value at args[1] of the inner `:call` Expr; SLIC resolves it via
+            # `forward!(::Function)`.
+            kwcall = _KwCall{length(kwarg_specs)}()
             kwarg_formals = [Meta.isexpr(p, :kw) ? p.args[1] : p for p in params.args]
             canonical_body = Expr(:block, source, body.args...)
-            canonical_call = Expr(:call, Core.kwcall, kwarg_formals...,
+            canonical_call = Expr(:call, kwcall, kwarg_formals...,
                 Expr(:(::), Expr(:call, :typeof, f)),
                 canonical_positional...)
             canonical_sig = isempty(rv_part) ? canonical_call : Expr(:(::), canonical_call, rv_part[1])
@@ -3121,7 +3130,7 @@ begin
             shim_call = Expr(:call, f, positional...)
             shim_sig = isempty(rv_part) ? shim_call : Expr(:(::), shim_call, rv_part[1])
             shim_body = Expr(:block, source,
-                Expr(:call, Core.kwcall, (s.name for s in kwarg_specs)...,
+                Expr(:call, kwcall, (s.name for s in kwarg_specs)...,
                     f, positional_names...))
             shim_def = Expr(:(=), shim_sig, shim_body)
             inline_shim = Expr(:macrocall, Symbol("@inline"), source, shim_def)
@@ -3910,6 +3919,7 @@ func_name(x::StanExpr2{<:types.usertype}) = [string(center_type(x).name.name)]
 func_name(x::StanExpr2{<:types.tokenof}) = [func_name(type(x).info.value)]
 func_name(::Type{T}) where {T<:types.anything} = string(T.name.name)
 func_name(x::Function) = string(x)
+func_name(::_KwCall{N}) where {N} = N == 1 ? "kwcall" : string("kwcall", N)
 
 # A Julia module is part of a callable's identity, whereas Stan has one flat
 # function namespace. Allocate names once per emission from the collected

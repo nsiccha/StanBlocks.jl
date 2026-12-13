@@ -76,8 +76,8 @@ transformed parameters at a random point, and each must equal Julia's result.
     @test !occursin("tuple(", functions)
     # A function names the specialised Stan function, its captures and the other
     # keywords are ordinary parameters, and no function reaches Stan as a value.
-    @test occursin(r"vector kwcall_fk_same_fk_scaled\(\s*real a,\s*vector x\s*\)", functions)
-    @test occursin(r"vector kwcall_closure_\d+_fk_required\(\s*real s,\s*real a,\s*vector x\s*\)", functions)
+    @test occursin(r"vector kwcall2_fk_same_fk_scaled\(\s*real a,\s*vector x\s*\)", functions)
+    @test occursin(r"vector kwcall2_closure_\d+_fk_required\(\s*real s,\s*real a,\s*vector x\s*\)", functions)
     @test !occursin("func", functions)
 
     p = StanBlocks.instantiate(model; nan_on_error=false)
@@ -155,4 +155,40 @@ read the keyword names inside the tuple as data inputs and stopped with
     @test dims(model) == Dict(:u => (3,), :v => (4,), :w => (12,))
     rebound = StanBlocks.stan_model(model)(; k = 1, y = 0.0)
     @test dims(rebound) == Dict(:u => (2,), :v => (3,), :w => (9,))
+end
+
+"""
+Stan tells overloads apart by their argument types alone, and keywords are
+arguments there: without the keyword count in the emitted name, both methods of
+`ko_mix` would be `(real, real, real)`, and so would both of `ko_rule`, one of
+which takes a function.
+"""
+@testitem "slic: methods that differ in their keyword count stay distinct Stan functions" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    import BridgeStan
+    using .StanBlocksTestSetup: stan_block
+    @deffun begin
+        ko_mix(x::real; a = 2.0, b = 3.0)::real = a * x + b
+        ko_mix(x::real, y::real; a = 5.0)::real = a * x * y
+        ko_rule(x::real; f = square, a = 2.0, b = 3.0)::real = a * f(x) + b
+        ko_rule(x::real, y::real; f = square, a = 5.0)::real = a * f(x) * y
+    end
+    model = @slic (; y = 0.3) begin
+        s ~ std_normal()
+        A = ko_mix(s)
+        B = ko_mix(s, 7.0)
+        C = ko_rule(s)
+        D = ko_rule(s, 7.0)
+        y ~ normal(A + B + C + D, 1.0)
+    end
+    functions = stan_block(stan_code(model), "functions")
+    for name in ("kwcall2_ko_mix", "kwcall_ko_mix", "kwcall3_square_ko_rule", "kwcall2_square_ko_rule")
+        @test count("real $name(", functions) == 1
+    end
+    p = StanBlocks.instantiate(model; nan_on_error=false)
+    draw = Dict(zip(BridgeStan.param_names(p.model; include_tp=true),
+                    BridgeStan.param_constrain(p.model, [0.4]; include_tp=true)))
+    @test draw["A"] ≈ 2 * 0.4 + 3
+    @test draw["B"] ≈ 5 * 0.4 * 7
+    @test draw["C"] ≈ 2 * 0.4^2 + 3
+    @test draw["D"] ≈ 5 * 0.4^2 * 7
 end

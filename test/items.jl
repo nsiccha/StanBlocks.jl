@@ -3922,7 +3922,7 @@ end
     @test stanc_check(required_code; warn_pedantic=false).ok
 
     # Multiple kwargs are separate Stan arguments too, in declaration order.
-    @test occursin("kwcall_kw_req_opt(1.5, 0.5, x)", mixed_code)
+    @test occursin("kwcall2_kw_req_opt(1.5, 0.5, x)", mixed_code)
     @test !occursin("tuple(", mixed_code)
     @test stanc_check(mixed_code; warn_pedantic=false).ok
 end
