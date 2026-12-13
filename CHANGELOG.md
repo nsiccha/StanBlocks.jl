@@ -4,6 +4,30 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.105
+
+- **A keyword of an `@deffun` may hold a function beside other keywords.**
+  `two_kw(x; f = v -> s * v, a = 2.0)` and an omitted default such as
+  `default_kw(x::vector[n]; f = same, a::real = 1.0)` now transpile, as they did
+  when the function was the only keyword, and a helper can tell the two apart
+  with `::typeof(same)`. Before, the closure stopped with `MethodError:
+  kwcall(…, ::typeof(fetch_data!), …) is ambiguous`, and the default with
+  `tracetype not defined for (::real)::anything` (snag
+  `function-valued-3d11a3cb`). A closure that one helper hands another by
+  keyword works too; that failed even as the single keyword.
+  - **Each keyword is a parameter of the emitted function.** Several keywords
+    travelled as one Stan tuple, which cannot hold a function; now
+    `kwcall_f(tuple(real, real) kw, vector x)` is `kwcall_f(real a, real b,
+    vector x)`, in declaration order. Programs whose functions have at most one
+    keyword are unchanged.
+  - **Annotations apply however many keywords there are.** The tuple dropped
+    them: the `m` of `b::vector[m]` was unbound in the body, and `a::real` took
+    a vector, which is now refused as it is for a single keyword or a positional
+    argument. Likewise a body that writes into a keyword (`w[1] = 0.0`) is
+    refused, naming the local copy to make; rebinding one (`a = a + 1.0`) works.
+  - **`stan_descriptor` resolves a size computed by such a helper.** It stopped
+    with "`a` is neither a data input nor a transformed-data value".
+
 ## v0.2.104
 
 - **StanBlocks accepts ReactiveKernels 0.2.** The `[compat]` bound of the

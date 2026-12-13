@@ -3907,14 +3907,13 @@ end
     end)
 end
 
-@testitem "slic: singleton @deffun kwarg uses scalar Stan argument" tags=[:slic, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+@testitem "slic: each @deffun kwarg is its own Stan argument" tags=[:slic, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     optional_code = stan_code(kw_single_optional_model)
     required_code = stan_code(kw_required_model)
     mixed_code = stan_code(kw_mixed_model)
 
-    # Optional and required singleton kwargs both scalarize. Preserve the
-    # explicit call-site value, and retain Julia keyword behavior for the
-    # `@juliacompat` surface.
+    # A single kwarg, optional or required. Preserve the explicit call-site
+    # value, and retain Julia keyword behavior for the `@juliacompat` surface.
     @test !occursin("tuple(real) kw", optional_code)
     @test !occursin("tuple(real) kw", required_code)
     @test occursin("kwcall_kw_prior_scale(0.2, sigma)", optional_code)
@@ -3922,8 +3921,9 @@ end
     @test stanc_check(optional_code; warn_pedantic=false).ok
     @test stanc_check(required_code; warn_pedantic=false).ok
 
-    # Multiple kwargs still use the existing, valid Stan tuple representation.
-    @test occursin("tuple(real, real) kw", mixed_code)
+    # Multiple kwargs are separate Stan arguments too, in declaration order.
+    @test occursin("kwcall_kw_req_opt(1.5, 0.5, x)", mixed_code)
+    @test !occursin("tuple(", mixed_code)
     @test stanc_check(mixed_code; warn_pedantic=false).ok
 end
 
