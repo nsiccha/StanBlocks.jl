@@ -561,6 +561,9 @@ end
 
     # Expected values are the Julia twins'; `raise` where a twin throws.
     py(x::Real) = isnan(x) ? "nan" : isinf(x) ? (x > 0 ? "inf" : "-inf") : repr(Float64(x))
+    # The Bessel order is `n::Int` in `bessel_pair`, and the emitted kernel
+    # checks that an `Int` argument arrives as an integer.
+    py(x::Int) = string(x)
     py(x::Tuple) = "(" * join(py.(x), ", ") * ")"
     py(x::AbstractVector) = "[" * join(py.(x), ", ") * "]"
     py(::Nothing) = "None"

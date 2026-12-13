@@ -4,6 +4,21 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.104
+
+- **StanBlocks accepts ReactiveKernels 0.2.** The `[compat]` bound of the
+  ReactiveKernels weak dependency is now `"0.1.175, 0.2"`, so an environment
+  that holds StanBlocks with ReactiveKernels 0.2.0 resolves. The floor is
+  unchanged. Before, every environment that also loaded ReactiveKernels 0.2
+  was refused at resolve time (snag `stanblocks-compa-46d04775`). The
+  ReactiveKernels extension itself is unchanged; its integration tests now
+  run on ReactiveKernels 0.2.0: `test/reactivekernels/Project.toml` pins
+  `751c3041`, OutputSignatures 0.1.9 and Treebars 0.1.16, which
+  ReactiveKernels 0.2 now depends on, and declares SpecialFunctions, which
+  the gamma-family item imports. That item now passes the Bessel order of
+  its JAX check as an integer, as the kernel's `n::Int` declares; the
+  kernels ReactiveKernels 0.2 emits check it.
+
 ## v0.2.103
 
 - **`stan_descriptor` preserves row orientation when evaluating broadcasts.**
