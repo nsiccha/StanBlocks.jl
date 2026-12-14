@@ -21,8 +21,8 @@
 #   * `definitions` — the ordered Stan `functions` inventory, projected from
 #     the same traced graph the emitter uses, with source and dependency links,
 #   * `operations` — DERIVED from the two above, never hand-listed. A model with
-#     no likelihood term offers no `:fit`; a model with no `_gen` twin offers no
-#     `:predict`. Each operation carries its own executor.
+#     no likelihood term or carrying a `maybecv` mark offers no `:fit`; a model
+#     with no `_gen` twin offers no `:predict`. Each operation carries its own executor.
 #
 # Reflection never mutates the traced model. Data-only metadata without Julia
 # implementations is evaluated by the native projection in descriptor_native.jl.
@@ -1214,7 +1214,7 @@ traced model supports it.
 | --- | --- |
 | `:transpile` | always |
 | `:instantiate` | always (fails loudly at run time if a required input is unbound) |
-| `:fit` | the model has ≥1 parameter **and** ≥1 likelihood term — i.e. a non-held-out observation reaches the `model` block. A pure prior-predictive model, or one whose every observation is cv-held-out, offers no `:fit` |
+| `:fit` | the model has ≥1 parameter, ≥1 likelihood term in the `model` block, **and** no `maybecv` mark. A pure prior-predictive model, or any `maybecv`-marked prediction program, offers no `:fit` |
 | `:predict` | ≥1 output with `generative == :draw` (it returns the `:draw` and `:completed` outputs) |
 | `:pointwise_loglik` | ≥1 output with `generative == :pointwise_loglik` |
 
@@ -1417,14 +1417,21 @@ _outputs_with(d::ModelDescriptor, role::Symbol) = _outputs_with(d.outputs, role)
 _outputs_with(outputs, role::Symbol) = Tuple(o.name for o in outputs if o.generative === role)
 
 # A model has a likelihood iff some observation actually reaches the `model`
-# block. A cv-held-out observation routes to generated quantities ONLY, so a
-# model whose every observation is held out has parameters but nothing to
-# condition on — it can be instantiated, but calling it a "fit" would be a lie.
-# An embedded-Laplace term (`laplace.jl`) carries its observations' densities
-# into the model block without a `~` of its own.
+# block. An embedded-Laplace term (`laplace.jl`) carries its observations'
+# densities into the model block without a `~` of its own.
 _has_likelihood(m::StanModel) =
     !isempty(_observed_bases(block(m, :model), Set{Symbol}())) ||
     _has_laplace_term(block(m, :model))
+
+# Any `maybecv` mark (valued or values-free, top-level or inside a submodel)
+# builds a program for prediction or scoring given an earlier fit, never for
+# fitting — even when another unmarked observation still reaches the `model`
+# block. `cv_marked` on trace meta also catches plate-cell observations whose
+# raw data leave the `data` block.
+_has_cv_mark(m::StanModel) =
+    get(meta(m), :cv_marked, false) ||
+    !isempty(_cv_observations(m)) ||
+    any(cv, values(content(block(m, :data))))
 
 # --- operations --------------------------------------------------------------
 
@@ -1437,7 +1444,7 @@ _derive_operations(m::StanModel, inputs, outputs) = begin
         ModelOperation(:transpile, "Show Stan code", (), (), _run_transpile),
         ModelOperation(:instantiate, "Compile", req, (), _run_instantiate),
     ]
-    !isempty(params) && _has_likelihood(m) && push!(ops,
+    !isempty(params) && _has_likelihood(m) && !_has_cv_mark(m) && push!(ops,
         ModelOperation(:fit, "Fit", req, params, _run_instantiate))
     draws = _outputs_with(outputs, :draw)
     isempty(draws) || push!(ops,
@@ -1459,19 +1466,23 @@ The operation `name` of descriptor `d`, or a loud error naming the operations
 
 Fails closed by design: which operations exist is DERIVED from the model (see
 [`stan_descriptor`](@ref StanBlocks.stan_descriptor)), so asking for one the
-model does not support is a statement about the model — a prior-predictive model
-has no `:fit`, a model with no `_gen` twin has no `:predict` — and silently
-returning `nothing` would push that discovery into the consumer.
+model does not support is a statement about the model — a prior-predictive or
+`maybecv`-marked model has no `:fit`, a model with no `_gen` twin has no
+`:predict` — and silently returning `nothing` would push that discovery into
+the consumer.
 """
 stan_operation(d::ModelDescriptor, name::Symbol) = begin
     for op in d.operations
         op.name === name && return op
     end
+    hint = name === :fit && _has_cv_mark(d.model) ?
+        " `maybecv` marks a program for prediction or scoring given an earlier fit, never for fitting — omit a response to fit without conditioning on it." :
+        ""
     error(
         "Model `", d.name, "` (", d.id, ") has no `", name, "` operation. It offers: ",
         join(("`" * string(op.name) * "`" for op in d.operations), ", "),
         ". Operations are DERIVED from the declaration — see `stan_descriptor` for ",
-        "the rule that gates each one."
+        "the rule that gates each one.", hint
     )
 end
 

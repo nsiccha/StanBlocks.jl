@@ -12570,8 +12570,15 @@ by side.
         @test !occursin(r"\bz ~", mdl)
         @test occursin("z_likelihood = normal_lpdfs(z, mu, sigma_z)", gq)
         @test occursin("z_gen = normal_vector_rng(z_n, mu, sigma_z)", gq)
-        outs = Dict(o.name => o for o in stan_descriptor(marked).outputs)
+        d = stan_descriptor(marked)
+        outs = Dict(o.name => o for o in d.outputs)
         @test outs[:sigma_z].kind == :parameter
+        # `maybecv` is only for prediction given a fit, never for fitting (snag
+        # stanblocks-use-3-5eb79cd7, decision 0ixbb9d), including after re-binding.
+        @test [op.name for op in d.operations] == [:transpile, :instantiate, :predict, :pointwise_loglik]
+        @test_throws "never for fitting" stan_operation(d, :fit)
+        rebound = stan_model(marked)(; y = y .+ 0.1)
+        @test :fit ∉ [op.name for op in stan_descriptor(rebound).operations]
     end
     let code = stan_code(omitted)
         @test stanc_compiles(omitted)
@@ -12579,9 +12586,11 @@ by side.
         @test !occursin("sigma_z", params)
         @test occursin("real mu", params) && occursin("sigma_y", params)
         @test occursin("real sigma_z = lower_conditioning_normal_rng(0.0, 0.0, 1.0);", gq)
+        @test :fit in [op.name for op in stan_descriptor(omitted).operations]
     end
 
-    # The same split for a per-cell response in an annotated plate.
+    # The same split for a per-cell response in an annotated plate. Note `q`
+    # leaves the `data` block (only `q_n` remains), yet `:fit` is still omitted.
     p = @slic begin
         mu ~ std_normal()
         sigma_y ~ std_normal(; lower = 0.)
@@ -12597,6 +12606,7 @@ by side.
         params, gq = stan_block(code, "parameters"), stan_block(code, "generated quantities")
         @test occursin("sigma_q", params) && occursin(r"vector\[N\] t;", params)
         @test occursin(r"q_gen\[i\] = normal_rng\(t\[i\], sigma_q\)", gq)
+        @test :fit ∉ [op.name for op in stan_descriptor(model).operations]
     end
     let model = StanBlocks.SlicModel(p.model, Dict{Symbol,Any}(:y => y, :N => 4), p.mod, (:q,)),
         code = stan_code(model)
@@ -12604,7 +12614,29 @@ by side.
         params, gq = stan_block(code, "parameters"), stan_block(code, "generated quantities")
         @test !occursin("sigma_q", params) && !occursin(r"\bt;", params)
         @test occursin(r"t\[i\] = normal_rng\(", gq)
+        @test :fit in [op.name for op in stan_descriptor(model).operations]
     end
+
+    # A `maybecv` mark passed into an embedded submodel also suppresses `:fit`
+    # (positive control: the same submodel without `maybecv` keeps `:fit`).
+    sub_obs = @slic begin
+        sigma_z ~ std_normal(; lower = 0.)
+        z ~ normal(mu, sigma_z)
+    end
+    with_sub_cv = @slic (; y, z = maybecv(:z, z)) begin
+        mu ~ std_normal()
+        sigma_y ~ std_normal(; lower = 0.)
+        y ~ normal(mu, sigma_y)
+        s ~ sub_obs(; mu, z)
+    end
+    with_sub_plain = @slic (; y, z) begin
+        mu ~ std_normal()
+        sigma_y ~ std_normal(; lower = 0.)
+        y ~ normal(mu, sigma_y)
+        s ~ sub_obs(; mu, z)
+    end
+    @test :fit ∉ [op.name for op in stan_descriptor(with_sub_cv).operations]
+    @test :fit in [op.name for op in stan_descriptor(with_sub_plain).operations]
 end
 
 """

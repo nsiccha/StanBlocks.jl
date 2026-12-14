@@ -103,8 +103,11 @@ mutable struct TraceContext
     # hygienic plate-cell name of each one observed through a plate positional,
     # mapped to its marked name plus, for messages, the author's do-block
     # parameter and the plate; and the marked names some `~` observed.
+    # `cv_marked` records any `maybecv` binding seen during tracing, including
+    # a plate-cell or submodel input whose raw data leave the `data` block.
     cv_cells::Dict{Symbol,_CVCell}
     cv_observed::Set{Symbol}
+    cv_marked::Bool
     # Latents an embedded-Laplace statement integrated out (laplace.jl), each a
     # draw that a later likelihood term may not read.
     laplace_latents::Set{Symbol}
@@ -131,7 +134,7 @@ mutable struct TraceContext
     parameter_scopes::IdDict{Any,Any}
     parameter_demand::Int
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0)
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0)
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value
