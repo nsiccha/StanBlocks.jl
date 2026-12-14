@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.105
+
+- **`stanc_check` works before anything was built on a host.** BridgeStan's
+  sources are installed on first use, and they do not contain `stanc`: make
+  downloads it for the first model build. `stanc_check` did neither, so until
+  a model had been built it failed with "BridgeStan not loaded and STANC_PATH
+  not set". It now installs the sources and makes `stanc` as the first build
+  does, under the same locks. `STANC_PATH`, then `BRIDGESTAN`, still come
+  first. If the BridgeStan tree has no `stanc` and may not be written, the
+  error names the tree and both variables.
+- **`stanc_check` waits for the compiler's output.** It read the output
+  without waiting for its copy, so a compiler that exits at once could be
+  reported with an empty `output`.
+
 ## v0.2.104
 
 - **StanBlocks accepts ReactiveKernels 0.2.** The `[compat]` bound of the

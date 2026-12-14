@@ -602,6 +602,71 @@ end
     end
 end
 
+@testitem "stanc_check: a BridgeStan tree without stanc gets one under the toolchain lock" tags=[:slic, :regression] begin
+    # BridgeStan's sources do not ship `stanc`; make downloads it for the first
+    # model build. A check that ran before any build failed with "BridgeStan not
+    # loaded and STANC_PATH not set".
+    using StanBlocks
+    if !Sys.iswindows()  # the stand-in Makefile and stanc need a POSIX shell
+        code = "parameters { real x; } model { x ~ normal(0, 1); }\n"
+        # The stand-in stanc says which tree it is in.
+        makefile = """
+        STANC ?= ./bin/stanc
+        \$(STANC):
+        \t@mkdir -p \$(dir \$@)
+        \t@echo "\$@ \$\$(test -e .stanblocks-build.pid && echo locked || echo unlocked)" >> build.log
+        \t@printf '#!/bin/sh\\necho made in %s\\n' "\$(CURDIR)" > \$@
+        \t@chmod +x \$@
+        """
+        mktempdir() do dir
+            function toolchain(name)
+                local tree = realpath(mkpath(joinpath(dir, name)))
+                write(joinpath(tree, "Makefile"), makefile)
+                tree
+            end
+            home = toolchain("bridgestan")
+            # A `STANC` in the environment is make's, not ours: it must not
+            # redirect the rule away from the tree's own binary.
+            withenv("BRIDGESTAN" => home, "STANC_PATH" => nothing,
+                    "STANC" => joinpath(dir, "elsewhere")) do
+                # Each check also returns the whole output of a stanc that exits at
+                # once: it used to be read without waiting for its copy.
+                checks = fetch.([Threads.@spawn(stanc_check(code)) for _ in 1:20])
+                @test all(check -> check == (ok=true, output="made in $home\n"), checks)
+                # Made once, under the lock builds take for it.
+                @test readlines(joinpath(home, "build.log")) == ["bin/stanc locked"]
+                @test !ispath(joinpath(dir, "elsewhere"))
+                # `STANC_PATH` still comes first, and makes nothing.
+                other = toolchain("other")
+                withenv("BRIDGESTAN" => other, "STANC_PATH" => joinpath(home, "bin", "stanc")) do
+                    @test stanc_check(code).output == "made in $home\n"
+                    @test readdir(other) == ["Makefile"]
+                end
+            end
+            # A tree that may not be written: an existing stanc is used, a
+            # missing one is named with the remedies. Root ignores the mode.
+            if ccall(:geteuid, Cuint, ()) != 0
+                bare = toolchain("bare")
+                foreach(path -> chmod(path, 0o555), (home, bare))
+                try
+                    withenv("STANC_PATH" => nothing) do
+                        @test withenv(() -> stanc_check(code).ok, "BRIDGESTAN" => home)
+                        err = try
+                            withenv(() -> stanc_check(code), "BRIDGESTAN" => bare)
+                        catch e
+                            e
+                        end
+                        @test err isa ErrorException
+                        @test all(part -> occursin(part, err.msg), (bare, "STANC_PATH", "BRIDGESTAN"))
+                    end
+                finally
+                    foreach(path -> chmod(path, 0o755), (home, bare))
+                end
+            end
+        end
+    end
+end
+
 @testitem "thread safety: shared native artifact across processes" tags=[:slic, :regression, :bridgestan] begin
     using StanBlocks
     worker = joinpath(@__DIR__, "fixtures", "native_build_worker.jl")
