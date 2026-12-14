@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.109
+
+- **Unary `-` and `+` trace for matrices.** `N = -(a * A)`, `+(a * A)`, dotted
+  `.-(a * A)` / `.+(a * A)`, and the same forms inside `@plate for` / `plate`
+  cells and `@deffun` helpers now transpile to `matrix[m, n]` (snag
+  `unary-minus-of-a-dd8ffd08`). The one-argument arithmetic signatures in
+  `src/slic_stan/builtin.jl` covered `real`, `vector` and `row_vector`, but not
+  `matrix`, so unary negation or plus of a matrix failed at trace time with
+  `tracetype not defined for (-::matrix)!`. Constrained square matrices
+  (`cov_matrix`, `corr_matrix`, `cholesky_factor_cov`, `cholesky_factor_corr`)
+  and stochastic matrices (`row_stochastic_matrix`, `column_stochastic_matrix`)
+  also trace through the same `(matrix[m,n],) => matrix[m,n]` row to an
+  unconstrained `matrix`, matching Stan's native unary operators.
+
 ## v0.2.108
 
 - **A closure may capture a variable whose name the function it is passed to
