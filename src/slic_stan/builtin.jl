@@ -5633,6 +5633,7 @@ end
         (matrix[m,n], real) => matrix[m,n]
     end
     Union{typeof.((+, -))...} => begin 
+        (matrix[m,n],) => matrix[m,n]
         (matrix[m,n],matrix[m,n]) => matrix[m,n]
     end
     Union{typeof.((*, ))...} => begin
