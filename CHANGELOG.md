@@ -26,7 +26,8 @@ breaking digit).
   - A closure may capture another closure, also as a solver's right-hand side,
     and a function may pass on a closure that calls the one it received.
   - A captured `w::vector[n]` keeps its own length in a function with an `n` of
-    its own. `length(g(x))` there gave the function's `n`.
+    its own. A local that held `g(x)` was declared with the function's `n`, so
+    Stan stopped with a size mismatch when the two differed.
   - A typed local such as `out::vector[n] = g(x)` accepts a result sized by a
     capture. Stan compares the two lengths when it runs. Before, the program was
     refused unless both sizes happened to have the same name.
