@@ -37,11 +37,13 @@ maybedata(expr, value::Function; kwargs...) = stan_expr(value, value; qual=:data
 """
     maybecv(name, value)
 
-Bind `value` as cross-validation data: the quantities its cv taint reaches are
-re-drawn in generated quantities, given an earlier fit's draws (population
-prediction), and its likelihood terms leave the model block. `maybecv` marks
-quantities; it never holds out some observations, so it takes no `held_out`
-mask. To condition on some rows only, fit the model on the kept rows.
+Bind `value` as cross-validation data for prediction or scoring given an
+earlier fit's draws (population / leave-group-out prediction), never for
+fitting: the quantities its cv taint reaches are re-drawn in generated
+quantities, its likelihood terms leave the model block, and the descriptor
+offers no `:fit` operation. `maybecv` marks quantities; it never holds out
+some observations, so it takes no `held_out` mask. To fit without a response
+or on some rows only, omit the response or fit the model on the kept rows.
 """
 maybecv(expr, value; kwargs...) = begin
     _check_maybecv_kwargs(expr, kwargs)
@@ -137,6 +139,11 @@ _is_cv_observation(f; info) = false
 _note_cv_observed!(f::Symbol; info) = begin
     context = _trace_context(info)
     context === nothing || push!(context.cv_observed, _cv_public_name(f; info))
+    nothing
+end
+_note_cv_marked!(info) = begin
+    context = _trace_context(info)
+    context === nothing || (context.cv_marked = true)
     nothing
 end
 
@@ -236,7 +243,8 @@ _stan_model(x::SlicModel; info) = begin
             _deref_lnn(context.current_lnn),
             source_lnn,
         )
-        remake(info; docstring=get(x.data, :docstring, ""), _source_lnn=emission_lnn)
+        remake(info; docstring=get(x.data, :docstring, ""), _source_lnn=emission_lnn,
+            cv_marked=context.cv_marked || !isempty(marks))
     catch e
         _is_stanblocks_error(e) && rethrow()
         bt = catch_backtrace()
@@ -257,7 +265,11 @@ _stan_model(x::SlicModel; info) = begin
         ))
     end
 end
-maybedata!(x::StanModel, key, value) = x[key] = maybedata(key, value)
+maybedata!(x::StanModel, key, value) = begin
+    bound = maybedata(key, value)
+    cv(bound) && _note_cv_marked!(x)
+    x[key] = bound
+end
 maybedata!(x::StanModel, key, value::AbstractString) = nothing
 # A submodel's own bound data belongs to that instance, like its parameters: a
 # value fixed with `Base.merge(sub, (; k = v))`, bound with `sub(; k = v)` before
@@ -268,6 +280,7 @@ maybedata!(x::StanModel, key, value::AbstractString) = nothing
 # (`sub(; k = caller_k)`) is already a `StanExpr` and keeps the caller's name.
 maybedata!(x::SubModel, key, value) = begin
     bound = maybedata(_plate_global_name(x, key), value)
+    cv(bound) && _note_cv_marked!(x)
     if !(value isa StanExpr) && expr(bound) isa Symbol
         root = _plate_root_info(x)
         name = expr(bound)

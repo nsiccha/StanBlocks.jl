@@ -12,6 +12,11 @@ Only reflection runs here: no native build, fit or generated draw is needed.
         y ~ normal(mu, 1.0)
     end
     held = observed(; y=StanBlocks.maybecv(:y, [0.1, -0.2]))
+    partial_held = @slic (; y=[0.1, -0.2], z=StanBlocks.maybecv(:z, [0.3, 0.4])) begin
+        mu ~ normal(0.0, 1.0)
+        y ~ normal(mu, 1.0)
+        z ~ normal(mu, 1.0)
+    end
     prior = @slic begin
         mu ~ normal(0.0, 1.0)
     end
@@ -38,8 +43,8 @@ Only reflection runs here: no native build, fit or generated draw is needed.
         :source, :segments, :groups)
     project(row, fields) = NamedTuple{fields}(Tuple(getproperty(row, f) for f in fields))
 
-    for (model, has_fit) in ((observed, true), (held, false), (prior, false),
-            (fixed, false), (laplace, true), (ragged, true), (partial, true))
+    for (model, has_fit) in ((observed, true), (held, false), (partial_held, false),
+            (prior, false), (fixed, false), (laplace, true), (ragged, true), (partial, true))
         traced = stan_model(model)
         descriptor = stan_descriptor(traced)
         parts = StanBlocks._display_traced_parts(traced)

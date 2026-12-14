@@ -426,14 +426,17 @@ including through a `plate` positional.
     @test strip(stan_block(stan_code(prior), "parameters")) == "{\n}"
     @test occursin("y ~ normal((b + x), s);", stan_block(stan_code(fit), "model"))
 
-    # A second, bound observation keeps its likelihood, so the program is fitted.
+    # A `maybecv` mark is for prediction given a fit, never for fitting, so
+    # `:fit` stays absent even when a second observation stays bound (snag
+    # stanblocks-use-3-5eb79cd7, decision 0ixbb9d).
     mixed = StanBlocks.SlicModel(quote
         mu ~ normal(0.0, 1.0); sy ~ exponential(1.0); sz ~ exponential(1.0)
         y ~ normal(mu .+ x, sy)
         z ~ normal(mu, sz)
     end, Dict{Symbol,Any}(:x => [0.1, 0.2], :z => [0.3, 0.4, 0.5], :y => maybecv(:y)), @__MODULE__)
     md = stan_descriptor(mixed)
-    @test :fit in ops(md)
+    @test ops(md) == (:transpile, :instantiate, :predict, :pointwise_loglik)
+    @test_throws "never for fitting" stan_operation(md, :fit)
     @test output(md, :y_gen).generative == :draw
     @test output(md, :sy).kind == :parameter
     @test !occursin("y_likelihood", stan_code(mixed))

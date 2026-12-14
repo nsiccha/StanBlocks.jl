@@ -4,6 +4,22 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.110
+
+- **`stan_descriptor` and `StanModel` display omit `:fit` whenever any input or
+  observation carries `maybecv`.** `maybecv` builds a program for population /
+  leave-group-out prediction or scoring given an earlier fit's draws, never for
+  fitting (snag `stanblocks-use-3-5eb79cd7`, design decision `0ixbb9d`).
+  Previously, `_derive_operations` checked only whether at least one parameter
+  and one unmarked likelihood reached `model`, so a multi-response model with
+  one response marked `maybecv(:z, z)` or `maybecv(:z)` and another bound still
+  advertised `:fit`. Every `maybecv`-marked program now omits `:fit` — across
+  valued top-level, plate-cell, submodel, and values-free marks, including
+  after re-binding — and `stan_operation(d, :fit)` / `stan_execute(d, :fit)`
+  fail closed with a message pointing to response omission. Emitted Stan
+  (`stan_code`), `:transpile`, `:instantiate`, `:predict`, and
+  `:pointwise_loglik` are unchanged.
+
 ## v0.2.109
 
 - **Unary `-` and `+` trace for matrices.** `N = -(a * A)`, `+(a * A)`, dotted
