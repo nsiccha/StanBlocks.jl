@@ -263,11 +263,13 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:types.closure}}; info) = begin
 end
 _is_inert_block_stmt(::Nothing) = true
 
-# Defensive: if a closure StanExpr ever ends up with `expr::Symbol` (e.g.
-# from a code path that reuses the regular assignment shape), the generic
-# `forward!(::StanExpr{Symbol})` clashes with `forward!(::StanExpr2{<:types.closure})`.
-# This more-specific method removes the ambiguity. Same passthrough behaviour.
-forward!(x::StanExpr{Symbol,<:StanType{<:types.closure}}; info) = x
+# Inside a UDF body a closure argument is `expr::Symbol` (its formal's name,
+# `anon_expr`), and the keyword shim forwards an already traced argument again, so
+# a closure one helper hands another by keyword matches both
+# `forward!(::StanExpr{Symbol})` and `forward!(::StanExpr2{<:types.closure})`.
+# The type parameters are spelled out because `StanExpr{Symbol,<:StanType{<:…}}`
+# is not more specific than the second one, and left the call ambiguous.
+forward!(x::StanExpr{Symbol,StanType{T,S}}; info) where {T<:types.closure,S} = x
 
 # `slic_macroexpand` and the user-facing macros must exist before
 # `include("builtin.jl")`, which uses `@deffun` extensively at load time.

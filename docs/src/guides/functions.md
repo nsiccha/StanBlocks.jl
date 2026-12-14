@@ -31,6 +31,15 @@ Writing into such a local by index rebuilds it. Sizes known only at run time
 keep dense arrays, as do the sources the ReactiveKernels provider below hands
 to JAX.
 
+Keyword arguments follow Julia's syntax: `f(x; scale)` requires one and
+`f(x; scale=1.0)` gives a default. A keyword or positional argument may be a
+function: a named one such as `square`, or a closure such as `v -> s * v`. It is
+resolved while the model is translated. The emitted program holds a copy of the
+receiving function for each function passed to it, and the values a closure
+reads become parameters of that copy. A helper can dispatch on a function's
+type, `::typeof(g)`, for example to treat an omitted default differently from a
+function the caller passed.
+
 An `@deffun @inline` helper expands into its caller while resolving sibling
 helpers and omitted keyword defaults in its defining module. Explicit
 arguments resolve in the caller's module, as do statements after the call.
