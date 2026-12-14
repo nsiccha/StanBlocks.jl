@@ -64,18 +64,17 @@ catch e
     return false
 end
 
-# Locate the `stanc` binary. Resolution order:
-#   1. $STANC_PATH env var (explicit override)
-#   2. BridgeStan's shipped binary (bin/stanc relative to its source path)
-#   3. Error — callers should set $STANC_PATH or install BridgeStan.
+# Locate the `stanc` binary: `$STANC_PATH`, else the one in the BridgeStan tree
+# builds use. Where no build has run yet, install that tree and make its `stanc`
+# as the first build would. An existing binary needs neither, nor their locks.
 function _stanc_bin()
     haskey(ENV, "STANC_PATH") && return ENV["STANC_PATH"]
-    bs_path = BridgeStan.get_bridgestan_path(; download=false)
-    if !isempty(bs_path)
-        candidate = joinpath(bs_path, "bin", "stanc")
-        isfile(candidate) && return candidate
+    home = BridgeStan.get_bridgestan_path(; download=false)
+    if !isempty(home)
+        stanc = _toolchain_stanc(home)
+        Sys.isexecutable(stanc) && return stanc
     end
-    error("BridgeStan not loaded and STANC_PATH not set")
+    _ensure_toolchain_stanc(_bridgestan_build_home())
 end
 
 """
@@ -83,20 +82,29 @@ end
 
 Run the `stanc` compiler on `stan_code` (written to a temporary file) and
 return whether it accepted the code plus any compiler output (warnings,
-errors). Binary discovery: `\$STANC_PATH` env var → BridgeStan's
-`bin/stanc`. Errors if neither is available.
+errors).
+
+The compiler is `\$STANC_PATH` if set, else `bin/stanc` in BridgeStan's source
+directory: `\$BRIDGESTAN` if set, else BridgeStan's default one under
+`~/.bridgestan`. On first use on a host this installs what is missing of the
+default directory and its `stanc`, as [`stan_instantiate`](@ref
+StanBlocks.stan_instantiate) does, which needs network access once.
 """
 function stanc_check(stan_code::AbstractString; warn_pedantic::Bool=true)
     stanc = _stanc_bin()
-    io = IOBuffer()
     flags = warn_pedantic ? `--warn-pedantic` : ``
     # stanc writes the generated `<name>.hpp` beside its input, so compile inside
     # a private temporary directory: `mktempdir` removes the source and the C++
     # output together, also when stanc fails or throws.
-    ok = mktempdir() do dir
+    mktempdir() do dir
         stanfile = joinpath(dir, "model.stan")
         write(stanfile, stan_code)
-        success(pipeline(`$stanc $flags $stanfile`; stderr=io, stdout=io))
+        # stanc writes its messages straight into the file, complete once it
+        # exits. `success` does not await the task that fills an IOBuffer.
+        log = joinpath(dir, "stanc.log")
+        ok = open(log, "w") do io
+            success(pipeline(`$stanc $flags $stanfile`; stderr=io, stdout=io))
+        end
+        (ok=ok, output=read(log, String))
     end
-    (ok=ok, output=String(take!(io)))
 end

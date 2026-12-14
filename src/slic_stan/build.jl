@@ -279,6 +279,11 @@ end
 function _build_shared_targets(home, make_args)
     targets = _shared_build_targets(home, make_args)
     targets === nothing && return false
+    _make_shared_targets(home, make_args, targets)
+    true
+end
+
+function _make_shared_targets(home, make_args, targets)
     cmd = Cmd(`$(BridgeStan.get_make()) $make_args $targets`; dir=home)
     # make writes its log straight into the file, complete once it exits.
     mktemp() do path, io
@@ -287,7 +292,28 @@ function _build_shared_targets(home, make_args)
         error("Building the shared BridgeStan toolchain files failed!\nCommand: $cmd\n",
             "Output:\n", read(path, String))
     end
-    true
+end
+
+# `stanc` in the BridgeStan tree `home`. BridgeStan's sources do not ship it:
+# make downloads it for the first build, then marks it executable, so a file
+# that is not executable is still being written.
+const _STANC_TARGET = Sys.iswindows() ? "bin/stanc.exe" : "bin/stanc"
+_toolchain_stanc(home) = joinpath(home, _STANC_TARGET)
+
+# `_toolchain_stanc(home)`, made under the toolchain lock if it is missing.
+function _ensure_toolchain_stanc(home)
+    stanc = _toolchain_stanc(home)
+    _with_build_lock(_toolchain_lock_path(home); unwritable=() -> nothing) do
+        # Another process may have made it while this one waited for the lock.
+        Sys.isexecutable(stanc) && return
+        # The Makefile's rule is for `$(STANC)`, which the environment or
+        # `make/local` may point elsewhere: name the variable as well.
+        _make_shared_targets(home, ["STANC=$_STANC_TARGET"], [_STANC_TARGET])
+    end
+    Sys.isexecutable(stanc) || error("The BridgeStan tree ", home, " has no executable ",
+        _STANC_TARGET, ", and StanBlocks could not make one there. Set STANC_PATH to a ",
+        "stanc binary, or BRIDGESTAN to a BridgeStan tree that is writable or already has one.")
+    stanc
 end
 
 # For a toolchain tree this process may not write, which therefore cannot hold
