@@ -1397,6 +1397,21 @@ end
         return false
     end
 
+    # Build BridgeStan `make_args` for a provisioned Torsten tree (`~/.local/opt/torsten`).
+    # Resolving `realpath` keeps symlink targets distinct and appends `SRC=` when the
+    # tree carries matched BridgeStan sources (`bridgestan/src/`) beside `cmdstan/`.
+    function torsten_make_args(torsten::AbstractString)
+        root = realpath(torsten)
+        args = [
+            "STAN_THREADS=true",
+            "STAN=$root/cmdstan/stan/",
+            "MATH=$root/cmdstan/stan/lib/stan_math/",
+            "STANC=$root/cmdstan/bin/stanc",
+        ]
+        isdir(joinpath(root, "bridgestan", "src")) && push!(args, "SRC=$root/bridgestan/src/")
+        args
+    end
+
 
     # ──────────────────────────────────────────────────────────────────────────────
     # Module-level definitions needed by tests (structs, @deffun, sub-models, etc.)
@@ -8248,7 +8263,7 @@ The Torsten stanc and BridgeStan halves run only where the fleet Torsten build i
 provisioned (`~/.local/opt/torsten`).
 """
 @testitem "slic: Torsten functor pmx solvers emit the fixed-signature RHS" tags=[:slic, :stanc, :bridgestan, :torsten] setup=[StanBlocksImports, StanBlocksTestSetup] begin
-    using .StanBlocksTestSetup: stan_block
+    using .StanBlocksTestSetup: stan_block, torsten_make_args
 
     @deffun begin
         pmx_test_theta(cl::real, v::real, ka::real)::real[3] = begin
@@ -8476,10 +8491,43 @@ provisioned (`~/.local/opt/torsten`).
     @test occursin("real pred_ka_i = theta_ext[(theta_end + 3)];", stan_block(plate_code, "functions"))
     @test occursin(r"to_array_1d\(\[cl, v, pred_ka_i\[plate_i__pl_\d+\]\]'\)", plate_code)
 
+    mktempdir() do tmp
+        legacy = joinpath(tmp, "torsten-legacy")
+        matched = joinpath(tmp, "torsten-matched")
+        mkpath(legacy)
+        mkpath(joinpath(matched, "bridgestan", "src"))
+        legacy_root = realpath(legacy)
+        matched_root = realpath(matched)
+        expected_legacy = [
+            "STAN_THREADS=true",
+            "STAN=$legacy_root/cmdstan/stan/",
+            "MATH=$legacy_root/cmdstan/stan/lib/stan_math/",
+            "STANC=$legacy_root/cmdstan/bin/stanc",
+        ]
+        expected_matched = [
+            "STAN_THREADS=true",
+            "STAN=$matched_root/cmdstan/stan/",
+            "MATH=$matched_root/cmdstan/stan/lib/stan_math/",
+            "STANC=$matched_root/cmdstan/bin/stanc",
+            "SRC=$matched_root/bridgestan/src/",
+        ]
+        @test torsten_make_args(legacy) == expected_legacy
+        @test torsten_make_args(matched) == expected_matched
+        if !Sys.iswindows()
+            link = joinpath(tmp, "torsten")
+            symlink(legacy, link)
+            @test torsten_make_args(link) == expected_legacy
+            rm(link)
+            symlink(matched, link)
+            @test torsten_make_args(link) == expected_matched
+        end
+    end
+
     torsten = joinpath(homedir(), ".local/opt/torsten")
     if !isdir(torsten)
         @test_skip "Torsten build not provisioned at $torsten"
     else
+        torsten = realpath(torsten)
         tstanc = joinpath(torsten, "cmdstan/bin/stanc")
         for (label, code) in (codes..., "plate" => plate_code)
             result = withenv("STANC_PATH" => tstanc) do
@@ -8491,8 +8539,7 @@ provisioned (`~/.local/opt/torsten`).
 
         # The same one-compartment model through the ODE solver and the
         # closed-form one: log density and gradient agree to solver tolerance.
-        make_args = ["STAN_THREADS=true", "STAN=$torsten/cmdstan/stan/",
-            "MATH=$torsten/cmdstan/stan/lib/stan_math/", "STANC=$torsten/cmdstan/bin/stanc"]
+        make_args = torsten_make_args(torsten)
         ode = instantiate(pk_model(:(pmx_solve_rk45(pmx_test_rhs, 2, ta, aa, ra, ia, evid, cmt, addl, ss, th,
             rep_array(1.0, 2), rep_array(0.0, 2), 1e-10, 1e-10, 1000000))); make_args)
         closed = instantiate(pk_model(:(pmx_solve_onecpt(ta, aa, ra, ia, evid, cmt, addl, ss, th))); make_args)
