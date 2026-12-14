@@ -128,6 +128,120 @@ _closure_stan_expr(record) = StanExpr(record, StanType(
 # method.
 inline_body_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:types.closure}}) = type(head(x)).info.value
 
+# --- Captures as parameters of a Stan function ---
+# A Stan function reads nothing but its parameters, so a definition that receives
+# a closure takes the closure's captures as parameters (`func_args`), and a call
+# passes their values (`expand_call_args`). Inside the definition a capture is
+# that parameter. Its name and its sizes where the closure was written mean
+# nothing there: the callee may use the same names for its own arguments, sizes
+# and locals (snag `closure-capture-cc03b368`), and a submodel's `s` is `q_s` in
+# the model. `_capture_parameters` rebinds the closures a definition receives
+# accordingly, and a closure the definition hands on carries its parameters.
+
+# The captures of `f` in parameter order, by identity. A captured closure stands
+# for its own captures, and a value Stan never sees (a function, a type token)
+# takes no parameter. One variable is one parameter however many closures capture
+# it. It is identified by its name and the value it stands for, because two
+# scopes may each have an `s`.
+_capture_id(name, v) = (name, _template_key(v))
+_collect_captures!(acc, f::StanExpr2{<:types.closure}) = begin
+    for (name, v) in pairs(type(f).info.value.captures)
+        _collect_capture!(acc, name, v)
+    end
+    acc
+end
+_collect_capture!(acc, name, v) =
+    (always_inline(v) || get!(acc, _capture_id(name, v), v); nothing)
+_collect_capture!(acc, name, f::StanExpr2{<:types.closure}) = (_collect_captures!(acc, f); nothing)
+_captures(f) = _collect_captures!(OrderedDict{Tuple{Symbol,String},Any}(), f)
+# `f` with `g(id, value)` in place of each of those captures.
+_map_captures(g, f::StanExpr2{<:types.closure}) = begin
+    cl = type(f).info.value
+    captures = OrderedDict{Symbol,Any}(
+        name => _map_capture(g, name, v) for (name, v) in pairs(cl.captures))
+    _closure_stan_expr(merge(cl, (; captures)))
+end
+_map_capture(g, name, v) = always_inline(v) ? anon_expr(name, v) : g(_capture_id(name, v), v)
+_map_capture(g, name, f::StanExpr2{<:types.closure}) = _map_captures(g, f)
+
+# The closures among a definition's arguments, in order, a vararg pack's included.
+_closure_arguments!(acc, x) = acc
+_closure_arguments!(acc, f::StanExpr2{<:types.closure}) = push!(acc, f)
+_closure_arguments!(acc, xs::Union{Tuple,NamedTuple}) =
+    (for x in xs; _closure_arguments!(acc, x); end; acc)
+
+# `base`, or `base_1`, `base_2`, … when that name is taken. Takes the result.
+_fresh_name!(base, taken) = begin
+    name = base
+    i = 1
+    while name in taken
+        name = Symbol(base, :_, i)
+        i += 1
+    end
+    push!(taken, name)
+    name
+end
+
+# The arguments of a definition with each closure's captures replaced by the
+# parameters they become there. `body` is the source of the definition: a name it
+# mentions is an argument, a size, a local or a function it calls, and no
+# parameter may take it. Any other capture keeps its name.
+_capture_parameters(args::NamedTuple, body) = begin
+    closures = _closure_arguments!([], args)
+    isempty(closures) && return args
+    captures = OrderedDict{Tuple{Symbol,String},Any}()
+    foreach(f -> _collect_captures!(captures, f), closures)
+    isempty(captures) && return args
+    taken = Set{Symbol}()
+    for (name, v) in pairs(args)
+        push!(taken, name)
+        # A vararg pack `args...` is emitted as `args1`, `args2`, ….
+        v isa Tuple && union!(taken, (Symbol(name, i) for i in eachindex(v)))
+    end
+    _collect_all_syms!(body, taken)
+    params = Dict(id => _fresh_name!(first(id), taken) for id in keys(captures))
+    # A size that is itself captured (`v -> rep_vector(v, n) + w` with
+    # `w::vector[n]`) is read from its parameter.
+    sizes = Dict{String,Any}(last(id) => _captured(params[id], type(v)) for (id, v) in captures)
+    rebind(id, v) = _captured(params[id], _parameter_type(type(v), params[id], sizes, taken))
+    map(x -> _rebind_closures(rebind, x), args)
+end
+_rebind_closures(g, x) = x
+_rebind_closures(g, f::StanExpr2{<:types.closure}) = _map_captures(g, f)
+_rebind_closures(g, xs::Tuple) = map(x -> _rebind_closures(g, x), xs)
+
+# The type of a capture as a parameter `ref`. Its sizes are expressions of the
+# scope it was captured in. Each becomes one the definition can read, the same
+# for equal sizes: a named one keeps its name if that is free, and
+# `_capture_dim_binds` (functions.jl) binds it. A literal stays.
+_parameter_type(T::StanType, ref, sizes, taken; named=true) = begin
+    ct, nd = center_type(T), stan_ndim(T)
+    new = Any[_parameter_size(s, sizes) do e
+        named && e isa Symbol ? _fresh_name!(e, taken) :
+            string("dims(", _stan_reference(ref), ")[", stan_dim_index(ct, nd, i), "]")
+    end for (i, s) in enumerate(stan_size(T))]
+    fields = get(info(T), :arg_types, nothing)
+    fields === nothing && return remake(T, new...)
+    field(i) = _parameter_type(
+        fields[i], _is_transparent_record(T) ? ref : Symbol(ref, ".", i), sizes, taken; named=false)
+    arg_types = map(field, Tuple(1:length(fields)))
+    remake(T, new...; arg_types = fields isa NamedTuple ? NamedTuple{keys(fields)}(arg_types) : arg_types)
+end
+_parameter_size(f, s, sizes) = begin
+    e = s isa StanExpr ? expr(s) : s
+    e isa Integer ? s : get!(() -> _captured(f(e), StanType(types.int)), sizes, _template_key(s))
+end
+# How a size computed from captures relates to the definition's own sizes is not
+# known there, so a typed assignment leaves that comparison to Stan, which makes
+# it at run time (`_typed_assignment_dim_matches`, forward.jl).
+_captured(e, T) = StanExpr(e, remake(T; captured=true))
+_is_captured(x) = false
+_is_captured(x::StanExpr) = get(info(type(x)), :captured, false) || _is_captured(expr(x))
+_is_captured(x::CanonicalExpr) = any(_is_captured, x.args)
+# A one-field `@usertype` is emitted as its field.
+_is_transparent_record(T::StanType) = false
+_is_transparent_record(T::StanType{<:types.usertype}) = length(info(T).arg_types) == 1
+
 # --- Custom types via `@usertype` (tagged ntups) ---
 
 # `Foo(field_values...)`: dispatch on `tokenof{<:usertype}` head. Build a
@@ -212,30 +326,36 @@ _usertype_field(stmt, typename) =
 # `fetch_functions!` specialisation builds a `CanonicalExpr(closure, params...,
 # captures...)` shape that this `fundef` consumes — matching what a
 # `@deffun` UDF would consume but with the closure StanExpr at head and
-# the captures appended as trailing positional args.
+# the captures (`_closure_captures`) appended as trailing positional args.
 fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:types.closure}}) = _fundef(x, nothing)
 _fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:types.closure}}, context) = begin
     cl = type(head(x)).info.value
     arg_names = collect(cl.arg_names)
-    n_params = length(arg_names)
-    capture_names = collect(keys(cl.captures))
-    sig_names = vcat(arg_names, capture_names)
-    n_total = length(sig_names)
+    captures = _captures(head(x))
+    n_total = length(arg_names) + length(captures)
     @assert length(x.args) >= n_total "fundef(closure): expected ≥ $n_total args (params + captures), got $(length(x.args))."
 
     # Anonymise the call args (mirrors the `anon_deconstruct` path used
     # by `@deffun`-registered fundefs) so the body emits Stan code with
     # the function's parameter names rather than caller-side expressions.
-    info_nt = (;[name => x.args[i] for (i, name) in enumerate(sig_names)]...)
-    info = OrderedDict{Symbol,Any}(pairs(anon_info(info_nt)))
+    # The body reads a capture by its own name, so only the captures of a
+    # captured closure can need another one.
+    taken = Set{Symbol}()
+    _collect_all_syms!(cl.body, taken)
+    setdiff!(union!(taken, arg_names), keys(cl.captures))
+    params = Dict(id => _fresh_name!(first(id), taken) for id in keys(captures))
+    body_captures = type(_map_captures((id, v) -> anon_expr(params[id], v), head(x))).info.value.captures
+    args_nt = anon_info((;
+        (name => x.args[i] for (i, name) in enumerate(arg_names))...,
+        (params[id] => v for (id, v) in captures)...))
+    info = OrderedDict{Symbol,Any}(name => args_nt[name] for name in arg_names)
+    merge!(info, body_captures)
     _attach_trace_context!(info, context)
     info[:__mod__] = cl.mod
 
     body_with_return = ensure_xreturn(cl.body)
     body_block = forward!(canonical(body_with_return); info)
     rv_type = type(info[RV_NAME])
-
-    args_nt = (;[name => info[name] for name in sig_names]...)
 
     StanFunction3(
         "// lifted closure (id $(cl.id))\n",

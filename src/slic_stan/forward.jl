@@ -2209,7 +2209,8 @@ _typed_assignment_shape_key(x, aliases) = x
 
 _typed_assignment_dim_matches(declared::StanExpr, inferred::StanExpr, aliases) =
     isequal(_typed_assignment_shape_key(declared, aliases), _typed_assignment_shape_key(inferred, aliases)) ||
-    (hasvalue(declared) && hasvalue(inferred) && isequal(getvalue(declared), getvalue(inferred)))
+    (hasvalue(declared) && hasvalue(inferred) && isequal(getvalue(declared), getvalue(inferred))) ||
+    _is_captured(declared) || _is_captured(inferred)
 
 _typed_assignment_aliases(info::Union{AbstractDict,NamedTuple}) =
     get(info, :__size_alias_names__, NamedTuple())

@@ -4,6 +4,34 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.108
+
+- **A closure may capture a variable whose name the function it is passed to
+  also uses.** The captures of a closure become parameters of the Stan function
+  that receives it, and they kept the model's names there. A captured `a` passed
+  to `f(g, a::real, x)`, a captured `n` passed to `f(g, x::vector[n])`, or one
+  named like a local, a loop variable or a called function gave a duplicate
+  parameter or a redeclared variable: `stan_code` succeeded and stanc refused
+  the program (snag `closure-capture-cc03b368`). Such a capture now gets another
+  name in that function (`a_1`), at every function the closure is handed on to,
+  and in the functions of dotted calls, `reduce_sum`, value families and
+  `sequential_marginalize`. Every other capture keeps its name, and a variable
+  that several closures capture is still one parameter.
+
+  The same change makes these programs correct:
+  - Two variables that share a name, such as a model's `s` and a submodel's
+    `s`, captured by two closures of one call, are two parameters. They were
+    merged into one.
+  - A closure written in a submodel may capture the submodel's variables.
+  - A closure may capture another closure, also as a solver's right-hand side,
+    and a function may pass on a closure that calls the one it received.
+  - A captured `w::vector[n]` keeps its own length in a function with an `n` of
+    its own. A local that held `g(x)` was declared with the function's `n`, so
+    Stan stopped with a size mismatch when the two differed.
+  - A typed local such as `out::vector[n] = g(x)` accepts a result sized by a
+    capture. Stan compares the two lengths when it runs. Before, the program was
+    refused unless both sizes happened to have the same name.
+
 ## v0.2.107
 
 - **`stanc_check` works before anything was built on a host.** BridgeStan's
