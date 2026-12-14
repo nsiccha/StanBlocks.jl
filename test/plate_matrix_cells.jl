@@ -402,6 +402,7 @@ end
 end
 
 @testitem "slic: a plate cell binds a per-subject pmx solve result" tags=[:slic, :plate, :ragged, :regression, :stanc, :bridgestan, :torsten] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: torsten_make_args
     using LogDensityProblems
     @deffun pmx_cell_theta(cl::real, v::real, ka::real)::real[3] = begin
         th::real[3]
@@ -457,6 +458,7 @@ end
     if !isdir(torsten)
         @test_skip "Torsten build not provisioned at $torsten"
     else
+        torsten = realpath(torsten)
         tstanc = joinpath(torsten, "cmdstan/bin/stanc")
         for m in (bound, inline)
             result = withenv("STANC_PATH" => tstanc) do
@@ -465,8 +467,7 @@ end
             result.ok || @info "Torsten stanc rejected" result.output
             @test result.ok
         end
-        make_args = ["STAN_THREADS=true", "STAN=$torsten/cmdstan/stan/",
-            "MATH=$torsten/cmdstan/stan/lib/stan_math/", "STANC=$torsten/cmdstan/bin/stanc"]
+        make_args = torsten_make_args(torsten)
         pb, pi = instantiate(bound; make_args), instantiate(inline; make_args)
         for q in ([0.1, -0.2, 0.05, -0.3], [-0.3, 0.2, 0.4, 0.1])
             lb, gb = LogDensityProblems.logdensity_and_gradient(pb, q)
