@@ -4,6 +4,21 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.105
+
+- **An integer array may share one scalar `ordered_logistic` predictor.**
+  `y ~ ordered_logistic(0, c)` with `y::int[n]`, an intercept-only ordinal
+  model, or `ordered_logistic(eta, c)` with a scalar `eta`, now compiles. It
+  failed to transpile (`tracetype not defined for y_gen …
+  ordered_logistic_rng(::array[] tokenof, ::int, ::vector)`). Stan takes a
+  scalar predictor only beside a scalar outcome, so the density, the pointwise
+  `y_likelihood` (one entry per observation) and the sized draw each gain an
+  overload that repeats the predictor over the observations. The same overloads
+  serve a ragged observation, `weighted(ordered_logistic, w, eta, c)` and a
+  prior-only `z::int[n] ~ ordered_logistic(eta, c)`. Programs with a vector
+  predictor or a scalar outcome are unchanged (snag
+  `transpiling-a-br-4ceb7247`).
+
 ## v0.2.104
 
 - **StanBlocks accepts ReactiveKernels 0.2.** The `[compat]` bound of the

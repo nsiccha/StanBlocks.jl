@@ -1795,6 +1795,24 @@ import Statistics
     # Token form delegates to the explicit-loop form above — no guard (todo 19n8abc).
     "Draw one ordered-logistic category per predictor using the shared cutpoints."
     ordered_logistic_rng(int[n], eta::vector[n], c::vector[m])::int[n] = ordered_logistic_rng(eta, c)
+    # One scalar predictor shared by n observations (`y ~ ordered_logistic(0, c)`,
+    # an intercept-only ordinal model). Stan takes a scalar predictor only beside a
+    # scalar outcome: it has no `ordered_logistic_lpmf(array[] int, real, vector)`,
+    # unlike `ordered_probit_lpmf`, and no vectorized rng at all. So the density
+    # needs an overload as much as the two generated-quantities companions do; the
+    # draw alone transpiles into a program stanc rejects (snag
+    # `transpiling-a-br-4ceb7247`). All three repeat the predictor and reuse the
+    # vector forms, whose loops run zero times on empty data. No `@lhs`: an untyped
+    # fresh `z ~ ordered_logistic(eta, c)` stays one category.
+    "Sum the ordered logistic log probabilities of observations that share one scalar predictor."
+    ordered_logistic_lpmf(y::int[n], eta::real, c::vector[m])::real =
+        ordered_logistic_lpmf(y, rep_vector(eta, n), c)
+    "Return one normalized ordered logistic log probability per observation, with one scalar predictor shared by all."
+    ordered_logistic_lpmfs(y::int[n], eta::real, c::vector[m])::vector[n] =
+        ordered_logistic_lpmfs(y, rep_vector(eta, n), c)
+    "Draw n independent ordered-logistic categories that share one scalar predictor and the cutpoints."
+    ordered_logistic_rng(int[n], eta::real, c::vector[m])::int[n] =
+        ordered_logistic_rng(rep_vector(eta, n), c)
     # Single native arg — same immunity as the 1-arg loops (todo 19n8abc):
     # no `n == 0` guard. The `to_vector` is load-bearing: the vectorized
     # native returns `array[] real`, so without it stanc rejects the helper
