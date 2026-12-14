@@ -3063,13 +3063,10 @@ expand_inline_or_trace(x::CanonicalExpr{<:_NaryConcat}; info) =
         sum(sequential_marginalize_lpdfs(y, b0, predict, observe, simulate))
     "Return one conditional log probability per time step from a user-supplied predict/update filter, integrating out the latent states."
     sequential_marginalize_lpdfs(y::anything[T], b0, predict, observe, simulate)::vector[T] = begin
-        # Internal locals are `sm_`-prefixed so they never collide with a hoisted
-        # closure capture: predict/observe/simulate close over model variables
-        # whose names the user chose, and those captures become positional Stan
-        # parameters of THIS generated UDF (func_args). A bare `r`/`b`/`t` here
-        # would clash with a capture of the same name ("Identifier r is already
-        # in use"). The `sm_` prefix keeps the body hygienic against any
-        # realistic capture name.
+        # The `sm_` prefix only tells these locals apart from the model's names in
+        # the emitted Stan. predict/observe/simulate may capture a variable of any
+        # name: one the body uses gets another as a parameter
+        # (`_capture_parameters`, closures.jl).
         sm_ll::vector[T]
         sm_b = b0
         for sm_t in 1:T
@@ -3084,7 +3081,6 @@ expand_inline_or_trace(x::CanonicalExpr{<:_NaryConcat}; info) =
     # guard (audit todo 19n8abc). Same for the `kalman` / `hmm_forward` draws.
     "Simulate an observation series by alternating prediction and simulation from the initial belief."
     sequential_marginalize_rng(vector[T], b0, predict, observe, simulate)::vector[T] = begin
-        # See `_lpdfs` above: `sm_`-prefixed locals stay clear of hoisted captures.
         sm_yy::vector[T]
         sm_b = b0
         for sm_t in 1:T
@@ -3214,8 +3210,7 @@ end
 # unifies from the declared `rho::vector[K]` / `Gamma::matrix[K,K]` dims (the
 # kalman pattern — no capture scoping work). `Gamma` is row-stochastic
 # (`Gamma[m,n] = p(zₜ=n | zₜ₋₁=m)`), matching Stan's `hmm_marginal` convention.
-# Internal locals are `hmm_`-prefixed (the `sm_` hygiene rationale in
-# `sequential_marginalize`: a capture named `r`/`b`/`t` must never collide).
+# Internal locals are `hmm_`-prefixed, as `sequential_marginalize`'s are `sm_`.
 # DISCRETE observations use the SAME bare spelling (`y ~ hmm_forward(…)`): Stan
 # resolves a bare `~` to the `_lpdf`/`_lpmf` specialization by the variate type
 # itself. The `hmm_forward_lpmf` wrapper below exists so the fetch can pull the
@@ -6231,8 +6226,8 @@ _pmx_adapter_call(x, cl; info) = begin
         here = filter(c -> c.slot === slot, caps)
         isempty(here) && continue
         order, packed[slot] = _pmx_pack(here)
-        a = names[slot] = _pmx_fresh(Symbol(slot, :_ext), taken)
-        o = _pmx_fresh(Symbol(slot, :_end), taken)
+        a = names[slot] = _fresh_name!(Symbol(slot, :_ext), taken)
+        o = _fresh_name!(Symbol(slot, :_end), taken)
         push!(prologue, :($o = size($a) - $(sum(c -> c.len, order))))
         get(user, slot, nothing) in referenced && push!(prologue, :($(user[slot]) = $a[1:$o]))
         first = 1
@@ -6242,7 +6237,7 @@ _pmx_adapter_call(x, cl; info) = begin
         end
     end
     for slot in slots
-        haskey(names, slot) || (names[slot] = _pmx_fresh(slot, taken))
+        haskey(names, slot) || (names[slot] = _fresh_name!(slot, taken))
     end
     adapter = _closure_stan_expr((
         arg_names = Tuple(names[s] for s in slots),
@@ -6345,16 +6340,6 @@ _pmx_unpack(::Type{<:types.row_vector}, dims, a, o, first) =
 _pmx_unpack(::Type{<:types.matrix}, (m, n), a, o, first) =
     :(to_matrix($(_pmx_segment(a, o, first, m * n)), $m, $n))
 _pmx_segment(a, o, first, len) = :($a[($o + $first):($o + $(first + len - 1))])
-_pmx_fresh(base, taken) = begin
-    name = base
-    i = 1
-    while name in taken
-        name = Symbol(base, :_, i)
-        i += 1
-    end
-    push!(taken, name)
-    name
-end
 _pmx_theta_with(theta, ::Nothing) = theta
 # Torsten refuses an empty `theta` ("the number of parameters per event is 0"),
 # so a short closure with nothing to pack gets a placeholder it never reads.
@@ -6434,8 +6419,6 @@ _fundef_by_head(::typeof(jbroadcasted), x::CanonicalExpr{typeof(jbroadcasted)}, 
     inf = _jb_infer(x, context)
     k = length(inf.dargs)
     argnames = [Symbol("x", i) for i in 1:k]
-    f_ph = anon_expr(:f, inf.f)
-    arg_phs = [anon_expr(argnames[i], inf.dargs[i]) for i in 1:k]
     n_expr = StanExpr(:n, StanType(types.int, ()))
     # `nameof` gives the parseable type-token symbol for the body decl / return:
     # `:int`, `:vector`, or `:bool` (which renders as `int`). All are valid tokens.
@@ -6450,16 +6433,14 @@ _fundef_by_head(::typeof(jbroadcasted), x::CanonicalExpr{typeof(jbroadcasted)}, 
         Expr(:for, :(i = 1:n), Expr(:block, :(rv[i] = f($(slices...))))),
         :rv,
     )
-    info = OrderedDict{Symbol,Any}(:f => f_ph, :n => n_expr)
-    for i in 1:k
-        info[argnames[i]] = arg_phs[i]
-    end
+    args = anon_formals((; f=inf.f, (argnames[i] => inf.dargs[i] for i in 1:k)...), body_ast)
+    info = OrderedDict{Symbol,Any}(pairs(args))
+    info[:n] = n_expr
     _attach_trace_context!(info, context)
     info[:__mod__] = parentmodule(typeof(jbroadcasted))
     n_decl = string("int n = dims(", argnames[inf.ai], ")[1];")
     StanFunction3(
-        "", StanType(inf.container, (n_expr,)), _jb_parent(inf.f),
-        (; f=f_ph, (argnames[i] => arg_phs[i] for i in 1:k)...),
+        "", StanType(inf.container, (n_expr,)), _jb_parent(inf.f), args,
         [n_decl, forward!(canonical(ensure_xreturn(body_ast)); info)],
     )
 end
@@ -6649,9 +6630,14 @@ reduce_sum_args!(x::StanExpr; d) = begin
     d[end][2]
 end
 reduce_sum_args!(x::Tuple; d) = reduce_sum_args!.(x; d)
+# The arguments of the two generated functions, whose own names are `arg1`, `arg2`, ….
+_reduce_sum_formals(args, n) = values(_capture_parameters(
+    (; (Symbol("arg", i) => a for (i, a) in enumerate(args))...), Expr(:tuple, (Symbol("arg", i) for i in 1:n)...)))
+_n_leaves(x::StanExpr2{<:types.tup}) = sum(T -> _n_leaves(StanExpr(:_, T)), type(x).info.arg_types; init=0)
+_n_leaves(_) = 1
 fundef_by_head(::typeof(reduce_sum_reconstruct), x::CanonicalExpr{typeof(reduce_sum_reconstruct)}) = if any(_is_tup_arg, x.args) 
     deconstructed_args = []
-    reconstructed_args = reduce_sum_args!(x.args; d=deconstructed_args)
+    reconstructed_args = reduce_sum_args!(_reduce_sum_formals(x.args, sum(_n_leaves, x.args)); d=deconstructed_args)
     StanFunction3(
         "// Work around https://github.com/stan-dev/math/issues/3041\n", 
         StanType(types.real),
@@ -6670,7 +6656,8 @@ reduce_sum_args2!(x::StanExpr; d) = push!(d, x)
 fundef_by_head(::typeof(reduce_sum_deconstruct), x::CanonicalExpr{typeof(reduce_sum_deconstruct)}) = begin 
     deconstructed_args = []
     original_args = [
-        Symbol("arg", i)=>anon_expr(Symbol("arg", i), x.args[i]) for i in eachindex(x.args)
+        Symbol("arg", i)=>anon_expr(Symbol("arg", i), a)
+        for (i, a) in enumerate(_reduce_sum_formals(x.args, length(x.args)))
     ]
     reduce_sum_args2!.(last.(original_args); d=deconstructed_args)
     StanFunction3(

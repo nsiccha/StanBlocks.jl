@@ -628,53 +628,29 @@ end
 StanFunction3(docstring, rv_type, parent, args, body) =
     StanFunction3(docstring, rv_type, parent, args, body, nothing)
 
-# A closure captured a sized value (e.g. a `matrix A`) whose type still carries
-# its ORIGINAL model-scope dim symbols (`A_m`, `A_n`). `func_args` hoists that
-# capture into the receiver UDF's signature as a bare `matrix A` — but Stan
-# function parameters are unsized, so those dim symbols are NOT in scope inside
-# the body. A belief size derived from the capture (`vector[A_m] bp = A * b;`)
-# then references an out-of-scope symbol and stanc rejects it. Declared args
-# avoid this because their dims are materialized (`int T = dims(y)[1];`, via
-# `fun_sizes`); hoisted captures never pass through that machinery.
-#
-# Bind the referenced capture dims ONCE at the body top, mirroring the
-# declared-arg preamble: `int A_m = dims(A)[1];`. Only bare-Symbol dims (a
-# literal or an already-`dims(...)` size needs nothing), only those actually
-# referenced in the rendered body (no dead locals), deduped across every
-# closure arg (predict + observe may share a captured `A`) and never
-# re-declaring a dim the body already binds. Non-capturing functions produce no
-# binds, so their output is byte-identical to before.
+# A Stan function parameter has no sizes, so a size of a captured value (a closed
+# over `matrix A`) is read from the parameter at the body top, once and only when
+# the body uses it: `int A_m = dims(A)[1];`, as the preamble does for a declared
+# argument. `_capture_parameters` (closures.jl) chose names the definition does
+# not use otherwise. A size that is a parameter itself (a captured `m`) is in
+# scope already.
 _capture_dim_binds(f::StanFunction3) = begin
-    # Cheap first pass, no body render: every bare-Symbol dim of a sized closure
-    # capture is a candidate `int <dim> = dims(<cap>)[<i>];`, deduped by dim name
-    # (a capture shared by two closures binds once). A non-capturing function has
-    # no candidates and returns immediately, so its render is untouched.
-    cands = Pair{Symbol,String}[]
-    seen = Set{Symbol}()
-    for (_, v) in pairs(f.args)
-        v isa StanExpr2{<:types.closure} || continue
-        for (k, cap) in pairs(type(v).info.value.captures)
-            cap isa StanExpr || continue
-            for (i, sz) in enumerate(stan_size(cap))
-                e = expr(sz)
-                (e isa Symbol && !(e in seen)) || continue
-                push!(seen, e)
-                axis = stan_dim_index(center_type(cap), stan_ndim(cap), i)
-                push!(cands, e => string("int ", _stan_identifier(e), " = dims(", _stan_reference(k), ")[", axis, "];"))
-            end
-        end
+    # Cheap first pass, no body render: a function with no sized capture has no
+    # candidates and returns immediately.
+    captures = OrderedDict{Tuple{Symbol,String},Any}()
+    foreach(c -> _collect_captures!(captures, c), _closure_arguments!([], f.args))
+    cands = OrderedDict{Symbol,String}()
+    params = Set{Any}(expr(v) for v in values(captures))
+    for v in values(captures), (i, sz) in enumerate(stan_size(v))
+        e = expr(sz)
+        (e isa Symbol && !(e in params)) || continue
+        axis = stan_dim_index(center_type(v), stan_ndim(v), i)
+        get!(() -> string("int ", _stan_identifier(e), " = dims(", _stan_reference(expr(v)), ")[", axis, "];"), cands, e)
     end
     isempty(cands) && return String[]
-    # Second pass keeps only dims actually referenced in the body, and never a
-    # dim the body already binds (defensive against a signature-dim collision).
     body_str = sprint(io0 -> show(StanIO(io0), StanBlock(Symbol(), f.body)))
-    binds = String[]
-    for (e, bind) in cands
-        occursin(Regex("\\b" * string(_stan_identifier(e)) * "\\b"), body_str) || continue
-        occursin(Regex("\\bint\\s+" * string(_stan_identifier(e)) * "\\b"), body_str) && continue
-        push!(binds, bind)
-    end
-    binds
+    String[bind for (e, bind) in cands
+           if occursin(Regex("\\b" * string(_stan_identifier(e)) * "\\b"), body_str)]
 end
 
 function Base.show(io::IO, f::StanFunction3)
@@ -3318,7 +3294,7 @@ begin
             :block,
             analyze_actual_sizes,
             deconstruct.args...,
-            :(info = $merge($anon_info(info), (; __size_alias_names__ = (; $actual_sizes.fun_size_alias_names...)))),
+            :(info = $merge($anon_formals(info, $(QuoteNode(body))), (; __size_alias_names__ = (; $actual_sizes.fun_size_alias_names...)))),
             _hygienic_rebind(local_of, :info, sig_names, keys(fun_sizes)),
             :(info = $OrderedDict{Symbol,Any}($pairs(info)))
         )
@@ -3800,6 +3776,9 @@ Base.@nospecializeinfer anon_canonical(@nospecialize(x::CanonicalExpr), tok) =
 anon_canonical(x::CanonicalExpr{Colon}, tok) = x   # needs real args for range size
 anon_canonical(x::BlockExpr, tok) = x               # args is Vector, not Tuple
 anon_canonical(x::CanonicalExprV{:nt}, tok) = x     # preserve named tuple structure
+# The arguments of a definition as its body sees them, with the captures of the
+# closures among them as parameters (`_capture_parameters`, closures.jl).
+anon_formals(args::NamedTuple, body) = anon_info(_capture_parameters(args, body))
 anon_info(x::NamedTuple) = (;[
     key=>anon_expr(key, value)
     for (key, value) in pairs(x)
@@ -3820,12 +3799,10 @@ anon_expr(key, x::StanExpr) = StanExpr(key, StanType(center_type(x), ([
     for (i, s) in enumerate(stan_size(x))
 ]...,)))
 anon_expr(key, x::StanExpr2{<:types.func}) = StanExpr(type(x).info.value, type(x))
-# Closures have no Stan-side existence (always_inline), but their full
-# `StanType{<:types.closure}` — including `info.value = closure_record` —
-# must reach the receiver UDF body so `inline_body` dispatch can pull the
-# record off and substitute. The anon `expr` is the param name as a
-# Symbol; the type is preserved verbatim.
-anon_expr(key, x::StanExpr2{<:types.closure}) = StanExpr(key, type(x))
+# Closures have no Stan-side existence (always_inline), but the record must reach
+# the receiver UDF body so `inline_body` dispatch can pull it off the type and
+# substitute. The formal's name is not used: the closure is the value.
+anon_expr(key, x::StanExpr2{<:types.closure}) = _closure_stan_expr(type(x).info.value)
 # Sized type tokens expose their dims as tuple fields of the Stan arg (e.g.
 # `name.1`, `name.2`) so the function body can reference them by the original
 # Julia name via `int n = name.1;` preamble (see @deffun `fun_sizes`).
@@ -4022,14 +3999,11 @@ for (f, nm) in ((length, "num_elements"), (minimum, "min"), (maximum, "max"), (a
     @eval _spells_stan_library(::typeof($f)) = true
 end
 func_args(args::NamedTuple) = begin
-    # Dedup captured params by NAME across all closure args. A captured model
-    # variable is the same value whichever closure captured it, so it must be
-    # threaded exactly once; otherwise a UDF receiving two closures that capture
-    # the same variable (e.g. a `sequential_marginalize` observe/simulate pair both closing
-    # over `sigma`) emits duplicate parameter identifiers and stanc rejects it
-    # ("All function arguments must have distinct identifiers"). `expand_call_args`
-    # performs the matching dedup so definition and call stay positionally aligned.
-    seen = Set{Symbol}()
+    # A capture is threaded once, whichever closures capture it (a
+    # `sequential_marginalize` observe/simulate pair both closing over `sigma`).
+    # `expand_call_args` drops the same repeats from a call, so the definition and
+    # the call stay positionally aligned.
+    seen = Set{Tuple{Symbol,String}}()
     parts = []
     for (k, v) in pairs(args)
         parts = vcat(parts, _dedup_func_args!(seen, k, v))
@@ -4037,27 +4011,30 @@ func_args(args::NamedTuple) = begin
     Join(parts, ", ")
 end
 func_args(arg::Pair) = func_args(arg...)
-_dedup_func_args!(seen::Set{Symbol}, name, x::StanExpr2{<:types.closure}) = begin
-    rv = String[]
-    for (k, v) in pairs(type(x).info.value.captures)
-        (k in seen) && continue
-        push!(seen, k)
-        push!(rv, sigtype(v) * " " * string(_stan_identifier(k)))
-    end
-    rv
-end
-_dedup_func_args!(seen::Set{Symbol}, name, value) = func_args(name, value)
-func_args(name, ::StanExpr2{<:types.func}) = []
-# Closure phase 2: a closure passed to a Stan-emitted UDF lifts its
-# captures into positional args appended to the receiver's signature.
-# Each captured StanExpr's `expr` is a Symbol (e.g. `:shift`) that already
-# matches the body's reference (the capture was substituted verbatim into
-# the body), so naming the new Stan arg by the same Symbol makes the body
-# resolve naturally inside the function scope.
-func_args(name, x::StanExpr2{<:types.closure}) = [
-    sigtype(v) * " " * string(_stan_identifier(k))
-    for (k, v) in pairs(type(x).info.value.captures)
+# Closure phase 2: a closure passed to a Stan-emitted UDF lifts its captures into
+# positional args at its place in the receiver's signature. In the definition each
+# capture is the parameter it became (`_capture_parameters`, closures.jl).
+_dedup_func_args!(seen, name, f::StanExpr2{<:types.closure}) = [
+    sigtype(v) * " " * string(_stan_identifier(expr(v))) for v in _new_captures!(seen, f)
 ]
+_dedup_func_args!(seen, name, value) = func_args(name, value)
+# The elements of a vararg pack are numbered as `anon_expr(key, ::Tuple)` numbers them.
+_dedup_func_args!(seen, name, values::Tuple) = begin
+    parts = []
+    idx = 0
+    for v in values
+        idx += !always_inline(v)
+        parts = vcat(parts, _dedup_func_args!(seen, Symbol(name, idx), v))
+    end
+    parts
+end
+# The captures of `f` that no earlier closure of the same argument list passed.
+_new_captures!(seen, f) = begin
+    captures = filter(((id, _),) -> !(id in seen), _captures(f))
+    union!(seen, keys(captures))
+    collect(values(captures))
+end
+func_args(name, ::StanExpr2{<:types.func}) = []
 # Call-site arg expansion: when a closure flows into a `:call` CanonicalExpr's
 # args, render its captures in place. Stan-side, the receiver's signature
 # already absorbs the captures via `func_args` above; call-site arg lists
@@ -4066,24 +4043,14 @@ func_args(name, x::StanExpr2{<:types.closure}) = [
 # splice each capture value as a positional arg.
 expand_call_args(args) = begin
     rv = Any[]
-    seen = Set{Symbol}()
+    seen = Set{Tuple{Symbol,String}}()
     for a in args
         _splat_or_keep!(rv, seen, a)
     end
     rv
 end
-# Dedup capture VALUES by capture name, mirroring `func_args`'s definition-side
-# dedup so a UDF receiving multiple closures that share a captured variable gets
-# that value threaded exactly once, keeping call and signature aligned.
-_splat_or_keep!(rv, seen::Set{Symbol}, a::StanExpr2{<:types.closure}) = begin
-    for (k, v) in pairs(type(a).info.value.captures)
-        (k in seen) && continue
-        push!(seen, k)
-        push!(rv, v)
-    end
-    nothing
-end
-_splat_or_keep!(rv, seen::Set{Symbol}, a) = (push!(rv, a); nothing)
+_splat_or_keep!(rv, seen, f::StanExpr2{<:types.closure}) = (append!(rv, _new_captures!(seen, f)); nothing)
+_splat_or_keep!(rv, seen, a) = (push!(rv, a); nothing)
 # What `Base.show(::CanonicalExpr)` (and its `<:ODESolver` / `<:ReduceSumFunction`
 # specialisations) want as the rendered Stan-side arg list: closures expanded
 # to their capture values, then `always_inline`-typed StanExprs (functions,
@@ -4095,7 +4062,7 @@ stan_call_args(args) = filter(!always_inline, expand_call_args(args))
 # trailing args, since `expand_call_args` only operates on the rendered
 # args list and the function-position arg gets folded into the receiver
 # name instead).
-_closure_captures(f::StanExpr2{<:types.closure}) = Tuple(values(type(f).info.value.captures))
+_closure_captures(f::StanExpr2{<:types.closure}) = Tuple(values(_captures(f)))
 _closure_captures(_) = ()
 # 0-dim tokens: no Stan-side arg. 1-dim tokens: a plain `int` (Stan has no
 # 1-element tuple type). N>1-dim tokens: pack dims into a single

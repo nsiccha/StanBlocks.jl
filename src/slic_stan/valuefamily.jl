@@ -826,11 +826,13 @@ _value_lift(udf::ValueUDF, o::ValueUDFOverload, x::CanonicalExpr, context) = beg
     if o.vararg !== nothing
         named = merge(named, (; Symbol(o.vararg) => Tuple(actuals[nfixed+1:end])))
     end
-    for (name, value) in pairs(anon_info(named))
+    # The emitted function declares its sizes too, whether the body reads them or not.
+    used = Expr(:block, o.body, keys(sizes.fun_sizes)...)
+    for (name, value) in pairs(anon_formals(named, used))
         scope[name] = value
     end
     # Size names bind as FRESH `StanExpr`s keyed by name — exactly what the
-    # generated deconstruct-then-`anon_info` produces (`anon_expr(key, size)`
+    # generated deconstruct-then-`anon_formals` produces (`anon_expr(key, size)`
     # is `StanExpr(key, int)` whichever formal carried the size). Binding a
     # formal's `dims(name)[i]` placeholder instead would leak the LAST
     # formal's access into body references (`for i in 1:n` emitting
