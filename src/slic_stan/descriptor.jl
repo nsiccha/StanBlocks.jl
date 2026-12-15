@@ -553,7 +553,18 @@ _plate_layout_value(x::Symbol, env, mod) = begin
     bound isa StanExpr && hasvalue(bound) && return getvalue(bound)
     bound isa StanExpr ? _plate_layout_value(bound, env, mod) : bound
 end
-_plate_layout_value(x::StanExpr, env, mod) = begin
+# A traced row vector evaluates to a plain Julia vector (`to_row_vector(w)`,
+# `X[i, :]`, a data row), which every later operation would read as a column.
+# Hold it as a row (`_julia_row`, functions.jl) so `rep_matrix`, `append_row`,
+# `r * v`, `cols` and the rows_/columns_ products see Stan's orientation (todo
+# `1xk2in0`; 0.2.103 did this for `rep_matrix` alone). `_scope_value` hands the
+# result back as a plain vector.
+_plate_layout_value(x::StanExpr, env, mod) =
+    _native_container_kind(x) === :row_vector ? _plate_layout_row(_plate_layout_value_of(x, env, mod)) :
+        _plate_layout_value_of(x, env, mod)
+_plate_layout_row(x::Union{AbstractVector,LinearAlgebra.AdjOrTransAbsVec}) = _julia_row(x)
+_plate_layout_row(x) = x
+_plate_layout_value_of(x::StanExpr, env, mod) = begin
     e = expr(x)
     if e isa Symbol && haskey(env, e)
         bound = env[e]
@@ -637,14 +648,7 @@ end
 _plate_layout_value(x::CanonicalExpr, env, mod) = begin
     args = map(a -> _plate_layout_value(a, env, mod), x.args)
     kwargs = (; (k => _plate_layout_value(v, env, mod) for (k, v) in pairs(x.kwargs))...)
-    f = head(x)
-    # Both to_row_vector(w) and X[i, :] can evaluate to plain Julia vectors.
-    # Recover the traced orientation only when rep_matrix repeats a row.
-    if f === builtin.rep_matrix && length(args) == 2 && args[1] isa AbstractVector &&
-            _native_container_kind(x.args[1]) === :row_vector
-        args = (_julia_as_row(args[1]), args[2])
-    end
-    _plate_layout_call(f, mod, args...; kwargs...)
+    _plate_layout_call(head(x), mod, args...; kwargs...)
 end
 # A value conditional (`cond ? a : b`, `a && b`, `a || b`) is Stan's own lazy
 # operator, not a function: evaluate only the operands Stan evaluates, so an
@@ -821,7 +825,7 @@ end
 _scope_value(scope, x) = begin
     haskey(scope.native, x) && return scope.native[x]
     foreach(name -> _scope_bind!(scope, name), _plate_layout_names!(Set{Symbol}(), x))
-    _plate_layout_value(x, scope.env, scope.mod)
+    _julia_external(_plate_layout_value(x, scope.env, scope.mod))
 end
 
 # Run the statements that define transformed-data `name` and the names written

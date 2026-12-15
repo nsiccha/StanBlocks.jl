@@ -723,10 +723,34 @@ end
 # `args...` is compiled as a widened `Vararg` once it is longer than the method
 # table's other signatures.  No compatibility shim takes keywords, so a keyword
 # call goes to the resolved binding.
-struct _JuliaCallScope{M} end
+#
+# `Rows` is `true` in the scope of a `@juliacompat` method's own body, where a
+# Stan row vector is held as a row (`_julia_row`, below); the source recorded
+# for ReactiveKernels and every `Module` scope keep `false`, and with it the
+# plain vectors they always had (todo `1xk2in0`).
+struct _JuliaCallScope{M,Rows} end
+_JuliaCallScope{M}() where {M} = _JuliaCallScope{M,false}()
 const _JuliaScope = Union{Module,_JuliaCallScope}
+const _JuliaRowScope = _JuliaCallScope{<:Any,true}
+# The scopes in which a value may be held as a row (`_julia_row`): a body's own,
+# and descriptor evaluation's.
+const _JuliaOrientedScope = Union{Module,_JuliaRowScope}
 _jcall_callee(mod::Module, ::Val{name}) where {name} = getglobal(mod, name)
 _jcall_callee(::_JuliaCallScope{M}, ::Val{name}) where {M,name} = getglobal(M, name)
+# In a body's own scope another helper's result is a row again when that helper
+# declares a `row_vector` result (`_julia_returns_row`, which `@juliacompat`
+# defines for it): its method hands its caller a plain vector, as it hands
+# every caller.
+struct _JuliaRowCall{F}
+    f::F
+end
+_jcall_callee(::_JuliaCallScope{M,true}, ::Val{name}) where {M,name} = _JuliaRowCall(getglobal(M, name))
+(c::_JuliaRowCall)(args::Vararg{Any,N}) where {N} = _julia_called(c.f, c.f(args...), args...)
+Core.kwcall(kwargs::NamedTuple, c::_JuliaRowCall, args::Vararg{Any,N}) where {N} =
+    _julia_called(c.f, c.f(args...; kwargs...), args...)
+_julia_called(f, result, args::Vararg{Any,N}) where {N} =
+    _julia_returns_row(f, args...) ? _julia_row(result) : result
+_julia_returns_row(f, args::Vararg{Any,N}) where {N} = false
 jcall(f, args::Vararg{Any,N}) where {N} = f(args...)
 jcall(tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N} =
     _jcall_callee(scope, tag)(args...)
@@ -755,12 +779,20 @@ function _julia_elementwise(tag::Val, scope, args::Vararg{Any,N}) where {N}
     Base.afoldl((ref, x) -> _julia_matching_container(tag, ref, x), nothing, args...)
     jcall.(Ref(tag), Ref(scope), args...)
 end
+function _julia_elementwise(tag::Val, scope::_JuliaOrientedScope, args::Vararg{Any,N}) where {N}
+    Base.afoldl((ref, x) -> _julia_matching_container(tag, ref, x), nothing, args...)
+    _julia_rowwise(jcall.(Ref(tag), Ref(scope), args...), args...)
+end
 
 for f in (:+, :-)
     bf = getproperty(Base, f)
     @eval begin
         jcall(::Val{$(QuoteNode(f))}, ::_JuliaScope, x::AbstractArray, y::Number) = $bf.(x, y)
         jcall(::Val{$(QuoteNode(f))}, ::_JuliaScope, x::Number, y::AbstractArray) = $bf.(x, y)
+        jcall(::Val{$(QuoteNode(f))}, ::_JuliaOrientedScope, x::AbstractArray, y::Number) =
+            _julia_rowwise($bf.(x, y), x, y)
+        jcall(::Val{$(QuoteNode(f))}, ::_JuliaOrientedScope, x::Number, y::AbstractArray) =
+            _julia_rowwise($bf.(x, y), x, y)
     end
 end
 
@@ -772,6 +804,8 @@ for (f, bf) in ((Symbol(".+"), +), (Symbol(".-"), -), (Symbol(".*"), *),
                 (Symbol(".<"), <), (Symbol(".<="), <=),
                 (Symbol(".>"), >), (Symbol(".>="), >=))
     @eval jcall(::Val{$(QuoteNode(f))}, ::_JuliaScope, args...) = broadcast($bf, args...)
+    @eval jcall(::Val{$(QuoteNode(f))}, ::_JuliaOrientedScope, args...) =
+        _julia_rowwise(broadcast($bf, args...), args...)
 end
 
 _julia_logit(x) = log(x) - log1p(-x)
@@ -980,6 +1014,61 @@ _julia_fill(x::Number, sizes::_JuliaStaticSizes) =
 _julia_fill(x, sizes::Tuple) = fill(x, map(_julia_size_int, sizes))
 _julia_check_row(name, x::AbstractMatrix) = size(x, 1) == 1 || throw(DimensionMismatch(
     "$name: expected a row vector (one row), got a $(size(x, 1))×$(size(x, 2)) matrix"))
+# Row vectors (todo `1xk2in0`). A Julia vector has no orientation, so in a
+# `@juliacompat` body's own scope (`_JuliaRowScope`) and in descriptor
+# evaluation a Stan row vector is held as a row: the `transpose` of its
+# entries, a 1×n view that copies nothing. Julia's own `*`, `vcat`, `hcat`,
+# `repeat`, `+` and `'` then give Stan's results: `r * v` is a real, `v * r` a
+# matrix, `append_row(r, s)` a matrix, `append_col(r, s)` a row and `r'` a
+# vector. A body hands a row back to its caller as the plain vector it always
+# was (`_julia_external`). Julia's adjoint `x'` is a row too, and keeps what it
+# did before.
+const _JuliaRow = LinearAlgebra.Transpose{<:Any,<:AbstractVector}
+_julia_row(x::AbstractVector) = transpose(x)
+_julia_row(x::LinearAlgebra.AdjOrTransAbsVec) = x
+_julia_row(x::AbstractMatrix) = (_julia_check_row(:row_vector, x); transpose(vec(x)))
+# The entries of a row, or of a vector, as a vector.
+_julia_row_entries(x::LinearAlgebra.AdjOrTransAbsVec) = parent(x)
+_julia_row_entries(x::AbstractMatrix) = (_julia_check_row(:row_vector, x); vec(x))
+_julia_row_entries(x) = x
+# A result leaves a body as its callers have always received it: a row as a
+# plain vector, also inside a tuple or an array.
+_julia_external(x) = x
+_julia_external(x::_JuliaRow) = parent(x)
+_julia_external(x::Tuple) = map(_julia_external, x)
+_julia_external(x::NamedTuple) = map(_julia_external, x)
+_julia_external(x::AbstractArray{<:_JuliaRow}) = map(parent, x)
+# Broadcasting over a row gives a 1×n `Matrix`. A broadcast whose arrays are
+# all rows, one of them held as a row here, is a row again; a column or a
+# matrix among them makes it a matrix, as in Stan.
+_julia_row_operands(found::Bool) = found
+_julia_row_operands(found::Bool, x::_JuliaRow, rest::Vararg{Any,N}) where {N} =
+    _julia_row_operands(true, rest...)
+_julia_row_operands(found::Bool, x::LinearAlgebra.AdjOrTransAbsVec, rest::Vararg{Any,N}) where {N} =
+    _julia_row_operands(found, rest...)
+_julia_row_operands(found::Bool, x::AbstractArray, rest::Vararg{Any,N}) where {N} = false
+_julia_row_operands(found::Bool, x, rest::Vararg{Any,N}) where {N} = _julia_row_operands(found, rest...)
+_julia_rowwise(result, args::Vararg{Any,N}) where {N} =
+    _julia_row_operands(false, args...) ? _julia_row(result) : result
+# `f.(x...)` written in a body.
+_julia_broadcast(f, args::Vararg{Any,N}) where {N} = _julia_rowwise(broadcast(f, args...), args...)
+# A Stan row vector result, held as a row in a body's own scope.
+_julia_row_result(::_JuliaScope, x) = x
+_julia_row_result(::_JuliaRowScope, x) = _julia_row(x)
+# A read `x[I...]` in a body's own scope (`_deffun_julia_slice`): a slice of a
+# row is a row, and `x[i, J]` of a matrix is a row when `i` is one index and `J`
+# several, as Stan's `matrix[i, J]` is. `kind` is `:array` for a name the body
+# declares as a two-dimensional array, whose such slice is a one-dimensional
+# array; an integer matrix is one too, as Stan has no integer matrices.
+_julia_index(::Val, x, I::Vararg{Any,N}) where {N} = _julia_getindex(x, I...)
+_julia_index(::Val, x::LinearAlgebra.AdjOrTransAbsVec, i) = _julia_index_row(x, i, _julia_getindex(parent(x), i))
+_julia_index_row(x, ::Integer, value) = value
+_julia_index_row(x, i, value) = _julia_rewrap(x, value)
+_julia_index(::Val{:matrix}, x::AbstractMatrix{<:Real}, i::Integer, J) =
+    _julia_index_matrix_row(J, _julia_getindex(x, i, J))
+_julia_index(::Val{:matrix}, x::AbstractMatrix{<:Integer}, i::Integer, J) = _julia_getindex(x, i, J)
+_julia_index_matrix_row(::Integer, value) = value
+_julia_index_matrix_row(J, value) = _julia_row(value)
 const _JuliaStaticValue = Union{StaticArrays.StaticArray,
     LinearAlgebra.AdjOrTrans{<:Any,<:StaticArrays.StaticVector}}
 _julia_repeat_static(x::_JuliaStaticValue, sizes::_JuliaStaticSizes, ::_JuliaStaticSize{k}, stack) where {k} =
@@ -1044,6 +1133,14 @@ function jcall(tag::Val{:rep_matrix}, scope::_JuliaScope, x::AbstractMatrix, m::
 end
 jcall(::Val{:to_vector}, ::_JuliaScope, x) = vec(x)
 jcall(::Val{:to_row_vector}, ::_JuliaScope, x) = vec(x)
+jcall(::Val{:to_row_vector}, ::_JuliaRowScope, x) = _julia_row(vec(x))
+# `row(A, i)` and `rep_row_vector(x, n)` are Stan row vectors, held as rows in a
+# body's own scope; `col(A, j)` is a vector.
+jcall(::Val{:row}, ::_JuliaScope, x::AbstractMatrix, i::Integer) = x[i, :]
+jcall(::Val{:row}, ::_JuliaRowScope, x::AbstractMatrix, i::Integer) = _julia_row(x[i, :])
+jcall(::Val{:col}, ::_JuliaScope, x::AbstractMatrix, j::Integer) = x[:, j]
+jcall(::Val{:rep_row_vector}, scope::_JuliaScope, x, n::_JuliaSize) =
+    _julia_row_result(scope, jcall(Val(:rep_vector), scope, x, n))
 jcall(::Val{:to_array_1d}, ::_JuliaScope, x) = collect(vec(x))
 jcall(::Val{:to_array_2d}, ::_JuliaScope, x, m::Integer, n::Integer) = Base.reshape(collect(x), m, n)
 jcall(::Val{:to_matrix}, ::_JuliaScope, x, m::Integer, n::Integer) = Base.reshape(collect(x), m, n)
@@ -1095,6 +1192,45 @@ function jcall(::Val{:columns_dot_product}, ::_JuliaScope, x::AbstractMatrix{<:R
 end
 jcall(::Val{:rows_dot_self}, ::_JuliaScope, x::AbstractMatrix{<:Real}) = vec(sum(x .* x; dims=2))
 jcall(::Val{:columns_dot_self}, ::_JuliaScope, x::AbstractMatrix{<:Real}) = vec(sum(x .* x; dims=1))
+# Their column results are Stan row vectors, held as rows in a body's own scope.
+function jcall(::Val{:columns_dot_product}, ::_JuliaRowScope, x::AbstractMatrix{<:Real}, y::AbstractMatrix{<:Real})
+    _julia_check_matching_sizes(:columns_dot_product, x, y)
+    _julia_row(vec(sum(x .* y; dims=1)))
+end
+jcall(::Val{:columns_dot_self}, ::_JuliaRowScope, x::AbstractMatrix{<:Real}) = _julia_row(vec(sum(x .* x; dims=1)))
+# A vector is a matrix of one column and a row vector one of one row, so of
+# vectors the row forms multiply entry by entry and the column forms are one dot
+# product, and of row vectors the other way round (snag `in-a-deffun-juli-2c77962a`).
+# A plain vector is a column; a row is held as a row (`_julia_row`).
+function jcall(::Val{:rows_dot_product}, ::_JuliaScope, x::AbstractVector{<:Real}, y::AbstractVector{<:Real})
+    _julia_check_matching_sizes(:rows_dot_product, x, y)
+    x .* y
+end
+function jcall(::Val{:columns_dot_product}, scope::_JuliaScope, x::AbstractVector{<:Real}, y::AbstractVector{<:Real})
+    _julia_check_matching_sizes(:columns_dot_product, x, y)
+    _julia_row_result(scope, [LinearAlgebra.dot(x, y)])
+end
+jcall(::Val{:rows_dot_self}, ::_JuliaScope, x::AbstractVector{<:Real}) = x .* x
+jcall(::Val{:columns_dot_self}, scope::_JuliaScope, x::AbstractVector{<:Real}) =
+    _julia_row_result(scope, [LinearAlgebra.dot(x, x)])
+function jcall(::Val{:rows_dot_product}, ::_JuliaScope, x::LinearAlgebra.AdjOrTransAbsVec{<:Real},
+        y::LinearAlgebra.AdjOrTransAbsVec{<:Real})
+    _julia_check_matching_sizes(:rows_dot_product, x, y)
+    [LinearAlgebra.dot(parent(x), parent(y))]
+end
+jcall(::Val{:rows_dot_self}, ::_JuliaScope, x::LinearAlgebra.AdjOrTransAbsVec{<:Real}) =
+    [LinearAlgebra.dot(parent(x), parent(x))]
+# Both scope kinds spelled out: a row is also a matrix, which the row scope's
+# own matrix methods above take.
+for S in (_JuliaScope, _JuliaRowScope)
+    @eval function jcall(::Val{:columns_dot_product}, scope::$S, x::LinearAlgebra.AdjOrTransAbsVec{<:Real},
+            y::LinearAlgebra.AdjOrTransAbsVec{<:Real})
+        _julia_check_matching_sizes(:columns_dot_product, x, y)
+        _julia_row_result(scope, parent(x) .* parent(y))
+    end
+    @eval jcall(::Val{:columns_dot_self}, scope::$S, x::LinearAlgebra.AdjOrTransAbsVec{<:Real}) =
+        _julia_row_result(scope, parent(x) .* parent(x))
+end
 # LinearAlgebra.exp uses LAPACK balancing, whose foreign call `gebal` has no
 # Enzyme rule.  Scaling and squaring a short Taylor series keeps the Julia target
 # differentiable through matrix products.  At norm <= 1/2, the 24-term tail
@@ -1141,6 +1277,8 @@ function jcall(::Val{:matrix_power}, ::_JuliaScope, x::AbstractMatrix{<:Real}, n
     Base.:^(x, n)
 end
 jcall(::Val{:cumulative_sum}, ::_JuliaScope, x) = cumsum(x)
+jcall(tag::Val{:cumulative_sum}, scope::_JuliaScope, x::LinearAlgebra.AdjOrTransAbsVec) =
+    _julia_rewrap(x, jcall(tag, scope, parent(x)))
 # Stan's `head` / `tail` take `0 <= n <= length(v)` elements; a negative `n` is
 # out of range, where Julia's empty `1:n` would return no elements. A row vector
 # held as an adjoint stays one.
@@ -1340,6 +1478,14 @@ _deffun_julia_dotsetindex!!(A, src, I::Vararg{Any,N}) where {N} = (Base.dotview(
 _deffun_julia_dotsetindex!!(A::StaticArrays.SArray, src, I::Vararg{Any,N}) where {N} =
     _julia_static_update(M -> (Base.dotview(M, I...) .= src), A)
 _julia_second(_, x) = x
+# A row of a static vector is written through its entries (linear indices), and
+# stays a row.
+_deffun_julia_setindex!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, v, i) =
+    transpose(_deffun_julia_setindex!!(parent(A), v, i))
+_deffun_julia_dotassign!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, src) =
+    transpose(_deffun_julia_dotassign!!(parent(A), _julia_row_entries(src)))
+_deffun_julia_dotsetindex!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, src, i) =
+    transpose(_deffun_julia_dotsetindex!!(parent(A), _julia_row_entries(src), i))
 function _julia_static_update(write!, A::StaticArrays.SArray)
     M = StaticArrays.MArray(A)
     write!(M)
@@ -1348,6 +1494,7 @@ end
 # A local that a closure in the body also reads is written in place, because
 # rebinding it would box it: it holds a mutable copy of a static value.
 _deffun_julia_mutable(x::StaticArrays.SArray) = StaticArrays.MArray(x)
+_deffun_julia_mutable(x::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}) = transpose(StaticArrays.MArray(parent(x)))
 _deffun_julia_mutable(x) = x
 # A local rebound inside an `if` branch or a loop body, below the binding it
 # replaces (`_deffun_julia_mark_rebinds`): a value of the other kind (static or
@@ -1364,6 +1511,9 @@ function _deffun_julia_rebind(old::StaticArrays.SArray{S,<:Any,N,L}, new::Abstra
     StaticArrays.similar_type(old, eltype(new))(new)
 end
 _deffun_julia_rebind(::Array{<:Any,N}, new::StaticArrays.SArray{<:Any,<:Any,N}, name, fname) where {N} = Array(new)
+# A row stays a row, of the kind of the row it replaces.
+_deffun_julia_rebind(old::_JuliaRow, new::Union{AbstractVector,LinearAlgebra.AdjOrTransAbsVec}, name, fname) =
+    transpose(_deffun_julia_rebind(parent(old), _julia_row_entries(new), name, fname))
 @noinline _deffun_julia_rebind_mismatch(old, new, name, fname) = throw(DimensionMismatch(
     "@deffun $fname: local `$name` holds a $(join(Base.size(old), '×')) value and is rebound to a " *
     "$(join(Base.size(new), '×')) value; a local keeps its size, as Stan's declared local does."
@@ -2173,6 +2323,11 @@ begin
         elseif ct === :anything && nd > 0
             jt = :(AbstractArray{<:Any,$nd})
             return (jt, (:array, nd), slic_key, dims)
+        elseif ct === :row_vector && nd == 1
+            # A caller passes a plain vector; a body that calls another
+            # passes the row it holds (`_julia_row`).
+            return (:(Union{AbstractVector{<:Real},$(LinearAlgebra.AdjOrTransAbsVec){<:Real}}),
+                (:real_array, 1), slic_key, dims)
         elseif _julia_vector_type(ct) && nd == 1
             return (:(AbstractVector{<:Real}), (:real_array, 1), slic_key, dims)
         elseif ct === :matrix && nd >= 2
@@ -2291,7 +2446,7 @@ begin
     end
     _deffun_julia_call_symbol(_) = nothing
 
-    _deffun_julia_call(f, args, locals, def_mod, fname) = begin
+    _deffun_julia_call(f, args, locals, def_mod, fname, rows=false) = begin
         # A Julia range keeps its syntax in the emitted body. There is no
         # Stan compatibility shim for colon; calling it directly preserves
         # the definition module's binding and structured loop information.
@@ -2306,7 +2461,7 @@ begin
         )
         if f isa Symbol && !(f in locals)
             tag = :($Val{$(QuoteNode(f))}())
-            scope = :($stan._JuliaCallScope{$def_mod}())
+            scope = :($stan._JuliaCallScope{$def_mod,$rows}())
             Expr(:call, :($stan.jcall), params..., tag, scope, positional...)
         else
             # A local (a higher-order argument) or computed callee is called as
@@ -2325,7 +2480,7 @@ begin
     # Builtins whose arguments at these positions are sizes. The static lowering
     # passes each one as a static size when the compiler can know it.
     _deffun_julia_size_positions(f::Symbol, nargs) =
-        f === :rep_vector ? (nargs == 2 ? (2,) : ()) :
+        f in (:rep_vector, :rep_row_vector) ? (nargs == 2 ? (2,) : ()) :
         f in (:rep_array, :rep_matrix) ? Tuple(2:nargs) :
         f === :to_matrix && nargs == 3 ? (2, 3) :
         f in (:head, :tail) && nargs == 2 ? (2,) :
@@ -2349,7 +2504,8 @@ begin
     # `a:b`, of a local, an argument or a computed value, with plain indices.
     _deffun_julia_range(x) = Meta.isexpr(x, :call) && length(x.args) == 3 && x.args[1] === :(:)
     _deffun_julia_static_slice(x::Expr, static) = !isnothing(static) && x.head === :ref &&
-        length(x.args) >= 2 && any(_deffun_julia_range, x.args[2:end]) &&
+        length(x.args) >= 2 && (any(i -> _deffun_julia_range(i) || i === :(:), x.args[2:end]) ||
+            x.args[1] in static.oriented) &&
         _deffun_julia_plain_args(x.args[2:end]) &&
         (!(x.args[1] isa Symbol) || x.args[1] in static.locals)
     # `end` and `begin` in its indices, which no longer sit in brackets: the
@@ -2380,7 +2536,9 @@ begin
             _deffun_julia_range(i) || return recur(i)
             :($stan._julia_static_range($(size(i.args[2])), $(size(i.args[3]))))
         end
-        call = :($stan._julia_getindex($(bind ? name : recur(base)), $(lowered...)))
+        # `_julia_index`: a row read of a matrix, or a slice of a row, is a row.
+        kind = base isa Symbol && base in static.arrays ? :array : :matrix
+        call = :($stan._julia_index($Val{$(QuoteNode(kind))}(), $(bind ? name : recur(base)), $(lowered...)))
         bind ? Expr(:let, Expr(:(=), name, recur(base)), Expr(:block, call)) : call
     end
 
@@ -2390,7 +2548,7 @@ begin
     _deffun_julia_size(x, locals, def_mod, fname, promote_args, static) = begin
         recur(a) = _deffun_julia_transform(a, locals, def_mod, fname, promote_args, static)
         size(a) = _deffun_julia_size(a, locals, def_mod, fname, promote_args, static)
-        scope = :($stan._JuliaCallScope{$def_mod}())
+        scope = :($stan._JuliaCallScope{$def_mod,true}())
         x isa Int && x >= 0 && return :($stan._JuliaStaticSize{$x}())
         x isa Symbol && return get(static.sizes, x, x)
         Meta.isexpr(x, :__deffun_julia_size__) && return size(x.args[1])
@@ -2434,6 +2592,13 @@ begin
         update_op = _deffun_julia_update_op(x.head)
         if !isnothing(static) && x.head === :__deffun_julia_size__
             return size(x.args[1])
+        elseif x.head === :__deffun_julia_result__
+            # A value the body returns (`_deffun_julia_mark_results`).
+            return isnothing(static) ? recur(x.args[1]) : :($stan._julia_external($(recur(x.args[1]))))
+        elseif !isnothing(static) && x.head === :. && length(x.args) == 2 &&
+                Meta.isexpr(x.args[2], :tuple) && _deffun_julia_plain_args(x.args[2].args)
+            # `f.(x...)`: a broadcast over rows is a row (`_julia_broadcast`).
+            return :($stan._julia_broadcast($(recur(x.args[1])), $(map(recur, x.args[2].args)...)))
         elseif x.head === :__deffun_julia_rebind__
             # `_deffun_julia_mark_rebinds`; an update `x op= v` is Julia's
             # `x = op(x, v)`, with `op` as the definition module binds it.
@@ -2486,9 +2651,13 @@ begin
             tdims = map(recur, dims)
             if ct isa Symbol
                 tag = _deffun_julia_alloc_tag(ct)
-                return Expr(:(=), name, mutable_rhs(name, :($stan._deffun_julia_validate(
+                row = !isnothing(static) && ct === :row_vector
+                row && (rhs = :($stan._julia_row_entries($rhs)))
+                value = :($stan._deffun_julia_validate(
                     $rhs, $Val{$(QuoteNode(tag))}(), ($(tdims...),), $(QuoteNode(name))
-                ))))
+                ))
+                row && (value = :($stan._julia_row($value)))
+                return Expr(:(=), name, mutable_rhs(name, value))
             end
             return Expr(:(=), name, mutable_rhs(name, :($stan._deffun_julia_validate_dims(
                 $rhs, ($(tdims...),), $(QuoteNode(name))
@@ -2504,9 +2673,11 @@ begin
             tdims = map(size, dims)
             if ct isa Symbol
                 tag = _deffun_julia_alloc_tag(ct)
-                return Expr(:(=), name, mutable_rhs(name, :($stan._deffun_julia_alloc(
+                value = :($stan._deffun_julia_alloc(
                     $Val{$(QuoteNode(tag))}(), ($(tdims...),), $(promote_args...)
-                ))))
+                ))
+                !isnothing(static) && ct === :row_vector && (value = :($stan._julia_row($value)))
+                return Expr(:(=), name, mutable_rhs(name, value))
             elseif Meta.isexpr(ct, :call) && ct.args[1] === :typeof
                 type_expr = recur(ct)
                 return Expr(:(=), name, :($stan._deffun_julia_alloc_type($type_expr, ($(tdims...),))))
@@ -2519,7 +2690,7 @@ begin
             positions = isnothing(static) || !_deffun_julia_plain_args(x.args[2:end]) || f in locals ? () :
                 _deffun_julia_size_positions(f, length(x.args) - 1)
             args = [i in positions ? size(a) : recur(a) for (i, a) in enumerate(x.args[2:end])]
-            return _deffun_julia_call(f, args, locals, def_mod, fname)
+            return _deffun_julia_call(f, args, locals, def_mod, fname, !isnothing(static))
         end
         Expr(x.head, map(recur, x.args)...)
     end
@@ -2655,6 +2826,55 @@ begin
         else
             Expr(x.head, (mark(a, false) for a in x.args)...)
         end
+    end
+
+    # The values a body returns, marked for `_julia_external`: the body's last
+    # expression (through blocks, `let` and `if` branches; an assignment there
+    # returns its local) and every `return`. A closure keeps its own returns.
+    _deffun_julia_result(x) = Expr(:__deffun_julia_result__, x)
+    _deffun_julia_assigned(lhs) = lhs isa Symbol ? lhs :
+        Meta.isexpr(lhs, :(::)) && length(lhs.args) == 2 && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
+    _deffun_julia_mark_results(x, tail) = tail ? _deffun_julia_result(x) : x
+    _deffun_julia_mark_results(x::LineNumberNode, tail) = x
+    _deffun_julia_mark_results(x::Expr, tail) = begin
+        mark(a, t) = _deffun_julia_mark_results(a, t)
+        if x.head === :block
+            last = findlast(a -> !(a isa LineNumberNode), x.args)
+            Expr(:block, (mark(a, tail && i == last) for (i, a) in enumerate(x.args))...)
+        elseif x.head in (:if, :elseif)
+            Expr(x.head, mark(x.args[1], false), (mark(a, tail) for a in x.args[2:end])...)
+        elseif x.head === :let
+            Expr(:let, x.args[1], mark(x.args[2], tail))
+        elseif x.head === :return
+            isempty(x.args) ? x : Expr(:return, mark(x.args[1], true))
+        elseif x.head in (:->, :function, :do)
+            x
+        elseif tail && (x.head === :(=) || !isnothing(_deffun_julia_update_op(x.head))) &&
+                !isnothing(_deffun_julia_assigned(x.args[1]))
+            Expr(:block, Expr(x.head, x.args[1], mark(x.args[2], false)),
+                _deffun_julia_result(_deffun_julia_assigned(x.args[1])))
+        elseif tail && !(x.head in (:(=), :for, :while, :(::), :.=, :local, :global)) &&
+                isnothing(_deffun_julia_update_op(x.head))
+            _deffun_julia_result(x)
+        else
+            Expr(x.head, (mark(a, false) for a in x.args)...)
+        end
+    end
+    # Names the signature or the body declares (`x::T`) by the kind of their
+    # type: rows and matrices, whose reads `_julia_index` orients, and
+    # two-dimensional arrays, whose row slices are arrays.
+    _deffun_julia_declared!(out, x) = out
+    _deffun_julia_declared!(out, x::Expr) = begin
+        if x.head === :(::) && length(x.args) == 2 && x.args[1] isa Symbol
+            ct, dims = _deffun_julia_local_type(x.args[2])
+            if ct === :row_vector || (ct isa Symbol && _julia_matrix_type(ct))
+                push!(out.oriented, x.args[1])
+            elseif ct in (:real, :int, :anything) && length(dims) >= 2
+                push!(out.arrays, x.args[1])
+            end
+        end
+        x.head in (:->, :function, :do) || foreach(a -> _deffun_julia_declared!(out, a), x.args)
+        out
     end
 
     _deffun_julia_dim_symbols!(out, x::Symbol) = (push!(out, x); out)
@@ -2820,13 +3040,26 @@ begin
         end
         sizes = Dict{Symbol,Symbol}(name => Symbol("##size#", name) for name in uses
             if haskey(top, name) || (haskey(dim_origin, name) && !haskey(counts, name)))
+        declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}())
+        foreach(a -> _deffun_julia_declared!(declared, a), flat_args)
+        _deffun_julia_declared!(declared, julia_source_body)
         static = (; sizes, locals=union(locals, keys(counts)),
-            captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), julia_source_body)))
+            captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), julia_source_body)),
+            declared...)
+        # A `row_vector` argument is read as its entries (a body that calls
+        # another passes a row), sized, and then held as a row.
+        row_args = Symbol[_julia_arg_name(a) for a in flat_args
+            if Meta.isexpr(Meta.isexpr(a, :kw) ? a.args[1] : a, :(::)) &&
+               _deffun_julia_type_center((Meta.isexpr(a, :kw) ? a.args[1] : a).args[end]) === :row_vector &&
+               !isnothing(_julia_arg_name(a)) && _julia_arg_name(a) !== :_]
+        row_entries = Any[:($n = $stan._julia_row_entries($n)) for n in row_args]
+        row_holds = Any[:($n = $stan._julia_row($n)) for n in row_args]
         size_preamble = Any[:($(sizes[dim]) = $stan._julia_static_dim($name, $Val{$i}()))
             for (dim, (name, i)) in dim_origin if haskey(sizes, dim)]
         # The arguments are bound on entry, at the body's own level.
         marked(b) = _deffun_julia_mark_rebinds(b, Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
-        static_body(b) = Expr(:block, source, dim_preamble..., size_preamble..., map(marked(b).args) do st
+        static_body(b) = Expr(:block, source, row_entries..., dim_preamble..., size_preamble..., row_holds...,
+                map(marked(b).args) do st
             name = top_name(st)
             (isnothing(name) || !haskey(top, name) || !haskey(sizes, name)) &&
                 return _deffun_julia_transform(st, locals, def_mod, f, promote_args, static)
@@ -2835,7 +3068,7 @@ begin
             assign = Expr(:(=), st.args[1], :($stan._julia_size_int($companion)))
             Expr(:block, :($companion = $value), _deffun_julia_transform(assign, locals, def_mod, f, promote_args, static))
         end...)
-        julia_body = static_body(julia_source_body)
+        julia_body = static_body(_deffun_julia_mark_results(julia_source_body, true))
         # The method's recorded source keeps the dense lowering: the same values,
         # in the form ReactiveKernels' JAX translation reads.
         transformed = _deffun_julia_transform(julia_source_body, locals, def_mod, f, promote_args)
@@ -2848,6 +3081,12 @@ begin
             map(specialized, first.(mapped_pos))...)
         twin_def = isnothing(twin_body) ? nothing :
             Expr(:(=), with_params(twin_call), static_body(twin_body))
+        # A declared `row_vector` result is a row again in a calling body's own
+        # scope (`_JuliaRowCall`), for the arguments this method takes.
+        trait_args = first.(mapped_pos)
+        row_trait = _deffun_julia_type_center(rv) === :row_vector &&
+            !any(a -> Meta.isexpr(a, (:kw, :(...))), trait_args) ?
+            :($stan._julia_returns_row(::$typeof($f), $(trait_args...)) = true) : nothing
         source_registration = nothing
         if positional_only
             types = map(first.(mapped_pos)) do arg
@@ -2861,6 +3100,7 @@ begin
             if $stan._register_deffun_julia_signature!($f, $(QuoteNode(julia_key)), $(QuoteNode(slic_key)))
                 $julia_def
                 $twin_def
+                $row_trait
                 $source_registration
             end
         end
