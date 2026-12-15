@@ -740,18 +740,23 @@ _jcall_callee(::_JuliaCallScope{M}, ::Val{name}) where {M,name} = getglobal(M, n
 # In a body's own scope another helper's result is a row again when that helper
 # declares a `row_vector` result: its method hands its caller a plain vector, as
 # it hands every caller, and `@juliacompat` defines `_julia_result_kind` for
-# its argument types. Every signature names its function's type, so the helper
-# and the function it is passed (`f(g, x)`) are compiled for what they are,
-# never for `::Function`.
-struct _JuliaRowCall{F}
-    f::F
-end
+# its argument types. `_JuliaRowCall` names its callee by module and name, as
+# `jcall`'s `Val` tag does: a callee's function type as a parameter would make
+# a helper's call of another helper look like a growing signature to Julia's
+# inference, which then widens it and loses the result type. Every function
+# argument is typed by a static parameter, so the helper and a function it is
+# passed (`f(g, x)`) are compiled for what they are, never for `::Function`.
+struct _JuliaRowCall{M,name} end
 struct _JuliaRowResult end
-_jcall_callee(::_JuliaCallScope{M,true}, ::Val{name}) where {M,name} = _JuliaRowCall(getglobal(M, name))
-(c::_JuliaRowCall{F})(args::Vararg{Any,N}) where {F,N} =
-    _julia_result(_julia_result_kind(c.f, typeof(args)), c.f(args...))
-Core.kwcall(kwargs::NamedTuple, c::_JuliaRowCall{F}, args::Vararg{Any,N}) where {F,N} =
-    _julia_result(_julia_result_kind(c.f, typeof(args)), c.f(args...; kwargs...))
+_jcall_callee(::_JuliaCallScope{M,true}, ::Val{name}) where {M,name} = _JuliaRowCall{M,name}()
+function (::_JuliaRowCall{M,name})(args::Vararg{Any,N}) where {M,name,N}
+    f = getglobal(M, name)
+    _julia_result(_julia_result_kind(f, typeof(args)), f(args...))
+end
+function Core.kwcall(kwargs::NamedTuple, ::_JuliaRowCall{M,name}, args::Vararg{Any,N}) where {M,name,N}
+    f = getglobal(M, name)
+    _julia_result(_julia_result_kind(f, typeof(args)), f(args...; kwargs...))
+end
 _julia_result_kind(::F, ::Type{T}) where {F,T} = nothing
 _julia_result(::Nothing, result) = result
 _julia_result(::_JuliaRowResult, result) = _julia_row(result)
