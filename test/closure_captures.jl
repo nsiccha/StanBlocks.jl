@@ -13,7 +13,7 @@ with the one Julia computes from the same source.
     using StanBlocks
     import BridgeStan
     export scaled, keyword_map, local_scale, size_plus, vararg_plus, two_maps, halved,
-        handed_on, beside, around, captured_length, filled, draws
+        handed_on, beside, around, captured_length, filled, applied, rebound, draws
 
     @deffun @juliacompat begin
         scaled(f, a::real, x::vector[n])::vector[n] = begin
@@ -77,6 +77,12 @@ with the one Julia computes from the same source.
             out::vector[n] = f(x)
             out
         end
+        applied(f, x::vector[n])::real = sum(f(x))
+        # Binds the function it receives to a name of its own.
+        rebound(f, x::vector[n])::real = begin
+            g = f
+            sum(g(x))
+        end
     end
 
     # The transformed parameters of `model` at `theta`, by name.
@@ -121,6 +127,45 @@ end
     @test draws(drawn, :passed, 2) ≈ handed_on(v -> a * v + s, 2.0, xs)
     @test draws(drawn, :next_to, 2) ≈ beside(v -> s * v, 2.0, xs)
     @test draws(drawn, :wrapped, 2) ≈ around(v -> s * v, 2.0, xs)
+end
+
+"""
+A name bound to a function (`h = square`) is that function: calling it, passing
+it on and capturing it in a closure all call `square`. Through 0.2.114 the
+binding took the path of a Stan value, which lost the function, and none of the
+three transpiled (todo `14g69y5`).
+"""
+@testitem "slic: a name bound to a function calls that function" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ClosureCaptureFixtures] begin
+    using .ClosureCaptureFixtures
+    xs = [0.5, 1.5]
+    model = @slic (; x = xs, y = 0.0) begin
+        a ~ std_normal()
+        h = square
+        captured = applied(v -> a * h(v), x)
+        direct = a * sum(h(x))
+        passed = a * applied(h, x)
+        inside = rebound(h, x) + rebound(v -> a * v, x)
+        y ~ normal(captured + direct + passed + inside, 1.0)
+    end
+    a = 0.3
+    drawn = draws(model, [a])
+    @test drawn["captured"] ≈ a * sum(abs2, xs)
+    @test drawn["direct"] ≈ a * sum(abs2, xs)
+    @test drawn["passed"] ≈ a * sum(abs2, xs)
+    @test drawn["inside"] ≈ sum(abs2, xs) + a * sum(xs)
+    @test applied(v -> a .* v, xs) ≈ rebound(v -> a .* v, xs) ≈ a * sum(xs)
+    # The name stays the function's: binding it again is refused by name.
+    err = try
+        stan_code(@slic (; x = xs, y = 0.0) begin
+            h = square
+            h = exp
+            y ~ normal(sum(h(x)), 1.0)
+        end)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err !== nothing && occursin("rebinding `h` to a function is not supported", err)
 end
 
 @testitem "slic: a captured value keeps its own sizes in the callee" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ClosureCaptureFixtures] begin

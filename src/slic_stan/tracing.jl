@@ -713,6 +713,52 @@ else
     x.head === :call && _check_probability_bar(x)
     CanonicalExpr(x.head, canonical.(x.args)...)
 end
+# `m = if c; a; else b end` binds the value of the branch that runs. Stan has no
+# `if` expression, so the assignment moves into the tail of every branch,
+# `if c; m = a; else m = b end`, the way `ensure_xreturn` (functions.jl) moves a
+# `return`. A `@deffun` body then declares `m` once before the `if`, because
+# later code reads it (`_forward_if!`, forward.jl). Before 0.2.115 the `if`
+# itself reached the assignment and failed with "tracetype not defined for
+# m = if(...)" (todo `0cqahac`). The ternary `cond ? a : b` has its own head and
+# stays an expression.
+canonical(x::AssignmentExpr{<:Any,<:IfExpr}) =
+    _is_assign_target(x.args[1]) ? _assign_branches(x.args[1], x.args[2]) : x
+# A variable, typed variable, element or tuple of them; never a method
+# definition's `f(x) = if …`.
+_is_assign_target(::Symbol) = true
+_is_assign_target(x::DeclExpr) = x.args[1] isa Symbol
+_is_assign_target(::Union{CanonicalExprV{:getindex},TupleExpr}) = true
+_is_assign_target(_) = false
+_assign_branches(lhs, x::Union{IfExpr,ElseIfExpr}) = begin
+    length(x.args) == 3 || error(
+        "`", lhs, " = if … end` has no `else` branch, so it has no value when the condition is ",
+        "false (Julia gives `nothing`). Add an `else` branch with the value to assign.")
+    remake(x, x.args[1], _assign_branch(lhs, x.args[2]), _assign_branch(lhs, x.args[3]))
+end
+_assign_branch(lhs, x::Union{IfExpr,ElseIfExpr}) = _assign_branches(lhs, x)
+_assign_branch(lhs, x::BlockExpr) = begin
+    i = findlast(a -> !(a isa LineNumberNode), x.args)
+    i === nothing && error(
+        "`", lhs, " = if … end` has an empty branch, which has no value (Julia gives `nothing`). ",
+        "End every branch with the value to assign.")
+    CanonicalExpr(:block, x.args[1:i-1]..., _assign_tail(lhs, x.args[i])..., x.args[i+1:end]...)
+end
+_assign_branch(lhs, x) = CanonicalExpr(:block, _assign_tail(lhs, x)...)
+# The statements a branch ends with, given its value `v`, in place of `v`.
+_assign_tail(lhs, v) = Any[CanonicalExpr(:(=), lhs, v)]
+_assign_tail(lhs, v::BlockExpr) = Any[_assign_branch(lhs, v)]
+# A nested `if` assigns in its own branches (`_assign_branches` via `canonical`).
+_assign_tail(lhs, v::Union{IfExpr,ElseIfExpr}) = Any[_assign_branches(lhs, v)]
+# A branch that leaves, or stops the program, has no value to assign.
+_assign_tail(lhs, v::Union{ReturnExpr,BreakExpr,ContinueExpr,CanonicalExprV{:reject},CanonicalExprV{:fatal_error}}) = Any[v]
+# An assignment's value is the value it assigns: `m = if c; t = f(x) … end`
+# binds `t`, then `m` from it.
+_assign_tail(lhs, v::Union{AssignmentExpr,UpdatingExpr}) = Any[v, CanonicalExpr(:(=), lhs, _assigned_ref(v.args[1]))]
+_assigned_ref(x::DeclExpr) = x.args[1]
+_assigned_ref(x) = x
+_assign_tail(lhs, v::Union{ForExpr,WhileExpr}) = error(
+    "`", lhs, " = if … end`: a branch ends with a `", _control_flow_kind(v), "` loop, whose value is ",
+    "`nothing` in Julia. End every branch with the value to assign.")
 ensure_kw(x::CanonicalExprV{:kw}) = x
 ensure_kw(x::Symbol) = CanonicalExpr(:kw, x, x)
 ensure_kw(x::CanonicalExprV{:.}) = CanonicalExpr(:kw, kw_name(x), x)
