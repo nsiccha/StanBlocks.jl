@@ -740,33 +740,31 @@ _jcall_callee(::_JuliaCallScope{M}, ::Val{name}) where {M,name} = getglobal(M, n
 # In a body's own scope another helper's result is a row again when that helper
 # declares a `row_vector` result: its method hands its caller a plain vector, as
 # it hands every caller, and `@juliacompat` defines `_julia_result_kind` for
-# its argument types. `_JuliaRowCall` names its callee by module and name, as
-# `jcall`'s `Val` tag does: a callee's function type as a parameter would make
-# a helper's call of another helper look like a growing signature to Julia's
-# inference, which then widens it and loses the result type. Every function
-# argument is typed by a static parameter, so the helper and a function it is
-# passed (`f(g, x)`) are compiled for what they are, never for `::Function`.
-struct _JuliaRowCall{M,name} end
+# its argument types. `jcall` re-orients the result in its own frame
+# (`_julia_result`): a wrapper frame between `jcall` and the helper would nest
+# as a pair when helpers call helpers, and inference's recursion limit would
+# widen it and lose the result type, as the keyword body `jcall` once had did.
+# Every function argument is typed by a static parameter, so a helper and a
+# function it is passed (`f(g, x)`) are compiled for what they are, never for
+# `::Function`. In any other scope `_julia_result` returns the result as is.
 struct _JuliaRowResult end
-_jcall_callee(::_JuliaCallScope{M,true}, ::Val{name}) where {M,name} = _JuliaRowCall{M,name}()
-function (::_JuliaRowCall{M,name})(args::Vararg{Any,N}) where {M,name,N}
-    f = getglobal(M, name)
-    _julia_result(_julia_result_kind(f, typeof(args)), f(args...))
-end
-function Core.kwcall(kwargs::NamedTuple, ::_JuliaRowCall{M,name}, args::Vararg{Any,N}) where {M,name,N}
-    f = getglobal(M, name)
-    _julia_result(_julia_result_kind(f, typeof(args)), f(args...; kwargs...))
-end
 _julia_result_kind(::F, ::Type{T}) where {F,T} = nothing
-_julia_result(::Nothing, result) = result
-_julia_result(::_JuliaRowResult, result) = _julia_row(result)
+_julia_result(::_JuliaScope, ::F, args::Tuple, result) where {F} = result
+_julia_result(::_JuliaRowScope, f::F, args::Tuple, result) where {F} =
+    _julia_oriented(_julia_result_kind(f, typeof(args)), result)
+_julia_oriented(::Nothing, result) = result
+_julia_oriented(::_JuliaRowResult, result) = _julia_row(result)
 jcall(f, args::Vararg{Any,N}) where {N} = f(args...)
-jcall(tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N} =
-    _jcall_callee(scope, tag)(args...)
+function jcall(tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N}
+    f = _jcall_callee(scope, tag)
+    _julia_result(scope, f, args, f(args...))
+end
 Core.kwcall(kwargs::NamedTuple, ::typeof(jcall), f, args::Vararg{Any,N}) where {N} =
     f(args...; kwargs...)
-Core.kwcall(kwargs::NamedTuple, ::typeof(jcall), tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N} =
-    _jcall_callee(scope, tag)(args...; kwargs...)
+function Core.kwcall(kwargs::NamedTuple, ::typeof(jcall), tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N}
+    f = _jcall_callee(scope, tag)
+    _julia_result(scope, f, args, f(args...; kwargs...))
+end
 
 # Stan vectorises its math builtins elementwise. A unary one applies to each
 # element of a container. A binary or ternary one takes any mix of scalars and
@@ -3120,7 +3118,7 @@ begin
         twin_def = isnothing(twin_body) ? nothing :
             Expr(:(=), with_params(twin_call), static_body(twin_body))
         # A declared `row_vector` result is a row again in a calling body's own
-        # scope (`_JuliaRowCall`), for the argument types this method takes.
+        # scope (`_julia_result`), for the argument types this method takes.
         trait_args = first.(mapped_pos)
         trait_type(a) = a isa Symbol ? Any : Meta.isexpr(a, :(::)) ? a.args[end] : nothing
         rv_center, rv_dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
