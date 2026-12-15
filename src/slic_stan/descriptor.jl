@@ -886,15 +886,16 @@ _td_run!(scope, env, job, x) = error(
 _td_assign!(scope, env, job, lhs::StanExpr, value) = _td_assign!(scope, env, job, expr(lhs), value)
 _td_assign!(scope, env, job, lhs::DeclExpr, value) = _td_assign!(scope, env, job, lhs.args[1], value)
 # Stan assigns by value. Copy an array, so a later indexed fill never writes
-# into the data value (or other binding) it was assigned from.
+# into the data value (or other binding) it was assigned from. A row is stored
+# as the plain vector a declaration allocates; a read holds it as a row again.
 _td_assign!(scope, env, job, lhs::Symbol, value) =
-    (env[_td_target(job, lhs)] = _td_owned(value); nothing)
+    (env[_td_target(job, lhs)] = _td_owned(_julia_external(value)); nothing)
 _td_owned(x) = x
 _td_owned(x::AbstractArray) = copy(x)
 _td_assign!(scope, env, job, lhs::CanonicalExpr{typeof(getindex)}, value) = begin
     name = _td_target(job, expr(lhs.args[1]))
     haskey(env, name) || error("transformed-data `", name, "` is filled before it is declared.")
-    setindex!(env[name], value, (_td_value(scope, env, i) for i in lhs.args[2:end])...)
+    setindex!(env[name], _julia_external(value), (_td_value(scope, env, i) for i in lhs.args[2:end])...)
     nothing
 end
 # `_td_unit` collects every name its statements write, so a write outside the
