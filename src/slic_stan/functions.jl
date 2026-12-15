@@ -738,19 +738,23 @@ const _JuliaOrientedScope = Union{Module,_JuliaRowScope}
 _jcall_callee(mod::Module, ::Val{name}) where {name} = getglobal(mod, name)
 _jcall_callee(::_JuliaCallScope{M}, ::Val{name}) where {M,name} = getglobal(M, name)
 # In a body's own scope another helper's result is a row again when that helper
-# declares a `row_vector` result (`_julia_returns_row`, which `@juliacompat`
-# defines for it): its method hands its caller a plain vector, as it hands
-# every caller.
+# declares a `row_vector` result: its method hands its caller a plain vector, as
+# it hands every caller, and `@juliacompat` defines `_julia_result_kind` for
+# its argument types. Every signature names its function's type, so the helper
+# and the function it is passed (`f(g, x)`) are compiled for what they are,
+# never for `::Function`.
 struct _JuliaRowCall{F}
     f::F
 end
+struct _JuliaRowResult end
 _jcall_callee(::_JuliaCallScope{M,true}, ::Val{name}) where {M,name} = _JuliaRowCall(getglobal(M, name))
-(c::_JuliaRowCall)(args::Vararg{Any,N}) where {N} = _julia_called(c.f, c.f(args...), args...)
-Core.kwcall(kwargs::NamedTuple, c::_JuliaRowCall, args::Vararg{Any,N}) where {N} =
-    _julia_called(c.f, c.f(args...; kwargs...), args...)
-_julia_called(f, result, args::Vararg{Any,N}) where {N} =
-    _julia_returns_row(f, args...) ? _julia_row(result) : result
-_julia_returns_row(f, args::Vararg{Any,N}) where {N} = false
+(c::_JuliaRowCall{F})(args::Vararg{Any,N}) where {F,N} =
+    _julia_result(_julia_result_kind(c.f, typeof(args)), c.f(args...))
+Core.kwcall(kwargs::NamedTuple, c::_JuliaRowCall{F}, args::Vararg{Any,N}) where {F,N} =
+    _julia_result(_julia_result_kind(c.f, typeof(args)), c.f(args...; kwargs...))
+_julia_result_kind(::F, ::Type{T}) where {F,T} = nothing
+_julia_result(::Nothing, result) = result
+_julia_result(::_JuliaRowResult, result) = _julia_row(result)
 jcall(f, args::Vararg{Any,N}) where {N} = f(args...)
 jcall(tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N} =
     _jcall_callee(scope, tag)(args...)
@@ -1037,7 +1041,11 @@ _julia_external(x) = x
 _julia_external(x::_JuliaRow) = parent(x)
 _julia_external(x::Tuple) = map(_julia_external, x)
 _julia_external(x::NamedTuple) = map(_julia_external, x)
-_julia_external(x::AbstractArray{<:_JuliaRow}) = map(parent, x)
+_julia_external(x::AbstractArray) = _julia_external_array(eltype(x), x)
+_julia_external_array(::Type, x) = x
+_julia_external_array(::Type{<:_JuliaRow}, x) = map(parent, x)
+# An empty `SVector{0,Union{}}` (`rep_vector(0., 0)`) holds no rows.
+_julia_external_array(::Type{Union{}}, x) = x
 # Broadcasting over a row gives a 1×n `Matrix`. A broadcast whose arrays are
 # all rows, one of them held as a row here, is a row again; a column or a
 # matrix among them makes it a matrix, as in Stan.
@@ -1051,7 +1059,7 @@ _julia_row_operands(found::Bool, x, rest::Vararg{Any,N}) where {N} = _julia_row_
 _julia_rowwise(result, args::Vararg{Any,N}) where {N} =
     _julia_row_operands(false, args...) ? _julia_row(result) : result
 # `f.(x...)` written in a body.
-_julia_broadcast(f, args::Vararg{Any,N}) where {N} = _julia_rowwise(broadcast(f, args...), args...)
+_julia_broadcast(f::F, args::Vararg{Any,N}) where {F,N} = _julia_rowwise(broadcast(f, args...), args...)
 # A Stan row vector result, held as a row in a body's own scope.
 _julia_row_result(::_JuliaScope, x) = x
 _julia_row_result(::_JuliaRowScope, x) = _julia_row(x)
@@ -3107,12 +3115,14 @@ begin
         twin_def = isnothing(twin_body) ? nothing :
             Expr(:(=), with_params(twin_call), static_body(twin_body))
         # A declared `row_vector` result is a row again in a calling body's own
-        # scope (`_JuliaRowCall`), for the arguments this method takes.
+        # scope (`_JuliaRowCall`), for the argument types this method takes.
         trait_args = first.(mapped_pos)
+        trait_type(a) = a isa Symbol ? Any : Meta.isexpr(a, :(::)) ? a.args[end] : nothing
         rv_center, rv_dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
         row_trait = rv_center === :row_vector && length(rv_dims) == 1 &&
-            !any(a -> Meta.isexpr(a, (:kw, :(...))), trait_args) ?
-            :($stan._julia_returns_row(::$typeof($f), $(trait_args...)) = true) : nothing
+            all(a -> !isnothing(trait_type(a)), trait_args) ?
+            :($stan._julia_result_kind(::$typeof($f), ::$Type{<:$Tuple{$(map(trait_type, trait_args)...)}}) =
+                $stan._JuliaRowResult()) : nothing
         source_registration = nothing
         if positional_only
             types = map(first.(mapped_pos)) do arg

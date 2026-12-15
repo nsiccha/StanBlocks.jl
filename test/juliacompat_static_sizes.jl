@@ -460,7 +460,9 @@ dense array on every call.
     source = StanBlocks._deffun_julia_source(method.sig)
     @test !isnothing(source)
     @test !any(name -> mentions(source[3], name), (:_julia_getindex, :_julia_static_range))
-    @test any(st -> mentions(st, :_julia_getindex), Base.uncompressed_ir(method).code)
+    # A read of a declared container goes through `_julia_index`, which
+    # orients a row read before `_julia_getindex` slices (todo `1xk2in0`).
+    @test any(st -> mentions(st, :_julia_getindex) || mentions(st, :_julia_index), Base.uncompressed_ir(method).code)
 end
 
 """
