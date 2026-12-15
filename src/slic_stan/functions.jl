@@ -2451,16 +2451,6 @@ begin
         startswith(string(s), "ode_") ||
         s in (:reduce_sum, :reduce_sum_static, :simple_reduce_sum)
 
-    _deffun_julia_call_symbol(x::Symbol) = x
-    _deffun_julia_call_symbol(x::GlobalRef) = x.name
-    _deffun_julia_call_symbol(x::Expr) = if x.head === :. && !isempty(x.args)
-        q = x.args[end]
-        q isa QuoteNode ? q.value : nothing
-    else
-        nothing
-    end
-    _deffun_julia_call_symbol(_) = nothing
-
     _deffun_julia_call(f, args, locals, def_mod, fname, rows=false) = begin
         # A Julia range keeps its syntax in the emitted body. There is no
         # Stan compatibility shim for colon; calling it directly preserves
@@ -2468,7 +2458,7 @@ begin
         f === :(:) && return Expr(:call, f, args...)
         params = !isempty(args) && Meta.isexpr(args[1], :parameters) ? (args[1],) : ()
         positional = isempty(params) ? args : args[2:end]
-        s = _deffun_julia_call_symbol(f)
+        s = _slic_call_symbol(f)
         !isnothing(s) && _deffun_julia_unsupported_call(s) && error(
             "@deffun ($fname): Julia emission does not implement `$s`. ",
             "Probability, RNG, ODE, and reduce_sum parity is outside the deterministic compatibility layer; ",

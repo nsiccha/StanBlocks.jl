@@ -1474,8 +1474,8 @@ end
         # `foo_rng(vector[n], …)::vector[n]` companion; without it the draw must
         # fail LOUDLY naming the family and the signature to add, not from deep
         # inside `tracetype`.
-        @lpxf scalarrng_lpdf(y::real, mu::real, s::real)::real = normal_lpdf(y | mu, s)
-        scalarrng_lpdfs(y::real, mu::real, s::real)::real = normal_lpdf(y | mu, s)
+        @lpxf scalarrng_lpdf(y::real, mu::real, s::real)::real = normal_lpdf(y, mu, s)
+        scalarrng_lpdfs(y::real, mu::real, s::real)::real = normal_lpdf(y, mu, s)
         scalarrng_rng(mu::real, s::real)::real = normal_rng(mu, s)
         @lpxf vararg_lpdf(y, args...) = 0.
         vararg_lpdfs(y, args...) = 0.

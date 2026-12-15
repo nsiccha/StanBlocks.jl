@@ -4,6 +4,38 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.113
+
+- **A submodel's own `maybecv` data is declared under its call's left-hand
+  side.** `sub = @slic (; z = maybecv(:z, zdat)) begin … end` embedded as
+  `s ~ sub(; mu)` failed in `backward!` with `KeyError: key :z not found`:
+  `maybecv` returns a `StanExpr`, and a submodel treated every `StanExpr` as a
+  keyword expression passed in by its caller, so its own marked data was never
+  declared. It is now declared as `s_z`, like the submodel's plain data,
+  with its likelihood moved to the `s_z_likelihood` / `s_z_gen` twins and no
+  `:fit` operation. Two instances declare `a_z` and `b_z`. A caller's own
+  `maybecv` data passed as a keyword (`s ~ sub(; mu, z)`) keeps its name
+  (todo `05jxwk8`).
+- **Reading the left-hand side of a submodel call with no `return` names the
+  cause.** `hh ~ sub()` binds nothing when `sub` has no `return`
+  (stanblocks-use §3, Form B), and reading `hh` said only `Could not find hh in
+  model, builtin, Main or Main!`. It now names the call, the submodel, a bare
+  final value that is not a return, and the fix (`return <value>`, or the
+  flattened name `hh_<name>`). Flattened names and an unread left-hand side
+  are unchanged (todo `12ehr96`).
+- **A bound vector observation's predictive twin names a missing sized RNG
+  overload.** For `y ~ foo(mu)` with a vector `y`, `y_gen` draws
+  `foo_rng(vector[n], mu)`. Without an overload for that call, emission failed
+  with the internal `tracetype not defined for y_gen::anything = …`. The error
+  now names the call it built, the `@deffun foo_rng(vector[n], …)::vector[n]`
+  overload to add, and the bare token slot (`vector[n]`, not
+  `name::vector[n]`), as the re-draw and ragged paths already did (todo
+  `0nhfoxq`).
+- **Probability calls use commas in StanBlocks.** Writing
+  `normal_lpdf(y | mu, s)` in a `@deffun` or `@slic` body now reports the
+  corrected call `normal_lpdf(y, mu, s)` before Stan code generation.
+  StanBlocks supplies the `|` in the generated Stan (todo `1s0hp4w`).
+
 ## v0.2.112
 
 - Model producers can declare dependencies between data columns with

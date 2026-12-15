@@ -111,6 +111,10 @@ explicitly; built-in constants such as `pi` use their Julia spelling.
 
 ## Probability families
 
+In `@deffun` and `@slic` bodies, separate arguments with commas, as in
+`normal_lpdf(y, mu, s)`. StanBlocks emits `normal_lpdf(y | mu, s)` in Stan.
+Writing the bar yourself makes Julia read `y | mu` as one argument.
+
 A custom family can provide an aggregate density, pointwise contributions and
 a random-number generator. These serve different operations. `@lpxf` registers
 the density, while `@lhs` supplies left-hand-side inference when the family
