@@ -62,6 +62,9 @@ _descriptor_julia_type(t::StanType) = begin
     ct = center_type(t)
     ct <: Union{types.complex,types.any_vector,types.matrix} || return Any
     scalar = ct <: types.int ? Int : ct <: types.complex && !(ct <: types.real) ? ComplexF64 : Float64
+    # Evaluation holds a row vector as a row (`_plate_layout_value`), so a
+    # call is available only when some method takes the row.
+    _native_container_kind(t) === :row_vector && return LinearAlgebra.Transpose{scalar,Vector{scalar}}
     rank = length(index_shape(StanExpr(:_, t)))
     rank == 0 ? scalar : Array{scalar,rank}
 end
