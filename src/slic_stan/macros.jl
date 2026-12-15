@@ -167,6 +167,9 @@ a direct probability/RNG/ODE/`reduce_sum` primitive call errors at expansion tim
 the annotation when the definition is intentionally Stan-only. A probability-family
 definition is outside the layer by construction and gets no Julia method.
 
+Write probability calls with commas, e.g. `normal_lpdf(y, mu, s)`. StanBlocks
+inserts the `|` in the generated Stan call `normal_lpdf(y | mu, s)`.
+
 For functions ending in `_lpdf`/`_lpmf`/`_lcdf`/`_lccdf`, the return type is automatically
 set to `real` and companion `_lpdfs`/`_rng` stubs are generated for use in `generated_quantities`.
 

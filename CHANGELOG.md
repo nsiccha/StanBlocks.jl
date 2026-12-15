@@ -31,6 +31,10 @@ breaking digit).
   overload to add, and the bare token slot (`vector[n]`, not
   `name::vector[n]`), as the re-draw and ragged paths already did (todo
   `0nhfoxq`).
+- **Probability calls use commas in StanBlocks.** Writing
+  `normal_lpdf(y | mu, s)` in a `@deffun` or `@slic` body now reports the
+  corrected call `normal_lpdf(y, mu, s)` before Stan code generation.
+  StanBlocks supplies the `|` in the generated Stan (todo `1s0hp4w`).
 
 ## v0.2.112
 

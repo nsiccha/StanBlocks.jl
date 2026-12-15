@@ -632,6 +632,47 @@ _annotated_loop_kind(head::GlobalRef) = _annotated_loop_kind(head.name)
 _annotated_loop_kind(head::Expr) =
     (head.head === :. && length(head.args) == 2 && head.args[2] isa QuoteNode) ?
         _annotated_loop_kind(head.args[2].value) : nothing
+
+_slic_call_symbol(x::Symbol) = x
+_slic_call_symbol(x::GlobalRef) = x.name
+_slic_call_symbol(x::Expr) = if x.head === :. && !isempty(x.args)
+    q = x.args[end]
+    q isa QuoteNode ? q.value : nothing
+else
+    nothing
+end
+_slic_call_symbol(_) = nothing
+
+# These are exactly the calls for which the Stan printer supplies a separator.
+_uses_probability_bar(name) = endswith(string(name), r"_lu?p[md]f|_l?c?cdf")
+
+# Julia parses y | mu + b*x as (y | mu) + b*x. Rebuild the right side for
+# the suggestion only. Leave unrelated calls such as g(a | b) intact.
+function _probability_bar_parts(x)
+    Meta.isexpr(x, :call) && length(x.args) >= 3 || return nothing
+    op = x.args[1]
+    op === :| && length(x.args) == 3 && return (x.args[2], x.args[3])
+    op isa Symbol && op in (:+, :-, :.+, :.-) || return nothing
+    parts = _probability_bar_parts(x.args[2])
+    isnothing(parts) && return nothing
+    (parts[1], Expr(:call, op, parts[2], x.args[3:end]...))
+end
+
+# Catch f(|(y, mu), s) while we still have the original expressions.
+function _check_probability_bar(call::Expr)
+    args = call.args
+    length(args) >= 2 || return
+    i = Meta.isexpr(args[2], :parameters) ? 3 : 2
+    i <= length(args) || return
+    parts = _probability_bar_parts(args[i])
+    isnothing(parts) && return
+    name = _slic_call_symbol(args[1])
+    name isa Symbol && _uses_probability_bar(name) || return
+    fixed = Expr(:call, args[1:i-1]..., parts..., args[i+1:end]...)
+    error("Use commas in StanBlocks probability calls. Write `", fixed,
+          "`. StanBlocks inserts `|` when generating Stan.")
+end
+
 Base.@nospecializeinfer canonical(@nospecialize(x)) = x
 canonical(x::Expr) = if x.head === :->
     # Lambdas (`(x) -> body`): keep `lhs` and `body` as raw, un-canonicalised
@@ -669,6 +710,7 @@ elseif x.head === :if && length(x.args) == 3 &&
     # while formatting the "tracetype not defined" rejection.
     CanonicalExpr(:ternary, canonical.(x.args)...)
 else
+    x.head === :call && _check_probability_bar(x)
     CanonicalExpr(x.head, canonical.(x.args)...)
 end
 ensure_kw(x::CanonicalExprV{:kw}) = x
