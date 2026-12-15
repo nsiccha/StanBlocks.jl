@@ -161,7 +161,7 @@ _prepare_parameter_child(scope, i) = begin
             forward!(rhs.args; info=scope.info)
         end
         kwargs = map(v -> _SubmodelInput(v, scope, i, false), rhs.kwargs)
-        callee(args...; kwargs...)
+        _call_submodel(callee, args...; kwargs...)
     else
         callee
     end

@@ -218,11 +218,15 @@ _stan_model(x::SlicModel; info) = begin
     # `remake` merges, so `forward!`'s local `mod` remake preserves it.
     # A values-free `maybecv(name)` declares `name` an observation as well.
     marks = _cv_marks(x)
-    info = remake(info; _trace_context=context,
-        observations=Tuple(union(x.observations, marks)), cv_observations=marks)
+    # A binding can influence the trace without appearing in the emitted
+    # data block, e.g. dims(x)[1] can fold to the size input x_n.
+    pending = isempty(x.rebound) ? nothing : Set(x.rebound)
+    info = remake(info; _trace_context=context, _pending_rebinds=pending,
+        observations=Tuple(union(x.observations, marks)), cv_observations=marks,
+        derived=x.derived)
     source_lnn = _first_source_lnn(model(x))
     stage = :trace
-    try
+    traced_model = try
         traced = forward!(x; info)
         _finish_missing_series!(traced; info)
         _restore_ragged_storage!(info)
@@ -243,7 +247,7 @@ _stan_model(x::SlicModel; info) = begin
             _deref_lnn(context.current_lnn),
             source_lnn,
         )
-        remake(info; docstring=get(x.data, :docstring, ""), _source_lnn=emission_lnn,
+        remake(info; _pending_rebinds=nothing, docstring=get(x.data, :docstring, ""), _source_lnn=emission_lnn,
             cv_marked=context.cv_marked || !isempty(marks))
     catch e
         _is_stanblocks_error(e) && rethrow()
@@ -264,6 +268,10 @@ _stan_model(x::SlicModel; info) = begin
             (e, bt, copy(context.expr_stack), structured),
         ))
     end
+    # Outside the trace's error wrapping: the trace succeeded, and the
+    # rebind, not a statement, is what is wrong.
+    pending === nothing || _check_rebind_keys(traced_model, pending; retraced=true)
+    traced_model
 end
 maybedata!(x::StanModel, key, value) = begin
     bound = maybedata(key, value)
@@ -345,6 +353,7 @@ _scan_and_register_missing_vars!(data, info; only=nothing) = begin
             "Got element type $(eltype(value)). For discrete missing data, split the " *
             "model manually or marginalise out the missing entries."
         )
+        info isa StanModel && push!(_trace_context(info).split_observations, key)
         obs_vals = Float64[v for v in value if !ismissing(v)]
         ii_obs   = Int[i for (i, v) in enumerate(value) if !ismissing(v)]
         ii_mis   = Int[i for (i, v) in enumerate(value) if ismissing(v)]
@@ -842,7 +851,17 @@ _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = beg
     _resolve_submodel_input!(info, x)
     if x in keys(info)
         value = info[x]
-        callee && _uncallable_value(value) ? (uncallable = value) : return value
+        if callee && _uncallable_value(value)
+            uncallable = value
+        else
+            # Only a successful lookup in the root scope counts. A child
+            # can read a different binding under the same local name.
+            if info isa StanModel
+                pending = get(meta(info), :_pending_rebinds, nothing)
+                pending === nothing || delete!(pending, x)
+            end
+            return value
+        end
     end
     if !callee
         parameter = _forward_parameter_reference(x, info)

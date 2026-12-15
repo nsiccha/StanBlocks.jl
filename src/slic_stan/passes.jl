@@ -123,8 +123,8 @@ _trace_stan_call(f, args...; info) = _trace_stan_expr(
 # its generated call method; Julia's own dispatch/arity handle them). Either way the
 # call yields a `SlicModel`, embedded via the existing `~`-rhs-is-`SlicModel` path.
 _stan_expr(x::CanonicalExpr{<:Union{SlicModel,SubmodelFn}}, _context) =
-    head(x)(x.args...; x.kwargs...)
-stan_expr(x::CanonicalExpr{<:Union{SlicModel,SubmodelFn}}) = head(x)(x.args...; x.kwargs...)
+    _call_submodel(head(x), x.args...; x.kwargs...)
+stan_expr(x::CanonicalExpr{<:Union{SlicModel,SubmodelFn}}) = _stan_expr(x, nothing)
 
 backward!(x; info) = error("backward! not defined for value `$x` of type `$(typeof(x))` — no method matches a more specific signature.")
 backward!(;info) = x->backward!(x; info)

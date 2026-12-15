@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.111
+
+- Model producers can declare dependencies between data columns with
+  `SlicModel(body, data, mod; derived = (; z_x = :x))`. Rebinding `x` alone
+  now errors because it would leave `z_x` stale, even if the program also
+  reads `x` for a row count. Supply the recomputed columns together with
+  their source, or replace a derived column on its own. Declarations survive
+  `Base.merge`, tracing and subsequent rebinds.
+- Rebinding an unread name now raises an error when tracing a `SlicModel`
+  or immediately on a traced `StanModel`. This includes data keywords to
+  `stan_execute(d, :instantiate; …)`. Construction data may still contain
+  unused names. Late binding, submodel inputs and partly missing series
+  used by observed scans retain their existing behavior.
+
 ## v0.2.110
 
 - **`stan_descriptor` and `StanModel` display omit `:fit` whenever any input or

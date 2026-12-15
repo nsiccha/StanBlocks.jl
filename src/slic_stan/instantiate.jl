@@ -470,8 +470,7 @@ stan_data(x::StanModel) = Dict([
 # reads off the normalized value plus every derived size (`<x>_n`, a matrix's
 # `<x>_m`/`<x>_n`, a table's shared `<x>_nrow`, a ragged carrier's
 # `<x>_mem_n`/`<x>_ends_n`) from the resulting type — one path for every carrier,
-# present and future. A kwarg that is NOT itself a data var (e.g. a partly-missing
-# vector, split into other data vars at trace time) is left untouched here.
+# present and future. Partly missing scan inputs have their own split below.
 _collect_data_entry!(d, s::StanExpr) =
     (expr(s) isa Symbol && hasvalue(s) && (d[expr(s)] = getvalue(s)); nothing)
 _collect_data_entry!(d, s) = nothing
@@ -492,6 +491,31 @@ end
 # name, or a `Tuple` for a positional one.
 _tuple_component_types(::StanType) = ()
 _tuple_component_types(st::StanType{<:types.tup}) = info(st).arg_types
+# A fresh trace also consumes metadata, values-free observations and
+# split vectors. Only a partly missing scan can be split again on rebind.
+_check_rebind_keys(x::StanModel, names; retraced=false) = begin
+    isempty(names) && return nothing
+    data = block(x, :data).content
+    context = _trace_context(x)
+    unread = Symbol[]
+    for k in names
+        haskey(data, k) && continue
+        if context isa TraceContext
+            haskey(context.missing_series, k) && continue
+            retraced && (k === :docstring || k in context.cv_observed) && continue
+            if k in context.split_observations
+                retraced && continue
+                error("The trace split partly missing vector `", k, "` into observed and ",
+                    "missing parts. To replace it, trace the model again with the new values.")
+            end
+        end
+        push!(unread, k)
+    end
+    isempty(unread) && return nothing
+    error("`model(; …)` binds `", join(unread, "`, `"), "`, which the traced program never reads. ",
+        "Check the model's data names. For precomputed columns, use the producer's ",
+        "reprocessing step or bind the recomputed columns under their own names.")
+end
 _rebind_data_entries!(d, key, value) = begin
     st = stan_type(key, value)
     d[key] = getvalue(st)
@@ -499,10 +523,19 @@ _rebind_data_entries!(d, key, value) = begin
     nothing
 end
 
-"StanModels can update the associated data (via `new_model = model(;x=new_x)`)."
+"""
+StanModels can update the associated data (via `new_model = model(;x=new_x)`).
+
+Every keyword must name a data variable of the traced program, or a partly
+missing series it reads back; any other name would change nothing, so it is an
+error. A keyword that replaces data another bound value was computed from
+(`SlicModel(…; derived)`) must come with that value too.
+"""
 (x::StanModel)(;kwargs...) = begin
+    _check_derived_rebind(get(meta(x), :derived, (;)), keys(kwargs))
     xkwargs = Dict{Symbol,Any}(pairs(kwargs))
     datakeys = keys(block(x, :data).content)
+    _check_rebind_keys(x, keys(kwargs))
     # A partly missing series is bound as its observed values and position
     # codes (missing_scans.jl).
     for (key, value) in Iterators.flatten((pairs(kwargs), pairs(_missing_series_rebinds(x, kwargs))))

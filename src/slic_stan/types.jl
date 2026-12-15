@@ -10,14 +10,39 @@ are found by checking `mod` before falling back to `Main`.
 
 Repeatedly instantiating `SlicModel`s is inefficient, as the tracing is redone for every instantiation.
 Instead, get the `StanModel` first (via `model = stan_model(slic_model)`) and update its data (via `new_model = model(;x=new_x)`).
+
+**Rebinding:** `m(; k = v)` and a traced `StanModel(; k = v)` refuse a name `k`
+the traced program never reads, since binding it would change nothing.
+Construction data may hold unread names.
+
+**Data computed before the model was built:** a producer that computes data
+from other data in Julia declares it with the `derived` keyword,
+`SlicModel(body, data, mod; derived = (; z_x = :x))` (sources may be a tuple,
+`(; z = (:a, :b))`). A rebind or `Base.merge` that replaces `x` without `z_x`
+is then an error, because `z_x` would keep the values computed from the old
+`x`. Bind the recomputed `z_x` in the same call, or rebuild the data with the
+producer.
 """
 struct SlicModel#{M,D}
     model#::M
     data#::D
     mod::Module
     observations
-    SlicModel(model, data, mod, observations=()) =
-        new(model, data, mod, _checked_observations(observations))
+    # Data the producer computed from other data before building the model
+    # (`derived = (; z_x = (:x,))`: `z_x` was computed from `x`). A rebind that
+    # replaces a source without the data computed from it is refused
+    # (`_check_derived_rebind`).
+    derived::NamedTuple
+    # Names bound by a rebind call `m(; k = v)`, which the trace of this model
+    # must read (`_check_rebind_keys`). Construction data is not recorded.
+    rebound::Tuple{Vararg{Symbol}}
+    SlicModel(model, data, mod=Main, observations=(); derived=(;)) =
+        new(model, data, mod, _checked_observations(observations),
+            _checked_derived(derived), ())
+    # Internal copies preserve the validated declarations and pending checks.
+    SlicModel(x::SlicModel; body=x.model, data=x.data, observations=x.observations,
+              derived=x.derived, rebound=x.rebound) =
+        new(body, data, x.mod, observations, derived, rebound)
 end
 # Observation stems the producer declares for `~` targets that bind no data
 # (snag `unbound-observat-d32ac924`). The trace cannot tell an unbound
@@ -41,7 +66,69 @@ _checked_observations(obs) = begin
     end
     tup
 end
-SlicModel(model, data) = SlicModel(model, data, Main)
+# `derived` normalised to a `NamedTuple` from each derived data name to the
+# names it was computed from: a `NamedTuple`, a dict or pairs, with one source
+# `Symbol` or a collection of them per entry.
+_checked_derived(x::NamedTuple) = _checked_derived(pairs(x))
+_checked_derived(x::NamedTuple{()}) = x
+_checked_derived(x) = begin
+    sources = OrderedDict{Symbol,Tuple{Vararg{Symbol}}}()
+    for entry in x
+        entry isa Pair || error(
+            "`SlicModel(…; derived)` takes pairs `derived_name => source_names`, got `", entry, "`.")
+        name, from = entry
+        name isa Symbol || error(
+            "`SlicModel(…; derived)`: a derived data name must be a `Symbol`, got `", name,
+            "` (`", typeof(name), "`).")
+        from isa Symbol || applicable(iterate, from) || error(
+            "`SlicModel(…; derived)` expects a source name or collection of names for `", name, "`.")
+        from = from isa Symbol ? (from,) : Tuple(from)
+        for s in from
+            s isa Symbol || error(
+                "`SlicModel(…; derived)`: `", name, "` lists source `", s, "` (`", typeof(s),
+                "`); sources are the `Symbol` names of the data it was computed from.")
+        end
+        name in from && error(
+            "`SlicModel(…; derived)`: `", name, "` lists itself as one of its own sources.")
+        haskey(sources, name) && error("`SlicModel(…; derived)`: `", name, "` is declared twice.")
+        sources[name] = from
+    end
+    (; sources...)
+end
+# Two models' derivations together; one derived name may not be declared from
+# different sources.
+_merge_derived(a::NamedTuple, b::NamedTuple) = begin
+    for (name, from) in pairs(b)
+        haskey(a, name) && Set(a[name]) != Set(from) && error(
+            "`Base.merge`: the models declare `", name, "` as computed from different data (`",
+            join(a[name], "`, `"), "` and `", join(from, "`, `"), "`).")
+    end
+    merge(a, b)
+end
+# Replacing a source without its precomputed outputs leaves stale data.
+_check_derived_rebind(derived::NamedTuple, names) = begin
+    isempty(derived) && return nothing
+    bound = Set(names)
+    _check_derivations(derived, "`model(; …)`") do name, source
+        source in bound && !(name in bound)
+    end
+end
+_check_derivations(stale_source, derived, operation) = begin
+    stale = Tuple{Symbol,Vector{Symbol}}[]
+    for (name, from) in pairs(derived)
+        hit = Symbol[s for s in from if stale_source(name, s)]
+        isempty(hit) || push!(stale, (name, hit))
+    end
+    isempty(stale) && return nothing
+    lines = map(stale) do (name, hit)
+        string("`", name, "` was computed from `", join(hit, "`, `"), "`")
+    end
+    error(
+        operation, " would leave stale data. ", join(lines, ". "), ". ",
+        "Bind the recomputed data in the same call (`",
+        join((string(name, " = …") for (name, _) in stale), ", "),
+        "`), or rebuild the model's data with the tool that produced the model.")
+end
 # What `maybecv(name)` binds: an observation with no values, to predict given
 # a fit (tracing.jl).
 struct CVMark
@@ -133,8 +220,11 @@ mutable struct TraceContext
     # Keys are the scope's binding dictionaries, shared by `remake(info; …)`.
     parameter_scopes::IdDict{Any,Any}
     parameter_demand::Int
+    # Whole-vector observations split at trace time, distinct from series
+    # that can be split again when rebinding a traced model.
+    split_observations::Set{Symbol}
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0)
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}())
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value
@@ -623,6 +713,26 @@ end
 _model_data_only(x::SlicModel) = (;
     (k => v for (k, v) in pairs(data(x)) if k !== :docstring)...
 )
+# Check the final bindings, including merges with several model overlays.
+# A later model can repeat an input unchanged. A fixed value always wins.
+_check_derived_merge(derived, x, args, fixed) = begin
+    isempty(derived) && return nothing
+    owner = Dict{Symbol,Int}()
+    for (i, arg) in pairs(args)
+        arg isa SlicModel || continue
+        for key in keys(data(arg))
+            key === :docstring || (owner[key] = i)
+        end
+    end
+    _check_derivations(derived, "`Base.merge(model, …)`") do name, source
+        haskey(fixed, name) && return false
+        haskey(fixed, source) && return true
+        i, j = get(owner, name, 0), get(owner, source, 0)
+        j <= i && return false
+        original = data(i == 0 ? x : args[i])
+        !haskey(original, source) || !isequal(original[source], data(args[j])[source])
+    end
+end
 # `Base.merge(base, overlays...)` — model composition. Each overlay is one of:
 #
 # - a statement AST (`:(x ~ …)`, `quote … end`): overrides the base statement
@@ -639,17 +749,22 @@ _model_data_only(x::SlicModel) = (;
 Base.merge(x::SlicModel, args...) = begin
     model_data = NamedTuple()
     observations = Tuple(x.observations)
+    derived = x.derived
+    rebound = x.rebound
     parts = Any[]
     for arg in args
         if arg isa SlicModel
             append!(parts, unblock(model(arg)))
             model_data = merge(model_data, _model_data_only(arg))
             observations = Tuple(union(observations, arg.observations))
+            derived = _merge_derived(derived, arg.derived)
+            rebound = Tuple(union(rebound, arg.rebound))
         else
             push!(parts, arg)
         end
     end
     stmts, fixed = _merge_parts(parts)
+    _check_derived_merge(derived, x, args, fixed)
     body = _splice_body(x, stmts...)
     merged_data = merge(data(x), pairs(model_data))
     # A fixed name's defining statement is REMOVED, so the observation ceases
@@ -657,9 +772,11 @@ Base.merge(x::SlicModel, args...) = begin
     # statements, not bindings). A merely BOUND observation keeps its
     # statement, so re-data preserves the declaration verbatim instead.
     observations = Tuple(o for o in observations if !(o in keys(fixed)))
-    isempty(fixed) && return SlicModel(body, merged_data, x.mod, observations)
-    body = _without_fixed_components(body, keys(fixed))
-    SlicModel(body, merge(merged_data, pairs(fixed)), x.mod, observations)
+    if !isempty(fixed)
+        body = _without_fixed_components(body, keys(fixed))
+        merged_data = merge(merged_data, pairs(fixed))
+    end
+    SlicModel(x; body, data=merged_data, observations, derived, rebound)
 end
 
 _submodel_positional_error(args...) = error(
@@ -668,8 +785,17 @@ _submodel_positional_error(args...) = error(
     "now use `Base.merge(submodel, stmts...)` (e.g. `Base.merge(base, quote … end)`); and ",
     "positional scalar inputs require a named sub-model function declared with `@slic f(args...) = …`."
 )
-(x::SlicModel)(; kwargs...) =
-    SlicModel(model(x), merge(data(x), kwargs), x.mod, x.observations)
+# A rebind. It refuses to replace data that other bound data was computed
+# from without that data (`_check_derived_rebind`), and records each name so
+# the trace of the result can refuse one it never reads (`_check_rebind_keys`).
+(x::SlicModel)(; kwargs...) = begin
+    _check_derived_rebind(x.derived, keys(kwargs))
+    SlicModel(x; data=merge(data(x), kwargs), rebound=Tuple(union(x.rebound, keys(kwargs))))
+end
+# Binding a child call's arguments is composition. Only an explicit call
+# from Julia rebinds the top-level model.
+_call_submodel(x::SlicModel; kwargs...) = SlicModel(x; data=merge(data(x), kwargs))
+_call_submodel(x, args...; kwargs...) = x(args...; kwargs...)
 (x::SlicModel)(arg, args...; kwargs...) = _submodel_positional_error(arg, args...)
 
 # The four constraint keys a StanType carries in its `info` alongside its size.
