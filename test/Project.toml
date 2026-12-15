@@ -24,4 +24,4 @@ LMDB = {url = "https://github.com/nsiccha/LMDB.jl.git", rev = "029c338dab880bae3
 SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
 StanBlocks = {path = ".."}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-BridgeStan = {url = "https://github.com/nsiccha/bridgestan", subdir = "julia", rev = "3a68c2496c89800202f26c1167f9114774fa3623"}
+BridgeStan = {url = "https://github.com/nsiccha/bridgestan", subdir = "julia", rev = "d2c7932abca1d4340a544b39a8fcf706e24d9171"}
