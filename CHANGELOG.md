@@ -4,6 +4,37 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.111
+
+- **Row vectors keep Stan's orientation in `@juliacompat` methods and in
+  `stan_descriptor`** (todo `1xk2in0`). A Julia vector has no orientation, so
+  inside a `@juliacompat` method's Julia body `A[i, :]`, `row(A, i)`,
+  `to_row_vector(x)` and `row_vector` arguments used to act as columns:
+  - `append_row(A[1, :], A[2, :])` concatenated them;
+  - `rep_matrix(r, k)` repeated columns;
+  - `A[1, :] * theta`, `v * r` and `r * B` raised errors;
+  - `cols(r)` returned 1 and `X .+ r` added `r` down the columns;
+  - the `rows_`/`columns_` dot products of vectors and of row vectors had no
+    Julia method.
+
+  These are now held as rows (the `transpose` of their entries) in the body,
+  and so are `rep_row_vector`, typed `row_vector` locals, `columns_*` results
+  and another helper's declared `row_vector` result. Julia's `*`, `vcat`,
+  `hcat`, `repeat` and broadcasting then give Stan's results. Outer products
+  still work, because there is no general `Vector * Vector = dot` rule.
+
+  Callers still receive row results as plain vectors, and arguments are left
+  unmodified. ReactiveKernels' recorded source keeps plain vectors.
+
+  `stan_descriptor` now evaluates every traced `row_vector` expression as a
+  row, not only `rep_matrix`'s argument as in 0.2.103. Bounds and sizes
+  computed from `X[1, :] * w`, `cols(X[1, :])`, `append_row` of rows,
+  `rows_dot_product` of rows or an outer product now match the compiled
+  program, and they evaluate in Julia rather than natively.
+
+  Known gaps: a helper without a declared `row_vector` result hands a calling
+  helper a plain vector, and arrays of row vectors are not held as rows.
+
 ## v0.2.110
 
 - **`stan_descriptor` and `StanModel` display omit `:fit` whenever any input or
