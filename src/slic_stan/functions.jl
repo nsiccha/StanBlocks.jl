@@ -1270,17 +1270,45 @@ function _deffun_julia_matrix_exp(x::AbstractMatrix{<:Real})
         scale_norm /= 2
         squarings += 1
     end
-    result = _julia_identity(x, T)
-    term = result
-    for k in 1:24
+    unit = _julia_identity(x, T)
+    # Accumulate exp(scaled) - I. Adding I here can round a slow mode
+    # straight to 1, an error amplified by every subsequent squaring.
+    term = unit * scaled
+    remainder = term
+    for k in 2:24
         term = term * scaled / k
-        result = result + term
+        remainder = remainder + term
     end
-    for _ in 1:squarings
+    # Near 1, each ordinary squaring roughly doubles the rounding error
+    # from restoring I. Limit that amplification to 2^4 for slow modes.
+    ordinary = min(squarings, 4)
+    if squarings > ordinary
+        result = _julia_square_expm1(remainder, unit, squarings - ordinary)
+    else
+        result = unit + remainder
+    end
+    for _ in 1:ordinary
         result = result * result
     end
     result
 end
+
+# Square D + R with D a diagonal of zeros and ones. Initially D = I, so
+# the update is 2R + R². Once a diagonal moves away from 1, fold its unit
+# into R before squaring again: a fast decay can then tend to zero without
+# cancellation in 1 + (-1 + ε). Other entries retain their small increments.
+function _julia_square_expm1(R, unit, squarings)
+    d = LinearAlgebra.diag(unit)
+    for _ in 1:squarings
+        fold = ifelse.(abs.(LinearAlgebra.diag(R)) .>= 0.5, d, zero(eltype(d)))
+        R = R .+ unit .* fold
+        d = d - fold
+        # D² = D, and (DR + RD)[i,j] = (d[i] + d[j]) R[i,j].
+        R = R * R .+ (d .+ transpose(d)) .* R
+    end
+    R .+ unit .* d
+end
+
 # The identity of `x`'s size and kind: a static matrix stays static, so the
 # series and its squarings never leave the stack.
 _julia_identity(x::StaticArrays.StaticMatrix, ::Type{T}) where {T} = StaticArrays.similar_type(x, T)(LinearAlgebra.I)

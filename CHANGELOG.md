@@ -4,6 +4,13 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.114
+
+- **Julia `matrix_exp` preserves slow decay alongside much faster rates.**
+  In `@deffun @juliacompat` helpers, scaling a matrix with widely separated
+  rates could make a decaying component appear constant. Dense and static
+  matrices now keep small changes separate from the identity during squaring.
+
 ## v0.2.113
 
 - **A submodel's own `maybecv` data is declared under its call's left-hand
