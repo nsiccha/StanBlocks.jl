@@ -91,7 +91,8 @@ end
         :obs => [[0.4, 0.7], [0.2]],
         :nsub => 2,
     )
-    for family in (:(censored(normal, tt, scale; lower=ll)), :(normal(tt, scale)))
+    for (family, uses_lower) in ((:(censored(normal, tt, scale; lower=ll)), true),
+                                 (:(normal(tt, scale)), false))
         m = StanBlocks.SlicModel(quote
             scale ~ exponential(1.0)
             pred ~ plate(ts, lo; outer=(nsub,)) do tt, ll
@@ -120,8 +121,16 @@ end
         @test :obs_likelihood in stan_operation(d, :pointwise_loglik).outputs
         @test :fit in getproperty.(d.operations, :name)
 
-        rebound = stan_model(m)(; ts=[[0.2], [0.3, 0.4]], lo=[[0.05], [0.05, 0.05]],
-            obs=[[0.4], [0.2, 0.3]])
+        traced = stan_model(m)
+        updates = (; ts=[[0.2], [0.3, 0.4]], obs=[[0.4], [0.2, 0.3]])
+        lo = [[0.05], [0.05, 0.05]]
+        rebound = if uses_lower
+            traced(; updates..., lo)
+        else
+            # Only the censored family reads ll. Rebinding unread data is an error (decision 0e2ualz).
+            @test_throws "binds `lo`, which the traced program never reads" traced(; updates..., lo)
+            traced(; updates...)
+        end
         rd = stan_descriptor(rebound)
         @test only(o for o in rd.outputs if o.name == :pred_z_gen).segments == [1, 3]
     end
