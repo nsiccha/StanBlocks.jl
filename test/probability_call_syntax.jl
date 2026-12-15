@@ -13,7 +13,7 @@
     )
         @test_throws ["Use commas", "`$correction`", "inserts `|`"] macroexpand(@__MODULE__, definition)
     end
-
+    # Decision 1w4xf49 keeps commas as the sole authoring syntax in both macros.
     model = @slic (; y = 0.25) begin
         mu ~ std_normal()
         lp = normal_lpdf(y | mu, 1.0)
