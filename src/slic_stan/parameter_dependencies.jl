@@ -166,6 +166,7 @@ _prepare_parameter_child(scope, i) = begin
         callee
     end
     child isa SlicModel || return (scope.children[i] = false)
+    _note_returnless_call!(scope.info, name, rhs, child)
     child_info = SubModel(scope.info, name, Dict{Any,Any}())
     _resolve_submodel_input!(scope.info, name)
     if name in keys(scope.info) && qual(scope.info[name]) == :data

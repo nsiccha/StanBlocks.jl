@@ -2371,7 +2371,9 @@ forward!(x::SamplingExpr{Symbol}; info) = begin
             center_type(info[name]) <: RaggedVector && _is_canonical_expr(rhs)
         return _forward_ragged_obs_broadcast!(name, rhs; info)
     end
+    raw = rhs
     rhs = forward!(rhs; info)::Union{StanExpr,SlicModel}
+    rhs isa SlicModel && _note_returnless_call!(info, name, raw, rhs)
     forward!(remake(x, name, rhs); info)
 end
 # A ragged observation gets the model-block density loop AND a generated-quantities
@@ -2743,6 +2745,7 @@ forward!(x::SamplingExpr{Symbol,<:SlicModel}; info) = begin
     if name in keys(info) && stan.qual(info[name]) == :data
         return _forward_observation_submodel!(name, rhs; info)
     end
+    _note_returnless_call!(info, name, nothing, rhs)
     forward!(rhs; info=SubModel(info, name, Dict()))
 end
 # Embed an observation submodel: bind the outer DATA to the submodel's
@@ -4125,6 +4128,45 @@ _is_resultless_plate(info::Union{StanModel,SubModel}, x::Symbol) = begin
     context !== nothing && _plate_global_name(info, x) in context.resultless_plates
 end
 _is_resultless_plate(_, ::Symbol) = false
+# A submodel with no `return` never binds its call's left-hand side (stanblocks-use
+# §3, Form B), so reading `hh` after `hh ~ sub()` found nothing and said only
+# "Could not find hh in model, builtin, …", which reads like a scoping or tracing
+# failure (todo 12ehr96). Record each such call by its global LHS name, so the
+# read names the call, the submodel and the missing `return`.
+_has_return(m::SlicModel) = any(s -> Meta.isexpr(s, :return), _block_statements(model(m)))
+_submodel_callee_text(rhs::Symbol) = string(rhs)
+_submodel_callee_text(rhs::GlobalRef) = string(rhs.name)
+_submodel_callee_text(rhs::CanonicalExpr) = _submodel_callee_text(head(rhs))
+_submodel_callee_text(_) = nothing
+_note_returnless_call!(info::Union{StanModel,SubModel}, lhs::Symbol, rhs, callee::SlicModel) = begin
+    _has_return(callee) && return nothing
+    context = _trace_context(info)
+    context === nothing && return nothing
+    stmts = filter(s -> !(s isa LineNumberNode), _block_statements(model(callee)))
+    last_stmt = isempty(stmts) ? nothing : last(stmts)
+    get!(context.returnless_calls, _plate_global_name(info, lhs)) do
+        (; lhs, name=_submodel_callee_text(rhs), called=rhs isa CanonicalExpr,
+           bare_last=last_stmt isa Symbol ? last_stmt : nothing)
+    end
+    nothing
+end
+_note_returnless_call!(info, lhs, rhs, callee) = nothing
+_returnless_call(info::Union{StanModel,SubModel}, x::Symbol) = begin
+    context = _trace_context(info)
+    context === nothing ? nothing : get(context.returnless_calls, _plate_global_name(info, x), nothing)
+end
+_returnless_call(_, ::Symbol) = nothing
+_returnless_read_error(call) = begin
+    sub = call.name === nothing ? "the submodel" : string("`", call.name, "`")
+    rhs = call.name === nothing ? "<submodel>" : call.called ? string(call.name, "(…)") : call.name
+    bare = call.bare_last === nothing ? "" :
+        string(" (its final `", call.bare_last, "` is a bare value, not a return)")
+    string(
+        "`", call.lhs, "` is the left-hand side of `", call.lhs, " ~ ", rhs, "`, but ", sub,
+        " has no `return`", bare, ", so `", call.lhs, "` binds nothing. End ", sub,
+        " with `return <value>` to bind `", call.lhs, "`, or read one of its quantities by ",
+        "its flattened name (`", call.lhs, "_<name>`).")
+end
 # Rename cell bindings and substitute do-parameters with per-cell accessors in
 # raw syntax. Promotion during tracing also reaches names introduced inside an
 # inlined submodel (not present in this raw AST).

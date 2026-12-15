@@ -1500,7 +1500,8 @@ Base.push!(b::GeneratedQuantitiesBlock, x::SamplingExpr; info) = begin
     # is already the `truncated` call, `_truncated_sampling_rhs`); a PARAMETER
     # re-draw must respect the sampled symbol's own `lower=`/`upper=` bounds —
     # see `redraw_rng_expr`.
-    rng_rhs = is_observation ? rng_expr(token, rhs) : _gq_redraw(lhs, rhs, token)
+    rng_rhs = is_observation ? _check_twin_resolves(x.args[1], rhs, rng_expr(token, rhs)) :
+        _gq_redraw(lhs, rhs, token)
     lhs = StanExpr(expr(lhs), remake(type(rng_rhs); value=missing))
     push!(b, CanonicalExpr(:(=), lhs, rng_rhs); info)
     # A DECLARED-but-unbound observation (`SlicModel(…, observations)`; snag
@@ -1685,6 +1686,45 @@ _check_redraw_resolves(lhs, rhs, draw) = begin
         signature, " = …\nalongside the density (the sized-token protocol every ",
         "vector-shaped predictive draw uses; see `normal_rng(vector[n], …)` in `builtin.jl`).",
         unshaped,
+    )
+end
+
+# The `<obs>_gen` twin of a BOUND observation draws through its family's
+# predictive companion, with the observation's shape token in front for a
+# container (`foo_rng(vector[n], args…)`, stanblocks-use §8). With no overload for
+# that call the draw traced to `anything`, and emission failed with the internal
+# `tracetype not defined for y_gen::anything = foo_rng(::array[] tokenof, …)`
+# (todo 0nhfoxq, a hint recovered from the June audit). Name the call that was
+# built instead. It says no overload takes that call, never that no sized one
+# exists: one with other argument types, or a named token slot, is no match either.
+_check_twin_resolves(lhs, rhs, draw) = begin
+    center_type(draw) === types.anything || return draw
+    call = expr(draw)
+    call isa CanonicalExpr || return draw
+    f = head(call)
+    rng = f isa Function ? string(nameof(f)) : string(f)
+    args = collect(call.args)
+    token = isempty(args) ? nothing : first(args)
+    sized = token isa StanExpr2{<:types.tokenof} && stan_ndim(token) > 0
+    shape = sized ? string(expr(token), "[", join(("n" for _ in 1:stan_ndim(token)), ", "), "]") :
+        string(center_type(lhs))
+    rest = sized ? args[2:end] : (token isa StanExpr2{<:types.tokenof} ? args[2:end] : args)
+    argtypes = join((a isa StanExpr ? string(sigtype(type(a))) : string(a) for a in rest), ", ")
+    drawn = sized ? string(rng, "(", shape, isempty(rest) ? "" : ", ", argtypes, ")") :
+        string(rng, "(", argtypes, ")")
+    name = _base_lhs_symbol(lhs)
+    family = try nameof(_ragged_base_family(expr(rhs))) catch; Symbol(rng) end
+    signature = sized ? string(rng, "(", shape, ", <the family's args…>)::", shape) :
+        string(rng, "(<the family's args…>)::", shape)
+    token_note = sized ? string(" The token slot is bare: `", shape, "`, not `name::", shape, "`.") : ""
+    error(
+        "`", name, " ~ ", family, "(…)` observes a `", shape, "`, so its predictive twin `",
+        name, "_gen` draws `", drawn, "`", sized ? string(": a bare `", shape,
+        "` size token, then the family's arguments") : "", ". No `", rng, "` overload ",
+        "takes that call (it resolved to an untyped `anything` result). Add\n    @deffun ",
+        signature, " = …\nalongside the density (stanblocks-use §8, the sized-token ",
+        "protocol every vector-shaped predictive draw uses; see `normal_rng(vector[n], …)` ",
+        "in `builtin.jl`).", token_note,
     )
 end
 

@@ -287,9 +287,13 @@ maybedata!(x::StanModel, key, value::AbstractString) = nothing
 # `submodel-instanc-09f67aba`). A caller expression passed as a keyword
 # (`sub(; k = caller_k)`) is already a `StanExpr` and keeps the caller's name.
 maybedata!(x::SubModel, key, value) = begin
+    own = !(value isa StanExpr) || _own_cv_binding(x, value)
+    # A submodel's own `maybecv(:k, v)` is its own data `v`, marked: declared
+    # under the receiving LHS like any other value it binds itself.
+    value = own && value isa StanExpr ? _own_cv_data(x, key, value) : value
     bound = maybedata(_plate_global_name(x, key), value)
     cv(bound) && _note_cv_marked!(x)
-    if !(value isa StanExpr) && expr(bound) isa Symbol
+    if own && expr(bound) isa Symbol
         root = _plate_root_info(x)
         name = expr(bound)
         existing = get(vars(root), name, nothing)
@@ -307,6 +311,20 @@ maybedata!(x::SubModel, key, value) = begin
     end
     locals(x)[key] = bound
 end
+# A caller's keyword is an expression traced in the caller's scope, so a name
+# it reads is the binding the root holds under that name. A `maybecv(:k, v)` the
+# submodel binds itself (`@slic (; k = maybecv(:k, v))`, `sub(; k = maybecv(…))`
+# before the call) is a `StanExpr` too, but a marked VALUE that is no binding:
+# kept under the caller's spelling it was never declared, and `backward!` died
+# with `KeyError: key :k not found` (todo 05jxwk8).
+_own_cv_binding(x::SubModel, value::StanExpr) = begin
+    name = expr(value)
+    (name isa Symbol && get(info(type(value)), :cv, false) === true && hasvalue(value)) ||
+        return false
+    get(vars(_plate_root_info(x)), name, nothing) !== value
+end
+_own_cv_binding(::SubModel, value) = false
+_own_cv_data(x::SubModel, key, value::StanExpr) = maybecv(_plate_global_name(x, key), getvalue(value))
 # A keyword bound to a values-free name (`_forward_call_kwargs`) binds nothing:
 # the callee's own array of that name is drawn, as the marked observation.
 maybedata!(x::SubModel, key, value::_ValuesFreeKeyword) = begin
@@ -888,5 +906,7 @@ _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = beg
         "`~`/`=` statement or `nothing`, so `$(x)` is not bound. End the cell with the ",
         "value to collect (for example its cell parameter).")
     _is_cv_observation(x; info) && error(_cv_values_read_error(x; info))
+    returnless = _returnless_call(info, x)
+    returnless === nothing || error(_returnless_read_error(returnless))
     error("Could not find $(x) in model, builtin, $(mod) or Main!", _branch_local_hint(x; info))
 end
