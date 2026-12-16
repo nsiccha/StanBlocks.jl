@@ -1,0 +1,1 @@
+import{ht as e,kt as t,mt as n,n as r}from"./chunks/framework.oTgGs5Zo.js";var i=JSON.parse(`{"title":"StanBlocks.jl","description":"","frontmatter":{},"headers":[],"relativePath":"index.md","filePath":"index.md","lastUpdated":0}`),a=r({name:`index.md`},[[`render`,function(r,i,a,o,s,c){return t(),n(`div`,null,[...i[0]||=[e("",12)]])}]]);export{i as __pageData,a as default};
