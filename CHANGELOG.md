@@ -4,6 +4,27 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.115
+
+- **A name bound to a function is that function.** `h = square` at model scope
+  or in a `@deffun` body now makes `h` call `square`: directly (`h(x)`), passed
+  on (`apply1(h, x)`) and captured by a closure (`v -> a * h(v)`).
+  Previously the binding took the path of a Stan value, which lost the function
+  and declared a variable Stan cannot hold, so each form failed to transpile
+  (`non-boolean (Missing) used in boolean context`, or "`tracetype` not defined
+  for (::vector)::anything!"). It now binds the function the way a closure
+  binding (`f = v -> …`) already did, and emits no Stan statement. Binding the
+  name to another function later is refused with an error that names it.
+- **A `@deffun` local may bind an `if` expression.** `m = if a < b; a; else b
+  end`, with `elseif` branches, statements before a branch's value, nested `if`s
+  and typed bindings (`p::real = if …`), binds the value of the branch that
+  runs, as in Julia. Stan has no `if` expression, so the compiler assigns `m` at
+  the end of every branch and declares it before the `if`. Previously the
+  form failed with "tracetype not defined for m = if(...)". An `if` without an
+  `else`, an empty branch or a branch ending in a loop has no value and is
+  refused when the `@deffun` is defined. The ternary `cond ? a : b` is
+  unchanged.
+
 ## v0.2.114
 
 - **Julia `matrix_exp` preserves slow decay alongside much faster rates.**

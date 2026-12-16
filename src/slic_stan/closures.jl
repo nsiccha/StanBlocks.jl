@@ -366,30 +366,27 @@ _fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:typ
     )
 end
 
-# `f = (x) -> body` binds the *closure StanExpr verbatim* into `info` —
-# the regular `AssignmentExpr{Symbol,<:StanExpr}` path replaces `expr` with
-# the bound name and wipes `info.value=missing`, which would destroy the
-# closure record. Closures live entirely in trace state; emit no Stan-side
+# `f = (x) -> body` and `h = square` bind the *function StanExpr verbatim* into
+# `info`: the regular `AssignmentExpr{Symbol,<:StanExpr}` path replaces `expr`
+# with the bound name and wipes `info.value=missing`, which would destroy the
+# closure record or the function a token calls, and would declare a Stan
+# variable Stan cannot hold. A function value lives entirely in trace state, so
+# `h` then reads exactly as the function or lambda it names; emit no Stan-side
 # statement (returning `nothing` makes `forward!(::BlockExpr)` skip it via
-# `_is_inert_block_stmt`).
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:types.closure}}; info) = begin
+# `_is_inert_block_stmt`). Before 0.2.115 an alias of a named function took the
+# regular path and failed to transpile, called directly or captured by a closure
+# (todo `14g69y5`).
+forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:Union{types.func,types.closure}}}; info) = begin
     name, rhs = x.args
     name in keys(info) && _is_submodel_info(info) && return nothing
     name in keys(info) && error(
-        "closure: rebinding `$name` is not supported — closures are SLIC-side compile-time aliases for an anonymous lambda."
+        "`$name = …`: rebinding `$name` to a function is not supported — a function or closure ",
+        "bound to a name is a SLIC-side compile-time alias, not a Stan variable. Bind it to a new name."
     )
     info[name] = rhs
     nothing
 end
 _is_inert_block_stmt(::Nothing) = true
-
-# Inside a UDF body a closure argument is `expr::Symbol` (its formal's name,
-# `anon_expr`), and the keyword shim forwards an already traced argument again, so
-# a closure one helper hands another by keyword matches both
-# `forward!(::StanExpr{Symbol})` and `forward!(::StanExpr2{<:types.closure})`.
-# The type parameters are spelled out because `StanExpr{Symbol,<:StanType{<:…}}`
-# is not more specific than the second one, and left the call ambiguous.
-forward!(x::StanExpr{Symbol,StanType{T,S}}; info) where {T<:types.closure,S} = x
 
 # `slic_macroexpand` and the user-facing macros must exist before
 # `include("builtin.jl")`, which uses `@deffun` extensively at load time.
