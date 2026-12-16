@@ -8,8 +8,8 @@ breaking digit).
 
 - **A name bound to a function is that function.** `h = square` at model scope
   or in a `@deffun` body now makes `h` call `square`: directly (`h(x)`), passed
-  on (`apply1(h, x)`) and captured by a closure (`v -> a * h(v)`). Through
-  0.2.114 the binding took the path of a Stan value, which lost the function
+  on (`apply1(h, x)`) and captured by a closure (`v -> a * h(v)`).
+  Previously the binding took the path of a Stan value, which lost the function
   and declared a variable Stan cannot hold, so each form failed to transpile
   (`non-boolean (Missing) used in boolean context`, or "`tracetype` not defined
   for (::vector)::anything!"). It now binds the function the way a closure
@@ -19,7 +19,7 @@ breaking digit).
   end`, with `elseif` branches, statements before a branch's value, nested `if`s
   and typed bindings (`p::real = if …`), binds the value of the branch that
   runs, as in Julia. Stan has no `if` expression, so the compiler assigns `m` at
-  the end of every branch and declares it before the `if`. Through 0.2.114 the
+  the end of every branch and declares it before the `if`. Previously the
   form failed with "tracetype not defined for m = if(...)". An `if` without an
   `else`, an empty branch or a branch ending in a loop has no value and is
   refused when the `@deffun` is defined. The ternary `cond ? a : b` is

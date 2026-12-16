@@ -1,7 +1,7 @@
 """
 `m = if … else … end` in a `@deffun` body binds the value of the branch that
 runs, as in Julia. Stan has no `if` expression, so the compiler assigns `m` at
-the end of every branch and declares it once before the `if`. Through 0.2.114
+the end of every branch and declares it once before the `if`. Before this fix
 the form failed with "tracetype not defined for m = if(...)" (todo `0cqahac`).
 
 The helpers also run in Julia (`@juliacompat`), so every value Stan computes is

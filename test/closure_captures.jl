@@ -131,7 +131,7 @@ end
 
 """
 A name bound to a function (`h = square`) is that function: calling it, passing
-it on and capturing it in a closure all call `square`. Through 0.2.114 the
+it on and capturing it in a closure all call `square`. Before this fix the
 binding took the path of a Stan value, which lost the function, and none of the
 three transpiled (todo `14g69y5`).
 """
