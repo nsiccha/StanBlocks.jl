@@ -441,8 +441,7 @@ backward!(x::StanExpr{<:ForExpr}; info) = begin
     pop!(info, idx)
     StanExpr(remake(fe, head, body), type(x))
 end
-_backward_loop_body!(body; info) = begin
-    updated = _reassigned_updates!(Symbol[], body; info)
+_backward_loop_body!(body; info, updated=_reassigned_updates(body; info)) = begin
     reached() = count(k -> lqual(info[k]) == :affects_likelihood, updated)
     # An array the body fills element by element is read by a recurrence before
     # the statement that fills it (`u[t] = v[t - 1]`, then `v[t] = v[t - 1] * p`).
@@ -450,7 +449,7 @@ _backward_loop_body!(body; info) = begin
     # generated quantities (`backward!(::AssignmentExpr)`); reached later in the
     # same pass, it takes that back and the body runs again, now reaching what
     # the fill reads (snag deterministic-sc-bcbb5d7f).
-    fills = setdiff(_loop_fill_targets!(Symbol[], body; info), updated)
+    fills = setdiff!(_loop_fill_targets!(OrderedSet{Symbol}(), body; info), updated)
     quals = Dict(k => qual(info[k]) for k in fills)
     while true
         before = reached()
@@ -462,39 +461,29 @@ _backward_loop_body!(body; info) = begin
         reached() == before && isempty(late) && return rv
     end
 end
-# An inlined helper's `while` loop is one unit (todo 13n9w1n): its condition
-# reads what the body carries between iterations, so no block can run a copy
-# holding only some of its statements, as the copies of a `for` loop do
-# (`_loop_select`). When a likelihood reads any local the loop updates, the whole
-# loop is computed for it: every local it updates, its condition and every source
-# they read gain reach. Otherwise the loop stays unmarked and follows its locals
-# to generated quantities. A loop that updates no rebound local (it only calls)
-# passes reach on as any other statement does.
+# An inlined helper's `if` or `while` goes to one block as a unit. If a
+# likelihood reads any updated local, mark them all before tracing the
+# conditions and sources. Skip only a unit whose updates are all unused.
+_mark_reached_updates!(updated; info) = begin
+    isempty(updated) && return true
+    any(k -> lqual(info[k]) == :affects_likelihood, updated) || return false
+    for k in updated
+        info[k] = remake(info[k]; lqual=:affects_likelihood)
+    end
+    true
+end
+# Unlike a `for` loop, a `while` cannot be split across blocks: its condition
+# reads values the body carries between iterations.
 backward!(x::StanExpr{<:WhileExpr}; info) = begin
     we = expr(x)
     cond, body = we.args
-    updated = _reassigned_updates!(Symbol[], body; info)
-    if !isempty(updated)
-        any(k -> lqual(info[k]) == :affects_likelihood, updated) || return x
-        for k in updated
-            info[k] = remake(info[k]; lqual=:affects_likelihood)
-        end
-    end
-    body = _backward_loop_body!(body; info)
+    updated = _reassigned_updates(body; info)
+    _mark_reached_updates!(updated; info) || return x
+    body = _backward_loop_body!(body; info, updated)
     StanExpr(remake(we, backward!(cond; info), body), type(x))
 end
-# An inlined helper's `if` is one unit too (todo 0lwjxrc): when a likelihood reads
-# any local a branch updates, every local the branches update, the conditions
-# and what they read gain reach; otherwise the statement stays unmarked and
-# follows its locals.
 backward!(x::StanExpr{<:IfExpr}; info) = begin
-    updated = _reassigned_updates!(Symbol[], expr(x); info)
-    if !isempty(updated)
-        any(k -> lqual(info[k]) == :affects_likelihood, updated) || return x
-        for k in updated
-            info[k] = remake(info[k]; lqual=:affects_likelihood)
-        end
-    end
+    _mark_reached_updates!(_reassigned_updates(expr(x); info); info) || return x
     StanExpr(backward!(expr(x); info), type(x))
 end
 # The fill targets (`_is_fill_target`) a loop body assigns elements of, at any depth.
@@ -507,10 +496,11 @@ _loop_fill_targets!(acc, x::AssignmentExpr; info) = begin
     lhs = x.args[1]
     key = _base_lhs_symbol(lhs)
     (lhs isa StanExpr && !(expr(lhs) isa Symbol) && key isa Symbol && key in keys(info) &&
-        _is_fill_target(info[key]) && !(key in acc)) && push!(acc, key)
+        _is_fill_target(info[key])) && push!(acc, key)
     acc
 end
 # The rebound inline locals a statement updates, at any depth.
+_reassigned_updates(x; info) = _reassigned_updates!(OrderedSet{Symbol}(), x; info)
 _reassigned_updates!(acc, x; info) = acc
 _reassigned_updates!(acc, x::Union{Tuple,Vector}; info) =
     (foreach(a -> _reassigned_updates!(acc, a; info), x); acc)
@@ -518,7 +508,7 @@ _reassigned_updates!(acc, x::CanonicalExpr; info) = _reassigned_updates!(acc, x.
 _reassigned_updates!(acc, x::StanExpr; info) = _reassigned_updates!(acc, expr(x); info)
 _reassigned_updates!(acc, x::StanExpr{<:UpdatingExpr}; info) = begin
     key = _reassigned_key(expr(x).args[1]; info)
-    key === nothing || key in acc || push!(acc, key)
+    key === nothing || push!(acc, key)
     _reassigned_updates!(acc, expr(x).args[2]; info)
 end
 # An update of a rebound inline local reads its sources only for a likelihood
@@ -648,13 +638,13 @@ _rebound_bindings!(bindings, x::StanExpr; info) = _rebound_bindings!(bindings, e
 _rebound_bindings!(bindings, x::StanExpr{<:UpdatingExpr}; info) =
     _push_rebound_binding!(bindings, _reassigned_key(expr(x).args[1]; info), expr(x).args[2]; info)
 _rebound_bindings!(bindings, x::StanExpr{<:WhileExpr}; info) = begin
-    for key in _inline_loop_writes!(Symbol[], expr(x).args[2])
+    for key in _inline_loop_writes(expr(x).args[2])
         _push_rebound_binding!(bindings, key, x; info)
     end
     _rebound_bindings!(bindings, expr(x).args; info)
 end
 _rebound_bindings!(bindings, x::StanExpr{<:IfExpr}; info) = begin
-    for key in _inline_loop_writes!(Symbol[], expr(x).args[2:end])
+    for key in _inline_loop_writes(expr(x).args[2:end])
         _push_rebound_binding!(bindings, key, x; info)
     end
     _rebound_bindings!(bindings, expr(x).args; info)
@@ -1139,7 +1129,7 @@ distribution_blocks(x::StanExpr{<:ForExpr}; info) = _qual_blocks(_for_body_qual(
 # condition.
 _while_qual(we::WhileExpr, info) = begin
     cond, body = we.args
-    written = filter!(k -> k in keys(info), _inline_loop_writes!(Symbol[], body))
+    written = filter!(k -> k in keys(info), _inline_loop_writes(body))
     isempty(written) && return cond isa StanExpr ? qual(cond) : :data
     foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
 end
@@ -1147,7 +1137,7 @@ distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(e
 # An inlined helper's `if` goes whole to the block of the locals its branches
 # write (forward.jl `_forward_if!`). One that writes none follows its conditions.
 _if_qual(x::IfExpr, info) = begin
-    written = filter!(k -> k in keys(info), _inline_loop_writes!(Symbol[], x.args[2:end]))
+    written = filter!(k -> k in keys(info), _inline_loop_writes(x.args[2:end]))
     isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
     q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=:undefined)
     q === :undefined ? :data : q

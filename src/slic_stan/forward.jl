@@ -2073,8 +2073,8 @@ _settle_writes!(x, conds; info) = begin
     root = _plate_root_info(info)
     context = _trace_context(root)
     (context === nothing || isempty(context.reassigned)) && return false
-    isempty(_reassigned_updates!(Symbol[], x; info=root)) && return false
-    written = filter!(k -> k in keys(root), _inline_loop_writes!(Symbol[], x))
+    isempty(_reassigned_updates(x; info=root)) && return false
+    written = filter!(k -> k in keys(root), _inline_loop_writes(x))
     q = foldl((q, k) -> _promote_qual(q, qual(root[k])), written;
         init=foldl((q, c) -> _promote_qual(q, qual(c)), conds; init=:undefined))
     c = any(k -> cv(root[k]), written) || any(cv, conds)
@@ -2088,6 +2088,7 @@ _settle_writes!(x, conds; info) = begin
 end
 _is_inline_binding(x) = (n = _loop_scratch_name(x); n isa Symbol && _is_inline_local_name(n))
 # The inline locals a traced loop body binds, updates or fills, at any depth.
+_inline_loop_writes(x) = _inline_loop_writes!(OrderedSet{Symbol}(), x)
 _inline_loop_writes!(acc, x) = acc
 _inline_loop_writes!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _inline_loop_writes!(acc, a), x); acc)
 _inline_loop_writes!(acc, x::StanExpr) = _inline_loop_writes!(acc, expr(x))
@@ -2098,7 +2099,7 @@ _inline_loop_writes!(acc, x::CanonicalExpr) = _inline_loop_writes!(acc, x.args)
 _inline_loop_writes!(acc, x::ElseIfExpr) = _inline_loop_writes!(acc, x.args[2:end])
 _inline_loop_writes!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
     k = _base_lhs_symbol(x.args[1])
-    k isa Symbol && _is_inline_local_name(k) && !(k in acc) && push!(acc, k)
+    k isa Symbol && _is_inline_local_name(k) && push!(acc, k)
     acc
 end
 # `m /= 2` is `m = m / 2`, a real in Julia (`_lower_integer_quotient`), which an
