@@ -172,6 +172,7 @@ end
         end)
     end
     function each_row_expression(check, m)
+        check(m, 50.0)
         for (X, w) in (([1.0 2.0; 3.0 4.0], [10.0, 20.0]), ([1.0 9.0 3.0; 4.0 5.0 6.0], [1.0, 2.0, 3.0]))
             bounds = (X[1, :]' * w, size(X, 2), w[1], w' * w, w[1] * w[2])
             for (pick, lower) in enumerate(bounds)
@@ -181,30 +182,10 @@ end
     end
 end
 
-@testitem "slic: row expressions determine descriptor bounds and draw sizes" tags=[:slic, :descriptor, :interface, :regression] setup=[StanBlocksImports, RowExpressionModel] begin
-    # A regular file cannot hold a compiled artifact: evaluate in Julia.
-    withenv("STANBLOCKS_BUILD_DIR" => @__FILE__) do
-        each_row_expression(row_expression_model()) do bound, lower
-            d = stan_descriptor(bound)
-            interface = stan_interface(d)
-            n = lower > 15.0 ? 3 : 1
-            @test only(o for o in d.outputs if o.name === :s).constraint_values.lower == lower
-            @test only(o for o in d.outputs if o.name === :u).dims == (n,)
-            @test only(o for o in interface["outputs"] if o["name"] == "u")["dims"] == [n]
-            @test stan_unc_names(d) == interface["unconstrained"] == [["u.$i" for i in 1:n]; "s"]
-        end
-    end
+@testitem "slic: row expressions determine descriptor bounds and draw sizes" tags=[:slic, :descriptor, :interface, :regression] setup=[StanBlocksImports, RowExpressionModel, RowDescriptorChecks] begin
+    check_row_descriptor(each_row_expression, row_expression_model)
 end
 
-@testitem "slic: row-expression descriptor agrees with BridgeStan" tags=[:slic, :descriptor, :interface, :bridgestan] setup=[StanBlocksImports, RowExpressionModel] begin
-    m = row_expression_model()
-    lib = stan_library(stan_code(m))
-    each_row_expression(m) do bound, lower
-        native = BridgeStan.StanModel(lib, stan_data_json(bound); warn = false)
-        d = stan_descriptor(bound)
-        @test stan_unc_names(d) == BridgeStan.param_unc_names(native)
-        # Stan maps the final unconstrained zero to lower + exp(0).
-        draw = BridgeStan.param_constrain(native, zeros(BridgeStan.param_unc_num(native)))
-        @test only(o for o in d.outputs if o.name === :s).constraint_values.lower ≈ last(draw) - 1 ≈ lower
-    end
+@testitem "slic: row-expression descriptor agrees with BridgeStan" tags=[:slic, :descriptor, :interface, :bridgestan] setup=[StanBlocksImports, RowExpressionModel, RowDescriptorChecks] begin
+    check_native_rows(each_row_expression, row_expression_model, isapprox)
 end

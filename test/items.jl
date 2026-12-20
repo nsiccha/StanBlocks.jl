@@ -4708,12 +4708,12 @@ Snag `put-a-docstring-fc7e83ed`, reported by a downstream module.
     @test !haskey(docs, Docs.Binding(StanBlocks, :_SLIC_DOC_SLOT))
     # The Julia docstring is not the Stan comment; the body string is.
     @test text(:doc_both, Tuple{Any}) == "Julia documentation."
-    both_code = Base.invokelatest(() -> stan_code(workspace.doc_both(0.5)))
+    both_code = stan_code(Base.invokelatest(workspace.doc_both, 0.5))
     @test startswith(both_code, "// Stan comment.\n")
     @test !occursin("Julia documentation", both_code)
 
     # Documented sub-models embed and dispatch as before.
-    code = Base.invokelatest(() -> stan_code(workspace.doc_parent))
+    code = stan_code(workspace.doc_parent)
     @test occursin("a_z ~ normal(0, 1);", code)
     @test occursin("b_z ~ normal(0, 5);", code)
 end
@@ -4784,7 +4784,7 @@ Snag `compile-slic-bun-83d3bfe1`, reported by SlicTranspiler.
         :macrocall, GlobalRef(StanBlocks, Symbol("@slic")),
         LineNumberNode(0, :slic_bundle), QuoteNode(control_data), control_body,
     ))
-    manual_code = Base.invokelatest(() -> stan_code(manual_slic))
+    manual_code = stan_code(manual_slic)
     api_code = compile_slic_bundle(control_data, Expr[], control_body;
         udf_definitions=["bundle-control-udf" => control_udf]).code
     @test api_code == manual_code

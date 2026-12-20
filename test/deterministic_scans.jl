@@ -1,3 +1,92 @@
+@testsnippet DeterministicScanModels begin
+    xs = [[0.9, 0.4, 1.1, 0.5], [1.6, 0.3, 0.7, 0.8]]
+    caps = [[0.0, 0.6, 0.9, 0.3], [0.0, 0.2, 1.5, 0.4]]
+    ys = [[1.0, 0.8, 1.2, 0.9], [1.7, 1.1, 1.0, 1.3]]
+
+    # In a do-form plate cell, through a loop-local scratch binding, with the
+    # scalar `min` of two reals.
+    cells = @slic (; xs, caps, ys) begin
+        b ~ normal(0, 1)
+        keep = inv_logit(b)
+        fit ~ plate(xs, caps, ys) do x, cap, y
+            @scan begin
+                level[1] = x[1]
+                for t in 2:4
+                    avail = level[t - 1] * (1 - keep) + x[t]
+                    level[t] = avail - min(cap[t], avail)
+                end
+            end
+            y ~ normal(level, 1.0)
+            nothing
+        end
+    end
+
+    # Vector steps, and a scalar carried array that reads the current vector.
+    start = [0.7, 1.2]
+    w = [0.3, 0.45, 0.25]
+    vector_scan(ys) = @slic (; ys, start, w, T = 4) begin
+        b ~ normal(0, 1)
+        keep = inv_logit(b)
+        fit ~ plate(ys, start) do y, s
+            @scan begin
+                state[1] = rep_vector(s, 3)
+                total[1] = s * sum(w)
+                for t in 2:T
+                    state[t] = append_row(1.0, state[t - 1][1:2] .* keep)
+                    total[t] = sum(w .* state[t])
+                end
+            end
+            y ~ normal(total, 1.0)
+            nothing
+        end
+    end
+
+    # Cells of different lengths. A step-local that reads only a lag and data is
+    # loop scratch, as a parameter-dependent one is; an array filled from
+    # another's lag is a transformed parameter too.
+    xs2 = [[1.7, 0.5, 1.2, 0.4], [0.6, 1.8, 0.3, 0.9, 1.1, 0.5]]
+    cs2 = [[0.0, 0.3, 3.5, 0.2], [0.0, 0.4, 0.6, 2.5, 0.3, 0.2]]
+    ats = [[1, 2, 4], [2, 3, 6]]
+    ys2 = [[1.9, 1.2, 0.8], [1.2, 1.9, 1.5]]
+    zs2 = [[1.8, 2.6, 3.9], [2.7, 3.8, 6.0]]
+    lagged = @slic (; xs = xs2, cs = cs2, ats, ys = ys2, zs = zs2) begin
+        b ~ normal(0, 1)
+        keep = inv_logit(b)
+        fit ~ plate(xs, cs, ats, ys, zs) do x, c, at, y, z
+            @scan begin
+                level[1] = x[1]
+                acc[1] = x[1]
+                for t in 2:length(x)
+                    room = 0.5 * level[t - 1] + c[t]
+                    level[t] = max(level[t - 1] * keep + x[t] - min(room, level[t - 1]), 0.0)
+                    acc[t] = acc[t - 1] + level[t - 1]
+                end
+            end
+            y ~ normal(level[at], 1.0)
+            z ~ normal(acc[at], 1.0)
+            nothing
+        end
+    end
+
+    # A chain of lags: `w` reads the parameter, `v` only `w`'s lag and `u` only
+    # `v`'s, each before the statement that fills the array it reads.
+    chain = @slic (; x = xs[1], y = ys[1]) begin
+        b ~ normal(0, 1)
+        keep = inv_logit(b)
+        @scan begin
+            u[1] = x[1]
+            v[1] = x[1]
+            w[1] = x[1]
+            for t in 2:4
+                u[t] = v[t - 1] + x[t]
+                v[t] = 0.5 * w[t - 1]
+                w[t] = w[t - 1] * keep
+            end
+        end
+        y ~ normal(u, 1.0)
+    end
+end
+
 """
 A deterministic `@scan` (`=` steps, no `~`) whose seed reads only data and whose
 steps read a parameter: `level[1] = x[1]`, then `level[t] = level[t - 1] * (1 -
@@ -22,15 +111,11 @@ generated quantities.
 The same report's step `level[t] = a - min(c[t], a)` needed Julia's scalar
 `min` of reals, which Stan spells `fmin`: Stan's `min` takes two integers only.
 """
-@testitem "slic: a deterministic @scan with a data seed and parameter steps is a transformed parameter" tags=[:slic, :scan, :plate, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+@testitem "slic: a deterministic @scan with a data seed and parameter steps is a transformed parameter" tags=[:slic, :scan, :plate, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup, DeterministicScanModels] begin
     using .StanBlocksTestSetup: stan_block, stanc_compiles
     blocks(m) = let code = stan_code(m)
         (; td=stan_block(code, "transformed data"), tp=stan_block(code, "transformed parameters"))
     end
-    xs = [[0.9, 0.4, 1.1, 0.5], [1.6, 0.3, 0.7, 0.8]]
-    caps = [[0.0, 0.6, 0.9, 0.3], [0.0, 0.2, 1.5, 0.4]]
-    ys = [[1.0, 0.8, 1.2, 0.9], [1.7, 1.1, 1.0, 1.3]]
-
     # At model scope; `1 - keep` is hoisted out of the recurrence.
     top = @slic (; x = xs[1], y = ys[1]) begin
         b ~ normal(0, 1)
@@ -50,23 +135,6 @@ The same report's step `level[t] = a - min(c[t], a)` needed Julia's scalar
         @test occursin("level[1] = x[1];", tp)
     end
 
-    # In a do-form plate cell, through a loop-local scratch binding, with the
-    # scalar `min` of two reals.
-    cells = @slic (; xs, caps, ys) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        fit ~ plate(xs, caps, ys) do x, cap, y
-            @scan begin
-                level[1] = x[1]
-                for t in 2:4
-                    avail = level[t - 1] * (1 - keep) + x[t]
-                    level[t] = avail - min(cap[t], avail)
-                end
-            end
-            y ~ normal(level, 1.0)
-            nothing
-        end
-    end
     @test stanc_compiles(cells)
     let (; td, tp) = blocks(cells)
         @test !occursin("level", td)
@@ -74,23 +142,7 @@ The same report's step `level[t] = a - min(c[t], a)` needed Julia's scalar
         @test occursin(r"fmin\(caps\.1\[.*\], loop_t_avail\)", tp)
     end
 
-    # Vector steps, and a scalar carried array that reads the current vector.
-    vectors = @slic (; ys, start = [0.7, 1.2], w = [0.3, 0.45, 0.25], T = 4) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        fit ~ plate(ys, start) do y, s
-            @scan begin
-                state[1] = rep_vector(s, 3)
-                total[1] = s * sum(w)
-                for t in 2:T
-                    state[t] = append_row(1.0, state[t - 1][1:2] .* keep)
-                    total[t] = sum(w .* state[t])
-                end
-            end
-            y ~ normal(total, 1.0)
-            nothing
-        end
-    end
+    vectors = vector_scan(ys)
     @test stanc_compiles(vectors)
     let (; td, tp) = blocks(vectors)
         @test !occursin("state", td)
@@ -124,32 +176,6 @@ The same report's step `level[t] = a - min(c[t], a)` needed Julia's scalar
         @test occursin("level[t, i] = ((level[(t - 1), i] * keep) + count[t, i]);", tp)
     end
 
-    # Cells of different lengths. A step-local that reads only a lag and data is
-    # loop scratch, as a parameter-dependent one is; an array filled from
-    # another's lag is a transformed parameter too.
-    xs2 = [[1.7, 0.5, 1.2, 0.4], [0.6, 1.8, 0.3, 0.9, 1.1, 0.5]]
-    cs2 = [[0.0, 0.3, 3.5, 0.2], [0.0, 0.4, 0.6, 2.5, 0.3, 0.2]]
-    ats = [[1, 2, 4], [2, 3, 6]]
-    ys2 = [[1.9, 1.2, 0.8], [1.2, 1.9, 1.5]]
-    zs2 = [[1.8, 2.6, 3.9], [2.7, 3.8, 6.0]]
-    lagged = @slic (; xs = xs2, cs = cs2, ats, ys = ys2, zs = zs2) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        fit ~ plate(xs, cs, ats, ys, zs) do x, c, at, y, z
-            @scan begin
-                level[1] = x[1]
-                acc[1] = x[1]
-                for t in 2:length(x)
-                    room = 0.5 * level[t - 1] + c[t]
-                    level[t] = max(level[t - 1] * keep + x[t] - min(room, level[t - 1]), 0.0)
-                    acc[t] = acc[t - 1] + level[t - 1]
-                end
-            end
-            y ~ normal(level[at], 1.0)
-            z ~ normal(acc[at], 1.0)
-            nothing
-        end
-    end
     @test stanc_compiles(lagged)
     let (; td, tp) = blocks(lagged)
         @test !occursin("room", td)
@@ -159,23 +185,6 @@ The same report's step `level[t] = a - min(c[t], a)` needed Julia's scalar
         @test occursin("vector[sum(acc__pl_len)] acc;", tp)
     end
 
-    # A chain of lags: `w` reads the parameter, `v` only `w`'s lag and `u` only
-    # `v`'s, each before the statement that fills the array it reads.
-    chain = @slic (; x = xs[1], y = ys[1]) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        @scan begin
-            u[1] = x[1]
-            v[1] = x[1]
-            w[1] = x[1]
-            for t in 2:4
-                u[t] = v[t - 1] + x[t]
-                v[t] = 0.5 * w[t - 1]
-                w[t] = w[t - 1] * keep
-            end
-        end
-        y ~ normal(u, 1.0)
-    end
     @test stanc_compiles(chain)
     let code = stan_code(chain), (; td, tp) = blocks(chain)
         @test !occursin(r"\] [uvw];", td)
@@ -221,27 +230,9 @@ end
     @test !occursin(" min(d", tp)
 end
 
-@testitem "slic: deterministic @scan densities and gradients match Julia references" tags=[:slic, :scan, :plate, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+@testitem "slic: deterministic @scan densities and gradients match Julia references" tags=[:slic, :scan, :plate, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup, DeterministicScanModels] begin
     normlpdf(x, m, s) = -0.5 * log(2pi) - log(s) - 0.5 * ((x - m) / s)^2
     logistic(b) = 1 / (1 + exp(-b))
-    xs = [[0.9, 0.4, 1.1, 0.5], [1.6, 0.3, 0.7, 0.8]]
-    caps = [[0.0, 0.6, 0.9, 0.3], [0.0, 0.2, 1.5, 0.4]]
-    ys = [[1.0, 0.8, 1.2, 0.9], [1.7, 1.1, 1.0, 1.3]]
-    cells = @slic (; xs, caps, ys) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        fit ~ plate(xs, caps, ys) do x, cap, y
-            @scan begin
-                level[1] = x[1]
-                for t in 2:4
-                    avail = level[t - 1] * (1 - keep) + x[t]
-                    level[t] = avail - min(cap[t], avail)
-                end
-            end
-            y ~ normal(level, 1.0)
-            nothing
-        end
-    end
     # Plain Julia iteration, no SLIC.
     cells_ref(b) = normlpdf(b, 0, 1) + sum(zip(xs, caps, ys)) do (x, cap, y)
         level = x[1]
@@ -254,23 +245,7 @@ end
         lp
     end
     vys = [[1.1, 1.4, 1.9, 2.2], [0.8, 1.3, 1.6, 2.1]]
-    start = [0.7, 1.2]; w = [0.3, 0.45, 0.25]
-    vectors = @slic (; ys = vys, start, w, T = 4) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        fit ~ plate(ys, start) do y, s
-            @scan begin
-                state[1] = rep_vector(s, 3)
-                total[1] = s * sum(w)
-                for t in 2:T
-                    state[t] = append_row(1.0, state[t - 1][1:2] .* keep)
-                    total[t] = sum(w .* state[t])
-                end
-            end
-            y ~ normal(total, 1.0)
-            nothing
-        end
-    end
+    vectors = vector_scan(vys)
     vectors_ref(b) = normlpdf(b, 0, 1) + sum(zip(vys, start)) do (y, s)
         state = fill(s, 3)
         lp = normlpdf(y[1], sum(w .* state), 1)
@@ -280,29 +255,6 @@ end
         end
         lp
     end
-    xs2 = [[1.7, 0.5, 1.2, 0.4], [0.6, 1.8, 0.3, 0.9, 1.1, 0.5]]
-    cs2 = [[0.0, 0.3, 3.5, 0.2], [0.0, 0.4, 0.6, 2.5, 0.3, 0.2]]
-    ats = [[1, 2, 4], [2, 3, 6]]
-    ys2 = [[1.9, 1.2, 0.8], [1.2, 1.9, 1.5]]
-    zs2 = [[1.8, 2.6, 3.9], [2.7, 3.8, 6.0]]
-    lagged = @slic (; xs = xs2, cs = cs2, ats, ys = ys2, zs = zs2) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        fit ~ plate(xs, cs, ats, ys, zs) do x, c, at, y, z
-            @scan begin
-                level[1] = x[1]
-                acc[1] = x[1]
-                for t in 2:length(x)
-                    room = 0.5 * level[t - 1] + c[t]
-                    level[t] = max(level[t - 1] * keep + x[t] - min(room, level[t - 1]), 0.0)
-                    acc[t] = acc[t - 1] + level[t - 1]
-                end
-            end
-            y ~ normal(level[at], 1.0)
-            z ~ normal(acc[at], 1.0)
-            nothing
-        end
-    end
     lagged_ref(b) = normlpdf(b, 0, 1) + sum(zip(xs2, cs2, ats, ys2, zs2)) do (x, c, at, y, z)
         level = [x[1]]; acc = [x[1]]
         for t in 2:length(x)
@@ -311,21 +263,6 @@ end
             push!(acc, acc[t - 1] + level[t - 1])
         end
         sum(normlpdf.(y, level[at], 1)) + sum(normlpdf.(z, acc[at], 1))
-    end
-    chain = @slic (; x = xs[1], y = ys[1]) begin
-        b ~ normal(0, 1)
-        keep = inv_logit(b)
-        @scan begin
-            u[1] = x[1]
-            v[1] = x[1]
-            w[1] = x[1]
-            for t in 2:4
-                u[t] = v[t - 1] + x[t]
-                v[t] = 0.5 * w[t - 1]
-                w[t] = w[t - 1] * keep
-            end
-        end
-        y ~ normal(u, 1.0)
     end
     chain_ref(b) = begin
         x, y = xs[1], ys[1]

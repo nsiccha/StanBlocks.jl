@@ -23,8 +23,8 @@ using TestItemRunner
         mu ~ latent(1.0)
         y ~ normal(mu, 1.0)
     end))
-    code_a = Base.invokelatest(stan_code, model(a))
-    code_b = Base.invokelatest(stan_code, model(b))
+    code_a = stan_code(model(a))
+    code_b = stan_code(model(b))
     @test occursin("1.25", code_a) && !occursin("2.75", code_a)
     @test occursin("2.75", code_b) && !occursin("1.25", code_b)
     # Adding a method in one module preserves its existing binding and the other.
@@ -35,7 +35,7 @@ using TestItemRunner
     end))
     @test a.latent === binding
     @test Base.invokelatest(a.latent, 1.0, 0.5).mod === a
-    @test Base.invokelatest(stan_code, model(b)) == code_b
+    @test stan_code(model(b)) == code_b
     # Aliasing/importing a foreign binding must not silently replace its methods.
     foreign = Module(:ForeignBinding)
     Core.eval(foreign, :(using StanBlocks))
@@ -44,7 +44,7 @@ using TestItemRunner
         z ~ normal(-99.0, scale)
         return z
     end))
-    @test Base.invokelatest(stan_code, model(a)) == code_a
+    @test stan_code(model(a)) == code_a
 end
 
 @testitem "thread safety: concurrent runtime families and old tasks" tags=[:slic, :regression] begin
