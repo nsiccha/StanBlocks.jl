@@ -109,6 +109,53 @@ end
     @test bundle(1.125).code == expected[1]
 end
 
+@testitem "thread safety: return_type_of sees newly published definitions" tags=[:slic, :shapes, :regression] begin
+    using StanBlocks
+
+    function query(defs)
+        (string(return_type_of(defs.square_value, 2.0)),
+         string(return_type_of(defs.shift_value, 2.0)),
+         string(return_type_of(defs.shift_value, 2.0; by=1.0)),
+         string(return_type_of(defs.copies, 2.0; n=4)))
+    end
+
+    function publish_and_query()
+        mod = Module(:RuntimeTypeQueries)
+        Core.eval(mod, :(using StanBlocks))
+        ready = Channel{Nothing}(1)
+        published = Channel{NamedTuple}(1)
+        old_task = Threads.@spawn begin
+            put!(ready, nothing)
+            query(take!(published))
+        end
+        take!(ready)
+        defs = slic_eval(mod, quote
+            @deffun square_value(x::real)::real = x * x
+            @deffun shift_value(x::real; by::real=0.0)::real = x + by
+            @deffun copies(x::real; n::int)::vector[n] = rep_vector(x, n)
+            struct Sample
+                value::Float64
+            end
+            StanBlocks.stan_type(expr, x::Sample; kwargs...) =
+                StanBlocks.stan_type(expr, x.value; kwargs...)
+            (; square_value, shift_value, copies, sample=Sample(2.0))
+        end)
+        put!(published, defs)
+
+        # Both callers started before slic_eval installed the tracing methods.
+        expected = ("real", "real", "real", "vector[4]")
+        @test query(defs) == expected
+        @test fetch(old_task) == expected
+        # Argument conversion also needs the newly published method.
+        @test string(return_type_of(defs.shift_value, defs.sample; by=defs.sample)) == "real"
+        # The public query enforces the same keyword rules as a SLIC call.
+        @test_throws "required keyword argument `n`" return_type_of(defs.copies, 2.0)
+        @test_throws "unknown kwarg `bad`" return_type_of(defs.shift_value, 2.0; bad=1.0)
+        @test_throws "has no keyword argument `by`" return_type_of(defs.square_value, 2.0; by=1.0)
+    end
+    publish_and_query()
+end
+
 @testitem "thread safety: old tasks evaluate newly published descriptor helpers" tags=[:slic, :descriptor, :regression] begin
     using StanBlocks
 

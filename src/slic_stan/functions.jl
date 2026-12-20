@@ -252,6 +252,9 @@ representative Julia arguments, typed as SLIC types the call
 `StanType` used by the transpiler and prints as Stan syntax, for example
 `real`, `vector[3]`, or `matrix[2, 4]`.
 
+After `slic_eval` returns, `return_type_of` sees the new definitions immediately,
+even in the function that published them or a task that was already running.
+
 Keyword arguments are those a keyword `@deffun` declares
 (`f(x::vector[n]; by::real=1.0)`): an omitted keyword takes its declared
 default, a keyword declared without a default must be given, and a keyword the
@@ -328,12 +331,11 @@ _checked_return_type(f, args, context=nothing; kwargs=(;)) = begin
     rt
 end
 
-return_type_of(f::Function, args...; kwargs...) = _checked_return_type(
-    f,
-    ntuple(i -> _return_type_query_arg(i, args[i]), length(args)),
-    TraceContext();
-    kwargs=_return_type_query_kwargs(kwargs),
-)
+return_type_of(f::Function, args...; kwargs...) = _with_slic_read() do
+    positional = ntuple(i -> _return_type_query_arg(i, args[i]), length(args))
+    keywords = _return_type_query_kwargs(kwargs)
+    _checked_return_type(f, positional, TraceContext(); kwargs=keywords)
+end
 return_type_of(f, args...; kwargs...) = throw(ArgumentError(
     "return_type_of expects a @deffun or @defsig-registered Function " *
     "as its first argument, got $(typeof(f))."
