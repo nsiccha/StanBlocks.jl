@@ -57,10 +57,15 @@ end
     mktempdir() do home
         code = "parameters { real x; } model { x ~ normal(0, 1); }"
         args = ["STAN_THREADS=true"]
-        key() = StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, args))
+        # An explicit compiler path is tracked separately and could mask a missing default.
+        key() = withenv("STANC" => nothing, "STANC_PATH" => nothing) do
+            StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, args))
+        end
+        stanc = joinpath("bin", Sys.iswindows() ? "stanc.exe" : "stanc")
+        @test relpath(StanBlocks._toolchain_stanc(home), home) == stanc
         before = key()
         @test key() == before
-        for name in ("Makefile", joinpath("make", "local"), joinpath("bin", "stanc"))
+        for name in ("Makefile", joinpath("make", "local"), stanc)
             path = joinpath(home, name)
             mkpath(dirname(path))
             write(path, "first")
