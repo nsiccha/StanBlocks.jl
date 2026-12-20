@@ -1846,9 +1846,10 @@ _lift_index_free!(captures, x::StanExpr, idx) = begin
     e === idx && return StanExpr(:i, type(x))
     if !(idx in _expr_symbols!(Set{Symbol}(), e))
         (e isa Number || always_inline(x)) && return x
-        rendered = _template_key(x)
-        j = findfirst(c -> first(c) == rendered, captures)
-        j === nothing && (push!(captures, rendered => x); j = length(captures))
+        j = get!(captures.positions, _template_key(x)) do
+            push!(captures.args, x)
+            length(captures.args)
+        end
         return StanExpr(Symbol(:x, j), type(x))
     end
     e isa CanonicalExpr || return x
@@ -1857,13 +1858,14 @@ end
 # The call `comprehension_lengths_<key>(captures...)` whose value is the length
 # `len` of each element of a comprehension over `lo:hi` (`count` of them).
 _comprehension_lengths_call(count, lo, hi, len, idx) = begin
-    captures = Pair{String,Any}[]
+    # First use fixes both the argument position and the value passed there.
+    captures = (positions=Dict{String,Int}(), args=StanExpr[])
     # The count is lifted first, so when it is not a literal it is argument 1.
     tcount = _lift_index_free!(captures, count, idx)
-    count_arg = length(captures)
+    count_arg = length(captures.args)
     tlo, thi, tlen = map(x -> _lift_index_free!(captures, x, idx), (lo, hi, len))
     key = _template_key((tcount, tlo, thi, tlen))
-    CanonicalExpr(ComprehensionLengths(key, tcount, count_arg, tlo, thi, tlen), map(last, captures)...)
+    CanonicalExpr(ComprehensionLengths(key, tcount, count_arg, tlo, thi, tlen), captures.args...)
 end
 # A statement's plain `name = rhs` binding, or `nothing`.
 _plain_binding(_) = nothing
@@ -1892,18 +1894,18 @@ function _forward_ragged_comprehension!(value, loop_stmts, idx, range, flatten, 
     # before that loop, so a local it reads must be a plain binding, whose value
     # is its right-hand side (the length of a nested chained comprehension is
     # `sum(lens)` of the inner `lens = comprehension_lengths_…(…)`).
-    element_locals = Set{Symbol}()
-    written = Symbol[]
+    write_counts = Dict{Symbol,Int}()
     defs = Dict{Symbol,Any}()
     for s in loop_stmts
-        w = _scratch_writes(s)
-        w === nothing || (union!(element_locals, w); append!(written, w))
+        for name in something(_scratch_writes(s), ())
+            write_counts[name] = get(write_counts, name, 0) + 1
+        end
         b = _plain_binding(s)
         b === nothing || (defs[first(b)] = last(b))
     end
-    filter!(d -> count(==(first(d)), written) == 1, defs)
+    filter!(d -> get(write_counts, first(d), 0) == 1, defs)
     element_length = _substitute_bindings(only(stan_size(type(value))), defs)
-    read_locals = intersect(_expr_symbols!(Set{Symbol}(), element_length), element_locals)
+    read_locals = intersect(_expr_symbols!(Set{Symbol}(), element_length), keys(write_counts))
     isempty(read_locals) || error(
         "@deffun array comprehension: the length of a vector-valued element must be computable ",
         "before the element itself, but it reads `", replace(String(first(read_locals)), r"__il_\d+$" => ""),

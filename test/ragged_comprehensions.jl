@@ -43,6 +43,33 @@ so a refusal surfaces there, not at definition.
         [xi * j for j in 1:kk]
     end
     @deffun ragged_counted_all(x::vector[n], m::int[n]) = [ragged_counted(x[i], m[i]) for i in 1:n]
+    @deffun @inline ragged_rebound(k::int) = begin
+        kk = k
+        kk = k + 1
+        [j for j in 1:kk]
+    end
+    @deffun ragged_rebound_all(m::int[n]) = [ragged_rebound(m[i]) for i in 1:n]
+end
+
+@testitem "slic: ragged length helpers number captures by first use" tags=[:slic, :shapes] begin
+    import StanBlocks: CanonicalExpr, StanExpr, StanType, types, expr, head, _comprehension_lengths_call
+
+    int(x) = StanExpr(x, StanType(types.int))
+    function lengths(n, a, b)
+        # The upper bound repeats the count, and the length reads a twice.
+        len = int(CanonicalExpr(+, int(:j), int(a), int(b), int(a)))
+        _comprehension_lengths_call(int(n), int(1), int(n), len, :j)
+    end
+    dynamic = lengths(:n, :a, :b)
+    @test head(dynamic).count_arg == 1
+    @test map(expr, dynamic.args) == (:n, :a, :b)
+    @test map(expr, expr(head(dynamic).len).args) == (:i, :x2, :x3, :x2)
+    @test head(dynamic).key == head(lengths(:m, :c, :d)).key
+
+    literal = lengths(3, :a, :b)
+    @test head(literal).count_arg == 0
+    @test map(expr, literal.args) == (:a, :b)
+    @test map(expr, expr(head(literal).len).args) == (:i, :x1, :x2, :x1)
 end
 
 """
@@ -195,7 +222,8 @@ an element whose length its own statements compute by reassignment (computing
 it before the fill loop would compute the element twice).
 """
 @testitem "slic: ragged comprehension refusals" tags=[:slic, :shapes] setup=[StanBlocksImports, RaggedComprehensionFixtures] begin
-    using .RaggedComprehensionFixtures: ragged_grid, ragged_grid_chain, ragged_matrices, ragged_counted_all
+    using .RaggedComprehensionFixtures: ragged_grid, ragged_grid_chain, ragged_matrices,
+        ragged_counted_all, ragged_rebound_all
     refusal(f) = try
         stan_code(f())
         nothing
@@ -223,6 +251,13 @@ it before the fill loop would compute the element twice).
 
     err = refusal(() -> @slic((; x=[1.0, 2.0], m=[1, 2]), begin
         r = ragged_counted_all(x, m)
+        mu ~ normal(r[1][1], 1.0)
+    end))
+    @test err !== nothing && occursin("it reads `kk`, which the element's own statements reassign", err)
+
+    # A second plain assignment also disqualifies a length binding (decision 0mbwuyr).
+    err = refusal(() -> @slic((; m=[1, 2]), begin
+        r = ragged_rebound_all(m)
         mu ~ normal(r[1][1], 1.0)
     end))
     @test err !== nothing && occursin("it reads `kk`, which the element's own statements reassign", err)
