@@ -354,42 +354,30 @@ sum of the later concentrations). `stick_log_simplex(s, A, B)` and
 `stick_dirichlet_lpdf(s | a, A, B)` take the per-stick scales directly, for
 another frame (`A = B = 1` is the plain stick-breaking logit).
 """
-stick_simplex_stan() = begin
-    model = SlicModel(_STICK_SIMPLEX_USES, (; K=3, N=2, a=[1.0, 1.0, 1.0], y=0.5), @__MODULE__)
-    m = match(r"^functions \{\n(.*?)\n\}\ndata \{"s, stan_code(model))
-    m === nothing && error("stick_simplex_stan: the traced program has no functions block")
-    # Each definition is its comment lines, its signature and its body, which
-    # closes with a `}` in the first column. Keep the stick-simplex ones: the
-    # observation's own companions are defined in the same block.
-    defs = String[]
-    found = Set{Symbol}()
-    current = String[]
-    for line in split(m.captures[1], '\n')
-        push!(current, line)
-        line == "}" || continue
-        # The signature is the first line after the comment: its first call
-        # parenthesis follows the function's name.
-        sig = something(findfirst(l -> !startswith(l, "//"), current), 1)
-        name = match(r"(\w+)\(", current[sig])
-        if name !== nothing && Symbol(name.captures[1]) in _STICK_SIMPLEX_FUNCTIONS
-            push!(defs, join(current, '\n'))
-            push!(found, Symbol(name.captures[1]))
-        end
-        empty!(current)
+stick_simplex_stan() = _with_slic_read() do
+    # Trace the public signatures directly. The ordinary functions block
+    # collects shared dependencies once, including helpers added later.
+    context = TraceContext()
+    functions = OrderedDict()
+    s = StanExpr(:s, make_stan_type(:(vector[n])))
+    a = StanExpr(:a, make_stan_type(:(vector[m])))
+    xs = StanExpr(:xs, make_stan_type(:(vector[N, n])))
+    for call in (CanonicalExpr(builtin.stick_log_simplex, s, s, s),
+                 CanonicalExpr(builtin.stick_dirichlet_lpdf, s, a, s, s),
+                 CanonicalExpr(builtin.dirichlet_stick_log_simplex, s, a),
+                 CanonicalExpr(builtin.dirichlet_stick_lpdf, s, a),
+                 CanonicalExpr(builtin.dirichlet_stick_log_simplex, xs, a),
+                 CanonicalExpr(builtin.dirichlet_stick_lpdf, xs, a))
+        fetch_functions!(call; info=functions, context)
+        isnothing(functions[sig_expr(call)]) &&
+            error("stick_simplex_stan: no definition for ", call)
     end
-    found == Set(_STICK_SIMPLEX_FUNCTIONS) || error(
-        "stick_simplex_stan: the traced program defines ", sort!(collect(found)),
-        " of ", collect(_STICK_SIMPLEX_FUNCTIONS))
-    string(join(defs, '\n'), "\n")
-end
-const _STICK_SIMPLEX_FUNCTIONS = (:stick_log_simplex, :stick_dirichlet_lpdf,
-    :dirichlet_stick_log_simplex, :dirichlet_stick_lpdf)
-# One use of each overload, so the functions block holds every definition.
-const _STICK_SIMPLEX_USES = quote
-    c ~ lognormal(0.0, 1.0)
-    p::simplex[K] ~ dirichlet(c * a)
-    q::simplex[N, K] ~ dirichlet(c * a)
-    y ~ normal(p[1] + q[1][1], 1.0)
+    names = _emission_names(functions)
+    sprint() do io
+        for f in values(functions)
+            isnothing(f) || println(io, _definition_source(f, names))
+        end
+    end
 end
 """
     stick_simplex_include(dir=joinpath(<build-dir>, "include")) -> String

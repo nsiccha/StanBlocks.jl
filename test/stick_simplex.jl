@@ -76,6 +76,28 @@ overrides the choice.
     @test occursin("array[N] simplex[K] theta = exp(theta_log);", acode)
     @test stanc_compiles(arr)
 
+    # The include carries the exact definitions used by both programs, once
+    # each. A shared concentration needs one suffix scan per call, even for
+    # an array. Keep that scan outside the loop over simplexes.
+    inc = StanBlocks.stick_simplex_stan()
+    @test count("reverse(cumulative_sum(reverse(tail(a, (m - 1)))))", inc) == 1
+    @test !occursin("sum(a[", inc)
+    @test !occursin("normal_lpdfs", inc)
+    for m in (hier, arr)
+        defs = stan_descriptor(m).definitions
+        for f in defs
+            occursin("stick", string(f.name)) || continue
+            @test count(f.source, inc) == 1
+        end
+        for name in (:dirichlet_stick_log_simplex, :dirichlet_stick_lpdf)
+            src = only(f.source for f in defs if f.name == name)
+            @test count("dirichlet_stick_tails(a)", src) == 1
+            if m === arr
+                @test occursin(r"dirichlet_stick_tails\(a\).*for\(i in 1:N\)"s, src)
+            end
+        end
+    end
+
     # A simplex plate cell lowers cell by cell: the map fills transformed
     # parameters in the loop, the density joins the model loop.
     pl = @slic (; N = 3, K = 4, a = [0.3, 2.0, 0.05, 5.0], y = [1, 2, 4]) begin
@@ -171,11 +193,13 @@ end
     # in 512-bit arithmetic: the emitted density matches it to 1e-9 however
     # small the concentration (a split into Dirichlet(x | a) + log|dx/ds| lost
     # it entirely below 1e-15).
+    inc = StanBlocks.stick_simplex_include(mktempdir())
     setprecision(BigFloat, 512) do
         lσ(s) = s > 0 ? -log1p(exp(-s)) : s - log1p(exp(s))
         σ(s) = 1 / (1 + exp(-s))
-        exact(s, a) = sum(1:length(s)) do k
-            b = sum(a[k+1:end]); A, B = a[k], b
+        exact(s, a, scales=nothing) = sum(eachindex(s); init=zero(eltype(a))) do k
+            b = sum(a[k+1:end])
+            A, B = isnothing(scales) ? (a[k], b) : (scales.A[k], scales.B[k])
             ls, lm = lσ(s[k]), lσ(-s[k]); p, q = ls / A, lm / B
             l = max(p, q) + log1p(exp(-abs(p - q)))
             a[k] / A * ls + b / B * lm - (a[k] + b) * l - SF.logbeta(a[k], b) + log(σ(-s[k]) / A + σ(s[k]) / B)
@@ -205,6 +229,60 @@ end
         logs = v[pick(tn, "theta_log")]
         @test all(isfinite, logs) && minimum(logs) < -10000
         @test sum(v[pick(tn, "theta")]) ≈ 1
+
+        # Two simplexes share a sampled concentration. The separate
+        # general frame has scales different from both Beta shapes. A tiny
+        # final component would disappear in total-minus-prefix arithmetic.
+        lib = StanBlocks.stan_library("""
+        functions {
+        #include stick_simplex.stan
+        }
+        data { int<lower=1> K; vector[K-1] A; vector[K-1] B; }
+        parameters { vector[K] log_a; vector[K-1] s; }
+        transformed parameters {
+          vector[K] a = exp(log_a);
+          array[2] vector[K] lx = dirichlet_stick_log_simplex({s, -s}, a);
+          vector[K] ly = stick_log_simplex(s, A, B);
+        }
+        model {
+          target += dirichlet_stick_lpdf({s, -s} | a);
+          target += stick_dirichlet_lpdf(s | a, A, B);
+        }
+        """; stanc_args=["--include-paths=" * dirname(inc)], dependencies=[inc])
+        for a in ([0.7], [0.3, 1.7, 0.9, 2.0], [0.3, 1.7, 0.9, 1e-30])
+            K = length(a)
+            s = [0.6, -0.8, 1.3][1:K-1]
+            A, B = [0.4, 2.1, 0.6][1:K-1], [1.2, 0.8, 1.5][1:K-1]
+            mh = BridgeStan.StanModel(lib, StanBlocks.JSON.json((; K, A, B)); warn=false)
+            q = vcat(log.(a), s)
+            lp, g = BridgeStan.log_density_gradient(mh, q; propto=false)
+            function reference(x)
+                α, t = exp.(x[1:K]), x[K+1:end]
+                exact(t, α) + exact(-t, α) + exact(t, α, (; A, B))
+            end
+            x = big.(q)
+            @test lp ≈ Float64(reference(x)) atol=1e-9
+            h = big"1e-20"
+            fd = [(reference(x .+ h .* (eachindex(x) .== j)) -
+                   reference(x .- h .* (eachindex(x) .== j))) / (2h) for j in eachindex(x)]
+            @test g ≈ Float64.(fd) rtol=1e-8 atol=1e-9
+            v = BridgeStan.param_constrain(mh, q; include_tp=true)
+            names = BridgeStan.param_names(mh; include_tp=true)
+            shapes, sticks = exp.(x[1:K]), x[K+1:end]
+            tails = [sum(shapes[k+1:end]) for k in eachindex(sticks)]
+            for (prefix, t, u, w) in (("lx.1", sticks, shapes[1:end-1], tails),
+                                      ("lx.2", -sticks, shapes[1:end-1], tails),
+                                      ("ly", sticks, A, B))
+                logits = lσ.(t) ./ u .- lσ.(-t) ./ w
+                expected = vcat(lσ.(logits), 0.0) .+ vcat(0.0, cumsum(lσ.(-logits)))
+                # Check each component separately: one log weight of order
+                # -1e30 would dominate a norm over the whole vector.
+                actual = v[pick(names, prefix)]
+                for j in eachindex(actual, expected)
+                    @test actual[j] ≈ Float64(expected[j]) atol=1e-12 rtol=1e-13
+                end
+            end
+        end
     end
 
     # A hand-written program includes the same definitions and evaluates the
@@ -214,7 +292,8 @@ end
         y ~ categorical(theta)
     end
     mi = stan_instantiate(iso(; K = 4, a = [0.3, 2.0, 0.05, 5.0], y = [2])).model
-    inc = StanBlocks.stick_simplex_include(mktempdir())
+    singleton = stan_instantiate(iso(; K = 1, a = [0.7], y = [1])).model
+    @test BridgeStan.log_density(singleton, Float64[]; propto=false) == 0
     handwritten = """
     functions {
     #include stick_simplex.stan
@@ -235,7 +314,10 @@ end
     mh = BridgeStan.StanModel(lib, """{"K": 4, "a": [0.3, 2.0, 0.05, 5.0], "y": 2}"""; warn = false)
     for _ in 1:10
         s = 1.5 .* randn(3)
-        @test BridgeStan.log_density(mh, s; propto = false) ≈ BridgeStan.log_density(mi, s; propto = false) atol = 1e-10
+        lh, gh = BridgeStan.log_density_gradient(mh, s; propto = false)
+        li, gi = BridgeStan.log_density_gradient(mi, s; propto = false)
+        @test lh ≈ li atol = 1e-10
+        @test gh ≈ gi atol = 1e-10
     end
 
     # The plate form: Stan's simplex density plus each cell's log-Jacobian.

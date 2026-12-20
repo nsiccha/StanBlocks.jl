@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.116
+
+- **Dirichlet stick breaking now takes linear work per simplex.** The log
+  transform and density each sum the concentrations from right to left once.
+  An array with a shared concentration vector reuses those sums across its
+  elements. `stick_simplex_stan()` and `stick_simplex_include()` include the
+  same helper definitions as generated models. The stick coordinates, scales
+  and Jacobian are unchanged.
+
 ## v0.2.115
 
 - **A name bound to a function is that function.** `h = square` at model scope
