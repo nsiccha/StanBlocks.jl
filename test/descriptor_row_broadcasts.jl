@@ -37,32 +37,45 @@ Unequal weights expose an axis swap even on a square matrix.
     end
 end
 
-@testitem "slic: row broadcasts determine rebound bounds and draw sizes" tags=[:slic, :descriptor, :interface, :regression] setup=[StanBlocksImports, RowBroadcastModel] begin
-    # A regular file cannot hold a compiled artifact. Exercise Julia evaluation.
-    withenv("STANBLOCKS_BUILD_DIR" => @__FILE__) do
-        each_row_broadcast(row_broadcast_model()) do bound, lower
+@testsnippet RowDescriptorChecks begin
+    row_lower(d) = only(o for o in d.outputs if o.name === :s).constraint_values.lower
+
+    function check_row_descriptor(each_binding, make_model)
+        # A regular file cannot hold a compiled artifact. Exercise Julia evaluation.
+        withenv("STANBLOCKS_BUILD_DIR" => @__FILE__) do
+            each_binding(make_model()) do bound, lower
+                d = stan_descriptor(bound)
+                interface = stan_interface(d)
+                n = lower > 15.0 ? 3 : 1
+                @test row_lower(d) == lower
+                @test only(o for o in d.outputs if o.name === :u).dims == (n,)
+                @test only(o for o in interface["outputs"] if o["name"] == "u")["dims"] == [n]
+                @test stan_unc_names(d) == interface["unconstrained"] == [["u.$i" for i in 1:n]; "s"]
+            end
+        end
+    end
+
+    function check_native_rows(each_binding, make_model, compare)
+        m = make_model()
+        source = stan_code(m)
+        lib = stan_library(source)
+        each_binding(m) do bound, lower
+            @test stan_code(bound) == source
+            native = BridgeStan.StanModel(lib, stan_data_json(bound); warn = false)
             d = stan_descriptor(bound)
-            interface = stan_interface(d)
-            n = lower > 15.0 ? 3 : 1
-            @test only(o for o in d.outputs if o.name === :s).constraint_values.lower == lower
-            @test only(o for o in d.outputs if o.name === :u).dims == (n,)
-            @test only(o for o in interface["outputs"] if o["name"] == "u")["dims"] == [n]
-            @test stan_unc_names(d) == interface["unconstrained"] == [["u.$i" for i in 1:n]; "s"]
+            @test stan_unc_names(d) == BridgeStan.param_unc_names(native)
+            # Stan maps the final unconstrained zero to lower + exp(0).
+            draw = BridgeStan.param_constrain(native, zeros(BridgeStan.param_unc_num(native)))
+            @test compare(row_lower(d), last(draw) - 1)
+            @test compare(last(draw) - 1, lower)
         end
     end
 end
 
-@testitem "slic: row broadcast metadata agrees with BridgeStan after rebinding" tags=[:slic, :descriptor, :interface, :bridgestan] setup=[StanBlocksImports, RowBroadcastModel] begin
-    m = row_broadcast_model()
-    source = stan_code(m)
-    lib = stan_library(source)
-    each_row_broadcast(m) do bound, lower
-        @test stan_code(bound) == source
-        native = BridgeStan.StanModel(lib, stan_data_json(bound); warn = false)
-        d = stan_descriptor(bound)
-        @test stan_unc_names(d) == BridgeStan.param_unc_names(native)
-        # Stan maps the final unconstrained zero to lower + exp(0).
-        draw = BridgeStan.param_constrain(native, zeros(BridgeStan.param_unc_num(native)))
-        @test only(o for o in d.outputs if o.name === :s).constraint_values.lower == last(draw) - 1 == lower
-    end
+@testitem "slic: row broadcasts determine rebound bounds and draw sizes" tags=[:slic, :descriptor, :interface, :regression] setup=[StanBlocksImports, RowBroadcastModel, RowDescriptorChecks] begin
+    check_row_descriptor(each_row_broadcast, row_broadcast_model)
+end
+
+@testitem "slic: row broadcast metadata agrees with BridgeStan after rebinding" tags=[:slic, :descriptor, :interface, :bridgestan] setup=[StanBlocksImports, RowBroadcastModel, RowDescriptorChecks] begin
+    check_native_rows(each_row_broadcast, row_broadcast_model, ==)
 end
