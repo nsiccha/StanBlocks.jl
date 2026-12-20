@@ -490,7 +490,7 @@ function _native_build_context(home, make_args; stanc_args=String[], dependencie
     end)
     sort!(unique!(env_names))
     environment = [name => get(ENV, name, nothing) for name in env_names]
-    files = ("Makefile", joinpath("make", "local"), joinpath("bin", "stanc"))
+    files = ("Makefile", joinpath("make", "local"), _STANC_TARGET)
     context = (; format=1, bridgestan=string(pkgversion(BridgeStan)), home,
        platform=string(Sys.MACHINE, '/', Sys.KERNEL), make_args,
        cpu=(; target=Sys.CPU_NAME, models=sort!(unique(info.model for info in Sys.cpu_info()))),
