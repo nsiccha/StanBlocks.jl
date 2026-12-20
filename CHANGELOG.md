@@ -4,6 +4,13 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.116
+
+- **`return_type_of` sees new definitions as soon as `slic_eval` returns.**
+  The publishing function and tasks started earlier can query the result type
+  and shape immediately. Previously a query could fail to infer the type or
+  report that a declared keyword was unknown.
+
 ## v0.2.115
 
 - **A name bound to a function is that function.** `h = square` at model scope

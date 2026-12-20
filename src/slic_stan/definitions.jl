@@ -82,10 +82,10 @@ sharing its bindings. `compile_slic_bundle` already uses this protocol.
 
 Individual SLIC definition macros synchronize their generated methods. This
 outer boundary also covers macro expansion and families spanning several macros
-or ordinary Julia extension methods. `stan_model` observes completed definitions
-in the newest method world, including from previously created tasks; independent
-traces remain parallel. Direct Julia calls to newly defined functions still need
-Julia's usual `Base.invokelatest` boundary.
+or ordinary Julia extension methods. `stan_model` and `return_type_of` observe
+completed definitions in the newest method world, including from previously
+created tasks. Independent traces remain parallel. Direct Julia calls to newly
+defined functions still need Julia's usual `Base.invokelatest` boundary.
 
 This is not a sandbox or a rollback facility: discard a fresh module if evaluation
 fails. Do not spawn and wait for other definition/tracing tasks inside this
