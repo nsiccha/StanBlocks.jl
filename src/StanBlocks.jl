@@ -24,6 +24,7 @@ using BridgeStan
 import SHA
 import LinearAlgebra
 import LogExpFunctions
+import MutatingFunctions
 import SpecialFunctions
 import StaticArrays
 using FileWatching: Pidfile, watch_file

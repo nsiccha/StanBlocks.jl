@@ -1148,6 +1148,47 @@ function jcall(tag::Val{:rep_matrix}, scope::_JuliaScope, x::AbstractMatrix, m::
     stacked = _julia_repeat_static(x, (m, _julia_axis_size(axes(x, 2))), m, vcat)
     stacked === nothing ? jcall(tag, scope, x, _julia_size_int(m)) : stacked
 end
+# Result reuse (snag `a-stanblocks-def-e33a9bbc`). A `@juliacompat` method whose
+# result is a local bound once, at the top of its body, by `rep_vector`,
+# `rep_array` or `rep_matrix` of a number, and returned as that local, also
+# gets a `MutatingFunctions.apply!!` method (`_deffun_julia_destination`): the
+# same body, with that one call filling the caller's `cache` instead of
+# allocating. MutatingFunctions is the registry a caller with owned storage
+# asks, ReactiveKernels' non-allocating preparation among them: a registered
+# form keeps a cache slot for the call. `_julia_into` fills `cache` when the
+# ordinary call would return an array of its type and size and `cache` shares
+# no memory with the arguments (`_julia_into_owned`); otherwise it makes the
+# ordinary call. Either way the body then sees what the ordinary call gives:
+# every entry the fill value, then its own writes. A size whose result is a
+# static array keeps the static array (`_julia_fill`); its caller holds no
+# cache for it.
+_julia_into(cache, tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N} = jcall(tag, scope, args...)
+_julia_into(cache, ::Val{:rep_vector}, ::_JuliaScope, x::Number, n::Integer) = _julia_into_fill(cache, x, (n,))
+_julia_into(cache, ::Val{:rep_array}, ::_JuliaScope, x::Number, dims::Vararg{Integer,N}) where {N} =
+    _julia_into_fill(cache, x, dims)
+_julia_into(cache, ::Val{:rep_matrix}, ::_JuliaScope, x::Number, m::Integer, n::Integer) =
+    _julia_into_fill(cache, x, (m, n))
+_julia_into(cache, tag::Val{:rep_vector}, scope::_JuliaScope, x::Number, n::_JuliaStaticSize) =
+    _julia_into_sized(cache, tag, scope, x, (n,))
+_julia_into(cache, tag::Val{:rep_array}, scope::_JuliaScope, x::Number, dims::Vararg{_JuliaSize,N}) where {N} =
+    _julia_into_sized(cache, tag, scope, x, dims)
+_julia_into(cache, tag::Val{:rep_matrix}, scope::_JuliaScope, x::Number, m::_JuliaSize, n::_JuliaSize) =
+    _julia_into_sized(cache, tag, scope, x, (m, n))
+_julia_into_sized(cache, tag, scope, x, dims::_JuliaStaticSizes) =
+    _julia_static_fits(dims) ? jcall(tag, scope, x, dims...) : _julia_into_fill(cache, x, map(_julia_size_int, dims))
+_julia_into_sized(cache, tag, scope, x, dims::Tuple) = _julia_into_fill(cache, x, map(_julia_size_int, dims))
+_julia_into_fill(cache::Array{T,N}, x::T, dims::NTuple{N,Integer}) where {T<:Number,N} =
+    size(cache) == dims ? fill!(cache, x) : fill(x, dims)
+_julia_into_fill(cache, x, dims::Tuple) = fill(x, dims)
+# The cache a destination method may fill: `nothing` (the ordinary call) when
+# it may share memory with an argument, which the body can still read after the
+# fill.
+_julia_into_owned(cache::AbstractArray, args::Vararg{Any,N}) where {N} =
+    any(a -> _julia_into_shares(cache, a), args) ? nothing : cache
+_julia_into_shares(cache, a::AbstractArray) = Base.mightalias(cache, a)
+_julia_into_shares(cache, a::Tuple) = any(x -> _julia_into_shares(cache, x), a)
+_julia_into_shares(cache, a) = false
+
 jcall(::Val{:to_vector}, ::_JuliaScope, x) = vec(x)
 jcall(::Val{:to_row_vector}, ::_JuliaScope, x) = vec(x)
 jcall(::Val{:to_row_vector}, ::_JuliaRowScope, x) = _julia_row(vec(x))
@@ -2631,6 +2672,14 @@ begin
         elseif x.head === :__deffun_julia_result__
             # A value the body returns (`_deffun_julia_mark_results`).
             return isnothing(static) ? recur(x.args[1]) : :($stan._julia_external($(recur(x.args[1]))))
+        elseif x.head === :__deffun_julia_into__
+            # The fill a destination method gives its cache
+            # (`_deffun_julia_destination`): the lowered `jcall` with the cache.
+            cache, call = x.args
+            lowered = recur(call)
+            Meta.isexpr(lowered, :call) && length(lowered.args) >= 3 && lowered.args[1] == :($stan.jcall) ||
+                error("@deffun ($fname): internal error lowering the destination fill `$call`.")
+            return Expr(:call, :($stan._julia_into), cache, lowered.args[2:end]...)
         elseif !isnothing(static) && x.head === :. && length(x.args) == 2 &&
                 Meta.isexpr(x.args[2], :tuple) && _deffun_julia_plain_args(x.args[2].args)
             # `f.(x...)`: a broadcast over rows is a row (`_julia_broadcast`).
@@ -2908,6 +2957,50 @@ begin
             Expr(x.head, (mark(a, false) for a in x.args)...)
         end
     end
+    # The local a destination method fills (`_julia_into`, snag
+    # `a-stanblocks-def-e33a9bbc`), as `(name, index)` of the top-level
+    # statement that binds it, or `nothing`. The body returns that local and
+    # nothing else: its last statement is the bare name (or `return name`), with
+    # no other `return` outside a closure. The local is bound exactly once, by
+    # that statement, to `rep_vector(x, n)`, `rep_array(x, dims...)` or
+    # `rep_matrix(x, m, n)`, optionally through a typed declaration that is not a
+    # row vector. It is no argument, and no closure writes it. Every other write
+    # is an indexed write or `.=`, which a dense array takes in place.
+    _deffun_julia_returns(x) = 0
+    _deffun_julia_returns(x::Expr) = x.head in (:->, :function, :do) ? 0 :
+        (x.head === :return) + sum(_deffun_julia_returns, x.args; init=0)
+    _deffun_julia_destination_local(body, arg_names, counts, captured, locals) = begin
+        Meta.isexpr(body, :block) || return nothing
+        last = findlast(a -> !(a isa LineNumberNode), body.args)
+        isnothing(last) && return nothing
+        tail = body.args[last]
+        name = Meta.isexpr(tail, :return, 1) ? tail.args[1] : tail
+        name isa Symbol || return nothing
+        _deffun_julia_returns(body) == Meta.isexpr(tail, :return) || return nothing
+        (name in arg_names || name in captured) && return nothing
+        for (i, st) in enumerate(body.args)
+            Meta.isexpr(st, :(=), 2) || continue
+            lhs, rhs = st.args
+            if Meta.isexpr(lhs, :(::), 2)
+                lhs.args[1] === name || continue
+                _deffun_julia_type_center(lhs.args[2]) === :row_vector && return nothing
+            elseif lhs !== name
+                continue
+            end
+            Meta.isexpr(rhs, :call) && length(rhs.args) >= 3 || return nothing
+            g, gargs = rhs.args[1], rhs.args[2:end]
+            g in (:rep_vector, :rep_array, :rep_matrix) && !(g in locals) &&
+                _deffun_julia_plain_args(gargs) || return nothing
+            g === :rep_vector && length(gargs) != 2 && return nothing
+            g === :rep_matrix && length(gargs) != 3 && return nothing
+            # Every binding of the name is this statement's (a typed
+            # declaration counts its `::` too).
+            own = _deffun_julia_bindings!(Dict{Symbol,Int}(), Set{Symbol}(), st)
+            get(counts, name, 0) == get(own, name, 0) || return nothing
+            return (name, i)
+        end
+        nothing
+    end
     # Names the signature or the body declares (`x::T`) by the kind of their
     # type: rows and matrices, whose reads `_julia_index` orients, and
     # two-dimensional arrays, whose row slices are arrays.
@@ -3146,6 +3239,26 @@ begin
             all(a -> !isnothing(trait_type(a)), trait_args) ?
             :($stan._julia_result_kind(::$typeof($f), ::$Type{<:$Tuple{$(map(trait_type, trait_args)...)}}) =
                 $stan._JuliaRowResult()) : nothing
+        # A destination method (`_julia_into`): the same body, with the fill
+        # that binds its result filling `cache`. Positional arguments only.
+        destination = positional_only ? _deffun_julia_destination_local(
+            julia_source_body, arg_names, counts, static.captured, locals) : nothing
+        dest_def = nothing
+        if !isnothing(destination)
+            name, i = destination
+            cache = gensym(:cache)
+            st = julia_source_body.args[i]
+            filled = Expr(:(=), st.args[1], Expr(:__deffun_julia_into__, cache, st.args[2]))
+            dest_source = Expr(:block, julia_source_body.args[1:i-1]..., filled,
+                julia_source_body.args[i+1:end]...)
+            empty!(static_params)
+            dest_call = with_params(Expr(:call, GlobalRef(MutatingFunctions, :apply!!),
+                Expr(:(::), cache, AbstractArray), Expr(:(::), :($typeof($f))),
+                map(specialized, first.(mapped_pos))...))
+            dest_def = Expr(:(=), dest_call, Expr(:block,
+                :($cache = $stan._julia_into_owned($cache, $(arg_names...))),
+                static_body(_deffun_julia_mark_results(dest_source, true))))
+        end
         source_registration = nothing
         if positional_only
             types = map(first.(mapped_pos)) do arg
@@ -3158,6 +3271,7 @@ begin
         quote
             if $stan._register_deffun_julia_signature!($f, $(QuoteNode(julia_key)), $(QuoteNode(slic_key)))
                 $julia_def
+                $dest_def
                 $twin_def
                 $row_trait
                 $source_registration
