@@ -21,6 +21,21 @@
             end
         end
     end
+    nested = @slic (; data..., J=2, obs=[0.1, -0.5]) begin
+        @plate for j in 1:J
+            @scan begin
+                h[1:p] ~ multi_normal(mu, S)
+                @plate for i in 1:p
+                    z[i] ~ normal(mu[i] + j, 1)
+                end
+                for t in (p+1):T
+                    h[t] ~ normal(h[t-1], 1)
+                    z[t] ~ normal(z[t-1], 1)
+                end
+            end
+            obs[j] ~ normal(h[T] + z[T], 1)
+        end
+    end
     ys = [data.y, reverse(data.y[1:4])]
     groups = @slic (; ys, data.mu, data.S, data.p) begin
         phi ~ normal(0, 1)
@@ -57,6 +72,33 @@ end
         @test outputs[:y_gen] == (:draw, :y, (5,))
         @test outputs[:y_likelihood] == (:pointwise_loglik, :y, (count,))
     end
+    code = stan_code(nested)
+    @test occursin("h[1:p, j] ~ multi_normal", code)
+    @test occursin("z[i, j] ~ normal", code)
+    @test stanc_compiles(nested)
+    states = Dict(o.name => o.dims for o in stan_descriptor(nested).outputs if o.kind == :parameter)
+    @test states == Dict(:h => (5, 2), :z => (5, 2))
+    # A prior draw must write straight to flat memory. A slice of a slice
+    # is readable in a density, but is not a legal Stan assignment target.
+    ragged = @slic (; data.mu, data.S, data.p, ns=[5, 4]) begin
+        @plate for j in 1:2
+            @scan begin
+                h[1:p] ~ multi_normal(mu, S)
+                @plate for i in 1:p
+                    z[i] ~ normal(mu[i] + j, 1)
+                end
+                for t in (p+1):ns[j]
+                    h[t] ~ normal(h[t-1], 1)
+                    z[t] ~ normal(z[t-1], 1)
+                end
+            end
+        end
+    end
+    @test stanc_compiles(ragged)
+    gq = stan_block(stan_code(ragged), "generated quantities")
+    @test occursin(r"h\[ragged_start\(h__pl_end, j\):[^\]]+\] = multi_normal_vector_rng", gq)
+    states = Dict(o.name => (o.dims, o.segments) for o in stan_descriptor(ragged).outputs)
+    @test states[:h] == states[:z] == ((9,), [5, 9])
     columns = @slic (; data..., Y=hcat(data.y, reverse(data.y))) begin
         phi ~ normal(0, 1)
         @plate for j in 1:2
@@ -134,6 +176,18 @@ end
                 @test draws[1:p] == noise[1:p]
                 @test draws[p+1:T] ≈ noise[p+1:T] .+ 0.7 .* draws[p:T-1]
             end
+            bm = stan_instantiate(nested).model
+            names = BridgeStan.param_names(bm)
+            x = collect(range(-0.9, 0.8; length=2*T*2))
+            @test length(names) == length(x)
+            series(n) = reshape(x[findall(startswith(n * "."), names)], T, 2)
+            h, z = series("h"), series("z")
+            ref = sum(1:2) do j
+                joint_lp(h[:, j]) + sum(normal_lp.(z[1:p, j] .- mu .- j)) +
+                    sum(normal_lp.(diff(h[p:T, j]))) + sum(normal_lp.(diff(z[p:T, j]))) +
+                    normal_lp((0.1, -0.5)[j] - h[T, j] - z[T, j])
+            end
+            @test BridgeStan.log_density(bm, x; propto=false, jacobian=false) ≈ ref
             bm = stan_instantiate(groups).model
             names = BridgeStan.param_names(bm; include_tp=true, include_gq=true)
             phi = 0.3
@@ -219,7 +273,7 @@ end
             end
         end
     end
-    @test_throws "the loop starts at 4" stan_code(gap)
+    @test_throws "the loop starts at `p + 2` = 4" stan_code(gap)
     @test_throws "twice" stan_code(overlap)
     @test_throws "reads before the setup" stan_code(lag)
     @test_throws "reads its own current value" stan_code(cycle)

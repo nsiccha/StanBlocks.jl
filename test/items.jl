@@ -4438,7 +4438,7 @@ Verify `issue12` in an isolated test item.
 @testitem "issue12" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     @test stan_code(Base.merge(sm12a, quote
         return x
-    end)(; n=10, y=1.)) == stan_code(sm12b(; n=10, y=1.))
+    end)(; n=10)) == stan_code(sm12b(; n=10))
     @test stanc_compiles(@slic (;n=10, y=1.) begin
         x ~ sm12a(;n)
         y ~ simple(x)
@@ -4456,9 +4456,9 @@ Verify `issue15` in an isolated test item.
     @test stan_code(Base.merge(sm15a, quote
         xx = append_row(x, x)
         return xx
-    end)(; n=10, y=1.)) == stan_code(sm15b(; n=10, y=1.))
-    @test stanc_compiles(sm15a(;n=10, y=1.))
-    @test stanc_compiles(sm15b(;n=10, y=1.))
+    end)(; n=10)) == stan_code(sm15b(; n=10))
+    @test stanc_compiles(sm15a(;n=10))
+    @test stanc_compiles(sm15b(;n=10))
 end
 
 """
@@ -6821,6 +6821,10 @@ end
 Verify `slic: bounded one-dimensional @deffun comprehensions` in an isolated test item.
 """
 @testitem "slic: bounded one-dimensional @deffun comprehensions" tags=[:slic, :shapes, :bridgestan, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block
+    # Results counted off an argument (snag stanblocks-use-r-2989df94, below).
+    @deffun counted_ones(x::vector[n]) = rep_vector(1.0, length(x)) + x
+    @deffun counted_flat(X::matrix[m, k]) = rep_vector(0.0, length(X))
     @testset "canonicalization preserves the comprehension/generator structure" begin
         c = StanBlocks.stan.canonical(Meta.parse("[x[i] * x[i] for i in 1:n]"))
         @test c isa StanBlocks.stan.ComprehensionExpr
@@ -6957,6 +6961,37 @@ Verify `slic: bounded one-dimensional @deffun comprehensions` in an isolated tes
             rprob, fill(0.1, LogDensityProblems.dimension(rprob)))
         @test isfinite(rlp)
         @test all(isfinite, rgrad)
+    end
+
+    @testset "a result counted off a parameter argument is sized by its declaration" begin
+        # Snag stanblocks-use-r-2989df94: inside the function the result of
+        # `[xi * xi for xi in x]` is sized `num_elements(x)`. At the call site
+        # that size is the argument's declared shape (`K`), never
+        # `num_elements(theta)`, which Stan refuses as the size of a
+        # `transformed parameters` declaration.
+        on_param = @slic (; K = 3, J = 2, y = randn(3)) begin
+            theta::vector[K] ~ normal(0.0, 1.0)
+            A::matrix[K, J] ~ normal(0.0, 1.0)
+            z = comprehension_iter_square(theta)
+            u = counted_ones(theta[2:3])
+            w = counted_flat(A)
+            c = comprehension_iter_eachcol(A)
+            y ~ normal(z + rep_vector(sum(u) + sum(w) + sum(c), K), 1.0)
+        end
+        code = stan_code(on_param)
+        tp = stan_block(code, "transformed parameters")
+        @test !occursin("num_elements(theta", tp)
+        @test !occursin("num_elements(A", tp)
+        @test !occursin("cols(A", tp)
+        @test occursin(r"vector\[\(1 \+ \(K - 1\)\)\] z = comprehension_iter_square\(theta\);", tp)
+        @test occursin(r"vector\[\(K \* J\)\] w = counted_flat\(A\);", tp)
+        @test occursin(r"vector\[\(1 \+ \(J - 1\)\)\] c = comprehension_iter_eachcol\(A\);", tp)
+        @test stanc_compiles(on_param)
+        prob = instantiate(on_param)
+        lp, grad = LogDensityProblems.logdensity_and_gradient(
+            prob, fill(0.1, LogDensityProblems.dimension(prob)))
+        @test isfinite(lp)
+        @test all(isfinite, grad)
     end
 
     @testset "value-iteration for-loop with `.=` accumulation" begin
@@ -13119,6 +13154,47 @@ end
         @test err !== nothing
         @test occursin("varying-size constrained cell", sprint(showerror, err))
     end
+
+    # Snag stanblocks-use-r-2989df94: gathering whole cells by an int array
+    # (`L[stratum_idx]`) keeps the cell type, as Stan's array multi-indexing
+    # does: an `array[N] cholesky_factor_corr[K]` for `N` indices, passed as a
+    # plate positional, bound, or gathered again. It had no type ("tracetype
+    # not defined for … ::array[] matrix[::array[] int]").
+    let gathered = @slic (; data...) begin
+            L ~ plate(; outer = (n_strata,)) do s
+                L_s::cholesky_factor_corr[n_terms] ~ lkj_corr_cholesky(1.)
+                L_s
+            end
+            tau ~ std_normal(; n = n_terms, lower = 0.)
+            b_cols ~ plate(L[stratum_idx]; outer = (n_groups,)) do Lc
+                z_g::vector[n_terms] ~ std_normal()
+                diag_pre_multiply(tau, Lc) * z_g
+            end
+            Lg = L[stratum_idx]
+            Lo = L[stratum_idx[group_idx]]
+            mu = rows_dot_product(Z, (b_cols')[group_idx, :]) .+ (Lg[1][2, 1] + Lo[1][2, 1])
+            y ~ normal(mu, 1.)
+        end
+        tp = stan_block(stan_code(gathered), "transformed parameters")
+        @test occursin("L[stratum_idx[plate_i__pl_", tp)
+        @test occursin("array[stratum_idx_n] cholesky_factor_corr[n_terms] Lg = L[stratum_idx];", tp)
+        @test occursin(r"array\[\w+\] cholesky_factor_corr\[n_terms\] Lo = L\[stratum_idx\[group_idx\]\];", tp)
+        @test stanc_compiles(gathered)
+    end
+    # The same for unconstrained matrix cells, and for a range of cells.
+    let plain = @slic (; data..., M = [1.0 0.5; 0.5 1.0]) begin
+            Ms ~ plate(; outer = (n_strata,)) do s
+                a ~ normal(0., 1.)
+                a * M
+            end
+            Mg = Ms[stratum_idx]
+            Mr = Ms[1:2]
+            y ~ normal(Mg[1][1, 1] + Mr[2][1, 2], 1.)
+        end
+        tp = stan_block(stan_code(plain), "transformed parameters")
+        @test occursin(r"array\[stratum_idx_n\] matrix\[[^]]+\] Mg = Ms\[stratum_idx\];", tp)
+        @test stanc_compiles(plain)
+    end
 end
 
 """
@@ -16152,6 +16228,208 @@ lag reads (`17cilkc`).
         @plate for i in 1:T; x[i] ~ normal(0.0, 1.0); z[i] = sum(x); end
     end
     @test rejects(bare_read, "read it indexed")
+end
+
+"""
+A `@scan` setup fills the carried arrays' first elements over a slice
+(`x[1:p] ~ …`) or with a setup `@plate for i in 1:p` block, both forms of
+decision `1ntdzr8` (snag stanblocks-use-r-2989df94), with the same coverage
+and lag checks as literal setups.
+"""
+@testitem "slic: @scan setups fill by slice or by a setup @plate for" tags=[:slic, :scan, :plate, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles, stan_block
+    data = (; T = 8, p = 2, K = 3, y = randn(8))
+
+    # A slice drawn jointly: the draw's leading axis has the slice's length, so
+    # the steps are its entries (scalar steps).
+    joint = @slic data begin
+        phi1 ~ normal(0.0, 0.5)
+        phi2 ~ normal(0.0, 0.5)
+        s ~ exponential(1.0)
+        @scan begin
+            x[1:2] ~ multi_normal(rep_vector(0.0, 2), diag_matrix(rep_vector(1.0, 2)))
+            for t in 3:T
+                x[t] ~ normal(phi1 * x[t-1] + phi2 * x[t-2], s)
+            end
+        end
+        y ~ normal(x, 1.0)
+    end
+    let code = stan_code(joint)
+        @test occursin("vector[T] x;", stan_block(code, "parameters"))
+        mb = stan_block(code, "model")
+        @test occursin("x[1:2] ~ multi_normal(rep_vector(0.0, 2), diag_matrix(rep_vector(1.0, 2)));", mb)
+        @test occursin("for(t in 3:T)", mb)
+    end
+    @test stanc_compiles(joint)
+
+    # A slice up to a data int, vectorized; and the same steps from a setup
+    # `@plate for`. Both are one Stan statement per form, before the loop.
+    sliced = @slic data begin
+        phi ~ normal(0.0, 0.5)
+        @scan begin
+            x[1:p] ~ normal(0.0, 2.0)
+            for t in (p+1):T
+                x[t] ~ normal(phi * x[t-1], 1.0)
+            end
+        end
+        y ~ normal(x, 1.0)
+    end
+    plated = @slic data begin
+        phi ~ normal(0.0, 0.5)
+        @scan begin
+            @plate for i in 1:p
+                x[i] ~ normal(0.0, 2.0)
+            end
+            for t in (p+1):T
+                x[t] ~ normal(phi * x[t-1], 1.0)
+            end
+        end
+        y ~ normal(x, 1.0)
+    end
+    @test occursin("x[1:p] ~ normal(0.0, 2.0);", stan_block(stan_code(sliced), "model"))
+    let mb = stan_block(stan_code(plated), "model")
+        @test occursin(r"for\(i in 1:p\) \{\s*x\[i\] ~ normal\(0\.0, 2\.0\);\s*\}", mb)
+        @test occursin("for(t in (p + 1):T)", mb)
+    end
+    for m in (sliced, plated)
+        @test stanc_compiles(m)
+        problem = instantiate(m)
+        @test LogDensityProblems.dimension(problem) == 1 + data.T
+        @test isfinite(LogDensityProblems.logdensity(problem, fill(0.1, 1 + data.T)))
+    end
+
+    # A setup `@plate for` with a deterministic fill (non-centered AR(1)).
+    noncentered = @slic data begin
+        phi ~ normal(0.0, 0.5)
+        s ~ exponential(1.0)
+        s0 ~ exponential(1.0)
+        @scan begin
+            @plate for i in 1:2
+                eps[i] ~ std_normal()
+                x[i] = s0 * eps[i]
+            end
+            for t in 3:T
+                eps[t] ~ std_normal()
+                x[t] = phi * x[t-1] + s * eps[t]
+            end
+        end
+        y ~ normal(x, 1.0)
+    end
+    let code = stan_code(noncentered)
+        @test occursin("vector[T] eps;", stan_block(code, "parameters"))
+        tp = stan_block(code, "transformed parameters")
+        @test occursin("x[i] = (s0 * eps[i]);", tp)
+        @test occursin("x[t] = ((phi * x[(t - 1)]) + (s * eps[t]));", tp)
+    end
+    @test stanc_compiles(noncentered)
+
+    # A step of a slice that is not the slice itself: one draw per step,
+    # vectorized over the slice (`vector[K]` steps).
+    vector_steps = @slic data begin
+        a ~ normal(0.0, 0.5)
+        @scan begin
+            x[1:2] ~ multi_normal(rep_vector(0.0, K), diag_matrix(rep_vector(1.0, K)))
+            for t in 3:T
+                x[t] ~ multi_normal(a * x[t-1], diag_matrix(rep_vector(1.0, K)))
+            end
+        end
+        y ~ normal(a, 1.0)
+    end
+    @test occursin("array[T] vector[K] x;", stan_code(vector_steps))
+    @test stanc_compiles(vector_steps)
+
+    # Each setup form keeps its own support: the first steps are positive, the
+    # recurrence is not.
+    for m in (
+        @slic(data, begin
+            phi ~ normal(0.0, 0.5)
+            @scan begin
+                x[1:2] ~ exponential(1.0)
+                for t in 3:T; x[t] ~ normal(phi * x[t-1], 1.0); end
+            end
+            y ~ normal(x, 1.0)
+        end),
+        @slic(data, begin
+            phi ~ normal(0.0, 0.5)
+            @scan begin
+                @plate for i in 1:p; x[i] ~ exponential(1.0); end
+                for t in (p+1):T; x[t] ~ normal(phi * x[t-1], 1.0); end
+            end
+            y ~ normal(x, 1.0)
+        end),
+    )
+        code = stan_code(m)
+        @test occursin("vector<lower=x__lower>[T] x;", stan_block(code, "parameters"))
+        @test occursin("negative_infinity()", stan_block(code, "transformed data"))
+        @test stanc_compiles(m)
+    end
+
+    # Coverage and lags are checked as for literal setups; a setup `@plate`
+    # fills only the scan's arrays, from `1`, each cell on its own.
+    rejects(m, needle) = try
+        stan_code(m); false
+    catch e
+        occursin(needle, sprint(showerror, e))
+    end
+    gap = @slic data begin
+        @scan begin; x[2:3] ~ normal(0.0, 1.0); for t in 4:T; x[t] ~ normal(x[t-1], 1.0); end; end
+        y ~ normal(x, 1.0)
+    end
+    @test rejects(gap, "must fill `1:m` contiguously")
+    late_start = @slic data begin
+        @scan begin; x[1:p] ~ normal(0.0, 1.0); for t in (p+2):T; x[t] ~ normal(x[t-1], 1.0); end; end
+        y ~ normal(x, 1.0)
+    end
+    @test rejects(late_start, "the loop starts at `p + 2` = 4 but the setup fills `x[1:2]`")
+    lag_past = @slic data begin
+        @scan begin; x[1:2] ~ normal(0.0, 1.0); for t in 3:T; x[t] ~ normal(x[t-3], 1.0); end; end
+        y ~ normal(x, 1.0)
+    end
+    @test rejects(lag_past, "reads before the setup")
+    foreign = @slic data begin
+        @scan begin
+            @plate for i in 1:2; z[i] ~ normal(0.0, 1.0); end
+            x[1] ~ normal(0.0, 1.0)
+            for t in 2:T; x[t] ~ normal(x[t-1], 1.0); end
+        end
+        y ~ normal(x, 1.0)
+    end
+    @test rejects(foreign, "fills only the scan's own arrays (x)")
+    from_two = @slic data begin
+        @scan begin
+            x[1] ~ normal(0.0, 1.0)
+            @plate for i in 2:3; x[i] ~ normal(0.0, 1.0); end
+            for t in 4:T; x[t] ~ normal(x[t-1], 1.0); end
+        end
+        y ~ normal(x, 1.0)
+    end
+    @test rejects(from_two, "fills the scan's first elements, `i in 1:p`")
+    cross_cell = @slic data begin
+        @scan begin
+            @plate for i in 1:2; x[i] ~ normal(x[1], 1.0); end
+            for t in 3:T; x[t] ~ normal(x[t-1], 1.0); end
+        end
+        y ~ normal(x, 1.0)
+    end
+    @test rejects(cross_cell, "plate cells are independent; read `x[i]`")
+    # The same two forms on an observed series keep the scalar law per step.
+    obs_data = (; y = randn(6), T = 6)
+    obs_slice = @slic obs_data begin
+        phi ~ uniform(-1, 1); s ~ exponential(1)
+        @scan begin
+            y[1:2] ~ normal(0.0, 1.0)
+            for t in 3:T; y[t] ~ normal(phi * y[t-1], s); end
+        end
+    end
+    @test stanc_compiles(obs_slice)
+    obs_plate = @slic obs_data begin
+        phi ~ uniform(-1, 1); s ~ exponential(1)
+        @scan begin
+            @plate for i in 1:2; y[i] ~ normal(0.0, 1.0); end
+            for t in 3:T; y[t] ~ normal(phi * y[t-1], s); end
+        end
+    end
+    @test stanc_compiles(obs_plate)
 end
 
 """

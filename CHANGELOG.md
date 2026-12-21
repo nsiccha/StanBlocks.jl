@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.119
+## v0.2.120
 
 - **Observed `@scan` recurrences can start with a slice or a setup plate.**
   For a series of length `T`, a joint `y[1:p] ~ multi_normal(mu, S)` contributes
@@ -12,6 +12,58 @@ breaking digit).
   observations keep one entry per step. The likelihood uses the observed
   history. The full `y_gen` trajectory uses its own earlier draws. The same
   rules apply per column or ragged group inside a plate.
+- **A scan inside a plate accepts both setup forms for latent states.**
+  Each setup fills its subject's storage directly, before the recurrence.
+  The setup plate adds no extra dimension to the state.
+
+## v0.2.119
+
+- **A `@scan` setup can fill a slice or run a `@plate for`.** Before the
+  recurrence, `x[1:p] ~ multi_normal(mu, Sigma)` or
+  `x[1:p] ~ normal(0, s0)` fills the first `p` steps in one statement, and
+  `@plate for i in 1:p … x[i] ~ … end` fills them cell by cell, with `=` fills
+  and locals as in any plate. Both emit that statement or loop before the
+  recurrence's loop. A bound is a literal or a data int. Coverage, the loop's
+  start (now also when it is a data-int expression such as `p + 1`) and lags
+  are checked as for literal setups. Each setup statement keeps its own
+  support (`x[1:p] ~ exponential(1)` before an unbounded recurrence). A
+  slice's draw whose leading axis has the slice's length supplies one step per
+  entry; any other draw is one step, repeated over the slice. Previously only
+  literal-index setups (`x[1] ~ …`) were accepted. An observed array that the
+  scan reads back, and a scan nested in another loop, still take literal-index
+  setups; their refusals now say so.
+- **Gathering whole matrices by an int array has a type.** `L[idx]` on an array
+  of matrices, such as a plate's collected `cholesky_factor_corr` cells, is an
+  `array[N] <cell type>` for `N` indices, as in Stan. This works for a bound
+  value, a plate positional (`plate(L[idx]; …)`), a gather of a gather
+  (`L[idx[g]]`) and a range (`L[1:2]`). Previously each form failed with
+  "tracetype not defined".
+- **A `@deffun` result counted off a parameter argument is sized by data.**
+  When a function's result size counts an argument's elements or rows or
+  columns (a value comprehension `[f(xi) for xi in x]` or over
+  `EachCol(X)`, `rep_vector(0, length(x))`), the caller now declares the
+  result with the argument's declared sizes (`K` for a `vector[K]` parameter,
+  `K * J` for the elements of a `matrix[K, J]`). Previously it declared
+  `num_elements(theta)` or `cols(A)`, which Stan rejects in
+  `transformed parameters`. A data argument's result is spelled the same way
+  (`x_n` rather than `num_elements(x)`).
+
+## v0.2.118
+
+- **A `@juliacompat` result can fill a caller's array.** A method whose result
+  is a local bound once, at the top of its body, by `rep_vector`, `rep_array`
+  or `rep_matrix` of a number, and returned as that local, now also has a
+  `MutatingFunctions.apply!!(cache, f, args...)` method. That method runs the
+  same body with the fill writing into `cache` rather than a new array. A
+  caller that owns storage across calls, such as ReactiveKernels' non-allocating
+  preparation of a recipe whose operation is the method, uses it to reuse one
+  array instead of allocating on each call. The values match the ordinary
+  call, including the fill value in every entry the body leaves untouched. The
+  method fills `cache` only when it has the result's element type, dimensions
+  and size and shares no memory with an argument. Otherwise it returns the
+  ordinary result. A size known when the method compiles still gives a static
+  array. Calling the method itself still returns a new array. StanBlocks now
+  depends on MutatingFunctions.jl.
 
 ## v0.2.117
 

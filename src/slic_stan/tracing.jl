@@ -525,6 +525,7 @@ end
 # the inliner (`_forward_annotated_loop!`) re-checks the BODY statements itself.
 _reject_model_control_flow(x::CanonicalExprV{:plate_loop}) = x
 _reject_model_control_flow(x::CanonicalExprV{:scan_block}) = x
+_reject_model_control_flow(x::CanonicalExprV{:scan_setup_plate}) = x
 # Slice/element assignment (`v[a:b] = …`, `v[i] = …`) is declare-then-fill: the
 # indexed LHS forwards to a non-Symbol expr that is never registered in `info`,
 # so the backward pass would otherwise die with a raw `KeyError` from the
@@ -689,6 +690,10 @@ elseif x.head === :macrocall && _annotated_loop_kind(x.args[1]) !== nothing
         "), got ", length(args), "."
     )
     CanonicalExpr(kind === :plate ? :plate_loop : :scan_block, args[1])
+elseif x.head === :scan_setup_plate
+    # A scan's setup `@plate for` (forward.jl `_scan_setup_plate`): the RAW loop
+    # for the inliner, and the scan's arrays it fills.
+    CanonicalExpr(:scan_setup_plate, x.args...)
 elseif x.head === :do
     # `f(args) do x; body end` parses to `Expr(:do, Expr(:call, f, args...),
     # Expr(:->, Expr(:tuple, x), body))`. Desugar to the equivalent

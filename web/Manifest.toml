@@ -275,6 +275,14 @@ uuid = "a63ad114-7e13-5084-954f-fe012c677804"
 uuid = "14a3606d-f60d-562e-9121-12d972cd8159"
 version = "2025.12.2"
 
+[[deps.MutatingFunctions]]
+deps = ["LinearAlgebra", "Random", "Statistics"]
+git-tree-sha1 = "676855aadd7a23cac96f3e0a72bb8b4a813773fe"
+repo-rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"
+repo-url = "https://github.com/nsiccha/MutatingFunctions.jl.git"
+uuid = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
+version = "0.1.10"
+
 [[deps.NetworkOptions]]
 uuid = "ca575930-c2e3-43a9-ace4-1e988b2c1908"
 version = "1.2.0"
@@ -401,10 +409,10 @@ version = "2.9.2"
     ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 
 [[deps.StanBlocks]]
-deps = ["BridgeStan", "FileWatching", "JSON", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "Markdown", "OrderedCollections", "SHA", "SpecialFunctions", "StanLogDensityProblems", "StaticArrays", "Statistics", "Tables"]
+deps = ["BridgeStan", "FileWatching", "JSON", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "Markdown", "MutatingFunctions", "OrderedCollections", "SHA", "SpecialFunctions", "StanLogDensityProblems", "StaticArrays", "Statistics", "Tables"]
 path = ".."
 uuid = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
-version = "0.2.103"
+version = "0.2.119"
 
     [deps.StanBlocks.extensions]
     PosteriorDBExt = "PosteriorDB"

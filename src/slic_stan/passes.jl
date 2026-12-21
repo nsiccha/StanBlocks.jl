@@ -34,12 +34,48 @@ end
 # subexpression `rv.rows`, typed `int[<the argument's size>]`, which is a
 # `CallSizeRef` until it is rewritten against the call's real argument.
 _deanon_size_expr(e::CanonicalExpr, s, x, tok) = begin
+    counted = _deanon_element_count(e, x, tok)
+    counted === nothing || return counted
     new_args = map(a -> deanon_size(a, x, tok), e.args)
     tt = deanon_type(type(s), x, tok)
     new_args == e.args && tt === type(s) && return s
     StanExpr(remake(e, new_args...), tt)
 end
 _deanon_size_expr(_, s, _, tok) = s
+# A result size the callee counts off one of its own arguments (`length(x)`,
+# `num_elements(x)`, `rows(X)`, `cols(X)` — a value comprehension
+# `[f(xi) for xi in x]` runs `1:length(x)`, one over `EachCol(X)` runs
+# `1:cols(X)`) is read off that argument's declared sizes at the call: `K` for
+# a `vector[K] theta`, not `num_elements(theta)`. Stan sizes a `transformed
+# parameters` or `model` declaration by data only, so the call-site spelling of
+# a parameter argument was rejected, while declared sizes are always data. An
+# argument without such sizes (a tuple, a ragged view, an array under
+# `rows`/`cols`) keeps the call-site spelling.
+_deanon_element_count(e::CanonicalExpr, x, tok) = begin
+    h = head(e)
+    count = h === length || h === builtin.num_elements
+    (count || h === builtin.rows || h === builtin.cols) && length(e.args) == 1 || return nothing
+    a = e.args[1]
+    a isa StanExpr && expr(a) isa Symbol || return nothing
+    arg = _deanon_size_expr(expr(a), a, x, tok)
+    arg === a && return nothing
+    T = type(arg)
+    ct = center_type(T)
+    # One size per axis (`index_shape`: a square `cholesky_factor_corr[K]` is
+    # `K × K`), each a data int or a literal.
+    sizes = collect(Any, index_shape(arg))
+    (ct <: types.any_vector || ct <: types.matrix || ct === types.real || ct === types.int) &&
+        !isempty(sizes) && length(sizes) == stan_ndim(T) + (ct <: types.square_matrix) &&
+        all(s -> s isa Integer || s isa StanExpr2{<:types.int,0}, sizes) || return nothing
+    count && return foldl(sizes) do p, q
+        StanExpr(CanonicalExpr(*, p, q), StanType(types.int; qual=_promote_qual(qual(p), qual(q))))
+    end
+    l_ndim(T) == 0 || return nothing
+    rowwise = h === builtin.rows
+    ct <: types.matrix ? sizes[rowwise ? 1 : 2] :
+        ct <: types.vector ? (rowwise ? sizes[1] : 1) :
+        ct <: types.row_vector ? (rowwise ? 1 : sizes[1]) : nothing
+end
 # A COMPOSITE type (`tup`/`ntup`, incl. every `usertype` built on one) keeps its
 # ELEMENT types in `info.arg_types`, and each of those carries its OWN symbolic
 # size. `stan_size` of a tup/ntup is EMPTY, so deanonymizing only the top-level

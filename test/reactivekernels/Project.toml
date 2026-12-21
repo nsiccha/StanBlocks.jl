@@ -1,4 +1,5 @@
 [deps]
+MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 OutputSignatures = "86cfaae4-1704-4c69-ba62-d919d81ae5f8"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
@@ -13,6 +14,7 @@ Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 SelectiveTests = "0.1.1"
 
 [sources]
+MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
 SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "ffbc621e73e1166cc2f69a0743dd3d75f0038712"}
