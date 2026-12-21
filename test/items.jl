@@ -4438,7 +4438,7 @@ Verify `issue12` in an isolated test item.
 @testitem "issue12" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     @test stan_code(Base.merge(sm12a, quote
         return x
-    end)(; n=10, y=1.)) == stan_code(sm12b(; n=10, y=1.))
+    end)(; n=10)) == stan_code(sm12b(; n=10))
     @test stanc_compiles(@slic (;n=10, y=1.) begin
         x ~ sm12a(;n)
         y ~ simple(x)
@@ -4456,9 +4456,9 @@ Verify `issue15` in an isolated test item.
     @test stan_code(Base.merge(sm15a, quote
         xx = append_row(x, x)
         return xx
-    end)(; n=10, y=1.)) == stan_code(sm15b(; n=10, y=1.))
-    @test stanc_compiles(sm15a(;n=10, y=1.))
-    @test stanc_compiles(sm15b(;n=10, y=1.))
+    end)(; n=10)) == stan_code(sm15b(; n=10))
+    @test stanc_compiles(sm15a(;n=10))
+    @test stanc_compiles(sm15b(;n=10))
 end
 
 """
