@@ -9,16 +9,16 @@
     
     <link rel="preload stylesheet" href="/StanBlocks.jl/previews/PR65/assets/style.FprMDeGJ.css" as="style">
     <link rel="preload stylesheet" href="/StanBlocks.jl/previews/PR65/assets/vp-icons.139f4833.css" as="style">
-    <script type="module" src="/StanBlocks.jl/previews/PR65/assets/chunks/metadata.76c33003.js"></script>
-    <script type="module" src="/StanBlocks.jl/previews/PR65/assets/app.BNImVTlj.js"></script>
+    <script type="module" src="/StanBlocks.jl/previews/PR65/assets/chunks/metadata.b9a00312.js"></script>
+    <script type="module" src="/StanBlocks.jl/previews/PR65/assets/app.CK_T-Atx.js"></script>
     <link rel="preload" href="/StanBlocks.jl/previews/PR65/assets/inter-roman-latin.BGqfVNJZ.woff2" as="font" type="font/woff2" crossorigin="">
-    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR65/assets/chunks/framework.DjUvAJmU.js">
-    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR65/assets/chunks/theme.DzEwxoiE.js">
-    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR65/assets/guides_models.md.Cnr_wl6r.lean.js">
+    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR65/assets/chunks/framework.CplISKLM.js">
+    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR65/assets/chunks/theme.Cedk6nwj.js">
+    <link rel="modulepreload" href="/StanBlocks.jl/previews/PR65/assets/guides_models.md.qH4ICUWn.lean.js">
     <script src="/StanBlocks.jl/versions.js"></script>
     <script src="/StanBlocks.jl/previews/PR65/siteinfo.js"></script>
     <meta name="robots" content="noindex, nofollow">
-    <script id="check-dark-mode">(()=>{let e=localStorage.getItem(`vitepress-theme-appearance`)||`auto`,t=window.matchMedia(`(prefers-color-scheme: dark)`).matches;(!e||e===`auto`?t:e===`dark`)&&document.documentElement.classList.add(`dark`)})();</script>
+    <script id="check-dark-mode">{let e=localStorage.getItem(`vitepress-theme-appearance`)||`auto`,t=window.matchMedia(`(prefers-color-scheme: dark)`).matches;(!e||e===`auto`?t:e===`dark`)&&document.documentElement.classList.add(`dark`)}</script>
     <script id="check-mac-os">document.documentElement.classList.toggle(`mac`,/Mac|iPhone|iPod|iPad/i.test(navigator.platform));</script>
   </head>
   <body>
@@ -77,7 +77,7 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    real theta = circular_angle(theta_circular);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">model {</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    slic_var_target_v += circular_radius_log_density(theta_circular);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    target += circular_radius_log_density(theta_circular);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    theta ~ von_mises(mu, kappa);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    y ~ normal(cos(theta), 1.0);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
