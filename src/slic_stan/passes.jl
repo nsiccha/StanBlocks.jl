@@ -1831,7 +1831,7 @@ _scan_vector_steps(x::StanExpr) = get(type(x).info, :scan_vector_steps, false)
 # A carried data array a `@scan` observes and reads back (forward.jl,
 # `_observed_scan_shadow`): its `<base>_gen` is the shadow trajectory the scan
 # itself simulates, so each observation contributes only its pointwise
-# conditional log density to a per-element `<base>_likelihood`.
+# conditional log density to `<base>_likelihood`, at the family's own grain.
 _scan_obs_base(lhs; info) = begin
     expr(lhs) isa Symbol && return nothing
     k = _getindex_chain_base(lhs)
@@ -1965,7 +1965,7 @@ end
 # A joint block lo:hi occupies the slot of lo. It removes hi-lo slots
 # from the leading dimension and shifts every subsequent step by that
 # amount. Keep data bounds in the program so rebinding p resizes the twin.
-_scan_joint_blocks(k; info) = get(meta(info)._scan_joint_blocks, k, ())
+_scan_joint_blocks(k; info) = get(get(meta(info), :_scan_joint_blocks, (;)), k, ())
 # Invert the two forms of _ragged_offset for the endpoints of a setup
 # span. Its width in the declaration must be free of the cell's loop index.
 _scan_group_step(x, k) = begin
@@ -1988,7 +1988,8 @@ _scan_joint_block(k, lo, hi; info) = begin
     group = nothing
     if center_type(info[k]) <: RaggedVector
         group, first = _scan_group_step(lo, k)
-        _, last = _scan_group_step(hi, k)
+        stop, last = _scan_group_step(hi, k)
+        isequal(expr(group), expr(stop)) || error("@scan: a setup slice of `", k, "` spans two groups.")
     end
     (; lo, hi, group, prefix=_is_literal_one(first), width=_trace_stan_call(-, last, first; info))
 end
@@ -2190,6 +2191,15 @@ _push_obs_gen_decl!(b, k::Symbol; info) = begin
     info[gen] = decl
     push!(b, StanExpr(CanonicalExpr(:(::), decl), t); info)
 end
+# Size a twin from the same field of the data tuple in Stan and in the
+# descriptor, including after rebinding.
+_ragged_field_size(base, name::Symbol; info) = begin
+    fields = type(base).info.arg_types
+    index = findfirst(==(name), keys(fields))
+    field = StanExpr(CanonicalExpr(Base.getfield, base,
+        StanExpr(index, StanType(types.int; value=index, qual=:data))), getfield(fields, name))
+    _trace_stan_call(builtin.num_elements, field; info)
+end
 _push_ragged_obs_decls!(b, k::Symbol; info) = begin
     gen = _gen_twin_name(k)
     lik = Symbol(k, "_likelihood")
@@ -2207,12 +2217,8 @@ _push_ragged_obs_decls!(b, k::Symbol; info) = begin
     end
     base = info[k]
     arg_types = type(base).info.arg_types
-    mem = StanExpr(CanonicalExpr(Base.getfield, base,
-        StanExpr(1, StanType(types.int; value=1, qual=:data))), arg_types.mem)
-    ends = StanExpr(CanonicalExpr(Base.getfield, base,
-        StanExpr(2, StanType(types.int; value=2, qual=:data))), arg_types.ends)
-    gen_size = _trace_stan_call(builtin.num_elements, mem; info)
-    lik_size = _trace_stan_call(builtin.num_elements, ends; info)
+    gen_size = _ragged_field_size(base, :mem; info)
+    lik_size = _ragged_field_size(base, :ends; info)
     # `<obs>_gen` carries the per-group predictive DRAW, so its center type must
     # match the observation's own carrier: an integer ragged observation
     # (`mem::array[] int`) draws into `array[] int`, a real one into `vector`.
@@ -2234,9 +2240,7 @@ _push_ragged_element_gen_decl!(b, k::Symbol; info) = begin
     end
     base = info[k]
     mem_type = type(base).info.arg_types.mem
-    mem = StanExpr(CanonicalExpr(Base.getfield, base,
-        StanExpr(1, StanType(types.int; value=1, qual=:data))), mem_type)
-    size = _trace_stan_call(builtin.num_elements, mem; info)
+    size = _ragged_field_size(base, :mem; info)
     decl = StanExpr(gen, StanType(center_type(mem_type), (size,);
         value=missing, qual=:quantities, obs_twin_source=k))
     info[gen] = decl
@@ -2245,7 +2249,7 @@ end
 # A `_ragged_entry_obs` twin: `<k>_gen` flat over the data's memory, as for any
 # observed inner vector or element, and `<k>_likelihood` with `m` log densities
 # per group of `k` for the `m` entries the model observes of each (`offsets`, in
-# the data's order, decided for the whole model by `_ragged_entry_layouts`). The
+# the data's order, decided by `_indexed_observation_layouts`). The
 # stamp `obs_twin_entries` records them, so each observation, in whichever loop,
 # finds its slot.
 _push_ragged_entry_decls!(b, target; info) = begin
@@ -2262,10 +2266,7 @@ _push_ragged_entry_decls!(b, target; info) = begin
         _assert_twin_free(k, "_likelihood", info)
     end
     base = info[k]
-    field, name = target.inner === :vector ? (3, :groups) : (2, :ends)
-    table = StanExpr(CanonicalExpr(Base.getfield, base,
-        StanExpr(field, StanType(types.int; value=field, qual=:data))), getfield(type(base).info.arg_types, name))
-    n = _trace_stan_call(builtin.num_elements, table; info)
+    n = _ragged_field_size(base, target.inner === :vector ? :groups : :ends; info)
     m = length(offsets)
     m == 1 || (n = _trace_stan_call(*, StanExpr(m, StanType(types.int; value=m, qual=:data)), n; info))
     t = StanType(types.vector, (n,); qual=:quantities, obs_twin_source=k, obs_twin_entries=offsets)
@@ -2287,10 +2288,8 @@ _push_indexed_obs_twin_decls!(b, target; info) =
     target.kind === :scan ? _push_scan_obs_likelihood_decl!(b, target.base; info) :
     target.kind === :missing_completed ? _push_missing_completed_decl!(b, target.base; info) :
     error("internal: unknown indexed observation twin kind `", target.kind, "`.")
-# One real log density per observed step, laid out like the observation: a
-# `vector` for a 1-D array (or the flat memory of nested-vector data), a
-# `matrix` for a 2-D one; one entry per vector of nested-vector or three-level
-# data whose steps are vectors.
+# One log density per observed step, with a joint setup block counting as
+# one step. The leading axis counts steps, flat across groups for ragged data.
 _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
     lik = Symbol(k, "_likelihood")
     if lik in keys(info)
@@ -2300,21 +2299,15 @@ _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
     base = info[k]
     sz = if _scan_vector_steps(base)
         # One density per step: per vector of the data (its `ends`).
-        ends = StanExpr(CanonicalExpr(Base.getfield, base,
-            StanExpr(2, StanType(types.int; value=2, qual=:data))), type(base).info.arg_types.ends)
-        (_trace_stan_call(builtin.num_elements, ends; info),)
+        (_ragged_field_size(base, :ends; info),)
     elseif center_type(base) <: RaggedVector
-        mem = StanExpr(CanonicalExpr(Base.getfield, base,
-            StanExpr(1, StanType(types.int; value=1, qual=:data))), type(base).info.arg_types.mem)
-        (_trace_stan_call(builtin.num_elements, mem; info),)
+        (_ragged_field_size(base, :mem; info),)
     else
         stan_size(base)
     end
     for (; width, group) in _scan_joint_blocks(k; info)
         if group !== nothing
-            ends = StanExpr(CanonicalExpr(Base.getfield, base,
-                StanExpr(2, StanType(types.int; value=2, qual=:data))), type(base).info.arg_types.ends)
-            width = _trace_stan_call(*, _trace_stan_call(builtin.num_elements, ends; info), width; info)
+            width = _trace_stan_call(*, _ragged_field_size(base, :ends; info), width; info)
         end
         sz = (_trace_stan_call(-, first(sz), width; info), Base.tail(sz)...)
     end
