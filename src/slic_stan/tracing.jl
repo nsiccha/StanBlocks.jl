@@ -240,7 +240,7 @@ _stan_model(x::SlicModel; info) = begin
         stage = :lowering
         lowered = backward!(traced; info)
         info = remake(info; _model_local_transforms=_model_local_transforms(lowered; info))
-        info = remake(info; _ragged_entry_layouts=_ragged_entry_layouts(lowered; info))
+        info = remake(info; _indexed_observation_layouts(lowered; info)...)
         distribute!(lowered; info)
         emission_lnn = _diagnostic_lnn(
             context.expr_stack,

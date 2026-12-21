@@ -1915,7 +1915,7 @@ end
 # other declaration.
 _obs_twin_entries(x::StanExpr) = get(type(x).info, :obs_twin_entries, nothing)
 # Which bases get that twin is decided for the whole model before any statement
-# is distributed (`_ragged_entry_layouts`, tracing.jl): a base qualifies when
+# is distributed (`_indexed_observation_layouts`, tracing.jl): a base qualifies when
 # every observation of it is a `_ragged_entry_obs`, in one loop or several, and
 # its twin holds every entry they observe. A base observed any other way as well
 # (`y[i][1] ~ …` beside a sweep `y[i][t] ~ …`) keeps the layout it had: one
@@ -1935,22 +1935,57 @@ _sampling_stmts!(acc, x::StanExpr) = _sampling_stmts!(acc, expr(x))
 _sampling_stmts!(acc, x::Union{Tuple,AbstractVector}) = (foreach(s -> _sampling_stmts!(acc, s), x); acc)
 _sampling_stmts!(acc, x::CanonicalExpr) = _sampling_stmts!(acc, x.args)
 _sampling_stmts!(acc, x::SamplingExpr) = (push!(acc, x); acc)
-# base => the entries (a sorted tuple) its `_ragged_entry_obs` observations
-# name, for each base no other observation reads.
-_ragged_entry_layouts(lowered; info) = begin
+# Plan the layouts before declaring any twins. A scan setup slice may have
+# ONE density (e.g. multi_normal) or one per coordinate (e.g. normal). Use
+# the family's pointwise result type, independent of the shape of its draw.
+_indexed_observation_layouts(lowered; info) = begin
     entries = Dict{Symbol,Vector{Int}}()
     other = Set{Symbol}()
+    blocks = Dict{Symbol,Vector{Tuple}}()
     for x in _sampling_stmts!(Any[], lowered)
         qual(x) == :data || continue
-        lhs = x.args[1]
-        entry = _scan_obs_base(lhs; info) === nothing ? _ragged_entry_obs(lhs; info) : nothing
+        lhs, rhs = x.args
+        k = _scan_obs_base(lhs; info)
+        if k !== nothing && !_scan_vector_steps(info[k]) && _is_range_index(expr(lhs).args[2]) &&
+                stan_ndim(likelihood_expr(lhs, rhs)) == 0
+            lo, hi = expr(expr(lhs).args[2]).args
+            push!(get!(blocks, k, Tuple[]), (lo, hi))
+        end
+        entry = k === nothing ? _ragged_entry_obs(lhs; info) : nothing
         if entry === nothing
             _data_symbols!(other, lhs; info)
         else
             push!(get!(entries, entry.base, Int[]), entry.offset)
         end
     end
-    Dict(k => Tuple(sort!(unique!(v))) for (k, v) in entries if !(k in other))
+    ragged = Dict(k => Tuple(sort!(unique!(v))) for (k, v) in entries if !(k in other))
+    (; _ragged_entry_layouts=ragged, _scan_joint_blocks=blocks)
+end
+# A joint block lo:hi occupies the slot of lo. It removes hi-lo slots
+# from the leading dimension and shifts every subsequent step by that
+# amount. Keep data bounds in the program so rebinding p resizes the twin.
+_scan_joint_blocks(k; info) = get(meta(info)._scan_joint_blocks, k, ())
+_scan_compact_index(i, blocks; info) = begin
+    slot = i
+    for (lo, hi) in blocks
+        # A range's own first index is not shifted by that range.
+        i === lo && continue
+        width = _trace_stan_call(-, hi, lo; info)
+        _is_literal_one(lo) || (width = _trace_stan_call(*, width, _trace_stan_call(>, i, hi; info); info))
+        slot = _trace_stan_call(-, slot, width; info)
+    end
+    slot
+end
+_scan_compact_target(lhs, density, lik, blocks; info) = begin
+    _, i, cell... = expr(lhs).args
+    offset(j) = _scan_compact_index(j, blocks; info)
+    slot = if _is_range_index(i)
+        lo, hi = expr(i).args
+        stan_ndim(density) == 0 ? offset(lo) : _trace_stan_call(Colon(), offset(lo), offset(hi); info)
+    else
+        offset(i)
+    end
+    StanExpr(CanonicalExpr(getindex, lik, slot, cell...), remake(type(density); value=missing, qual=:quantities))
 end
 _data_symbols!(acc, x; info) = acc
 _data_symbols!(acc, x::StanExpr; info) = begin
@@ -2074,10 +2109,13 @@ _indexed_gq_assignments(x::SamplingExpr; info) = begin
     elseif k !== nothing
         lhs, rhs = x.args
         lik = Symbol(k, "_likelihood")
-        target = _getindex_chain_base(lhs) === k ? _rename_lhs_base(lhs, lik) : StanExpr(
+        blocks = _scan_joint_blocks(k; info)
+        density = likelihood_expr(lhs, rhs)
+        target = !isempty(blocks) ? _scan_compact_target(lhs, density, info[lik], blocks; info) :
+            _getindex_chain_base(lhs) === k ? _rename_lhs_base(lhs, lik) : StanExpr(
             CanonicalExpr(getindex, info[lik], expr(lhs).args[2]),
             remake(type(lhs); value=missing, qual=:quantities))
-        return Any[CanonicalExpr(:(=), target, likelihood_expr(lhs, rhs))]
+        return Any[CanonicalExpr(:(=), target, density)]
     end
     k = _indexed_obs_gen_base(x.args[1]; info)
     k === nothing || return Any[_indexed_obs_gen_assignment(x, k)]
@@ -2205,7 +2243,7 @@ _push_ragged_entry_decls!(b, target; info) = begin
     push!(b, StanExpr(CanonicalExpr(:(::), decl), t); info)
     lik
 end
-# `_ragged_entry_layouts` gives a base one layout for the whole model, so a
+# `_indexed_observation_layouts` gives a base one layout for the whole model, so a
 # second, different declaration of its twin is a compiler bug.
 _ragged_entry_conflict(k, lik) = error(
     "internal: `", lik, "` was declared twice with different layouts, once as one log ",
@@ -2240,6 +2278,9 @@ _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
         (_trace_stan_call(builtin.num_elements, mem; info),)
     else
         stan_size(base)
+    end
+    for (lo, hi) in _scan_joint_blocks(k; info)
+        sz = (_trace_stan_call(-, first(sz), _trace_stan_call(-, hi, lo; info); info), Base.tail(sz)...)
     end
     ct = length(sz) == 1 ? types.vector : length(sz) == 2 ? types.matrix : error(
         "internal: an observed @scan array `", k, "` of rank ", length(sz), " has no likelihood layout.")

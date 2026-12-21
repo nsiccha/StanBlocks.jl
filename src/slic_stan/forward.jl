@@ -7081,11 +7081,19 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             "(`<name>_gen` names are reserved for predictive twins).")
     end
     # Check the observations and the reads of the statements that are replayed:
-    # one cell per observed array, its observations at a literal setup index or the
+    # one cell per observed array, its observations at a setup index/range or the
     # current step, and its reads at the current step or a lag.
     cells = Dict{Symbol,Any}()
     cover = Dict{Symbol,Set{Int}}(y => Set{Int}() for y in carried)
     lags = Dict{Symbol,Int}()
+    setup_steps(ix) = begin
+        ix isa Integer && ix >= 1 && return ix:ix
+        if ix isa Expr && ix.head === :call && length(ix.args) == 3 && ix.args[1] === :(:)
+            lo, hi = (_slice_int(forward!(canonical(i); info); values=true) for i in ix.args[2:3])
+            lo !== nothing && hi !== nothing && 1 <= lo <= hi && return lo:hi
+        end
+        error(label, ": expected a positive setup index or a nonempty data range, got `", ix, "`.")
+    end
     check_cell!(o, what) = begin
         c = get!(cells, o.name, o.cell)
         c == o.cell || error(
@@ -7097,11 +7105,13 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         if o !== nothing && o.name in carried
             check_cell!(o, "an observation")
             if in_setup
-                (o.step isa Integer && o.step >= 1) || error(
-                    label, ": a setup observation of `", o.name, "` uses a literal step (`",
-                    o.name, "[1]`); got `", _annotated_untyped(s.args[2]), "`.")
-                o.step in cover[o.name] && error(label, ": the setup observes `", o.name, "[", o.step, "]` twice.")
-                push!(cover[o.name], o.step)
+                if o.step isa Expr && (o.vstep || _missing_series(info[o.name]) !== nothing)
+                    error(label, ": a setup slice requires a fully observed series of scalar steps (`", o.name, "`).")
+                end
+                for step in setup_steps(o.step)
+                    step in cover[o.name] && error(label, ": the setup observes `", o.name, "[", step, "]` twice.")
+                    push!(cover[o.name], step)
+                end
             else
                 o.step === t || error(
                     label, ": `", _annotated_untyped(s.args[2]), "`: an observed array the scan reads back ",
@@ -7115,6 +7125,8 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             in_setup && continue
             r.step === t && continue
             k = _annotated_lag(r.step, t)
+            k isa Symbol && (k = _slice_int(forward!(k; info); values=true))
+            k isa Integer && k < 1 && (k = nothing)
             k === nothing && error(
                 label, ": `", r.name, "` is read at step `", r.step, "`: a scan reads an observed array ",
                 "back at the loop index or at a lag `", t, " - k` with `k ≥ 1`.")
@@ -7204,7 +7216,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # give one: the original `err[t] = y[t] - nu` may precede `y[t] ~ …` because
     # the observed `y[t]` is data, but its shadow reads the DRAW `y_gen[t]`. Lag
     # reads were filled at an earlier step.
-    expand(list) = begin
+    expand(list, in_setup) = begin
         out = Any[]; pending = Any[]
         for s in list
             mrw === nothing ? push!(out, flat(s)) : append!(out, mrw.model(s))
@@ -7212,23 +7224,37 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
                 push!(pending, s)
             end
         end
-        defined = Set(fill_key(s) for s in pending)
+        # A joint draw defines every coordinate at once. A replay reading
+        # any one of them must wait for that draw, even in a later statement.
+        coordinates(key) = begin
+            n, step = key
+            in_setup && step !== nothing && n in carried || return (key,)
+            ((n, i) for i in setup_steps(step))
+        end
+        defined = Set(k for s in pending for k in coordinates(fill_key(s)))
         filled = Set{Any}()
         while !isempty(pending)
-            i = findfirst(s -> all(k -> !(k in defined) || k in filled,
-                read_keys!(Set{Any}(), _annotated_rhs(s))), pending)
+            i = findfirst(pending) do s
+                all(read_keys!(Set{Any}(), _annotated_rhs(s))) do key
+                    all(coordinates(key)) do k
+                        in_setup && first(k) in carried && !(k in defined) && error(
+                            label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
+                        !(k in defined) || k in filled
+                    end
+                end
+            end
             i === nothing && error(
                 label, ": the observation of `", join(sort!(String.(collect(carried))), "`, `"),
                 "` reads its own current value (through `", pending[1],
                 "`) — a scan observes each element given earlier ones only.")
             s = popat!(pending, i)
-            push!(out, shadow(s)); push!(filled, fill_key(s))
+            push!(out, shadow(s)); union!(filled, coordinates(fill_key(s)))
             mrw === nothing || append!(out, mrw.completed(s))
         end
         out
     end
     obs = Dict{Symbol,Symbol}(y => twins[y] for y in carried)
-    expand(setup), expand(body), obs, cover, lags, cells
+    expand(setup, true), expand(body, false), obs, cover, lags, cells
 end
 _obs_shadow_of(x::StanExpr) = _obs_shadow_of(type(x))
 _obs_shadow_of(x::StanType) = get(x.info, :obs_shadow_of, nothing)
@@ -7698,11 +7724,12 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             cov == Set(1:m) || error(
                 label, ": the setup must observe `", y, "[1:m]` contiguously, got steps ",
                 sort!(collect(cov)), ".")
-            (lo isa Integer && lo != m + 1) && error(
-                label, ": the loop starts at ", lo, " but the setup observes ",
+            start = _slice_int(forward!(canonical(lo); info); values=true)
+            (start !== nothing && start != m + 1) && error(
+                label, ": the loop starts at ", start, " but the setup observes ",
                 m == 0 ? "no element of `$y`" : "`$y[1:$m]`",
                 " — a scan that reads `", y, "` back observes every element exactly once, ",
-                "so the setup observes `", y, "[1:", lo - 1, "]` and the loop the rest.")
+                "so the setup observes `", y, "[1:", start - 1, "]` and the loop the rest.")
             k = get(obs_lags, y, 0)
             k > m && error(
                 label, ": `", y, "[", idxs[1], " - ", k, "]` reads before the setup — the setup ",
