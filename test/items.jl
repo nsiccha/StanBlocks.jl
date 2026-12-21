@@ -16412,9 +16412,7 @@ and lag checks as literal setups.
         y ~ normal(x, 1.0)
     end
     @test rejects(cross_cell, "plate cells are independent; read `x[i]`")
-    # An observed array the recurrence reads back keeps literal setup steps
-    # until its shadow trajectory and pointwise likelihood cover the other
-    # forms (StanBlocks todo 0kl4yl0); both forms refuse naming it.
+    # The same two forms on an observed series keep the scalar law per step.
     obs_data = (; y = randn(6), T = 6)
     obs_slice = @slic obs_data begin
         phi ~ uniform(-1, 1); s ~ exponential(1)
@@ -16423,7 +16421,7 @@ and lag checks as literal setups.
             for t in 3:T; y[t] ~ normal(phi * y[t-1], s); end
         end
     end
-    @test rejects(obs_slice, "uses a literal step (`y[1]`); got `y[1:2]`")
+    @test stanc_compiles(obs_slice)
     obs_plate = @slic obs_data begin
         phi ~ uniform(-1, 1); s ~ exponential(1)
         @scan begin
@@ -16431,7 +16429,7 @@ and lag checks as literal setups.
             for t in 3:T; y[t] ~ normal(phi * y[t-1], s); end
         end
     end
-    @test rejects(obs_plate, "observes `y`, which the scan reads back")
+    @test stanc_compiles(obs_plate)
 end
 
 """

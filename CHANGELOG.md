@@ -4,6 +4,18 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.120
+
+- **Observed `@scan` recurrences can start with a slice or a setup plate.**
+  For a series of length `T`, a joint `y[1:p] ~ multi_normal(mu, S)` contributes
+  one setup log density and `T-p` conditional log densities. Independent
+  observations keep one entry per step. The likelihood uses the observed
+  history. The full `y_gen` trajectory uses its own earlier draws. The same
+  rules apply per column or ragged group inside a plate.
+- **A scan inside a plate accepts both setup forms for latent states.**
+  Each setup fills its subject's storage directly, before the recurrence.
+  The setup plate adds no extra dimension to the state.
+
 ## v0.2.119
 
 - **A `@scan` setup can fill a slice or run a `@plate for`.** Before the
