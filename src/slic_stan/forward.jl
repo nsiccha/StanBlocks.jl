@@ -7123,6 +7123,10 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     lags = Dict{Symbol,Int}()
     setup_steps(ix) = begin
         ix isa Integer && ix >= 1 && return ix:ix
+        if ix isa Symbol
+            n = _slice_int(forward!(ix; info); values=true)
+            n !== nothing && n >= 1 && return n:n
+        end
         if ix isa Expr && ix.head === :call && length(ix.args) == 3 && ix.args[1] === :(:)
             lo, hi = (_slice_int(forward!(canonical(i); info); values=true) for i in ix.args[2:3])
             lo !== nothing && hi !== nothing && 1 <= lo <= hi && return lo:hi
@@ -7140,8 +7144,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         if o !== nothing && o.name in carried
             check_cell!(o, "an observation")
             if in_setup
-                if (o.step isa Expr && o.vstep) ||
-                        ((o.step isa Expr || haskey(plates, s)) && _missing_series(info[o.name]) !== nothing)
+                if o.step isa Expr && (o.vstep || _missing_series(info[o.name]) !== nothing)
                     error(label, ": a setup slice requires a fully observed series of scalar steps (`", o.name, "`).")
                 end
                 for step in setup_steps(haskey(plates, s) ? plates[s].range : o.step)
@@ -7256,9 +7259,13 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # reads were filled at an earlier step.
     expand(list, in_setup) = begin
         out = Any[]; pending = Any[]
-        wrap(s, stmt) = haskey(plates, s) ? Expr(:for, plates[s].head, Expr(:block, stmt)) : stmt
+        emit(s, stmts) = if haskey(plates, s)
+            push!(out, Expr(:for, plates[s].head, Expr(:block, stmts...)))
+        else
+            append!(out, stmts)
+        end
         for s in list
-            mrw === nothing ? push!(out, wrap(s, flat(s))) : append!(out, mrw.model(s))
+            emit(s, mrw === nothing ? (flat(s),) : mrw.model(s))
             if is_carried_obs(s) || (s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed)
                 push!(pending, s)
             end
@@ -7288,8 +7295,8 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
                 "` reads its own current value (through `", pending[1],
                 "`) — a scan observes each element given earlier ones only.")
             s = popat!(pending, i)
-            push!(out, wrap(s, shadow(s))); union!(filled, coordinates(fill_key(s), s))
-            mrw === nothing || append!(out, mrw.completed(s))
+            emit(s, mrw === nothing ? (shadow(s),) : (shadow(s), mrw.completed(s)...))
+            union!(filled, coordinates(fill_key(s), s))
         end
         out
     end

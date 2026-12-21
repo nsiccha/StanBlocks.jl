@@ -76,6 +76,29 @@ end
         @test outputs[Symbol(stem, "_gen")] == drawdims
         @test outputs[Symbol(stem, "_likelihood")] == lldims
     end
+    # Like other pointwise twins, segments still describe the source data.
+    @test only(o.segments for o in stan_descriptor(groups).outputs if o.name == :ys_likelihood) == [5, 9]
+
+    # A setup plate observes one step at a time, so each step retains the
+    # ordinary missing-data or vector-step rules.
+    partly = independent(; y=[1.0, missing, 0.2, 0.6, missing])
+    @test stanc_compiles(partly)
+    dims = Dict(o.name => o.dims for o in stan_descriptor(partly).outputs)
+    @test (dims[:y_mis], dims[:y_gen], dims[:y_obs_likelihood]) == ((1,), (5,), (3,))
+    vectors = @slic (; data..., V=[copy(data.mu) for _ in 1:5]) begin
+        @scan begin
+            @plate for i in 1:p
+                V[i] ~ multi_normal(mu, S)
+            end
+            for t in (p+1):T
+                V[t] ~ multi_normal(V[t-1], S)
+            end
+        end
+    end
+    @test stanc_compiles(vectors)
+    dims = Dict(o.name => o.dims for o in stan_descriptor(vectors).outputs)
+    @test (dims[:V_gen], dims[:V_likelihood]) == ((10,), (5,))
+    @test_throws "fully observed series of scalar steps" stan_code(joint(; y=[1.0, missing, 0.2, 0.6, 0.1]))
 end
 
 @testitem "slic: scan setup densities and complete predictive histories" tags=[:slic, :scan, :bridgestan] setup=[StanBlocksImports, ScanSetupModels] begin
@@ -129,7 +152,7 @@ end
     # must fill the entire slice before reading either element of that slice.
     ordered = @slic data begin
         @scan begin
-            y[3] ~ normal(y[2], 1)
+            y[3] ~ normal(y[p], 1)
             y[1:p] ~ multi_normal(mu, S)
             for t in 4:T
                 y[t] ~ normal(y[t-1], 1)
@@ -138,7 +161,7 @@ end
     end
     @test stanc_compiles(ordered)
     gq = stan_block(stan_code(ordered), "generated quantities")
-    @test first(findfirst("y_gen[1:p] =", gq)) < first(findfirst("y_gen[3] = normal_rng(y_gen[2]", gq))
+    @test first(findfirst("y_gen[1:p] =", gq)) < first(findfirst("y_gen[3] = normal_rng(y_gen[p]", gq))
 
     # The exactly-once and lag requirements of the scan block apply to both
     # setup forms, even when the bounds are supplied as data.
