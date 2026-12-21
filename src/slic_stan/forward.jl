@@ -7091,19 +7091,17 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     for s in original
         if _is_setup_plate(s)
             (; head, idx, members, steps) = _scan_setup_plate_parts(s, label; info)
-            if any(a -> obs_lhs(a) !== nothing, members)
-                idx in keys(info) && error(label, ": a setup plate needs a fresh loop index.")
-                for a in members
-                    o = obs_lhs(a)
-                    o !== nothing && o.step === idx || error(label, ": an observed setup plate fills ",
-                        "its observations at the plate index `", idx, "`.")
-                    plates[a] = (; idx, steps, head)
-                    push!(setup, a)
-                end
-                continue
+            isempty(members) && error(label, ": a setup plate needs a nonempty body.")
+            fills = filter(a -> obs_lhs(a) === nothing, members)
+            plate = (; idx, steps, head, fills, prefix=s.args[1:end-1])
+            for a in members
+                a isa Expr || error(label, ": expected a setup statement in the plate.")
+                plates[a] = plate
+                push!(setup, a)
             end
+        else
+            push!(setup, s)
         end
-        push!(setup, s)
     end
     observed = Set{Symbol}(o.name for o in (obs_lhs(s) for s in Iterators.flatten((setup, body))) if o !== nothing)
     none = (original, body, Dict{Symbol,Symbol}(), Dict{Symbol,Set{Int}}(), Dict{Symbol,Int}(), Dict{Symbol,Any}())
@@ -7201,6 +7199,12 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         if o !== nothing && o.name in carried
             check_cell!(o, "an observation")
             if in_setup
+                if haskey(plates, s)
+                    idx = plates[s].idx
+                    idx in keys(info) && error(label, ": a setup plate needs a fresh loop index.")
+                    o.step === idx || error(label, ": an observed setup plate fills ",
+                        "its observations at the plate index `", idx, "`.")
+                end
                 if o.step isa Expr && (o.vstep || _missing_series(info[o.name]) !== nothing)
                     error(label, ": a setup slice requires a fully observed series of scalar steps (`", o.name, "`).")
                 end
@@ -7319,12 +7323,22 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     expand(list, in_setup) = begin
         out = Any[]; pending = Any[]
         emit(s, stmts) = if haskey(plates, s)
-            push!(out, Expr(:for, plates[s].head, Expr(:block, stmts...)))
+            plate = plates[s]
+            loop = Expr(:for, plate.head, Expr(:block, stmts...))
+            push!(out, obs_lhs(s) === nothing ? Expr(:macrocall, plate.prefix..., loop) : loop)
         else
             append!(out, stmts)
         end
+        model(s) = mrw === nothing ? (flat(s),) : mrw.model(s)
         for s in list
-            emit(s, mrw === nothing ? (flat(s),) : mrw.model(s))
+            # Keep all state fills in their original setup plate, including
+            # deterministic fills. Only the replay is ordered individually.
+            if haskey(plates, s) && obs_lhs(s) === nothing
+                fills = plates[s].fills
+                s === first(fills) && emit(s, Iterators.flatten(model.(fills)))
+            else
+                emit(s, model(s))
+            end
             if is_carried_obs(s) || (s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed)
                 push!(pending, s)
             end
@@ -7333,7 +7347,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         # any one of them must wait for that draw, even in a later statement.
         coordinates(key, s) = begin
             n, step = key
-            in_setup && step !== nothing && n in carried || return (key,)
+            in_setup && step !== nothing && (n in carried || n in replayed) || return (key,)
             haskey(plates, s) && step === plates[s].idx && (step = plates[s].steps)
             ((n, i) for i in setup_steps(step))
         end
@@ -7870,6 +7884,10 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             for bs in _setup_plate_body(s)
                 check_reads!(_annotated_rhs(bs), false, true; cell, cell_fills=s.args[2])
             end
+        elseif s isa Expr && s.head === :for
+            # Only _observed_scan_shadow emits plain loops in the setup.
+            # The observation and its shadow read the state at their plate index.
+            check_reads!(s.args[2], false, true; cell=s.args[1].args[1], cell_fills=arrays)
         else
             check_reads!(_annotated_rhs(s), false, true)
         end

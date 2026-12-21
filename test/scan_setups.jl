@@ -112,7 +112,18 @@ end
             end
         end
     end
-    for (model, stem, drawdims, lldims) in ((columns, :Y, (5, 2), (5, 2)), (groups, :ys, (9,), (7,)))
+    joint_columns = @slic (; data..., Y=hcat(data.y, reverse(data.y))) begin
+        @plate for j in 1:2
+            @scan begin
+                Y[1:p, j] ~ multi_normal(mu, S)
+                for t in (p+1):T
+                    Y[t, j] ~ normal(Y[t-1, j], 1)
+                end
+            end
+        end
+    end
+    for (model, stem, drawdims, lldims) in ((columns, :Y, (5, 2), (5, 2)),
+            (joint_columns, :Y, (5, 2), (4, 2)), (groups, :ys, (9,), (7,)))
         @test stanc_compiles(model)
         outputs = Dict(o.name => o.dims for o in stan_descriptor(model).outputs)
         @test outputs[Symbol(stem, "_gen")] == drawdims
@@ -216,6 +227,45 @@ end
     @test stanc_compiles(ordered)
     gq = stan_block(stan_code(ordered), "generated quantities")
     @test first(findfirst("y_gen[1:p] =", gq)) < first(findfirst("y_gen[3] = normal_rng(y_gen[p]", gq))
+
+    # A setup observation can condition on a state from the same plate or
+    # a preceding slice. A residual follows the simulation, a latent stays fixed.
+    mixed = @slic data begin
+        @scan begin
+            @plate for i in 1:p
+                x[i] ~ normal(0, 1)
+                err[i] = y[i] - x[i]
+                y[i] ~ normal(x[i], 1)
+            end
+            for t in (p+1):T
+                x[t] ~ normal(x[t-1], 1)
+                nu = x[t] + y[t-1] + err[t-1]
+                err[t] = y[t] - nu
+                y[t] ~ normal(nu, 1)
+            end
+        end
+    end
+    separate = @slic data begin
+        @scan begin
+            x[1:p] ~ multi_normal(mu, S)
+            @plate for i in 1:p
+                y[i] ~ normal(x[i], 1)
+            end
+            for t in (p+1):T
+                x[t] ~ normal(x[t-1], 1)
+                y[t] ~ normal(x[t] + y[t-1], 1)
+            end
+        end
+    end
+    for model in (mixed, separate)
+        @test stanc_compiles(model)
+        generated = stan_block(stan_code(model), "generated quantities")
+        @test occursin("y_gen[i] = normal_rng(x[i], 1)", generated)
+        @test occursin("y_likelihood[i] = normal_lpdfs(y[i], x[i], 1)", generated)
+    end
+    simulated = stan_block(stan_code(mixed), "generated quantities")
+    @test first(findfirst("y_gen[i] =", simulated)) <
+        first(findfirst("err_gen[i] = (y_gen[i] - x[i])", simulated))
 
     # The exactly-once and lag requirements of the scan block apply to both
     # setup forms, even when the bounds are supplied as data.
