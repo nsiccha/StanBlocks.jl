@@ -7120,6 +7120,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # current step, and its reads at the current step or a lag.
     cells = Dict{Symbol,Any}()
     cover = Dict{Symbol,Set{Int}}(y => Set{Int}() for y in carried)
+    recurring = Set{Symbol}()
     lags = Dict{Symbol,Int}()
     setup_steps(ix) = begin
         ix isa Integer && ix >= 1 && return ix:ix
@@ -7155,6 +7156,8 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
                 o.step === t || error(
                     label, ": `", _annotated_untyped(s.args[2]), "`: an observed array the scan reads back ",
                     "is observed at the loop index `", t, "` in the recurrence — every element exactly once.")
+                o.name in recurring && error(label, ": the recurrence observes `", o.name, "[", t, "]` twice.")
+                push!(recurring, o.name)
             end
         end
         (is_carried_obs(s) || (s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed)) || continue
@@ -7175,7 +7178,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         end
     end
     for y in carried
-        any(s -> (o = obs_lhs(s); o !== nothing && o.name === y), body) || error(
+        y in recurring || error(
             label, ": `", y, "` is observed only in the setup but read back in the loop — ",
             "observe it in the loop too (`", y, "[", t, "] ~ …`).")
     end

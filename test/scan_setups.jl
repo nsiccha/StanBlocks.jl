@@ -200,8 +200,29 @@ end
             end
         end
     end
+    cross = @slic data begin
+        @scan begin
+            @plate for i in 1:p
+                y[i] ~ normal(y[i-1], 1)
+            end
+            for t in (p+1):T
+                y[t] ~ normal(y[t-1], 1)
+            end
+        end
+    end
+    twice = @slic data begin
+        @scan begin
+            y[1:p] ~ multi_normal(mu, S)
+            for t in (p+1):T
+                y[t] ~ normal(y[t-1], 1)
+                y[t] ~ normal(y[t-2], 1)
+            end
+        end
+    end
     @test_throws "the loop starts at 4" stan_code(gap)
     @test_throws "twice" stan_code(overlap)
     @test_throws "reads before the setup" stan_code(lag)
     @test_throws "reads its own current value" stan_code(cycle)
+    @test_throws "setup plate cells are independent" stan_code(cross)
+    @test_throws "the recurrence observes `y[t]` twice" stan_code(twice)
 end
