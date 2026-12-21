@@ -469,7 +469,30 @@ tracetype_by_head(::typeof(getindex), x::CanonicalExpr{<:typeof(getindex),<:Tupl
         core = StanExpr(missing, core_type)
         return tracetype(CanonicalExpr(getindex, core, rest...))
     end
-    invoke(tracetype_by_head, Tuple{Any,CanonicalExpr}, getfield(x, :head), x)
+    t = invoke(tracetype_by_head, Tuple{Any,CanonicalExpr}, getfield(x, :head), x)
+    # Only an index the signature table leaves untyped (`types.anything`, the
+    # "tracetype not defined" result) takes the array-prefix rule below.
+    center_type(t) === types.anything || return t
+    something(_array_multi_index_type(type(value), indices), t)
+end
+# Stan's multi-indexing of an array prefix: an `int` array (or a range) on an
+# array axis keeps that axis with the index's length, a scalar `int` drops it,
+# and the element type is unchanged — `array[S] matrix[K, K] L; L[idx]` is an
+# `array[N] matrix[K, K]` for `array[N] int idx`. The signature table covers
+# arrays of scalars, so this is reached only when it has no entry, e.g. for a
+# whole-array gather of a plate's collected matrix cells (`L[stratum_idx]`).
+# Only array-prefix axes are indexed here; `nothing` leaves the untyped result.
+_array_multi_index_type(t::StanType, indices) = begin
+    nl = l_ndim(t)
+    (nl > 0 && 0 < length(indices) <= nl) || return nothing
+    sizes = Any[]
+    for i in indices
+        i isa StanExpr2{<:types.int,0} && continue
+        (i isa StanExpr2{<:types.int} && stan_ndim(type(i)) == 1) || return nothing
+        push!(sizes, stan_size(type(i))[1])
+    end
+    isempty(sizes) && return nothing
+    StanType(center_type(t), Tuple(vcat(sizes, collect(stan_size(t)[length(indices)+1:end]))), info(t); value=missing)
 end
 tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Any}}) = tracetype(
     CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3])
