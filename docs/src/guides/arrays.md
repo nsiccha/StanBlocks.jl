@@ -151,7 +151,45 @@ show(stdout, MIME"text/plain"(), [(name=o.name, shape=o.dims) for o in stan_desc
 ```
 
 The initial statements and loop must fill every carried element exactly once;
-forward reads are not allowed. When the carried variable is itself observed,
+forward reads are not allowed. The initial statements fill elements at literal
+indices, over a slice, or with a `@plate for` block, whose bounds are literals
+or data ints:
+
+```@example arrays
+ar2 = @slic (; y=[0.2, -0.1, 0.4, 0.3], T=4, mu0=[0.0, 0.0], Sigma0=[1.0 0.0; 0.0 1.0]) begin
+    phi1 ~ normal(0, 0.5); phi2 ~ normal(0, 0.5)
+    @scan begin
+        state[1:2] ~ multi_normal(mu0, Sigma0)
+        for t in 3:T
+            state[t] ~ normal(phi1 * state[t-1] + phi2 * state[t-2], 1)
+        end
+    end
+    y ~ normal(state, 1)
+end
+seeded = @slic (; y=[0.2, -0.1, 0.4, 0.3], T=4, p=2) begin
+    phi ~ normal(0, 0.5)
+    @scan begin
+        @plate for i in 1:p
+            state[i] ~ normal(0, 1)
+        end
+        for t in (p+1):T
+            state[t] ~ normal(phi * state[t-1], 1)
+        end
+    end
+    y ~ normal(state, 1)
+end
+for m in (ar2, seeded)
+    code = stan_code(m)
+    compiled = stanc_check(code)
+    @assert compiled.ok compiled.output
+    foreach(println, filter(l -> occursin(r"state\[1:2\] ~|for ?\(i in 1:p\)", l), split(code, "\n")))
+end
+```
+
+A slice's draw whose length is the slice's supplies one element per entry; any
+other draw is repeated over the slice, one draw per element. Each statement
+keeps its own support, so `state[1:p] ~ exponential(1)` bounds only those
+elements. When the carried variable is itself observed,
 its predictive twin simulates a complete new trajectory, using earlier
 simulated values at the lagged positions. To continue the series from its
 observed history instead, end the data with `missing` entries. Each missing

@@ -329,8 +329,10 @@ recurrence and whose preceding statements are the setup. Arrays indexed by the
 loop variable are model-scope arrays; inside the loop they may be read at the
 current index or at a fixed lag `x[i - k]` (`k ≥ 1`), never ahead. Every
 element is assigned exactly once across setup + loop (the setup fills `x[1:m]`
-and the loop starts at `m+1`). Per-iteration locals and observations behave as
-in `@plate`. Lowers to a plain Stan `for` loop; a prior-only or cross-validated
+and the loop starts at `m+1`). A setup fills elements at literal indices
+(`x[1] ~ …`), over a slice (`x[1:p] ~ multi_normal(…)`), or with a
+`@plate for i in 1:p … x[i] ~ … end` block; bounds are literals or data ints.
+Per-iteration locals and observations behave as in `@plate`. Lowers to a plain Stan `for` loop; a prior-only or cross-validated
 model re-draws the whole block in `generated quantities` in step order.
 
 Only meaningful inside a `@slic` model body, where it is a reserved form.

@@ -1107,15 +1107,10 @@ end
 # `num_elements(x)` for vectors/arrays, `cols(X)` / `num_elements(ends)` for the
 # view usertypes — so one form covers every supported container.
 #
-# LIMITATION (parameter-sized results): when the container is a UDF *parameter*
-# arg, `length` emits `num_elements(x)`, which Stan rejects as a non-data size in
-# the model-side result declaration (`transformed parameters { vector[num_elements(x)] z; }`).
-# The equivalent index form `[f(x[i]) for i in 1:n]` avoids this only because the
-# user names the signature dim `n`, which the UDF binds as `int n = dims(x)[1]`
-# and the return type tracks to the arg's concrete size; a value generator never
-# mentions `n`, so functions.jl's size-requirement analysis leaves it unbound and
-# unavailable here. Recovering it would couple this desugar to that macro-time
-# analysis. Value-iteration over DATA containers (the common case) is unaffected.
+# Inside a UDF the result is sized `num_elements(x)` for an argument `x`; at a
+# call site that size is the argument's declared shape (`vector[K] theta` gives
+# `K`, passes.jl `_deanon_element_count`), so a parameter argument still sizes
+# its result by data.
 _value_iter_count(container) = CanonicalExpr(Colon(), 1, CanonicalExpr(length, container))
 _value_iter_elem(container, vi) = CanonicalExpr(getindex, container, vi)
 
@@ -6895,6 +6890,63 @@ _annotated_untyped(lhs) = (lhs isa Expr && lhs.head === :(::)) ? lhs.args[1] : l
 _annotated_rhs(s) =
     (s isa Expr && s.head === :(=)) ? s.args[2] :
     (s isa Expr && s.head === :call && length(s.args) >= 3 && s.args[1] === :~) ? s.args[3] : s
+_is_range_syntax(ix) = ix isa Expr && ix.head === :call && length(ix.args) == 3 && ix.args[1] === :(:)
+
+# ── A scan's setup `@plate for` (`1ntdzr8`) ───────────────────────────────────
+# `@scan begin @plate for i in 1:p; x[i] ~ …; end; for t in p+1:T … end end`:
+# independent cells that fill the scan's own arrays at the cell index, ahead of
+# the recurrence. The scan checks the block (`_scan_setup_plate`) and traces it
+# at model scope before its loop as `Expr(:scan_setup_plate, <raw for>, fills)`,
+# which `forward!` hands to the `@plate` inliner with `fills` as storage the
+# scan has declared (`prefilled`): written at the cell index, never re-declared.
+_is_setup_plate(s) = s isa Expr && s.head === :macrocall && _annotated_loop_kind(s.args[1]) === :plate
+_is_scan_setup_plate(s) = s isa Expr && s.head === :scan_setup_plate
+_setup_plate_index(s) = s.args[1].args[1].args[1]
+_setup_plate_body(s) = Any[a for a in s.args[1].args[2].args if !(a isa LineNumberNode)]
+_scan_setup_plate(s, label, carried; owned, observes, readback, setup_bound, cover!) = begin
+    args = Any[a for a in s.args[3:end] if !(a isa LineNumberNode)]
+    forx = length(args) == 1 ? args[1] : nothing
+    (forx isa Expr && forx.head === :for && forx.args[2] isa Expr && forx.args[2].head === :block) ||
+        error(label, ": a setup `@plate` is a loop `@plate for i in 1:p … end`; got `", s, "`.")
+    head = forx.args[1]
+    (head isa Expr && head.head === :(=) && head.args[1] isa Symbol && _is_range_syntax(head.args[2])) ||
+        error(label, ": a setup `@plate for` iterates one range `i in 1:p`; got `", head, "`.")
+    v = head.args[1]
+    what = "the setup `@plate for $head`"
+    lo, hi = setup_bound(head.args[2].args[2], what), setup_bound(head.args[2].args[3], what)
+    lo == 1 || error(
+        label, ": a setup `@plate for` fills the scan's first elements, `", v, " in 1:p`; got `", head,
+        "`. Fill earlier elements in the plate too, or later ones in the recurrence.")
+    fills = Symbol[]
+    for bs in _setup_plate_body(Expr(:scan_setup_plate, forx, fills))
+        lhs = _plate_stmt_lhs(bs)
+        tl = lhs === nothing ? nothing : _annotated_untyped(lhs)
+        base = _annotated_ref_base(tl)
+        base in readback && error(
+            label, ": the setup `@plate for ", v, "` observes `", base, "`, which the scan reads back; ",
+            "a setup `@plate for` or slice observation of such an array is not supported yet ",
+            "(StanBlocks todo `0kl4yl0`). Its setup observes literal steps (`", base, "[1] ~ …`).")
+        (base === nothing || observes(tl, base)) && continue
+        base in carried || error(
+            label, ": the setup `@plate for ", v, "` fills only the scan's own arrays (",
+            join(sort!(collect(carried)), ", "), "); declare `", base, "` outside the `@scan`.")
+        owned(base) && error(
+            label, ": a setup `@plate for` in a scan nested in another loop is not supported yet; ",
+            "fill `", base, "` at literal indices.")
+        tl.args[2:end] == Any[v] || error(
+            label, ": the setup `@plate for ", v, "` fills `", base, "[", v,
+            "]`, the scan's array at the cell index; got `", tl, "`.")
+        base in fills && error(label, ": the setup `@plate for` assigns `", base, "[", v, "]` twice.")
+        push!(fills, base)
+    end
+    isempty(fills) && error(
+        label, ": a setup `@plate for ", v, "` fills one of the scan's arrays (",
+        join(sort!(collect(carried)), ", "), ") at its index (`x[", v, "] ~ …`); this one fills none.")
+    for f in fills
+        cover!(f, lo:hi)
+    end
+    Expr(:scan_setup_plate, forx, fills)
+end
 # `i - k` with `k` a literal Int ≥ 1 (bounds-checked) or a Symbol (a data int,
 # resolved at trace time). Returns `k`, or `nothing` when `ix` is not a lag.
 _annotated_lag(ix, idx::Symbol) = begin
@@ -7098,8 +7150,10 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             check_cell!(o, "an observation")
             if in_setup
                 (o.step isa Integer && o.step >= 1) || error(
-                    label, ": a setup observation of `", o.name, "` uses a literal step (`",
-                    o.name, "[1]`); got `", _annotated_untyped(s.args[2]), "`.")
+                    label, ": a setup observation of `", o.name, "`, which the scan reads back, uses a ",
+                    "literal step (`", o.name, "[1]`); got `", _annotated_untyped(s.args[2]), "`. A slice ",
+                    "or setup `@plate for` observation of such an array is not supported yet (StanBlocks ",
+                    "todo `0kl4yl0`).")
                 o.step in cover[o.name] && error(label, ": the setup observes `", o.name, "[", o.step, "]` twice.")
                 push!(cover[o.name], o.step)
             else
@@ -7448,7 +7502,9 @@ _reject_third_annotated_level(kind::Symbol, raw) = begin
     error("@", kind, ": annotated loops nest at most two levels deep; this one nests three (",
         join(spell.(kinds), " holding "), "), which is not supported yet.", fold)
 end
-_forward_annotated_loop!(kind::Symbol, raw; info) = begin
+# `prefilled`: arrays an enclosing scan declared that this loop, its setup
+# `@plate for` (`_scan_setup_plate`), fills at the cell index.
+_forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = begin
     label = kind === :plate ? "@plate" : "@scan"
     _reject_third_annotated_level(kind, raw)
     # ── 1. Split the annotated form into setup statements + the loop ─────────
@@ -7575,7 +7631,15 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
         base = _annotated_ref_base(tl)
         reject_data_fill(s, base)
         is_obs_or_shadow(tl, base) && continue          # `y[i] ~ …`: an observation
-        if base !== nothing
+        if base !== nothing && base in prefilled
+            # The enclosing scan's array, written in place at the cell index.
+            tl.args[2:end] == idxs || error(
+                label, ": `", tl, "`: a setup `@plate for` fills the scan's array at the loop index (`",
+                base, "[", idx_list, "]`) — every element exactly once.")
+            base in filled_in_body && error(
+                label, ": `", base, "[…]` is assigned twice in the loop body — every element exactly once.")
+            push!(filled_in_body, base)
+        elseif base !== nothing
             owned(base) || base in keys(info) && error(
                 label, ": `", base, "[…]` writes to a value bound outside the loop — ",
                 "SB models never mutate; give the loop its own array.")
@@ -7608,11 +7672,35 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             error(label, ": unsupported statement LHS `", lhs, "`.")
         end
     end
-    # ── 4. Setup statements (scan): literal-index fills of the loop's arrays ─
+    # ── 4. Setup statements (scan): fills of the loop's arrays before the
+    #    recurrence (`1ntdzr8`) — at a literal index (`x[1] ~ …`), over a slice
+    #    (`x[1:p] ~ multi_normal(…)`), or by a nested `@plate for i in 1:p`
+    #    block (`x[i] ~ …`). A bound is a literal or a data int, so coverage is
+    #    decided at trace time; the emitted Stan keeps the bound as written. ─
     setup_cover = Dict{Symbol,Set{Int}}()
     setup_stmts = Any[]
     setup_plain = Set{Symbol}()       # ordinary setup statements' LHS (model-scope, not per-cell)
+    setup_bound(b, what) = begin
+        v = b isa Integer ? _slice_int(b; values=true) :
+            _slice_int(forward!(canonical(b); info); values=true)
+        (v === nothing || v < 1) && error(
+            label, ": ", what, " needs bounds that are integer literals or data ints ≥ 1; got `", b, "`.")
+        v
+    end
+    cover!(base, r) = begin
+        cov = get!(setup_cover, base, Set{Int}())
+        for k in r
+            k in cov && error(label, ": setup assigns `", base, "[", k, "]` twice.")
+            push!(cov, k)
+        end
+        push!(owned(base) ? owned_arrays : public, base)
+    end
     for s in setup_raw
+        if _is_setup_plate(s)
+            push!(setup_stmts, _scan_setup_plate(s, label, filled_in_body;
+                owned, observes=is_obs_or_shadow, readback=keys(obs_twins), setup_bound, cover!))
+            continue
+        end
         lhs = _plate_stmt_lhs(s)
         tl = lhs === nothing ? nothing : _annotated_untyped(lhs)
         base = _annotated_ref_base(tl)
@@ -7625,12 +7713,21 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             owned(base) || base in keys(info) && error(
                 label, ": setup `", tl, "` writes to a value bound outside the block — SB models never mutate.")
             ix = tl.args[2:end]
-            (length(ix) == 1 && ix[1] isa Integer && ix[1] >= 1) || error(
-                label, ": a setup fill uses a literal index (`", base, "[1] ~ …`); got `", tl,
-                "`. (Slice and nested `@plate` setup fills are not supported yet.)")
-            cov = get!(setup_cover, base, Set{Int}())
-            ix[1] in cov && error(label, ": setup assigns `", base, "[", ix[1], "]` twice.")
-            push!(cov, ix[1]); push!(owned(base) ? owned_arrays : public, base)
+            if length(ix) == 1 && ix[1] isa Integer && ix[1] >= 1
+                cover!(base, ix[1]:ix[1])
+            elseif length(ix) == 1 && _is_range_syntax(ix[1])
+                owned(base) && error(
+                    label, ": a slice setup fill (`", tl, "`) of a scan nested in another loop ",
+                    "is not supported yet; fill its elements at literal indices.")
+                lo = setup_bound(ix[1].args[2], "the setup slice `$tl`")
+                hi = setup_bound(ix[1].args[3], "the setup slice `$tl`")
+                lo <= hi || error(label, ": the setup slice `", tl, "` is empty.")
+                cover!(base, lo:hi)
+            else
+                error(label, ": a setup fill of `", base, "` uses a literal index (`", base,
+                    "[1] ~ …`), a slice (`", base, "[1:p] ~ …`) or a nested `@plate for i in 1:p` ",
+                    "filling `", base, "[i]`; got `", tl, "`.")
+            end
         elseif tl isa Symbol
             owned(tl) || (tl in keys(info) && error(
                 label, ": setup `", tl, "` writes to a value bound outside the block — SB models never mutate."))
@@ -7658,15 +7755,23 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     end
     # ── 5. Reads: bare array names error; lag reads only under `@scan` ───────
     lags = Dict{Symbol,Int}()   # max literal lag per array
-    check_reads!(e, in_ref_base::Bool, setup::Bool) = begin
+    # A setup `@plate for` reads the scan's arrays it fills by the plate rules.
+    read_arrays = union(arrays, prefilled)
+    # `cell`: a setup `@plate for`'s index, at which its cells read the arrays
+    # it fills (`cell_fills`); other arrays at a literal index or that index.
+    check_reads!(e, in_ref_base::Bool, setup::Bool; cell=nothing, cell_fills=()) = begin
         if e isa Symbol
-            (e in arrays && !in_ref_base) && error(
+            (e in read_arrays && !in_ref_base) && error(
                 label, ": `", e, "` is an array this loop fills — read it indexed (`", e, "[", idx_list, "]`",
                 kind === :scan ? " or at a lag `$(e)[$(idxs[1]) - k]`" : "", ").")
         elseif e isa Expr
-            if e.head === :ref && e.args[1] isa Symbol && e.args[1] in arrays
+            if e.head === :ref && e.args[1] isa Symbol && e.args[1] in read_arrays
                 ix = e.args[2:end]
-                if !is_cell_index(ix) && !(setup && length(ix) == 1 && ix[1] isa Integer)
+                e.args[1] in cell_fills && ix != Any[cell] && error(
+                    label, ": `", e, "` reads another cell of `", e.args[1], "`, which the setup `@plate for ",
+                    cell, "` fills — plate cells are independent; read `", e.args[1], "[", cell, "]`.")
+                if !is_cell_index(ix) && !(setup && length(ix) == 1 &&
+                        (ix[1] isa Integer || (cell !== nothing && ix[1] === cell)))
                     kind === :scan || error(
                         label, ": `", e, "` reads another cell of an array this loop fills — ",
                         "plate cells are independent; use `@scan` for a recurrence.")
@@ -7676,20 +7781,33 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
                         e.args[1], "[", idxs[1], " - k]` with `k ≥ 1`; forward and non-index reads are not a scan.")
                     k isa Integer && (lags[e.args[1]] = max(get(lags, e.args[1], 0), k))
                 end
-                for a in ix; check_reads!(a, false, setup); end
+                for a in ix; check_reads!(a, false, setup; cell, cell_fills); end
             else
                 for (n, a) in enumerate(e.args)
-                    check_reads!(a, e.head === :ref && n == 1, setup)
+                    check_reads!(a, e.head === :ref && n == 1, setup; cell, cell_fills)
                 end
             end
         end
         nothing
     end
     for s in body_raw;     check_reads!(_annotated_rhs(s), false, false); end
-    for s in setup_stmts;  check_reads!(_annotated_rhs(s), false, true);  end
+    for s in setup_stmts
+        if _is_scan_setup_plate(s)
+            cell = _setup_plate_index(s)
+            for bs in _setup_plate_body(s)
+                check_reads!(_annotated_rhs(bs), false, true; cell, cell_fills=s.args[2])
+            end
+        else
+            check_reads!(_annotated_rhs(s), false, true)
+        end
+    end
     # ── 6. Coverage / lag bounds (decidable literal cases; `1ntdzr8`) ────────
     if kind === :scan
-        lo = outer_lo[1]
+        # The loop's start: a literal, or a data-int expression (`p + 1` after a
+        # setup `x[1:p] ~ …`) read at its trace-time value, as the setup's bounds are.
+        lo = outer_lo[1] isa Integer ? outer_lo[1] :
+            something(_slice_int(forward!(canonical(outer_lo[1]); info); values=true), outer_lo[1])
+        lo_spelled = outer_lo[1] isa Integer ? string(lo) : string("`", outer_lo[1], "` = ", lo)
         # An observed array the scan reads back is simulated as a whole trajectory
         # (`_observed_scan_shadow`), so it obeys a carried array's coverage: every
         # element observed exactly once, in order.
@@ -7699,7 +7817,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
                 label, ": the setup must observe `", y, "[1:m]` contiguously, got steps ",
                 sort!(collect(cov)), ".")
             (lo isa Integer && lo != m + 1) && error(
-                label, ": the loop starts at ", lo, " but the setup observes ",
+                label, ": the loop starts at ", lo_spelled, " but the setup observes ",
                 m == 0 ? "no element of `$y`" : "`$y[1:$m]`",
                 " — a scan that reads `", y, "` back observes every element exactly once, ",
                 "so the setup observes `", y, "[1:", lo - 1, "]` and the loop the rest.")
@@ -7729,7 +7847,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
                 label, ": the setup for `", f, "` must fill `1:m` contiguously, got indices ",
                 sort!(collect(cov)), ".")
             (lo isa Integer && lo != m + 1) && error(
-                label, ": the loop starts at ", lo, " but the setup fills `", f, "[1:", m,
+                label, ": the loop starts at ", lo_spelled, " but the setup fills `", f, "[1:", m,
                 "]` — every element exactly once means the loop must start at ", m + 1, ".")
             k = get(lags, f, 0)
             k > m && error(
@@ -7832,6 +7950,9 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
     # `aliases` against its array.
     probe_transform = (setup, body, floors, aliases) -> begin
         bound = Set{Symbol}()
+        # A setup `@plate for`'s fills of the scan's declared arrays (`prefilled`)
+        # take throwaway names, which its later reads of the cell then read.
+        seeds = Dict{Symbol,Symbol}()
         n = Ref(0)
         junk() = begin
             name = Symbol(:__loopprobe_, n[] += 1)
@@ -7839,6 +7960,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
         end
         lagfree(e) = begin
             e isa Expr || return e
+            (e.head === :ref && e.args[1] isa Symbol && haskey(seeds, e.args[1])) && return seeds[e.args[1]]
             if e.head === :ref && e.args[1] isa Symbol && e.args[1] in public
                 a = e.args[1]
                 return haskey(floors, a) ? Expr(:scan_lag_read, a, floors[a]) : a
@@ -7847,8 +7969,20 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             (e.head === :ref && e.args[1] isa Symbol && haskey(floors, e.args[1])) ?
                 Expr(:scan_lag_read, read, floors[e.args[1]]) : read
         end
+        # A setup `@plate for i in a:b` types its fills as its first cell does:
+        # its body with `i` read as `a`, its own locals under throwaway names.
+        expand(s) = _is_scan_setup_plate(s) ? begin
+            cell = _setup_plate_body(s)
+            subst = Dict{Symbol,Any}(_setup_plate_index(s) => s.args[1].args[1].args[2].args[2])
+            for bs in cell
+                l = _plate_stmt_lhs(bs)
+                l = l === nothing ? nothing : _annotated_untyped(l)
+                l isa Symbol && (subst[l] = junk())
+            end
+            Any[_subst_syms(bs, subst) for bs in cell]
+        end : Any[s]
         out = Any[]
-        for s in Iterators.flatten((setup, body))
+        for s in Iterators.flatten((Iterators.flatten(expand.(setup)), body))
             lhs = _plate_stmt_lhs(s)
             if lhs === nothing
                 push!(out, lagfree(s)); continue
@@ -7859,6 +7993,22 @@ _forward_annotated_loop!(kind::Symbol, raw; info) = begin
             is_tilde = s.head === :call
             rhs = lagfree(_annotated_rhs(s))
             newlhs = lhs
+            if base !== nothing && base in prefilled
+                seeds[base] = junk()
+                push!(out, is_tilde ? Expr(:call, :~, seeds[base], rhs) : Expr(:(=), seeds[base], rhs))
+                continue
+            end
+            # A setup slice (`x[a:b] ~ multi_normal(…)`) that binds the array
+            # first: the throwaway takes the slice's draw, the array a step of it
+            # (`_scan_slice_step`).
+            if name isa Symbol && name in public && !(name in bound) && base !== nothing &&
+                    length(tl.args) == 2 && _is_range_syntax(tl.args[2])
+                slice = junk()
+                push!(out, is_tilde ? Expr(:call, :~, slice, rhs) : Expr(:(=), slice, rhs))
+                push!(out, Expr(:(=), name, Expr(:scan_slice_step, slice, tl.args[2].args[2], tl.args[2].args[3])))
+                push!(bound, name)
+                continue
+            end
             if name isa Symbol && name in public
                 newlhs = name in bound ? junk() : name
                 # Only a deterministic fill joins into the array's qualifier: the
@@ -7915,6 +8065,42 @@ end
 
 forward!(x::CanonicalExprV{:plate_loop}; info) = _forward_annotated_loop!(:plate, x.args[1]; info)
 forward!(x::CanonicalExprV{:scan_block}; info) = _forward_annotated_loop!(:scan, x.args[1]; info)
+# A scan's setup `@plate for` writes the scan's declared arrays at its cell
+# index. A carried array records each statement's support coordinate by
+# coordinate (`_record_slice_support!`), the recurrence's as the scan's loop
+# (`scan_loop`); while the setup plate is traced, its fills are its own loop's.
+forward!(x::CanonicalExprV{:scan_setup_plate}; info) = begin
+    forx, fills = x.args
+    head = forx.args[1]
+    loop = (; idx=_plate_global_name(info, head.args[1]),
+        lo=forward!(canonical(head.args[2].args[2]); info),
+        hi=forward!(canonical(head.args[2].args[3]); info))
+    scan_loops = Dict{Symbol,Any}(f => _scan_loop(info[f]) for f in fills)
+    for f in fills
+        scan_loops[f] === nothing || (info[f] = remake(info[f]; scan_loop=loop))
+    end
+    try
+        _forward_annotated_loop!(:plate, forx; info, prefilled=Set{Symbol}(fills))
+    finally
+        for f in fills
+            scan_loops[f] === nothing || (info[f] = remake(info[f]; scan_loop=scan_loops[f]))
+        end
+    end
+end
+# The discovery probe's step of a scan's setup slice `x[a:b] ~ d` (bound as
+# `slice ~ d`): a draw whose leading axis has the slice's length is the slice
+# itself, one step per entry (`x[1:p] ~ multi_normal(mu, Sigma)` for scalar
+# steps); any other draw is one step, vectorized over the slice
+# (`x[1:p] ~ normal(0, 1)`, or `multi_normal(mu, Sigma)` with `vector[K]` steps).
+forward!(x::CanonicalExprV{:scan_slice_step}; info) = begin
+    draw = forward!(x.args[1]; info)
+    len(e) = _slice_int(e isa Integer ? e : forward!(canonical(e); info); values=true)
+    lo, hi = len(x.args[2]), len(x.args[3])
+    n = lo === nothing || hi === nothing ? nothing : hi - lo + 1
+    lead = stan_ndim(draw) == 0 ? nothing : _slice_int(stan_size(type(draw))[1]; values=true)
+    (n !== nothing && lead == n) || return draw
+    forward!(canonical(Expr(:ref, x.args[1], 1)); info)
+end
 
 # An accessor that indexes the cell's own storage directly (`f[:, s - 1]`).
 _is_storage_ref(a, name::Symbol) = a isa Expr && a.head === :ref && a.args[1] === name
