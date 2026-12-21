@@ -4,6 +4,38 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.118
+
+- **A `@scan` setup can fill a slice or run a `@plate for`.** Before the
+  recurrence, `x[1:p] ~ multi_normal(mu, Sigma)` or
+  `x[1:p] ~ normal(0, s0)` fills the first `p` steps in one statement, and
+  `@plate for i in 1:p … x[i] ~ … end` fills them cell by cell, with `=` fills
+  and locals as in any plate. Both emit that statement or loop before the
+  recurrence's loop. A bound is a literal or a data int. Coverage, the loop's
+  start (now also when it is a data-int expression such as `p + 1`) and lags
+  are checked as for literal setups. Each setup statement keeps its own
+  support (`x[1:p] ~ exponential(1)` before an unbounded recurrence). A
+  slice's draw whose leading axis has the slice's length supplies one step per
+  entry; any other draw is one step, repeated over the slice. Previously only
+  literal-index setups (`x[1] ~ …`) were accepted. An observed array that the
+  scan reads back, and a scan nested in another loop, still take literal-index
+  setups; their refusals now say so.
+- **Gathering whole matrices by an int array has a type.** `L[idx]` on an array
+  of matrices, such as a plate's collected `cholesky_factor_corr` cells, is an
+  `array[N] <cell type>` for `N` indices, as in Stan. This works for a bound
+  value, a plate positional (`plate(L[idx]; …)`), a gather of a gather
+  (`L[idx[g]]`) and a range (`L[1:2]`). Previously each form failed with
+  "tracetype not defined".
+- **A `@deffun` result counted off a parameter argument is sized by data.**
+  When a function's result size counts an argument's elements or rows or
+  columns (a value comprehension `[f(xi) for xi in x]` or over
+  `EachCol(X)`, `rep_vector(0, length(x))`), the caller now declares the
+  result with the argument's declared sizes (`K` for a `vector[K]` parameter,
+  `K * J` for the elements of a `matrix[K, J]`). Previously it declared
+  `num_elements(theta)` or `cols(A)`, which Stan rejects in
+  `transformed parameters`. A data argument's result is spelled the same way
+  (`x_n` rather than `num_elements(x)`).
+
 ## v0.2.117
 
 - **`return_type_of` sees new definitions as soon as `slic_eval` returns.**
