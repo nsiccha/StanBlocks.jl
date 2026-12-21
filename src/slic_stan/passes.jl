@@ -1941,7 +1941,7 @@ _sampling_stmts!(acc, x::SamplingExpr) = (push!(acc, x); acc)
 _indexed_observation_layouts(lowered; info) = begin
     entries = Dict{Symbol,Vector{Int}}()
     other = Set{Symbol}()
-    blocks = Dict{Symbol,Vector{Tuple}}()
+    blocks = Dict{Symbol,Vector{NamedTuple}}()
     for x in _sampling_stmts!(Any[], lowered)
         qual(x) == :data || continue
         lhs, rhs = x.args
@@ -1949,7 +1949,8 @@ _indexed_observation_layouts(lowered; info) = begin
         if k !== nothing && !_scan_vector_steps(info[k]) && _is_range_index(expr(lhs).args[2]) &&
                 stan_ndim(likelihood_expr(lhs, rhs)) == 0
             lo, hi = expr(expr(lhs).args[2]).args
-            push!(get!(blocks, k, Tuple[]), (lo, hi))
+            block = _scan_joint_block(k, lo, hi; info)
+            push!(get!(blocks, k, NamedTuple[]), block)
         end
         entry = k === nothing ? _ragged_entry_obs(lhs; info) : nothing
         if entry === nothing
@@ -1965,13 +1966,43 @@ end
 # from the leading dimension and shifts every subsequent step by that
 # amount. Keep data bounds in the program so rebinding p resizes the twin.
 _scan_joint_blocks(k; info) = get(meta(info)._scan_joint_blocks, k, ())
+# Invert the two forms of _ragged_offset for the endpoints of a setup
+# span. Its width in the declaration must be free of the cell's loop index.
+_scan_group_step(x, k) = begin
+    at = _ragged_start_entry(x, k, 2)
+    if at !== nothing
+        return at.group, StanExpr(at.offset, StanType(types.int; value=at.offset, qual=:data))
+    end
+    e = expr(x)
+    if e isa CanonicalExpr && head(e) === (-) && _literal_int(e.args[2]) == 1
+        add = expr(e.args[1])
+        if add isa CanonicalExpr && head(add) === (+)
+            group = _ragged_bound_group(add.args[1], builtin.ragged_start, k)
+            group === nothing || return group, add.args[2]
+        end
+    end
+    error("@scan: cannot determine the group of the setup slice of `", k, "`.")
+end
+_scan_joint_block(k, lo, hi; info) = begin
+    first, last = lo, hi
+    group = nothing
+    if center_type(info[k]) <: RaggedVector
+        group, first = _scan_group_step(lo, k)
+        _, last = _scan_group_step(hi, k)
+    end
+    (; lo, hi, group, prefix=_is_literal_one(first), width=_trace_stan_call(-, last, first; info))
+end
 _scan_compact_index(i, blocks; info) = begin
     slot = i
-    for (lo, hi) in blocks
-        # A range's own first index is not shifted by that range.
+    for (; lo, hi, group, prefix, width) in blocks
+        # Every preceding group has lost the full width. This group only
+        # loses it after the slice, including when a literal fill precedes it.
+        if group !== nothing
+            preceding = _trace_stan_call(-, group, 1; info)
+            slot = _trace_stan_call(-, slot, _trace_stan_call(*, preceding, width; info); info)
+        end
         i === lo && continue
-        width = _trace_stan_call(-, hi, lo; info)
-        _is_literal_one(lo) || (width = _trace_stan_call(*, width, _trace_stan_call(>, i, hi; info); info))
+        prefix || (width = _trace_stan_call(*, width, _trace_stan_call(>, i, hi; info); info))
         slot = _trace_stan_call(-, slot, width; info)
     end
     slot
@@ -2279,8 +2310,13 @@ _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
     else
         stan_size(base)
     end
-    for (lo, hi) in _scan_joint_blocks(k; info)
-        sz = (_trace_stan_call(-, first(sz), _trace_stan_call(-, hi, lo; info); info), Base.tail(sz)...)
+    for (; width, group) in _scan_joint_blocks(k; info)
+        if group !== nothing
+            ends = StanExpr(CanonicalExpr(Base.getfield, base,
+                StanExpr(2, StanType(types.int; value=2, qual=:data))), type(base).info.arg_types.ends)
+            width = _trace_stan_call(*, _trace_stan_call(builtin.num_elements, ends; info), width; info)
+        end
+        sz = (_trace_stan_call(-, first(sz), width; info), Base.tail(sz)...)
     end
     ct = length(sz) == 1 ? types.vector : length(sz) == 2 ? types.matrix : error(
         "internal: an observed @scan array `", k, "` of rank ", length(sz), " has no likelihood layout.")

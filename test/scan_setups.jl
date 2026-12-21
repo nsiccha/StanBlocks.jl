@@ -21,6 +21,18 @@
             end
         end
     end
+    ys = [data.y, reverse(data.y[1:4])]
+    groups = @slic (; ys, data.mu, data.S, data.p) begin
+        phi ~ normal(0, 1)
+        @plate for j in 1:2
+            @scan begin
+                ys[j][1:p] ~ multi_normal(mu, S)
+                for t in (p+1):length(ys[j])
+                    ys[j][t] ~ normal(phi * ys[j][t-1], 1)
+                end
+            end
+        end
+    end
 end
 
 @testitem "slic: scan setup observations keep the family's pointwise grain" tags=[:slic, :scan, :descriptor, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup, ScanSetupModels] begin
@@ -44,6 +56,25 @@ end
         outputs = Dict(o.name => (o.generative, o.source, o.dims) for o in stan_descriptor(model).outputs)
         @test outputs[:y_gen] == (:draw, :y, (5,))
         @test outputs[:y_likelihood] == (:pointwise_loglik, :y, (count,))
+    end
+    columns = @slic (; data..., Y=hcat(data.y, reverse(data.y))) begin
+        phi ~ normal(0, 1)
+        @plate for j in 1:2
+            @scan begin
+                @plate for i in 1:p
+                    Y[i, j] ~ normal(mu[i], 1)
+                end
+                for t in (p+1):T
+                    Y[t, j] ~ normal(phi * Y[t-1, j], 1)
+                end
+            end
+        end
+    end
+    for (model, stem, drawdims, lldims) in ((columns, :Y, (5, 2), (5, 2)), (groups, :ys, (9,), (7,)))
+        @test stanc_compiles(model)
+        outputs = Dict(o.name => o.dims for o in stan_descriptor(model).outputs)
+        @test outputs[Symbol(stem, "_gen")] == drawdims
+        @test outputs[Symbol(stem, "_likelihood")] == lldims
     end
 end
 
@@ -80,6 +111,14 @@ end
                 @test draws[1:p] == noise[1:p]
                 @test draws[p+1:T] ≈ noise[p+1:T] .+ 0.7 .* draws[p:T-1]
             end
+            bm = stan_instantiate(groups).model
+            names = BridgeStan.param_names(bm; include_tp=true, include_gq=true)
+            phi = 0.3
+            out = BridgeStan.param_constrain(bm, [phi]; include_tp=true, include_gq=true,
+                rng=BridgeStan.StanRNG(bm, 91))
+            ll = reduce(vcat, [[joint_lp(v); [normal_lp(v[t] - phi*v[t-1]) for t in p+1:length(v)]] for v in ys])
+            @test out[findall(startswith("ys_likelihood."), names)] ≈ ll
+            @test BridgeStan.log_density(bm, [phi]; propto=false, jacobian=false) ≈ normal_lp(phi) + sum(ll)
         end
     end
 end

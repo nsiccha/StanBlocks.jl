@@ -4378,6 +4378,14 @@ _plate_is_entries_cell(T::StanType) = center_type(T) === types.vector && stan_nd
 # Flat position of element `i` of a group starting at `start`: `start + i - 1`,
 # folded for a literal `i`.
 _ragged_offset(start, i) = begin
+    # A setup slice has to remain a single assignable span of flat memory.
+    # Shift its two endpoints, never the range itself.
+    if _is_range_index(i)
+        lo, hi = expr(i).args
+        return Expr(:call, :(:), _ragged_offset(start, lo), _ragged_offset(start, hi))
+    elseif i isa Expr && i.head === :call && length(i.args) == 3 && i.args[1] === :(:)
+        return Expr(:call, :(:), _ragged_offset(start, i.args[2]), _ragged_offset(start, i.args[3]))
+    end
     n = i isa Integer ? i : i isa StanExpr && expr(i) isa Integer ? expr(i) : nothing
     n === nothing ? :($start + $i - 1) : n == 1 ? start : :($start + $(n - 1))
 end
