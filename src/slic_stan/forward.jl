@@ -7008,8 +7008,35 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         (; name=b.args[1], step=e.args[2], cell=Any[b.args[2]], ragged=true, vstep)
     end
     obs_lhs(s) = _is_tilde_stmt(s) ? obs_ref(_annotated_untyped(s.args[2])) : nothing
+    # A setup plate observes an entire prefix, but runs its law once per
+    # coordinate. Keep its binder on each statement until replay is ordered.
+    original = setup
+    plates = IdDict{Expr,NamedTuple}()
+    setup = Any[]
+    for s in original
+        if s isa Expr && s.head === :macrocall && _annotated_loop_kind(s.args[1]) === :plate
+            loop = s.args[end]
+            head, block = loop.args
+            members = Any[a for a in block.args if !(a isa LineNumberNode)]
+            if any(a -> obs_lhs(a) !== nothing, members)
+                idx, range = head.args
+                (idx isa Symbol && !(idx in keys(info)) && range isa Expr && range.head === :call &&
+                    length(range.args) == 3 && range.args[1] === :(:) && range.args[2] == 1) ||
+                    error(label, ": a setup plate iterates one fresh index over `1:p`.")
+                for a in members
+                    o = obs_lhs(a)
+                    o !== nothing && o.step === idx || error(label, ": an observed setup plate fills ",
+                        "its observations at the plate index `", idx, "`.")
+                    plates[a] = (; idx, range, head)
+                    push!(setup, a)
+                end
+                continue
+            end
+        end
+        push!(setup, s)
+    end
     observed = Set{Symbol}(o.name for o in (obs_lhs(s) for s in Iterators.flatten((setup, body))) if o !== nothing)
-    none = (setup, body, Dict{Symbol,Symbol}(), Dict{Symbol,Set{Int}}(), Dict{Symbol,Int}(), Dict{Symbol,Any}())
+    none = (original, body, Dict{Symbol,Symbol}(), Dict{Symbol,Set{Int}}(), Dict{Symbol,Int}(), Dict{Symbol,Any}())
     isempty(observed) && return none
     # Every element reference of an observed array inside `e`.
     refs!(acc, e) = begin
@@ -7105,10 +7132,11 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         if o !== nothing && o.name in carried
             check_cell!(o, "an observation")
             if in_setup
-                if o.step isa Expr && (o.vstep || _missing_series(info[o.name]) !== nothing)
+                if (o.step isa Expr && o.vstep) ||
+                        ((o.step isa Expr || haskey(plates, s)) && _missing_series(info[o.name]) !== nothing)
                     error(label, ": a setup slice requires a fully observed series of scalar steps (`", o.name, "`).")
                 end
-                for step in setup_steps(o.step)
+                for step in setup_steps(haskey(plates, s) ? plates[s].range : o.step)
                     step in cover[o.name] && error(label, ": the setup observes `", o.name, "[", step, "]` twice.")
                     push!(cover[o.name], step)
                 end
@@ -7122,6 +7150,8 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         for r in refs!(Any[], _annotated_rhs(s))
             r.name in carried || continue
             check_cell!(r, "a replayed statement")
+            haskey(plates, s) && r.step !== plates[s].idx && error(
+                label, ": setup plate cells are independent, but `", r.name, "[", r.step, "]` reads another cell.")
             in_setup && continue
             r.step === t && continue
             k = _annotated_lag(r.step, t)
@@ -7174,7 +7204,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # right-hand side names.
     fill_key(s) = begin
         o = obs_lhs(s)
-        o !== nothing && return (o.name, o.step)
+        o !== nothing && return (o.name, haskey(plates, s) ? plates[s].range : o.step)
         lhs = _annotated_untyped(s.args[1])
         lhs isa Symbol ? (lhs, nothing) : (lhs.args[1], lhs.args[2])
     end
@@ -7218,25 +7248,27 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # reads were filled at an earlier step.
     expand(list, in_setup) = begin
         out = Any[]; pending = Any[]
+        wrap(s, stmt) = haskey(plates, s) ? Expr(:for, plates[s].head, Expr(:block, stmt)) : stmt
         for s in list
-            mrw === nothing ? push!(out, flat(s)) : append!(out, mrw.model(s))
+            mrw === nothing ? push!(out, wrap(s, flat(s))) : append!(out, mrw.model(s))
             if is_carried_obs(s) || (s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed)
                 push!(pending, s)
             end
         end
         # A joint draw defines every coordinate at once. A replay reading
         # any one of them must wait for that draw, even in a later statement.
-        coordinates(key) = begin
+        coordinates(key, s) = begin
             n, step = key
             in_setup && step !== nothing && n in carried || return (key,)
+            haskey(plates, s) && step === plates[s].idx && (step = plates[s].range)
             ((n, i) for i in setup_steps(step))
         end
-        defined = Set(k for s in pending for k in coordinates(fill_key(s)))
+        defined = Set(k for s in pending for k in coordinates(fill_key(s), s))
         filled = Set{Any}()
         while !isempty(pending)
             i = findfirst(pending) do s
                 all(read_keys!(Set{Any}(), _annotated_rhs(s))) do key
-                    all(coordinates(key)) do k
+                    all(coordinates(key, s)) do k
                         in_setup && first(k) in carried && !(k in defined) && error(
                             label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
                         !(k in defined) || k in filled
@@ -7248,7 +7280,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
                 "` reads its own current value (through `", pending[1],
                 "`) — a scan observes each element given earlier ones only.")
             s = popat!(pending, i)
-            push!(out, shadow(s)); union!(filled, coordinates(fill_key(s)))
+            push!(out, wrap(s, shadow(s))); union!(filled, coordinates(fill_key(s), s))
             mrw === nothing || append!(out, mrw.completed(s))
         end
         out
@@ -7450,8 +7482,16 @@ end
 _annotated_nesting(e) = begin
     e isa Expr || return Symbol[]
     deepest = Symbol[]
-    for a in e.args
+    # A setup plate fills the scan's existing storage before the recurrence.
+    # It adds no axis to the promoted declaration. Keep the ordinary depth
+    # check for every annotated loop in the recurrence or inside a setup fill.
+    scan = _is_scan_macrocall(e) && e.args[end] isa Expr && e.args[end].head === :block
+    for a in (scan ? e.args[end].args : e.args)
         chain = _annotated_nesting(a)
+        if scan && chain == [:plate] && a isa Expr && a.head === :macrocall &&
+                _annotated_loop_kind(a.args[1]) === :plate
+            continue
+        end
         length(chain) > length(deepest) && (deepest = chain)
     end
     kind = e.head === :macrocall ? _annotated_loop_kind(e.args[1]) : nothing

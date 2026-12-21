@@ -10,6 +10,17 @@
             end
         end
     end
+    independent = @slic data begin
+        phi ~ normal(0, 1)
+        @scan begin
+            @plate for i in 1:p
+                y[i] ~ normal(mu[i], 1)
+            end
+            for t in (p+1):T
+                y[t] ~ normal(phi * y[t-1], 1)
+            end
+        end
+    end
 end
 
 @testitem "slic: scan setup observations keep the family's pointwise grain" tags=[:slic, :scan, :descriptor, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup, ScanSetupModels] begin
@@ -23,7 +34,7 @@ end
             end
         end
     end
-    for (model, count) in ((joint, 4), (factorized, 5))
+    for (model, count) in ((joint, 4), (independent, 5), (factorized, 5))
         code = stan_code(model)
         @test stanc_compiles(model)
         @test occursin("phi * y[(t - 1)]", stan_block(code, "model"))
@@ -48,7 +59,7 @@ end
     end
     mktempdir() do dir
         cd(dir) do
-            for (model, init) in ((joint, [joint_lp(y)]),)
+            for (model, init) in ((joint, [joint_lp(y)]), (independent, normal_lp.(y[1:p] .- mu)))
                 bm = stan_instantiate(model).model
                 names = BridgeStan.param_names(bm; include_tp=true, include_gq=true)
                 slots(s) = findall(startswith(s * "."), names)
@@ -71,4 +82,64 @@ end
             end
         end
     end
+end
+
+@testitem "slic: observed setup coverage and replay ordering" tags=[:slic, :scan, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup, ScanSetupModels] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+    # Setup statements can read data in any order. The generated trajectory
+    # must fill the entire slice before reading either element of that slice.
+    ordered = @slic data begin
+        @scan begin
+            y[3] ~ normal(y[2], 1)
+            y[1:p] ~ multi_normal(mu, S)
+            for t in 4:T
+                y[t] ~ normal(y[t-1], 1)
+            end
+        end
+    end
+    @test stanc_compiles(ordered)
+    gq = stan_block(stan_code(ordered), "generated quantities")
+    @test first(findfirst("y_gen[1:p] =", gq)) < first(findfirst("y_gen[3] = normal_rng(y_gen[2]", gq))
+
+    # The exactly-once and lag requirements of the scan block apply to both
+    # setup forms, even when the bounds are supplied as data.
+    gap = @slic data begin
+        @scan begin
+            @plate for i in 1:p
+                y[i] ~ normal(mu[i], 1)
+            end
+            for t in (p+2):T
+                y[t] ~ normal(y[t-1], 1)
+            end
+        end
+    end
+    overlap = @slic data begin
+        @scan begin
+            y[1:p] ~ multi_normal(mu, S)
+            y[2] ~ normal(0, 1)
+            for t in (p+1):T
+                y[t] ~ normal(y[t-1], 1)
+            end
+        end
+    end
+    lag = @slic (; data..., k=3) begin
+        @scan begin
+            y[1:p] ~ multi_normal(mu, S)
+            for t in (p+1):T
+                y[t] ~ normal(y[t-k], 1)
+            end
+        end
+    end
+    cycle = @slic data begin
+        @scan begin
+            y[1:p] ~ normal(y[2], 1)
+            for t in (p+1):T
+                y[t] ~ normal(y[t-1], 1)
+            end
+        end
+    end
+    @test_throws "the loop starts at 4" stan_code(gap)
+    @test_throws "twice" stan_code(overlap)
+    @test_throws "reads before the setup" stan_code(lag)
+    @test_throws "reads its own current value" stan_code(cycle)
 end
