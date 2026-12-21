@@ -4,6 +4,23 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.118
+
+- **A `@juliacompat` result can fill a caller's array.** A method whose result
+  is a local bound once, at the top of its body, by `rep_vector`, `rep_array`
+  or `rep_matrix` of a number, and returned as that local, now also has a
+  `MutatingFunctions.apply!!(cache, f, args...)` method. That method runs the
+  same body with the fill writing into `cache` rather than a new array. A
+  caller that owns storage across calls, such as ReactiveKernels' non-allocating
+  preparation of a recipe whose operation is the method, uses it to reuse one
+  array instead of allocating on each call. The values match the ordinary
+  call, including the fill value in every entry the body leaves untouched. The
+  method fills `cache` only when it has the result's element type, dimensions
+  and size and shares no memory with an argument. Otherwise it returns the
+  ordinary result. A size known when the method compiles still gives a static
+  array. Calling the method itself still returns a new array. StanBlocks now
+  depends on MutatingFunctions.jl.
+
 ## v0.2.117
 
 - **`return_type_of` sees new definitions as soon as `slic_eval` returns.**
