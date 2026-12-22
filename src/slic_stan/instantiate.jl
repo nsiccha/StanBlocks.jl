@@ -461,10 +461,11 @@ stan_data(x::StanModel) = Dict([
 # `<x>_m`/`<x>_n`, a table's shared `<x>_nrow`, a ragged carrier's
 # `<x>_mem_n`/`<x>_ends_n`) from the resulting type — one path for every carrier,
 # present and future. Partly missing scan inputs have their own split below.
-_collect_data_entry!(d, s::StanExpr) =
-    (expr(s) isa Symbol && hasvalue(s) && (d[expr(s)] = getvalue(s)); nothing)
-_collect_data_entry!(d, s) = nothing
-_collect_derived_sizes!(d, st::StanType) = _foreach_declared_size(s -> _collect_data_entry!(d, s), st)
+# `names` holds the names the trace gave sizes whose default name was taken
+# (tracing.jl `_name_sizes!`).
+_collect_derived_sizes!(d, st::StanType, names) = _foreach_declared_size(st) do s
+    _is_named_size(s) && (d[get(names, expr(s), expr(s))] = getvalue(s))
+end
 
 # Every size a data type declares: its own entries, then each Stan tuple
 # component's, recursively — a ragged carrier's `mem`/`ends`, a table's columns,
@@ -476,6 +477,12 @@ _foreach_declared_size(f, st::StanType) = begin
     foreach(f, stan_size(st))
     foreach(at -> _foreach_declared_size(f, at), values(_tuple_component_types(st)))
     nothing
+end
+# `st` with each of those sizes replaced by `f(size)`.
+_map_declared_sizes(f, st::StanType) = begin
+    components = _tuple_component_types(st)
+    st = remake(st, map(f, stan_size(st))...)
+    isempty(components) ? st : remake(st; arg_types=map(at -> _map_declared_sizes(f, at), components))
 end
 # A Stan tuple's component types, in tuple order: a `NamedTuple` keyed by field
 # name, or a `Tuple` for a positional one.
@@ -506,10 +513,10 @@ _check_rebind_keys(x::StanModel, names; retraced=false) = begin
         "Check the model's data names. For precomputed columns, use the producer's ",
         "reprocessing step or bind the recomputed columns under their own names.")
 end
-_rebind_data_entries!(d, key, value) = begin
+_rebind_data_entries!(d, key, value, names) = begin
     st = stan_type(key, value)
     d[key] = getvalue(st)
-    _collect_derived_sizes!(d, st)
+    _collect_derived_sizes!(d, st, names)
     nothing
 end
 
@@ -528,8 +535,10 @@ error. A keyword that replaces data another bound value was computed from
     _check_rebind_keys(x, keys(kwargs))
     # A partly missing series is bound as its observed values and position
     # codes (missing_scans.jl).
+    size_names = _trace_field(x, :size_names, Dict{Symbol,Dict{Symbol,Symbol}}())
     for (key, value) in Iterators.flatten((pairs(kwargs), pairs(_missing_series_rebinds(x, kwargs))))
-        key in datakeys && _rebind_data_entries!(xkwargs, key, value)
+        key in datakeys &&
+            _rebind_data_entries!(xkwargs, key, value, get(size_names, key, Dict{Symbol,Symbol}()))
     end
     StanModel(x.meta, x.vars, merge(x.blocks, (;data=StanBlock(:data,OrderedDict([
         key=>StanExpr(expr(x), remake(type(x); value=get(xkwargs, key, getvalue(x))))

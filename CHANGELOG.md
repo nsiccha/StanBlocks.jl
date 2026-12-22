@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.122
+## v0.2.123
 
 - **A record with one component compiles.** `NamedTuple` data with one field, a
   one-element `Tuple` and a one-column table were declared `tuple(vector[n]) df;`.
@@ -15,6 +15,19 @@ breaking digit).
   input with the new `"encoding": "field"`.
 - **A helper can size a local from a one-field `@usertype`.** The local was
   declared `vector[dims(x.1)[1]]`, which reads a field Stan does not have.
+
+## v0.2.122
+
+- **Data and variables may be called `y_n` beside a vector `y`.** StanBlocks
+  declares the length of `y` as `y_n` (and the sizes of a matrix `x` as `x_m`
+  and `x_n`). Trials `y_n` beside successes `y` were refused as two bindings of
+  one data variable, and a parameter or local called `y_n` gave a program stanc
+  rejects. The generated size is now `y_n_1` when the model binds or writes
+  `y_n` itself. Models without such a name are unchanged.
+- **A scalar `y_n` you bind stays yours when it equals `length(y)`.** The two
+  shared one variable, so rebinding `y` on a traced model silently replaced your
+  `y_n`, even one given in the same call. It is now a required input of its own.
+  Code that relied on `y_n` following `y` has to rebind both.
 
 ## v0.2.121
 

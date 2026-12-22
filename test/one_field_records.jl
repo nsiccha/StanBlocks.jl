@@ -39,6 +39,16 @@ its JSON holds the component's value with no object around it.
     @test data_json(table) == Dict("df" => [1, 2], "df_nrow" => 2, "y" => [0.1, 0.2], "y_n" => 2)
     @test data_json(stan_model(table)(; df = [(grp = 2,), (grp = 1,), (grp = 1,)], y = [0.1, 0.2, 0.3]))["df"] == [2, 1, 1]
 
+    # A size whose default name the author uses is renamed there too.
+    taken = @slic (; df = (; age = [1.0, 2.0, 3.0]), df_age_n = 2.0) begin
+        b ~ normal(0, df_age_n)
+        df.age ~ normal(b, 1)
+    end
+    @test occursin("vector[df_age_n_1] df;", stan_block(stan_code(taken), "data"))
+    @test stanc_compiles(taken)
+    @test data_json(stan_model(taken)(; df = (; age = [4.0, 5.0]))) ==
+        Dict("df" => [4.0, 5.0], "df_age_n_1" => 2, "df_age_n" => 2.0)
+
     # Nesting: only the one-component levels disappear.
     nested = @slic (; df = (; deep = (; X = [1.0 2.0; 3.0 4.0; 5.0 6.0])), rec = (; one = (; r = [[1.0], [2.0, 3.0]]), k = 2.0)) begin
         b ~ normal(0, rec.k; n = 2)
