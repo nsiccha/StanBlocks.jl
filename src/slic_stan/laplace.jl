@@ -303,9 +303,9 @@ _laplace_options(name, options, n, mean; info) = begin
 end
 
 # The do block as it replays in generated quantities: the argument names the
-# latent itself there.
+# latent itself there. The latent is a vector, never a function the block calls.
 _laplace_replay_block(name, arg, stmts) =
-    Expr(:block, (_subst_syms(s.stmt, Dict(arg => name)) for s in stmts)...)
+    Expr(:block, (_subst_syms(s.stmt, Dict(arg => name), nothing, false) for s in stmts)...)
 # A raw `lhs ~ laplace_marginal(…) do arg … end` statement with `f` applied to
 # each statement of its do block; any other statement unchanged. Lets a pass
 # over a plate body's raw statements reach the observations inside the block.

@@ -43,31 +43,41 @@ _lhs_root(x, through=(:(::), :ref)) = nothing
 # The statements of a `begin … end` block; any other expression is one statement.
 _block_statements(b) = Meta.isexpr(b, :block) ? b.args : Any[b]
 
-# Every name raw syntax spells, whether it binds, reads or calls it.
-_syntax_names(x) = _syntax_names!(Set{Symbol}(), x)
-_syntax_names!(names, x) = names
-_syntax_names!(names, x::Symbol) = push!(names, x)
-_syntax_names!(names, x::Expr) = foldl(_syntax_names!, x.args; init=names)
-_syntax_names!(names, x::CanonicalExpr) =
-    foldl(_syntax_names!, values(x.kwargs); init=foldl(_syntax_names!, x.args; init=names))
+# Every name raw syntax spells, whether it binds, reads or calls it. `refs` counts the
+# names of `GlobalRef`s too, which macro expansion leaves for the names a macro writes.
+_syntax_names(x, refs=false) = _syntax_names!(Set{Symbol}(), x, refs)
+_syntax_names!(names, x, refs=false) = names
+_syntax_names!(names, x::Symbol, refs=false) = push!(names, x)
+_syntax_names!(names, x::GlobalRef, refs=false) = refs ? push!(names, x.name) : names
+_syntax_names!(names, x::Expr, refs=false) = (foreach(a -> _syntax_names!(names, a, refs), x.args); names)
+_syntax_names!(names, x::CanonicalExpr, refs=false) = begin
+    foreach(a -> _syntax_names!(names, a, refs), x.args)
+    foreach(a -> _syntax_names!(names, a, refs), values(x.kwargs))
+    names
+end
 
 # Raw syntax with its names replaced through `m`: by another name (a renamed cell or
 # inline local) or by a value (an `@inline` argument). A keyword or named-tuple
 # label names an input, not a binding of this scope, so only its value is replaced;
 # the shorthand `f(; x)` keeps its label too. Where the function's `vararg` is
-# splatted (`args...`), the call receives its values as separate arguments.
-_subst_syms(x, m, vararg=nothing) = x
-_subst_syms(x::Symbol, m, vararg=nothing) = get(m, x, x)
-_subst_syms(x::Expr, m, vararg=nothing) = begin
-    x.head === :kw && return Expr(:kw, x.args[1], _subst_syms(x.args[2], m, vararg))
+# splatted (`args...`), the call receives its values as separate arguments. Without
+# `callees`, a called name stays: `m` replaces a plain value, and calling its name
+# means the function (`y ~ beta(a, b)` beside a latent `beta`).
+_subst_syms(x, m, vararg=nothing, callees=true) = x
+_subst_syms(x::Symbol, m, vararg=nothing, callees=true) = get(m, x, x)
+_subst_syms(x::Expr, m, vararg=nothing, callees=true) = begin
+    x.head === :kw && return Expr(:kw, x.args[1], _subst_syms(x.args[2], m, vararg, callees))
+    called = x.head === :call || Meta.isexpr(x, :., 2) && Meta.isexpr(x.args[2], :tuple)
     args = Any[]
-    for a in x.args
+    for (i, a) in enumerate(x.args)
         if vararg !== nothing && Meta.isexpr(a, :..., 1) && a.args[1] === vararg
             append!(args, m[vararg])
         elseif x.head === :parameters && a isa Symbol
-            push!(args, Expr(:kw, a, _subst_syms(a, m, vararg)))
+            push!(args, Expr(:kw, a, _subst_syms(a, m, vararg, callees)))
+        elseif i == 1 && called && !callees && a isa Symbol
+            push!(args, a)
         else
-            push!(args, _subst_syms(a, m, vararg))
+            push!(args, _subst_syms(a, m, vararg, callees))
         end
     end
     Expr(x.head, args...)

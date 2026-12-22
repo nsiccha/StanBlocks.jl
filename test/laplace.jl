@@ -501,3 +501,49 @@ time, each naming what to write instead.
     @test occursin("which `laplace_marginal` integrates out of the model block", later)
     @test occursin("Observe `w` inside the do block of `u`", later)
 end
+
+"""
+The do block names its latent itself, and generated quantities replay the block with
+the latent's own name in its place. `f(X; u)` is `f(X; u = u)`: only the value is the
+latent, so the replay must keep the keyword `u` of the function it calls.
+"""
+@testitem "slic: a laplace_marginal block passes its latent as a shorthand keyword" tags=[:slic, :laplace, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    @deffun lm_linear(X::matrix[m, n]; u::vector[n])::vector[m] = X * u
+    rng = Xoshiro(1)
+    X = randn(rng, 12, 4); y = randn(rng, 12)
+    short = @slic (; y, X, k=4) begin
+        tau ~ exponential(1.0)
+        z::vector[k] ~ laplace_marginal(normal(0.0, tau)) do u
+            y ~ normal(lm_linear(X; u), 1.0)
+        end
+    end
+    long = @slic (; y, X, k=4) begin
+        tau ~ exponential(1.0)
+        z::vector[k] ~ laplace_marginal(normal(0.0, tau)) do u
+            y ~ normal(lm_linear(X; u = u), 1.0)
+        end
+    end
+    @test stan_code(short) == stan_code(long)
+    @test stanc_compiles(short)
+end
+
+"""
+The replay replaces the block's name for the latent wherever it is read, also in a
+broadcast call, but not where the same name is called: `beta(a, b)` is the family
+beside a latent named `beta`.
+"""
+@testitem "slic: a laplace_marginal replay renames the latent and no function" tags=[:slic, :laplace, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles, stan_block
+    rng = Xoshiro(1)
+    X = randn(rng, 12, 4); y = rand(rng, 12)
+    model = @slic (; y, X, k=4) begin
+        tau ~ exponential(1.0)
+        z::vector[k] ~ laplace_marginal(normal(0.0, tau)) do beta
+            y ~ beta(exp.(X * beta), 2.0)
+        end
+    end
+    gq = stan_block(stan_code(model), "generated quantities")
+    @test occursin("beta_lpdfs(y, exp((X * z)), 2.0)", gq)
+    @test stanc_compiles(model)
+end

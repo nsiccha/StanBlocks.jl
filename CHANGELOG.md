@@ -16,7 +16,6 @@ breaking digit).
   `int`, and the size now reads that.
 - **`f(; x)` keeps its keyword in an `@inline` body and a `laplace_marginal`
   block.** Replacing the argument or latent `x` replaced the keyword's name too.
-- **A sampling family stored in a module can be named as `M.family`.**
 
 ## v0.2.120
 

@@ -51,14 +51,12 @@ _try_symbol_lookup(x::Symbol; info, callee::Bool=false) = begin
         parameter === nothing || return parameter
     end
     _is_builtin_name(x) && return getproperty(builtin, x)
-    mod = get_module(info)
-    if isdefined(mod, x)
+    for mod in (get_module(info), Main)
+        isdefined(mod, x) || continue
         rv = _resolve_module_value(getproperty(mod, x))
-        rv === nothing || return rv
-    end
-    if mod !== Main && isdefined(Main, x)
-        rv = _resolve_module_value(getproperty(Main, x))
-        rv === nothing || return rv
+        # Two modules can hold different value families under one name, so a
+        # reference to one is read from its own module (`_globalref_value`).
+        rv === nothing || rv isa _ValueCallable || return rv
     end
     nothing
 end
@@ -5035,7 +5033,7 @@ end
 # call are eligible. A later, separate plate pass may vectorise one whole direct
 # multivariate sample after discovery has proved its cell type.
 _plate_is_invariant(x, varying) =
-    isdisjoint(_syntax_names(x), varying) && !_plate_mentions_rng(x)
+    isdisjoint(_syntax_names(x, true), varying) && !_plate_mentions_rng(x)
 # A random draw is never cell-invariant, whatever its arguments read: lifting
 # `normal_rng(mu0, 1.0)` out of the loop would turn one independent draw per cell
 # into a single shared draw (snag `rng-draw-read-by-9ad81a23`). Deterministic

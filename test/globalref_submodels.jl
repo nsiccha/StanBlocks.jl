@@ -73,27 +73,27 @@ Snag `globalref-submod-4e508e79`, reported by a downstream module.
 end
 
 """
-A module can hold a sampling family as a value (`ValueFamily`). Naming it through
-its module, as `M.family` or a `GlobalRef`, is the same family as its bare name; it
-used to reach the lookup for native functions, which has no method for a value.
+A module can hold a sampling family as a value (`ValueFamily`), and two modules can
+hold different ones under the same name. A `GlobalRef` names the one in its own
+module, also when the model's module binds another.
 """
-@testitem "slic: a value family is found through its module" tags=[:slic, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
-    library = Module(gensym(:FamilyLibrary))
-    Core.eval(library, :(using StanBlocks))
-    Core.eval(library, :(const located = $(ValueFamily(:located, :lpdf,
-        :(located_lpdf(y::real, mu::real)::real = normal_lpdf(y, mu, 1.0)),
-        :(located_lpdfs(y::real, mu::real)::real = normal_lpdf(y, mu, 1.0)),
-        :(located_rng(mu::real)::real = normal_rng(mu, 1.0)), @__MODULE__))))
-    model_module = Module(gensym(:FamilyModel))
-    Core.eval(model_module, :(using StanBlocks))
-    Core.eval(model_module, :(const Library = $library))
-    Core.eval(model_module, :(const located = $(library.located)))
-    code(family) = stan_code(StanBlocks.SlicModel(
-        Expr(:block, :(mu ~ std_normal()), :(y ~ $family(mu))),
+@testitem "slic: a GlobalRef to a value family names its own module's family" tags=[:slic, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    family(scale) = ValueFamily(:located, :lpdf,
+        :(located_lpdf(y::real, mu::real)::real = normal_lpdf(y, mu, $scale)),
+        :(located_lpdfs(y::real, mu::real)::real = normal_lpdf(y, mu, $scale)),
+        :(located_rng(mu::real)::real = normal_rng(mu, $scale)), @__MODULE__)
+    holder(name, scale) = begin
+        mod = Module(gensym(name))
+        Core.eval(mod, :(using StanBlocks))
+        Core.eval(mod, :(const located = $(family(scale))))
+        mod
+    end
+    library, model_module = holder(:Library, 1.25), holder(:ModelModule, 2.5)
+    code(callee) = stan_code(StanBlocks.SlicModel(
+        Expr(:block, :(mu ~ std_normal()), :(y ~ $callee(mu))),
         Dict{Symbol,Any}(:y => 0.5), model_module,
     ))
-    bare = code(:located)
-    @test occursin("located", bare)
-    @test code(GlobalRef(library, :located)) == bare
-    @test code(:(Library.located)) == bare
+    @test occursin("2.5", code(:located))
+    @test code(GlobalRef(library, :located)) == code(library.located)
+    @test occursin("1.25", code(GlobalRef(library, :located)))
 end
