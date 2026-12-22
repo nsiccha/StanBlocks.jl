@@ -16,6 +16,9 @@ breaking digit).
   `int`, and the size now reads that.
 - **`f(; x)` keeps its keyword in an `@inline` body and a `laplace_marginal`
   block.** Replacing the argument or latent `x` replaced the keyword's name too.
+- **A `laplace_marginal` block can read its latent in a dotted call.**
+  `y ~ gamma(exp.(X * u), 2.0)` failed with "Could not find u", because generated
+  quantities did not put the latent in place of `u` there.
 
 ## v0.2.120
 
