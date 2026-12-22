@@ -51,11 +51,10 @@ _missing_series(::Any) = nothing
 # The names §14 rewrites: a top-level `y ~ dist(…)` observing `y` whole
 # (`_try_expand_missing_stmt`).
 _elementwise_missing_lhs(raw_body) = begin
-    stmts = Meta.isexpr(raw_body, :block) ? raw_body.args : Any[raw_body]
     names = Set{Symbol}()
-    for s in stmts
-        (Meta.isexpr(s, :call) && length(s.args) >= 3 && s.args[1] === :~ &&
-            s.args[2] isa Symbol && Meta.isexpr(s.args[3], :call)) && push!(names, s.args[2])
+    for s in _block_statements(raw_body)
+        _is_tilde_stmt(s) && s.args[2] isa Symbol && Meta.isexpr(s.args[3], :call) &&
+            push!(names, s.args[2])
     end
     names
 end
@@ -90,7 +89,7 @@ _register_missing_series!(data, info; exclude) = begin
         end
         names = (; obs=Symbol(key, :_obs), codes=Symbol(key, :_ii), mis=Symbol(key, :_mis),
             mis_n=Symbol(key, :_mis_n), head=Symbol(key, :__h))
-        for n in (values(names)..., Symbol(key, :_gen), Symbol(key, :_obs_likelihood))
+        for n in (values(names)..., _gen_twin_name(key), _likelihood_twin_name(names.obs))
             n in keys(data) && error(
                 "`", key, "` holds `missing` entries, so the program names `", n, "` itself, ",
                 "but `", n, "` is already a data input. Rename that input.")
@@ -168,8 +167,7 @@ _missing_series_prelude(raw_body, series; info) = begin
         end
         push!(stmts, Expr(:call, _ragged_scratch_assign, Expr(:(=), ms.head, rhs)))
     end
-    body = Meta.isexpr(raw_body, :block) ? raw_body.args : Any[raw_body]
-    Expr(:block, stmts..., body...)
+    Expr(:block, stmts..., _block_statements(raw_body)...)
 end
 
 # ── The scan rewrite (`_observed_scan_shadow`) ───────────────────────────────
@@ -202,7 +200,7 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
         _plate_bind_local!(info, ms.obs, obsv[y])
     end
     flatk(o) = begin
-        o.ragged && return _ragged_offset(:(ragged_start($(o.name).ends, $(only(o.cell)))), o.step)
+        o.ragged && return _ragged_entry_index(:($(o.name).ends), only(o.cell), o.step)
         isempty(o.cell) || error(label, ": `", o.name, "` holds `missing` entries; a series read in ",
             "a plate cell is supported as nested vectors (`ys[p]`), not as a matrix column.")
         o.step
@@ -228,13 +226,13 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
     headify(e) = mapref(e, o -> Expr(:ref, head[o.name], flatk(o)), identity)
     cmpify(e) = mapref(e, o -> Expr(:ref, cmp[o.name], flatk(o)),
         n -> n in replayed ? Symbol(n, :__cmp) : n)
-    reads_missing(s) = any(r -> haskey(partly, r.name), refs!(Any[], _annotated_rhs(s)))
+    reads_missing(s) = any(r -> haskey(partly, r.name), refs!(Any[], _stmt_rhs(s)))
     model(s) = begin
         o = obs_lhs(s)
         if o !== nothing && haskey(partly, o.name)
             ms = partly[o.name]
             c = code(o); k = flatk(o)
-            law = headify(_annotated_rhs(s))
+            law = headify(_stmt_rhs(s))
             lhs = ms.ragged ? Expr(:ref, Expr(:., obsv[o.name], QuoteNode(:mem)), c) : Expr(:ref, obsv[o.name], c)
             out = Any[Expr(:call, _scan_guard, :($c > 0), Expr(:call, :~, lhs, law))]
             ms.n_mis > 0 && push!(out, Expr(:call, _scan_guard, :($c < 0),
@@ -242,8 +240,8 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
             return out
         end
         reads_missing(s) || return Any[flatten(s)]
-        name = first(r.name for r in refs!(Any[], _annotated_rhs(s)) if haskey(partly, r.name))
-        (s isa Expr && s.head === :(=) && _annotated_untyped(s.args[1]) isa Symbol) || error(
+        name = first(r.name for r in refs!(Any[], _stmt_rhs(s)) if haskey(partly, r.name))
+        (s isa Expr && s.head === :(=) && _untyped_lhs(s.args[1]) isa Symbol) || error(
             label, ": `", s, "` reads `", name, "`, which holds `missing` entries. Only the ",
             "observations of a partly missing series, and per-step `=` locals they read, may read it ",
             "back yet: its missing entries have no value where this statement runs.")
@@ -254,10 +252,10 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
         if o !== nothing && haskey(partly, o.name)
             c = code(o); k = flatk(o)
             return Any[Expr(:call, _scan_pick, :($c != 0), Expr(:ref, cmp[o.name], k),
-                Expr(:ref, head[o.name], k), cmpify(_annotated_rhs(s)))]
+                Expr(:ref, head[o.name], k), cmpify(_stmt_rhs(s)))]
         end
         if s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed
-            lhs = _annotated_untyped(s.args[1])
+            lhs = _untyped_lhs(s.args[1])
             lhs isa Symbol || error(
                 label, ": `", s, "` fills an array that the observations of a partly missing series ",
                 "read back; write it as a per-step local (`", _scan_stmt_lhs_name(s), " = …`, read at ",
@@ -400,9 +398,7 @@ _loop_distribution_stmts(x::CanonicalExpr{typeof(_scan_pick)}, ::Val{:generated_
 # own twin draws: a bounded law truncated, a censored one clamped.
 _pick_if(x) = begin
     cond, lhs, value, law = x.args
-    ct = center_type(lhs)
-    token = StanExpr(ct, StanType(types.tokenof{ct}, stan_size(lhs); value=ct, qual=:data))
-    draw = rng_expr(token, _normalised_truncation(law; observed=true))
+    draw = rng_expr(_shape_token(lhs), _normalised_truncation(law; observed=true))
     target = StanExpr(expr(lhs), remake(type(lhs); value=missing, qual=:quantities))
     CanonicalExpr(:if, cond, CanonicalExpr(:block, CanonicalExpr(:(=), target, value)),
         CanonicalExpr(:block, CanonicalExpr(:(=), target, draw)))
@@ -418,7 +414,7 @@ _push_missing_completed_decl!(b, name::Symbol; info) = begin
     push!(context.missing_declared, name)
     cmp = context.missing_completed[name]
     t = remake(type(cmp); value=missing, qual=:quantities)
-    push!(b, StanExpr(CanonicalExpr(:(::), StanExpr(name, t)), t); info)
+    push!(b, _declaration(StanExpr(name, t)); info)
     nothing
 end
 distribute!(x::CanonicalExpr{typeof(_scan_guard)}; info) = begin

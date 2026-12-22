@@ -12,7 +12,7 @@ end
 _display_docstring(x::StanModel) = string(get(meta(x), :docstring, ""))
 
 _display_slic_inputs(x::SlicModel) = [
-    (name=key, declaration=sprint(summary, value), semantics="bound")
+    (key, sprint(summary, value))
     for (key, value) in pairs(data(x)) if key !== :docstring
 ]
 
@@ -65,6 +65,13 @@ _display_output_semantics(output) = begin
     output.groups === nothing ? role : string(role, " in ", length(output.groups), " outer groups")
 end
 
+# The inputs and outputs of `_display_traced_parts` as the rows a display prints:
+# `(name, declaration, semantics)`.
+_display_tables(parts) = map((; inputs=(parts.inputs, _display_input_semantics),
+        outputs=(parts.outputs, _display_output_semantics))) do (rows, semantics)
+    [(row.name, _display_declaration(row.type, row.size, row.constraints), semantics(row)) for row in rows]
+end
+
 # The semantic half of `stan_descriptor`, intentionally excluding its stable id:
 # deriving that id requires `stan_code`. These helpers inspect only the already-
 # traced blocks and are therefore safe for default display.
@@ -101,15 +108,19 @@ function _display_print_docstring(io::IO, docstring)
     _display_print_indented(io, docstring, "    ")
 end
 
+function _display_print_plain_rows(io::IO, title, rows)
+    print(io, "\n  ", title, ": ", length(rows))
+    for (name, declaration, semantics...) in rows
+        print(io, "\n    ", name, " :: ", declaration, map(s -> string("  ", s), semantics)...)
+    end
+end
+
 function _display_print_slic_plain(io::IO, x::SlicModel)
     inputs = _display_slic_inputs(x)
     source = _display_source(x)
     print(io, "SlicModel (untraced)\n  module: ", x.mod)
     _display_print_docstring(io, _display_docstring(x))
-    print(io, "\n  bound inputs: ", length(inputs))
-    for input in inputs
-        print(io, "\n    ", input.name, " :: ", input.declaration)
-    end
+    _display_print_plain_rows(io, "bound inputs", inputs)
     print(io, "\n  declaration: ", _display_statement_count(model(x)), " top-level statement(s)\n")
     _display_print_indented(io, source, "    ")
     print(io, "\n  Stan source: call stan_code(model) explicitly (this will trace the declaration)")
@@ -122,18 +133,9 @@ function _display_print_stan_plain(io::IO, x::StanModel)
     name === nothing || print(io, " `", name, "`")
     print(io, " (traced)")
     _display_print_docstring(io, _display_docstring(x))
-    print(io, "\n  inputs: ", length(parts.inputs))
-    for input in parts.inputs
-        print(io, "\n    ", input.name, " :: ",
-            _display_declaration(input.type, input.size, input.constraints),
-            "  ", _display_input_semantics(input))
-    end
-    print(io, "\n  outputs: ", length(parts.outputs))
-    for output in parts.outputs
-        print(io, "\n    ", output.name, " :: ",
-            _display_declaration(output.type, output.size, output.constraints),
-            "  ", _display_output_semantics(output))
-    end
+    tables = _display_tables(parts)
+    _display_print_plain_rows(io, "inputs", tables.inputs)
+    _display_print_plain_rows(io, "outputs", tables.outputs)
     print(io, "\n  operations: ", join(parts.operations, ", "))
     print(io, "\n  blocks:")
     for item in parts.blocks
@@ -160,6 +162,7 @@ Base.show(io::IO, x::StanModel) = begin
 end
 Base.show(io::IO, ::MIME"text/plain", x::StanModel) = _display_print_stan_plain(io, x)
 
+const _DISPLAY_COLUMNS = ("Name", "Declaration", "Semantics")
 _display_markdown_cell(x) = replace(string(x), "\\" => "\\\\", "|" => "\\|", "\n" => "<br>")
 
 function _display_markdown_fence(source)
@@ -184,18 +187,23 @@ function _display_print_markdown_doc(io::IO, docstring)
     end
 end
 
+# A table whose rows are `(name, declaration[, semantics])`.
+function _display_print_markdown_rows(io::IO, title, columns, rows)
+    print(io, "\n#### ", title, "\n\n| ", join(columns, " | "), " |\n|", repeat(" --- |", length(columns)), "\n")
+    for (name, declaration, semantics...) in rows
+        print(io, "| `", _display_markdown_cell(name), "` | `", _display_markdown_cell(declaration), "` |",
+            map(s -> string(" ", _display_markdown_cell(s), " |"), semantics)..., "\n")
+    end
+    isempty(rows) && print(io, "|", repeat(" — |", length(columns) - 1), " _none_ |\n")
+end
+
 function _display_print_slic_markdown(io::IO, x::SlicModel)
     inputs = _display_slic_inputs(x)
     source = _display_source(x)
     fence = _display_markdown_fence(source)
     print(io, "### SlicModel\n\n`untraced` · module `", x.mod, "`\n")
     _display_print_markdown_doc(io, _display_docstring(x))
-    print(io, "\n#### Bound inputs\n\n| Name | Julia binding |\n| --- | --- |\n")
-    for input in inputs
-        print(io, "| `", _display_markdown_cell(input.name), "` | `",
-            _display_markdown_cell(input.declaration), "` |\n")
-    end
-    isempty(inputs) && print(io, "| — | _none_ |\n")
+    _display_print_markdown_rows(io, "Bound inputs", ("Name", "Julia binding"), inputs)
     print(io, "\n#### Model declaration\n\n", fence, "julia\n", source, "\n", fence,
         "\n\n_Stan source is generated only when you call `stan_code(model)` explicitly; ",
         "that call traces this declaration._\n")
@@ -208,20 +216,9 @@ function _display_print_stan_markdown(io::IO, x::StanModel)
     name === nothing || print(io, " `", _display_markdown_cell(name), "`")
     print(io, "\n\n`traced`\n")
     _display_print_markdown_doc(io, _display_docstring(x))
-    print(io, "\n#### Inputs\n\n| Name | Declaration | Semantics |\n| --- | --- | --- |\n")
-    for input in parts.inputs
-        print(io, "| `", _display_markdown_cell(input.name), "` | `",
-            _display_markdown_cell(_display_declaration(input.type, input.size, input.constraints)),
-            "` | ", _display_markdown_cell(_display_input_semantics(input)), " |\n")
-    end
-    isempty(parts.inputs) && print(io, "| — | — | _none_ |\n")
-    print(io, "\n#### Outputs\n\n| Name | Declaration | Semantics |\n| --- | --- | --- |\n")
-    for output in parts.outputs
-        print(io, "| `", _display_markdown_cell(output.name), "` | `",
-            _display_markdown_cell(_display_declaration(output.type, output.size, output.constraints)),
-            "` | ", _display_markdown_cell(_display_output_semantics(output)), " |\n")
-    end
-    isempty(parts.outputs) && print(io, "| — | — | _none_ |\n")
+    tables = _display_tables(parts)
+    _display_print_markdown_rows(io, "Inputs", _DISPLAY_COLUMNS, tables.inputs)
+    _display_print_markdown_rows(io, "Outputs", _DISPLAY_COLUMNS, tables.outputs)
     print(io, "\n#### Operations\n\n",
         join((string("`", operation, "`") for operation in parts.operations), " · "),
         "\n\n#### Stan blocks\n\n| Block | Items |\n| --- | ---: |\n")
@@ -253,25 +250,30 @@ function _display_print_html_doc(io::IO, docstring)
         _display_html_doc(docstring), "</p></section>")
 end
 
+# The `section` of a model page listing its `kind` rows, `(name, declaration[, semantics])`.
+function _display_print_html_rows(io::IO, section, title, kind, columns, rows)
+    print(io, "<section class=\"stanblocks-", section, "\"><h4>", title, "</h4>")
+    if isempty(rows)
+        print(io, "<p class=\"stanblocks-empty\">None</p></section>")
+        return
+    end
+    print(io, "<table><thead><tr>", map(c -> string("<th>", c, "</th>"), columns)..., "</tr></thead><tbody>")
+    for (name, declaration, semantics...) in rows
+        label = _display_html_escape(name)
+        print(io, "<tr data-stanblocks-", kind, "=\"", label, "\"><th scope=\"row\"><code>", label,
+            "</code></th><td><code>", _display_html_escape(declaration), "</code></td>",
+            map(s -> string("<td>", _display_html_escape(s), "</td>"), semantics)..., "</tr>")
+    end
+    print(io, "</tbody></table></section>")
+end
+
 function _display_print_slic_html(io::IO, x::SlicModel)
     inputs = _display_slic_inputs(x)
     _display_print_html_header(io, "slic-model", "untraced", "SlicModel",
         string(" · module <code>", _display_html_escape(x.mod), "</code>"))
     _display_print_html_doc(io, _display_docstring(x))
-    print(io, "<section class=\"stanblocks-inputs\"><h4>Bound inputs</h4>")
-    if isempty(inputs)
-        print(io, "<p class=\"stanblocks-empty\">None</p>")
-    else
-        print(io, "<table><thead><tr><th>Name</th><th>Julia binding</th></tr></thead><tbody>")
-        for input in inputs
-            print(io, "<tr data-stanblocks-input=\"", _display_html_escape(input.name),
-                "\"><th scope=\"row\"><code>", _display_html_escape(input.name),
-                "</code></th><td><code>", _display_html_escape(input.declaration),
-                "</code></td></tr>")
-        end
-        print(io, "</tbody></table>")
-    end
-    print(io, "</section><section class=\"stanblocks-declaration\"><h4>Model declaration</h4>",
+    _display_print_html_rows(io, "inputs", "Bound inputs", "input", ("Name", "Julia binding"), inputs)
+    print(io, "<section class=\"stanblocks-declaration\"><h4>Model declaration</h4>",
         "<pre><code class=\"language-julia\">", _display_html_escape(_display_source(x)),
         "</code></pre></section><footer class=\"stanblocks-model-footer\">Stan source is ",
         "generated only by an explicit <code>stan_code(model)</code> call; that call traces ",
@@ -284,37 +286,10 @@ function _display_print_stan_html(io::IO, x::StanModel)
     _display_print_html_header(io, "stan-model", "traced", "StanModel",
         name === nothing ? "" : string(" · <code>", _display_html_escape(name), "</code>"))
     _display_print_html_doc(io, _display_docstring(x))
-    print(io, "<section class=\"stanblocks-inputs\"><h4>Inputs</h4>")
-    if isempty(parts.inputs)
-        print(io, "<p class=\"stanblocks-empty\">None</p>")
-    else
-        print(io, "<table><thead><tr><th>Name</th><th>Declaration</th><th>Semantics</th></tr></thead><tbody>")
-        for input in parts.inputs
-            print(io, "<tr data-stanblocks-input=\"", _display_html_escape(input.name),
-                "\"><th scope=\"row\"><code>", _display_html_escape(input.name),
-                "</code></th><td><code>",
-                _display_html_escape(_display_declaration(input.type, input.size, input.constraints)),
-                "</code></td><td>", _display_html_escape(_display_input_semantics(input)),
-                "</td></tr>")
-        end
-        print(io, "</tbody></table>")
-    end
-    print(io, "</section><section class=\"stanblocks-outputs\"><h4>Outputs</h4>")
-    if isempty(parts.outputs)
-        print(io, "<p class=\"stanblocks-empty\">None</p>")
-    else
-        print(io, "<table><thead><tr><th>Name</th><th>Declaration</th><th>Semantics</th></tr></thead><tbody>")
-        for output in parts.outputs
-            print(io, "<tr data-stanblocks-output=\"", _display_html_escape(output.name),
-                "\"><th scope=\"row\"><code>", _display_html_escape(output.name),
-                "</code></th><td><code>",
-                _display_html_escape(_display_declaration(output.type, output.size, output.constraints)),
-                "</code></td><td>", _display_html_escape(_display_output_semantics(output)),
-                "</td></tr>")
-        end
-        print(io, "</tbody></table>")
-    end
-    print(io, "</section><section class=\"stanblocks-operations\"><h4>Operations</h4><ul>")
+    tables = _display_tables(parts)
+    _display_print_html_rows(io, "inputs", "Inputs", "input", _DISPLAY_COLUMNS, tables.inputs)
+    _display_print_html_rows(io, "outputs", "Outputs", "output", _DISPLAY_COLUMNS, tables.outputs)
+    print(io, "<section class=\"stanblocks-operations\"><h4>Operations</h4><ul>")
     for operation in parts.operations
         print(io, "<li data-stanblocks-operation=\"", _display_html_escape(operation),
             "\"><code>", _display_html_escape(operation), "</code></li>")

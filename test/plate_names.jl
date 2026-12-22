@@ -154,3 +154,16 @@ must not be bound before it.
         end
     end)
 end
+
+"""
+A name a macro writes reaches the cell body as a `GlobalRef`, and resolves to the
+cell's binding of that name first. An expression that reads one is per cell, so it
+must not be lifted out of the loop (`_plate_hoist_invariants`).
+"""
+@testitem "slic: a macro's reference to a cell name counts as varying" tags=[:slic, :plate, :regression] begin
+    using StanBlocks
+    invariant(x) = StanBlocks._plate_is_invariant(x, Set([:a]))
+    @test invariant(:(exp(b)))
+    @test !invariant(:(exp(a)))
+    @test !invariant(:(exp($(GlobalRef(@__MODULE__, :a)))))
+end

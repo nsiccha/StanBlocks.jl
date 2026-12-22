@@ -136,11 +136,8 @@ _slic_bundle_udf_definition(metadata::NamedTuple, index, source_part) = begin
     lowered
 end
 
-_slic_bundle_with_source_part(x, _source_part) = x
-_slic_bundle_with_source_part(x::LineNumberNode, source_part) =
-    LineNumberNode(x.line, source_part)
-_slic_bundle_with_source_part(x::Expr, source_part) =
-    Expr(x.head, map(arg -> _slic_bundle_with_source_part(arg, source_part), x.args)...)
+_slic_bundle_with_source_part(x, source_part) =
+    _map_line_nodes(lnn -> LineNumberNode(lnn.line, source_part), x)
 _slic_bundle_with_source_part(x::SlicModel, source_part) = begin
     body = _slic_bundle_with_source_part(model(x), source_part)
     body = Meta.isexpr(body, :block) ?

@@ -90,7 +90,7 @@ function _family_support(f, args)
     # result must not become a scalar-real certificate here.
     if center_type(rt) === types.anything && !haskey(support, :type)
         scalar = kind === :discrete ? types.int : types.real
-        token = StanExpr(scalar, StanType(types.tokenof{scalar}; value=scalar, qual=:data))
+        token = _type_token(scalar)
         rt = type(_scalar_rng_expr(token, CanonicalExpr(rng_expr(f), actuals...), context))
     end
     ct = _unwrap_type_kwarg(get(support, :type, center_type(rt)))

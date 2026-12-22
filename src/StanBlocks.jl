@@ -134,12 +134,12 @@ function diagnostic(err::Base.Meta.ParseError; source_part=nothing, line_offset=
 end
 
 _source_file_missing(file) = file === :none || string(file) == "none"
-_inherit_source_file(x, _source) = x
-_inherit_source_file(x::LineNumberNode, source::LineNumberNode) =
-    _source_file_missing(x.file) && !_source_file_missing(source.file) ?
-        LineNumberNode(x.line, source.file) : x
-_inherit_source_file(x::Expr, source::LineNumberNode) =
-    Expr(x.head, map(arg -> _inherit_source_file(arg, source), x.args)...)
+# Raw syntax with `f` applied to each of its line nodes.
+_map_line_nodes(f, x) = x
+_map_line_nodes(f, x::LineNumberNode) = f(x)
+_map_line_nodes(f, x::Expr) = Expr(x.head, map(arg -> _map_line_nodes(f, arg), x.args)...)
+_inherit_source_file(x, source::LineNumberNode) = _source_file_missing(source.file) ? x :
+    _map_line_nodes(l -> _source_file_missing(l.file) ? LineNumberNode(l.line, source.file) : l, x)
 
 _first_source_lnn(::Any) = nothing
 _first_source_lnn(x::LineNumberNode) = x
@@ -162,13 +162,14 @@ end
 
 _stack_lnn(item::Tuple) = length(item) >= 2 && item[2] isa LineNumberNode ? item[2] : nothing
 _stack_lnn(_) = nothing
+# Where a failure may have happened, most specific first. `current` advances
+# while tracing inside a named submodel / @deffun body, whereas an outer
+# expression-stack entry still points at the parent call: prefer the active child
+# location, then fall back through the stack.
+_lnn_candidates(expr_stack, current) =
+    Any[current; [_stack_lnn(item) for item in Iterators.reverse(expr_stack)]]
 function _diagnostic_lnn(expr_stack, current, fallback)
-    # `current` advances while tracing inside a named submodel / @deffun body,
-    # whereas an outer expression-stack entry still points at the parent call.
-    # Prefer the active child location, then fall back through the stack.
-    candidates = Any[current]
-    append!(candidates, (_stack_lnn(item) for item in Iterators.reverse(expr_stack)))
-    push!(candidates, fallback)
+    candidates = push!(_lnn_candidates(expr_stack, current), fallback)
     line_lnn = findfirst(x -> x isa LineNumberNode && x.line > 0, candidates)
     file_lnn = findfirst(x -> x isa LineNumberNode && !_source_file_missing(x.file), candidates)
     line = line_lnn === nothing ? 0 : candidates[line_lnn].line
@@ -178,9 +179,7 @@ end
 function _diagnostic_lnn_for_source(expr_stack, current, fallback)
     fallback isa LineNumberNode || return _diagnostic_lnn(expr_stack, current, fallback)
     _source_file_missing(fallback.file) && return _diagnostic_lnn(expr_stack, current, fallback)
-    candidates = Any[current]
-    append!(candidates, (_stack_lnn(item) for item in Iterators.reverse(expr_stack)))
-    for candidate in candidates
+    for candidate in _lnn_candidates(expr_stack, current)
         candidate isa LineNumberNode || continue
         candidate.file == fallback.file || continue
         candidate.line > 0 && return candidate
@@ -205,22 +204,13 @@ include("quarto.jl")
 
 # --- Error display for StanBlocks computations ---
 
-# `StanBlocksError.cause` is either a 3-tuple `(err, bt, expr_stack)`
-# (transpile-time errors capture all three) or a bare exception/string
-# (everything else). Three small accessors with a Tuple-typed fast path.
-_cause_error(e::StanBlocksError) = _cause_error_inner(e.cause)
-_cause_bt(e::StanBlocksError) = _cause_bt_inner(e.cause)
-_cause_expr_stack(e::StanBlocksError) = _cause_expr_stack_inner(e.cause)
-_cause_diagnostic(e::StanBlocksError) = _cause_diagnostic_inner(e.cause)
-_cause_error_inner(c::Tuple) = c[1]
-_cause_error_inner(c) = c
-_cause_bt_inner(c::Tuple) = length(c) >= 2 ? c[2] : nothing
-_cause_bt_inner(_) = nothing
-_cause_expr_stack_inner(c::Tuple) = length(c) >= 3 ? c[3] : []
-_cause_expr_stack_inner(_) = []
-_cause_diagnostic_inner(c::Tuple) =
-    length(c) >= 4 && c[4] isa StanBlocksDiagnostic ? c[4] : nothing
-_cause_diagnostic_inner(_) = nothing
+# `StanBlocksError.cause` is either a tuple `(err, bt, expr_stack, diagnostic)`,
+# whose last entries may be absent, or a bare exception/string.
+_cause_part(e, i, default) = e.cause isa Tuple ? get(e.cause, i, default) : default
+_cause_error(e::StanBlocksError) = _cause_part(e, 1, e.cause)
+_cause_bt(e::StanBlocksError) = _cause_part(e, 2, nothing)
+_cause_expr_stack(e::StanBlocksError) = _cause_part(e, 3, [])
+_cause_diagnostic(e::StanBlocksError) = _cause_part(e, 4, nothing)
 
 unwrap_error(e::Base.TaskFailedException) = unwrap_error(e.task.exception)
 unwrap_error(e::CompositeException) = unwrap_error(first(e.exceptions))

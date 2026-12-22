@@ -106,12 +106,10 @@ Base.show(io::IO, v::ValueFamily) =
 Base.show(io::IO, v::ValueUDF) =
     print(io, "ValueUDF(", v.label, ")")
 
-_value_label(v::ValueFamily) = v.label
-_value_label(v::ValueUDF) = v.label
+const _ValueCallable = Union{ValueFamily,ValueUDF}
 # A family's name in diagnostics (`nameof(family)` across the distribution-HOF
 # and ragged-observation messages) is its label, as a function's is its name.
-Base.nameof(v::ValueFamily) = v.label
-Base.nameof(v::ValueUDF) = v.label
+Base.nameof(v::_ValueCallable) = v.label
 
 # --- Def parsing (mirrors the `@deffun` single-definition grammar) ---------
 
@@ -673,12 +671,11 @@ end
 # --- Trace methods -----------------------------------------------------------
 
 # Values are already resolved: raw passthrough everywhere (heads via the
-# generic `_forward_head`, module bindings via `_forward_module_value` below,
+# generic `_forward_head`, module bindings via `_resolve_module_value` below,
 # `Mod.name` refs via the `GlobalRef` path). Non-head positions that need a
 # Stan representation fail loudly at their own hook (`stan_expr`/`stan_type`,
 # selectors, HOF tokens — each names the v1 boundary).
-forward!(v::ValueFamily; info) = v
-forward!(v::ValueUDF; info) = v
+forward!(v::_ValueCallable; info) = v
 # A raw family head refuses the keywords its `~` does not consume, as a function
 # family's head does (`_check_call_keywords`, lpxf_builtin.jl).
 _forward_call_kwargs(x::CanonicalExpr, v::ValueFamily; info) = begin
@@ -686,13 +683,10 @@ _forward_call_kwargs(x::CanonicalExpr, v::ValueFamily; info) = begin
     forward!(x.kwargs; info)
 end
 
-_forward_module_value(v::ValueFamily, info) = v
-_forward_module_value(v::ValueUDF, info) = v
-_resolve_module_value(v::ValueFamily, info) = v
-_resolve_module_value(v::ValueUDF, info) = v
+_resolve_module_value(v::_ValueCallable) = v
 
 _value_position_error(v, where::String) = error(
-    _value_kind_str(v), " `", _value_label(v), "` ", where, " — v1 supports ",
+    nameof(typeof(v)), " `", v.label, "` ", where, " — v1 supports ",
     "value families/companions in call-head and `~` positions (spliced or ",
     "module-bound) and value families in a distribution HOF's family slot ",
     "only. Selector and `@deffun` function-argument positions, data-dict ",
@@ -700,35 +694,23 @@ _value_position_error(v, where::String) = error(
     "the `ValueFamily` docstring).",
 )
 
-_value_kind_str(::ValueFamily) = "ValueFamily"
-_value_kind_str(::ValueUDF) = "ValueUDF"
-
 # Conversion positions (user-bounds redraw's `stan_expr(head)`, `stan_call`
 # args, `_trace_stan_arg`) fail closed with the v1 boundary.
-stan_expr(v::ValueFamily; kwargs...) =
+stan_expr(v::_ValueCallable; kwargs...) =
     _value_position_error(v, "reached a Julia-value position")
-stan_expr(v::ValueUDF; kwargs...) =
-    _value_position_error(v, "reached a Julia-value position")
-stan_type(expr, v::ValueFamily; kwargs...) =
-    _value_position_error(v, "cannot ride the data dict")
-stan_type(expr, v::ValueUDF; kwargs...) =
+stan_type(expr, v::_ValueCallable; kwargs...) =
     _value_position_error(v, "cannot ride the data dict")
 
 # `type()`/`expr()` backstops: a raw value reaching representation queries is
 # outside the supported positions (heads never query them — only exotic
 # arg/data flows like HOF family splices do).
-type(v::ValueFamily) = _value_position_error(v, "has no Stan type outside call-head position")
-type(v::ValueUDF) = _value_position_error(v, "has no Stan type outside call-head position")
-center_type(v::ValueFamily) = _value_position_error(v, "has no Stan type outside call-head position")
-center_type(v::ValueUDF) = _value_position_error(v, "has no Stan type outside call-head position")
-expr(v::ValueFamily) = _value_position_error(v, "has no Stan expression outside call-head position")
-expr(v::ValueUDF) = _value_position_error(v, "has no Stan expression outside call-head position")
+type(v::_ValueCallable) = _value_position_error(v, "has no Stan type outside call-head position")
+center_type(v::_ValueCallable) = _value_position_error(v, "has no Stan type outside call-head position")
+expr(v::_ValueCallable) = _value_position_error(v, "has no Stan expression outside call-head position")
 
 # Direct assignment of a bare value (`x = myfamily`) is meaningless in v1
 # (values are call heads, not first-class Stan data); name the boundary.
-forward!(x::CanonicalExprV{:(=),Tuple{Symbol,ValueFamily}}; info) =
-    _value_position_error(x.args[2], "cannot be assigned to a variable")
-forward!(x::CanonicalExprV{:(=),Tuple{Symbol,ValueUDF}}; info) =
+forward!(x::AssignmentExpr{Symbol,<:_ValueCallable}; info) =
     _value_position_error(x.args[2], "cannot be assigned to a variable")
 
 # Selectors (`density`/`pointwise`/`predictive`) take function families; a
@@ -736,7 +718,7 @@ forward!(x::CanonicalExprV{:(=),Tuple{Symbol,ValueUDF}}; info) =
 # a confusing `tracetype` failure. (Function-first calls keep hitting the
 # more specific method above this one in `lpxf_builtin.jl`.)
 expand_inline_or_trace(x::CanonicalExpr{<:DistributionFamilySelector}; info) = begin
-    if !isempty(x.args) && first(x.args) isa Union{ValueFamily,ValueUDF}
+    if !isempty(x.args) && first(x.args) isa _ValueCallable
         _value_position_error(first(x.args), "cannot select a companion from")
     end
     invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
@@ -935,8 +917,7 @@ _probability_kind(v::ValueFamily) = v.kind
 # One-arg `func_name` feeds the generic two-arg name mangler: ordinary args
 # contribute nothing, so overloads share one Stan name and Stan overloads
 # natively — exactly like `@deffun`.
-func_name(v::ValueFamily) = string(v.label)
-func_name(v::ValueUDF) = string(v.label)
+func_name(v::_ValueCallable) = string(v.label)
 # A value family's `<label>_rng` companion is an RNG callable exactly like a
 # `@deffun` one: a call that reads a parameter is a generated quantity (passes.jl).
 _is_rng_callee(v::ValueUDF) = endswith(String(v.label), "_rng")

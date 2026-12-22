@@ -382,6 +382,11 @@ _attach_trace_context!(info::AbstractDict, context) = begin
     info[:__trace_context__] = _context_or_new(context)
     info
 end
+# A field of the trace's context, or `default` outside a trace.
+_trace_field(info, field::Symbol, default=nothing) = begin
+    context = _trace_context(info)
+    context === nothing ? default : getfield(context, field)
+end
 _with_trace_state(body::Function, info, field::Symbol, value) = begin
     context = _trace_context(info)
     context === nothing && return body()
@@ -403,9 +408,8 @@ _next_trace_id!(info, field::Symbol) = begin
     context === nothing && error("internal: trace state is missing while allocating `$field`.")
     _next_trace_id!(context, field)
 end
-_expr_stack(x) = (context = _trace_context(x); context === nothing ? nothing : context.expr_stack)
-_expr_stack(x::SubModel) = _expr_stack(parent(x))
-_current_lnn(x) = (context = _trace_context(x); context === nothing ? nothing : context.current_lnn)
+_expr_stack(x) = _trace_field(x, :expr_stack)
+_current_lnn(x) = _trace_field(x, :current_lnn)
 vars(x::StanModel) = x.vars
 blocks(x::StanModel) = x.blocks
 remake(x::StanModel; kwargs...) = StanModel((;x.meta..., kwargs...), x.vars, x.blocks)
@@ -549,21 +553,16 @@ replace_name(::Any) = missing
 # `beta ~ std_normal(…)`, which is the whole point of a `Base.merge` splice
 # (swap one statement's distribution, keep the rest). Keying on the whole
 # `DeclExpr` made those two look like different statements — the override was
-# appended instead of replacing, and the leftover key then reached `usedin`,
-# which is `Symbol`-only, as a bare `MethodError`.
+# appended instead of replacing, and the leftover key then reached a
+# `Symbol`-only lookup as a bare `MethodError`.
 # Snag `slicmodel-value-8e7afcdb`, reported by BayesianRegressionModels.
 _replace_key(x) = x
 _replace_key(x::DeclExpr) = x.args[1]
-usedin(s::Symbol) = Base.Fix1(usedin, s)
-usedin(s::Symbol, x::Expr) = any(usedin(s), x.args)
-usedin(s::Symbol, x::Symbol) = s == x
-usedin(s::Symbol, x::CanonicalExpr) = any(usedin(s), x.args)
-usedin(s::Symbol, x) = false
 # Where a statement's LHS sits in its RAW AST: `x ~ rhs` parses to
 # `Expr(:call, :~, lhs, rhs)`, `x = rhs` to `Expr(:(=), lhs, rhs)`. `0` means
 # "not a shape whose LHS we rewrite" (a `return`, or anything unrecognised).
 _lhs_position(x::Expr) =
-    Meta.isexpr(x, :call, 3) && x.args[1] === :~ ? 2 :
+    _is_tilde_stmt(x) ? 2 :
     Meta.isexpr(x, :(=), 2) ? 1 : 0
 _lhs_position(x) = 0
 # An override's LHS declares; OMITTING a declaration means "unchanged", not
@@ -620,7 +619,7 @@ top_replace_components(x::Expr; rep::OrderedDict) = begin
     i = 1
     while i <= length(args)
         for key in keys(rep)
-            usedin(key, args[i]) || continue
+            key in _syntax_names(args[i]) || continue
             insert!(args, i, pop!(rep, key))
             i -= 1
             break

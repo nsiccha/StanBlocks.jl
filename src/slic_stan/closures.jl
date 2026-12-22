@@ -1,7 +1,6 @@
 # Methods that reference `types.anything` (defined inside `functions.jl`'s
 # `module types` block) live here, AFTER the include — module-load-time
 # resolution of the type parameter requires `types` to already exist.
-_forward_module_value(v::Type{<:types.anything}, info) = forward!(v; info)
 _resolve_module_value(v::Type{<:types.anything}) = v
 _is_ntup_stan_expr(::StanExpr2{<:types.ntup}) = true
 
@@ -15,14 +14,6 @@ _is_ntup_stan_expr(::StanExpr2{<:types.ntup}) = true
 # `func_name` mangling (so HOF receivers specialise per closure) and for
 # debugging closure flow through the tracer. The root model's TraceContext owns
 # the counter, so the id is fresh per transpilation rather than session-global.
-
-# Walk the un-canonicalised body collecting *all* Symbols that appear (as
-# uses or definitions). The closure builder subtracts bound names (params
-# + locals) and intersects with the current `info` scope to produce the
-# captures dict.
-_collect_all_syms!(x, syms) = nothing
-_collect_all_syms!(x::Symbol, syms) = (push!(syms, x); nothing)
-_collect_all_syms!(x::Expr, syms) = (foreach(a -> _collect_all_syms!(a, syms), x.args); nothing)
 
 # Parse the LHS of `(args) -> body` into (arg_names, vararg_name).
 # Phase 1 handles bare `Symbol`, `Expr(:tuple, syms...)`, and a trailing
@@ -59,9 +50,7 @@ end
 _closure_scope_captures(body, bound; info) = begin
     bound = copy(bound)
     _collect_locals!(body, bound)
-    all_syms = Set{Symbol}()
-    _collect_all_syms!(body, all_syms)
-    free = setdiff(all_syms, bound)
+    free = setdiff!(_syntax_names(body), bound)
     captures = OrderedDict{Symbol,Any}()
     for k in keys(info)
         k in free || continue
@@ -198,7 +187,7 @@ _capture_parameters(args::NamedTuple, body) = begin
         # A vararg pack `args...` is emitted as `args1`, `args2`, ….
         v isa Tuple && union!(taken, (Symbol(name, i) for i in eachindex(v)))
     end
-    _collect_all_syms!(body, taken)
+    _syntax_names!(taken, body)
     params = Dict(id => _fresh_name!(first(id), taken) for id in keys(captures))
     # A size that is itself captured (`v -> rep_vector(v, n) + w` with
     # `w::vector[n]`) is read from its parameter.
@@ -340,9 +329,7 @@ _fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:typ
     # the function's parameter names rather than caller-side expressions.
     # The body reads a capture by its own name, so only the captures of a
     # captured closure can need another one.
-    taken = Set{Symbol}()
-    _collect_all_syms!(cl.body, taken)
-    setdiff!(union!(taken, arg_names), keys(cl.captures))
+    taken = setdiff!(union!(_syntax_names(cl.body), arg_names), keys(cl.captures))
     params = Dict(id => _fresh_name!(first(id), taken) for id in keys(captures))
     body_captures = type(_map_captures((id, v) -> anon_expr(params[id], v), head(x))).info.value.captures
     args_nt = anon_info((;
@@ -398,17 +385,10 @@ const _SLIC_RESERVED_MACROS = (
     Symbol("@plate"), Symbol("@scan"),
 )
 
-_is_reserved_slic_macro(::Any) = false
-_is_reserved_slic_macro(head::Symbol) = head in _SLIC_RESERVED_MACROS
-_is_reserved_slic_macro(head::GlobalRef) = head.name in _SLIC_RESERVED_MACROS
-_is_reserved_slic_macro(head::Expr) = head.head === :. &&
-    length(head.args) == 2 && head.args[2] isa QuoteNode &&
-    head.args[2].value in _SLIC_RESERVED_MACROS
-
 slic_macroexpand(mod::Module, x) = x
 slic_macroexpand(mod::Module, x::Expr) = if x.head === :macrocall
     head = x.args[1]
-    if _is_reserved_slic_macro(head)
+    if _syntax_name(head) in _SLIC_RESERVED_MACROS
         Expr(:macrocall, head, x.args[2], (slic_macroexpand(mod, a) for a in x.args[3:end])...)
     else
         slic_macroexpand(mod, macroexpand(mod, x; recursive=false))
@@ -422,13 +402,8 @@ end
 # right Stan-side surface, so we lower a single interpolated-string arg
 # into multiple positional args at AST level: `reject("x = $x")` →
 # `reject("x = ", x)`.
-_is_reject_or_print(x) = false
-_is_reject_or_print(x::Symbol) = x === :reject || x === :print
-_is_reject_or_print(x::Expr) = x.head === :. && length(x.args) == 2 &&
-    x.args[2] isa QuoteNode && x.args[2].value in (:reject, :print)
-
 lower_string_interp(x) = x
-lower_string_interp(x::Expr) = if x.head === :call && length(x.args) >= 2 && _is_reject_or_print(x.args[1])
+lower_string_interp(x::Expr) = if x.head === :call && length(x.args) >= 2 && _syntax_name(x.args[1]) in (:reject, :print)
     new_args = Any[x.args[1]]
     for a in x.args[2:end]
         if Meta.isexpr(a, :string)
@@ -449,11 +424,6 @@ end
 # the generated Stan source. (For Julia-side `?m` lookup, users still
 # write the standard `\"\"\"docstring\"\"\" m = @slic …` form, which
 # `Core.@doc` attaches to the binding independently.)
-_is_doc_macro_head(head) = head == GlobalRef(Core, Symbol("@doc")) ||
-    head == Symbol("@doc") ||
-    (head isa Expr && head.head === :. && length(head.args) == 2 &&
-        head.args[2] isa QuoteNode && head.args[2].value === Symbol("@doc"))
-
 extract_leading_docstring(model) = ("", model)
 extract_leading_docstring(model::Expr) = if model.head === :block
     real_idx = findfirst(a -> !(a isa LineNumberNode), model.args)
@@ -464,8 +434,7 @@ extract_leading_docstring(model::Expr) = if model.head === :block
         new_args = copy(model.args)
         deleteat!(new_args, real_idx)
         return (real, Expr(:block, new_args...))
-    elseif Meta.isexpr(real, :macrocall) && length(real.args) >= 4 &&
-            _is_doc_macro_head(real.args[1]) && real.args[3] isa AbstractString
+    elseif _is_doc_macrocall(real) && length(real.args) >= 4 && real.args[3] isa AbstractString
         # Julia auto-wraps `"""..."""` followed by an expr as
         # `Core.@doc(lnn, "...", expr)`. Peel the docstring, restore the
         # bare expr in its slot.

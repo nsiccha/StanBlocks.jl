@@ -7,6 +7,7 @@ include("identifiers.jl")
 # node type (snag `stanblocks-trans-f759fe4f`). Dispatch is unchanged. The
 # Julia runtime target in functions.jl re-enables specialization for itself.
 @nospecialize
+include("syntax.jl")
 include("tracing.jl")
 include("forward.jl")
 include("parameter_dependencies.jl")

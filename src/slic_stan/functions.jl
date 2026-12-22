@@ -74,6 +74,12 @@ forward!(x::Type{<:types.anything}; info) = stan_expr(x)
 stan_type(expr, value::Type{T}; kwargs...) where {T<:types.anything} = StanType(
     types.tokenof{T}; value=T, qual=:data, kwargs...
 )
+# The token for a container of center type `ct`: what a sized `*_rng` companion
+# dispatches on, `foo_rng(vector[n], args…)`. `_shape_token(x)` asks for a value
+# shaped like `x`.
+_token_type(ct::Type, size::Tuple=()) = StanType(types.tokenof{ct}, size; value=ct, qual=:data)
+_type_token(ct::Type, size::Tuple=()) = StanExpr(ct, _token_type(ct, size))
+_shape_token(x) = _type_token(center_type(x), stan_size(x))
 Base.show(io::IO, ::Type{T}) where {T<:types.anything} = print(io, T.name.name)
 # A `bool` has no Stan spelling — it IS an `int` on the Stan side.
 Base.show(io::IO, ::Type{<:types.bool}) = print(io, "int")
@@ -100,11 +106,10 @@ l_ndim(x::StanType) = stan_ndim(x) - r_ndim(x)
 lr_size(x::StanType) = stan_size(x, 1:l_ndim(x)), stan_size(x, 1+l_ndim(x):stan_ndim(x))
 canonical(x::CanonicalExpr{<:StanExpr2{<:types.func}}) = CanonicalExpr(type(x.head).info.value, x.args...; x.kwargs...)
 backward!(x::StanExpr2{<:types.func}; info) = x
-# Closures: pass through `forward!`/`backward!` like `types.func` does, but
-# crucially do NOT rewrite the call head via `canonical` — `expand_inline!`
-# pulls the closure record off `type(head(x)).info.value` and substitutes
-# captures + args into the stored body Expr.
-forward!(x::StanExpr2{<:types.closure}; info) = x
+# Closures: unlike `types.func`, the call head is NOT rewritten via `canonical`:
+# `expand_inline!` pulls the closure record off `type(head(x)).info.value` and
+# substitutes captures + args into the stored body Expr.
+#
 # `backward!` only descends into a closure when the enclosing call is itself
 # reachable from the likelihood (the `AssignmentExpr`/`SamplingExpr` methods
 # recurse into an RHS only once its LHS is `:affects_likelihood`). A LIFTED
@@ -347,8 +352,7 @@ _tracetype_by_head(::typeof(return_type_of), x::CanonicalExpr{typeof(return_type
     farg = x.args[1]
     kwargs = map(v -> v isa StanExpr ? v : stan_expr(v), x.kwargs)
     rt = _checked_return_type(getvalue(farg), x.args[2:end], context; kwargs)
-    ct = center_type(rt)
-    StanType(types.tokenof{ct}, stan_size(rt); value=ct, qual=:data)
+    _token_type(center_type(rt), stan_size(rt))
 end
 tracetype_by_head(::typeof(return_type_of), x::CanonicalExpr{typeof(return_type_of)}) = error(
     "return_type_of expects a @deffun or @defsig-registered function as its first " *
@@ -424,7 +428,6 @@ else
     _reject_scalar_array_elementwise(x)
     _reject_ragged_vector_arithmetic(x)
     error("tracetype not defined for $(short_expr(x))!")
-    StanType(types.anything)
 end
 # Broadcast `.* ./ .^` route to `Base.BroadcastFunction` (unlike `.+`/`.-`, which
 # `broadcast_callee` rewrites to plain `+`/`-` above). The native-container operand
@@ -439,9 +442,6 @@ tracetype_by_head(::Base.BroadcastFunction, x::CanonicalExpr{<:Base.BroadcastFun
     _reject_ragged_vector_arithmetic(x)
     invoke(tracetype_by_head, Tuple{Any,CanonicalExpr}, getfield(x, :head), x)
 end
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1))
-)
 # Selecting scalar indices from the leading array-prefix of an
 # `array[...] vector/matrix` peels those array dimensions. A partial selection
 # leaves a shallower array (e.g. `array[N,T] vector[K] x; x[n]` is
@@ -457,8 +457,10 @@ tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{
 _peeled_type(t, sizes) = StanType(center_type(t), Tuple(sizes), info(t); value=missing)
 tracetype_by_head(::typeof(getindex), x::CanonicalExpr{<:typeof(getindex),<:Tuple{<:StanExpr,Vararg{Any}}}) = begin
     value = x.args[1]
-    nl = l_ndim(type(value))
     indices = x.args[2:end]
+    any(i -> i isa Colon, indices) && return tracetype(CanonicalExpr(getindex, value,
+        (i isa Colon ? _colon_range_expr(value, j) : i for (j, i) in enumerate(indices))...))
+    nl = l_ndim(type(value))
     if nl > 0 && !isempty(indices) && length(indices) < nl &&
         all(i -> i isa StanExpr2{<:types.int,0}, indices)
         return _peeled_type(type(value), stan_size(type(value))[length(indices)+1:end])
@@ -494,36 +496,9 @@ _array_multi_index_type(t::StanType, indices) = begin
     isempty(sizes) && return nothing
     StanType(center_type(t), Tuple(vcat(sizes, collect(stan_size(t)[length(indices)+1:end]))), info(t); value=missing)
 end
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], _colon_range_expr(x.args[1], 2))
-)
 # A colon on axis `j` is the full range of that axis (`index_shape`, so a
 # constrained square matrix's second axis is its one declared size).
 _colon_range_expr(x, j) = StanExpr(missing, StanType(types.int, (index_shape(x)[j],)))
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Colon,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], _colon_range_expr(x.args[1], 2), x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3], x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Colon,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3], x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], x.args[3], _colon_range_expr(x.args[1], 3))
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Colon,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], _colon_range_expr(x.args[1], 2), x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Any,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3], x.args[4])
-)
 # Field access via `Base.getfield(obj, position)` — `forward!(::GetPropertyExpr)`
 # lowers `obj.name` to `getfield(obj, find_field_position(name))`. Kept on
 # its own dispatch lane (rather than reusing `getindex`) so user-defined
@@ -1758,8 +1733,6 @@ begin
     _is_symbol(_) = false
     _is_expr(::Expr) = true
     _is_expr(_) = false
-    _is_quotenode(::QuoteNode) = true
-    _is_quotenode(_) = false
     _is_anything_type(::Type{<:types.anything}) = true
     _is_anything_type(_) = false
     ensure_xpair(x, default) = xiscall(x, :(=>)) ? x : xpair(x, default)
@@ -2039,7 +2012,7 @@ begin
     # outside itself (snag `deffun-docstring-22b77696`).
     _hygienic_doc(local_of, doc, names...) = begin
         bound = unique(n for ns in names for n in ns
-                       if n !== :_ && haskey(local_of, n) && _ast_mentions(doc, n))
+                       if n !== :_ && haskey(local_of, n) && n in _syntax_names(doc))
         isempty(bound) ? doc :
             Expr(:let, Expr(:block, (:($n = $(local_of[n])) for n in bound)...), doc)
     end
@@ -2307,26 +2280,9 @@ begin
     # otherwise the surrounding source is propagated.
     _macrocall_source(arg::LineNumberNode, source) = arg
     _macrocall_source(_, source) = source
-    _is_inline_macrocall(x, sym::Symbol) = Meta.isexpr(x, :macrocall) && (
-        x.args[1] === sym ||
-        (Meta.isexpr(x.args[1], :.) && length(x.args[1].args) == 2 &&
-         _is_quotenode(x.args[1].args[2]) && x.args[1].args[2].value === sym)
-    )
-    _is_lpxf_macrocall(x) = _is_inline_macrocall(x, Symbol("@lpxf"))
-    _is_lhs_macrocall(x) = _is_inline_macrocall(x, Symbol("@lhs"))
-    _is_at_inline_macrocall(x) = _is_inline_macrocall(x, Symbol("@inline"))
-    # Doc-macrocall recognition. Julia's parser/lowering can emit several
-    # shapes for a `@doc`-style docstring attached to a definition:
-    # `GlobalRef(Core, @doc)` (post-lowering form for `"""..."""` followed by
-    # an expr — what `slic_macroexpand` produces), bare `Symbol("@doc")`
-    # (hand-written `@doc "..." expr`), or `Core.@doc` as a `:.` expression.
-    # `slic.jl`'s `_is_doc_macro_head` covers the same set; mirror it here.
-    _is_doc_macrocall(x) = Meta.isexpr(x, :macrocall) && _is_doc_head(x.args[1])
-    _is_doc_head(h::GlobalRef) = h == GlobalRef(Core, Symbol("@doc"))
-    _is_doc_head(h::Symbol) = h === Symbol("@doc")
-    _is_doc_head(h::Expr) = h.head === :. && length(h.args) == 2 &&
-        h.args[2] isa QuoteNode && h.args[2].value === Symbol("@doc")
-    _is_doc_head(_) = false
+    _is_lpxf_macrocall(x) = _is_macrocall(x, Symbol("@lpxf"))
+    _is_lhs_macrocall(x) = _is_macrocall(x, Symbol("@lhs"))
+    _is_at_inline_macrocall(x) = _is_macrocall(x, Symbol("@inline"))
     # Reserved markers bypass Julia's macro argument checks. Both the block
     # scan and the recursive lowering must see the entire annotated expression.
     _deffun_marker_body(x) = begin
@@ -2353,27 +2309,23 @@ begin
         end
         (cur, is_lhs, is_lpxf, is_inline)
     end
-    _inline_fname(inner, kind::AbstractString) = begin
+    _lpxf_inline_fname(inner) = begin
         fsig = Meta.isexpr(inner, :(=)) ? inner.args[1] : inner
         fcall = Meta.isexpr(fsig, :(::)) ? fsig.args[1] : fsig
         Meta.isexpr(fcall, :call) || error(
-            "@deffun: inline @$kind annotation must precede a function call or definition, got $inner"
+            "@deffun: inline @lpxf annotation must precede a function call or definition, got $inner"
         )
         f = fcall.args[1]
         _is_symbol(f) || error(
-            "@deffun: inline @$kind annotation requires a bare-Symbol function name, got `$f`"
+            "@deffun: inline @lpxf annotation requires a bare-Symbol function name, got `$f`"
         )
         f
     end
-    _lpxf_inline_fname(inner) = _inline_fname(inner, "lpxf")
-    # Does AST `x` mention symbol `s` anywhere? Used by both regular-UDF
-    # signature-dimension analysis and inline-body size binding so neither path
-    # materialises size locals that its own definition never references.
-    _ast_mentions(x, s::Symbol) = x isa Symbol ? x === s :
-        (x isa Expr ? any(a -> _ast_mentions(a, s), x.args) : false)
+    # The signature `call`, annotated with the return type `rv` when it has one.
+    _returning(call, rv) = rv === :anything ? call : Expr(:(::), call, rv)
 
-    _is_juliacompat_macrocall(x) = _is_inline_macrocall(x, Symbol("@juliacompat"))
-    _is_stanonly_macrocall(x) = _is_inline_macrocall(x, Symbol("@stanonly"))
+    _is_juliacompat_macrocall(x) = _is_macrocall(x, Symbol("@juliacompat"))
+    _is_stanonly_macrocall(x) = _is_macrocall(x, Symbol("@stanonly"))
 
     _julia_arg_name(x::Symbol) = x
     _julia_arg_name(x::Expr) = if x.head === :(::) && length(x.args) == 1
@@ -2520,8 +2472,7 @@ begin
     end
 
     _deffun_julia_unsupported_call(s::Symbol) =
-        any(suffix -> endswith(string(s), suffix), ("_lpdf", "_lpmf", "_lcdf", "_lccdf", "_cdf", "_rng")) ||
-        startswith(string(s), "ode_") ||
+        occursin(r"_(lp[dm]f|lc?cdf|cdf|rng)$|^ode_", string(s)) ||
         s in (:reduce_sum, :reduce_sum_static, :simple_reduce_sum)
 
     # A definition whose *own* name is in the probability / RNG / ODE /
@@ -2531,19 +2482,10 @@ begin
     # can never obtain a Julia method however it is annotated.  Even an explicit
     # `@juliacompat` therefore skips the Julia target, exactly like signature-only
     # stubs, type-token glue, and qualified/existing-function extensions.  The
-    # elementwise `_lpdfs`/`_lpmfs` companions belong to the same families.
-    # Note this is deliberately *only* a definition-name test:
-    # `_deffun_julia_unsupported_call` above is unchanged.
+    # elementwise `_lpdfs`/`_lpmfs` companions belong to the same families, and
+    # only a definition of one is skipped: a call of one is not refused above.
     _deffun_julia_excluded_definition(s::Symbol) =
-        any(
-            suffix -> endswith(string(s), suffix),
-            (
-                "_lpdf", "_lpmf", "_lcdf", "_lccdf", "_cdf", "_rng",
-                "_lpdfs", "_lpmfs", "_lcdfs", "_lccdfs", "_cdfs",
-            ),
-        ) ||
-        startswith(string(s), "ode_") ||
-        s in (:reduce_sum, :reduce_sum_static, :simple_reduce_sum)
+        _deffun_julia_unsupported_call(s) || occursin(r"_(lp[dm]f|lc?cdf|cdf)s$", string(s))
 
     _deffun_julia_call(f, args, locals, def_mod, fname, rows=false) = begin
         # A Julia range keeps its syntax in the emitted body. There is no
@@ -2552,7 +2494,7 @@ begin
         f === :(:) && return Expr(:call, f, args...)
         params = !isempty(args) && Meta.isexpr(args[1], :parameters) ? (args[1],) : ()
         positional = isempty(params) ? args : args[2:end]
-        s = _slic_call_symbol(f)
+        s = _syntax_name(f)
         !isnothing(s) && _deffun_julia_unsupported_call(s) && error(
             "@deffun ($fname): Julia emission does not implement `$s`. ",
             "Probability, RNG, ODE, and reduce_sum parity is outside the deterministic compatibility layer; ",
@@ -2849,7 +2791,7 @@ begin
             bind(x.args[1])
         elseif x.head === :for
             spec = x.args[1]
-            for s in (Meta.isexpr(spec, :block) ? spec.args : (spec,))
+            for s in _block_statements(spec)
                 Meta.isexpr(s, :(=)) && bind(s.args[1])
             end
         elseif x.head === :->
@@ -3127,7 +3069,7 @@ begin
             name = _julia_arg_name(arg)
             isnothing(name) && continue
             name === :_ && begin
-                any(dim -> dim isa Symbol && _ast_mentions(julia_source_body, dim), item[4]) && error(
+                any(dim -> dim isa Symbol && dim in _syntax_names(julia_source_body), item[4]) && error(
                     "@deffun ($f): Julia emission cannot bind a body-used dimension from anonymous argument `$arg`; name the argument or remove `@juliacompat`."
                 )
                 continue
@@ -3363,16 +3305,12 @@ begin
                 dim_name == :(_) && continue
                 dim_name in arg_names && continue
                 access = if tok
-                    # Stan has no 1-element tuple type — single-dim tokens are passed
-                    # as a plain `int`, so unpack without `.1` indexing.
-                    ndims = length(arg_type.args) - 1
-                    ndims == 1 ? string(_stan_identifier(arg_name)) : string(_stan_identifier(arg_name), ".", i)
+                    _token_size_access(_stan_identifier(arg_name), length(arg_type.args) - 1, i)
                 else
                     ct, nd = actuals === nothing ?
                         (gettype(arg_type.args[1]), length(arg_type.args) - 1) :
                         (center_type(actuals[arg_index]), stan_ndim(actuals[arg_index]))
-                    axis = stan_dim_index(ct, nd, i)
-                    string("dims(", _stan_identifier(arg_name), ")[", axis, "]")
+                    _container_size_access(_stan_identifier(arg_name), ct, nd, i)
                 end
                 push!(get!(fun_size_sites, dim_name, Any[]), (arg_name, i, access, tok))
             end
@@ -3412,7 +3350,7 @@ begin
             end
         end
         for dim_name in keys(fun_size_candidates)
-            (_ast_mentions(body, dim_name) || _ast_mentions(rv, dim_name)) || continue
+            (dim_name in _syntax_names(body) || dim_name in _syntax_names(rv)) || continue
             push!(required_fun_sizes, dim_name)
         end
         fun_sizes = OrderedDict(
@@ -3457,7 +3395,7 @@ begin
     elseif x.head == :macrocall
         _is_doc_macrocall(x) || error(
             "@deffun: unexpected macrocall head `$(x.args[1])` (expected `@doc` / `@inline` / `@juliacompat` / `@stanonly` / `@lpxf` / `@lhs`). ",
-            "If a new doc-providing or annotation macro should be allowed, extend the predicate at functions.jl:_is_doc_macrocall / _is_inline_macrocall."
+            "If a new doc-providing or annotation macro should be allowed, extend `_is_doc_macrocall` (syntax.jl) or add a marker next to `_is_lpxf_macrocall` (functions.jl)."
         )
         # @assert x.args[3] isa String
         deffun(x.args[4]; docstring=:($maybedoc($(x.args[3]))), source, is_lhs, is_lpxf, is_inline, is_juliacompat, is_stanonly, emit_julia, _shim_kwarg_specs, def_mod)
@@ -3523,7 +3461,6 @@ begin
             # defaults are represented by the inline shim/trampolines below.
             canonical_positional = [Meta.isexpr(p, :kw) ? p.args[1] : p for p in positional]
             positional_names = [_name_of(p) for p in canonical_positional]
-            rv_part = rv === :anything ? () : (rv,)
 
             # Canonical body method. Its head is spliced as a bare Function
             # value at args[1] of the inner `:call` Expr; SLIC resolves it via
@@ -3534,13 +3471,13 @@ begin
             canonical_call = Expr(:call, kwcall, kwarg_formals...,
                 Expr(:(::), Expr(:call, :typeof, f)),
                 canonical_positional...)
-            canonical_sig = isempty(rv_part) ? canonical_call : Expr(:(::), canonical_call, rv_part[1])
+            canonical_sig = _returning(canonical_call, rv)
             canonical_def = Expr(:(=), canonical_sig, canonical_body)
 
             # Inline shim: positional-only signature; kwargs live in the
             # inline_body metadata. The body passes their values on.
             shim_call = Expr(:call, f, positional...)
-            shim_sig = isempty(rv_part) ? shim_call : Expr(:(::), shim_call, rv_part[1])
+            shim_sig = _returning(shim_call, rv)
             shim_body = Expr(:block, source,
                 Expr(:call, kwcall, (s.name for s in kwarg_specs)...,
                     f, positional_names...))
@@ -3572,7 +3509,6 @@ begin
             n = length(all_args)
             stripped = [Meta.isexpr(a, :kw) ? a.args[1] : a for a in all_args]
             arg_names_only = [_name_of(s) for s in stripped]
-            rv_part = rv === :anything ? () : (rv,)
             defs = []
             # Trampolines: `f(x, ...)` for each k in [first_default-1, n-1].
             for k in (first_default - 1):(n - 1)
@@ -3582,7 +3518,7 @@ begin
                     push!(full_call_args, all_args[i].args[2])
                 end
                 tramp_call = Expr(:call, f, tramp_args...)
-                tramp_sig = isempty(rv_part) ? tramp_call : Expr(:(::), tramp_call, rv_part[1])
+                tramp_sig = _returning(tramp_call, rv)
                 # `@deffun` expects bodies to be `begin ... end` blocks.
                 tramp_body = Expr(:block, source, Expr(:call, f, full_call_args...))
                 tramp_def = Expr(:(=), tramp_sig, tramp_body)
@@ -3592,7 +3528,7 @@ begin
             end
             # The full method, with defaults stripped to plain args.
             full_call = Expr(:call, f, stripped...)
-            full_sig = isempty(rv_part) ? full_call : Expr(:(::), full_call, rv_part[1])
+            full_sig = _returning(full_call, rv)
             push!(defs, Expr(:(=), full_sig, body))
             return Expr(:block,
                 Expr(:function, f),
@@ -3609,8 +3545,9 @@ begin
         # actionable thing for SLIC is "inline this UDF at every call site."
         f_via_bang = _is_symbol(f) && endswith(string(f), "!")
         f_via_bang && (is_inline = true)
-        f_is_lpxf_named = _is_symbol(f) && endswith(string(f), r"_lp[md]f")
-        (f_is_lpxf_named || (_is_symbol(f) && endswith(string(f), r"_l?c?cdf"))) && (rv = :real)
+        f_parts = _is_symbol(f) ? _companion_parts(f) : nothing
+        f_is_lpxf_named = f_parts !== nothing && f_parts.kind === :density
+        f_parts !== nothing && f_parts.kind in (:density, :cdf) && (rv = :real)
         if (is_lhs || is_lpxf) && !f_is_lpxf_named
             error(
                 "@deffun: @lhs/@lpxf annotation requires a `_lpdf`/`_lpmf`-suffixed function name, got `$f`"
@@ -3755,7 +3692,7 @@ begin
                 tok && continue
                 for (i, dn) in enumerate(at.args[2:end])
                     (_is_symbol(dn) && dn !== :(_) && !(dn in arg_names) && !(dn in _seen_dims)) || continue
-                    _ast_mentions(original_body, dn) || continue
+                    dn in _syntax_names(original_body) || continue
                     push!(_seen_dims, dn)
                     push!(_size_binds, :($dn = $_inline_formal_dim($an, $i)))
                 end
@@ -3934,7 +3871,7 @@ begin
                 Set{Symbol}(
                     dim_name
                     for dim_name in keys(fun_size_candidates)
-                    if _ast_mentions(y_type, dim_name)
+                    if dim_name in _syntax_names(y_type)
                 ),
             ))
             push!(stmts, :(function $base_f end))
@@ -4149,8 +4086,7 @@ fetch_functions!(x::SamplingExpr; info, context=nothing) = begin
         # A parameter re-draw goes through `redraw_rng_expr` (bounds honoured),
         # exactly as the gq push does, so the truncation helpers it emits are
         # fetched too.
-        lhs_ct = center_type(lhs)
-        token = StanExpr(lhs_ct, StanType(types.tokenof{lhs_ct}, stan_size(lhs); value=lhs_ct, qual=:data))
+        token = _shape_token(lhs)
         draw = qual(lhs) == :data ? rng_expr(token, rhs) : redraw_rng_expr(token, rhs)
         fetch_functions!(expr(draw); info, context)
     end
@@ -4227,9 +4163,15 @@ Base.@nospecializeinfer anon_expr(key, @nospecialize(x::Tuple)) = begin
     end
     (out...,)
 end
+# The Stan text that reads size `i` of a function argument: a container's own
+# dimension, or a sized token's tuple field. Stan has no 1-element tuple type, so a
+# 1-dim token is passed as a plain `int`. `@deffun` binds its signature sizes to
+# the same text, which is how a size inferred here is recognised as that binding.
+_container_size_access(name, ct, nd, i) = string("dims(", name, ")[", stan_dim_index(ct, nd, i), "]")
+_token_size_access(name, nd, i) = nd == 1 ? string(name) : string(name, ".", i)
 anon_expr(key, x::StanExpr) = StanExpr(key, StanType(center_type(x), ([
-    StanExpr(string("dims(", _stan_reference(key), ")[", stan_dim_index(center_type(x), stan_ndim(x), i), "]"), StanType(types.int))
-    for (i, s) in enumerate(stan_size(x))
+    StanExpr(_container_size_access(_stan_reference(key), center_type(x), stan_ndim(x), i), StanType(types.int))
+    for i in eachindex(stan_size(x))
 ]...,)))
 anon_expr(key, x::StanExpr2{<:types.func}) = StanExpr(type(x).info.value, type(x))
 # Closures have no Stan-side existence (always_inline), but the record must reach
@@ -4242,7 +4184,7 @@ anon_expr(key, x::StanExpr2{<:types.closure}) = _closure_stan_expr(type(x).info.
 anon_expr(key, x::StanExpr2{<:types.tokenof,S}) where {S} = StanExpr(
     key,
     StanType(center_type(x), ([
-        StanExpr(string(_stan_reference(key), ".", i), StanType(types.int))
+        StanExpr(_token_size_access(_stan_reference(key), S, i), StanType(types.int))
         for i in 1:S
     ]...,); value=type(x).info.value),
 )
@@ -4339,7 +4281,7 @@ func_name(::_KwCall{N}) where {N} = N == 1 ? "kwcall" : string("kwcall", N)
 # call signatures, in first-use order. A family and its companions share a
 # module/stem key, including a sampling head that has no emitted definition.
 # No global registry, module-name guessing, object-id suffix or AST mutation.
-_callable_stem(name) = replace(name, r"_(rng|lu?p[md]fs?|lccdf|lcdf)$" => "")
+_callable_stem(name) = replace(name, _STAN_SUFFIX => "")
 _callable_key(f::Function) = (parentmodule(f), _callable_stem(_stan_callable_name(string(func_name(f)))))
 _keeps_stan_name(f::Function) = native_backed(f) || _spells_stan_library(f)
 _collect_name_callables!(acc, x) = nothing

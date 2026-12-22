@@ -192,3 +192,30 @@ which takes a function.
     @test draw["C"] ≈ 2 * 0.4^2 + 3
     @test draw["D"] ≈ 5 * 0.4^2 * 7
 end
+
+"""
+`f(; x)` is `f(; x = x)`: the label names the callee's keyword and only the value
+belongs to the caller. An `@inline` body's arguments are replaced by the values of
+the call, and that used to replace the label as well, so `ks_shifted(x; shift)`
+became `ks_shifted(s; t)`.
+"""
+@testitem "slic: a shorthand keyword keeps its label in an inlined body" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    @deffun begin
+        ks_shifted(x::real; shift::real = 0.0)::real = x + shift
+        @inline ks_short(x::real, shift::real)::real = ks_shifted(x; shift)
+        @inline ks_long(x::real, shift::real)::real = ks_shifted(x; shift = shift)
+    end
+    short = @slic (; y = 0.3) begin
+        s ~ std_normal()
+        t ~ std_normal()
+        y ~ normal(ks_short(s, t), 1.0)
+    end
+    long = @slic (; y = 0.3) begin
+        s ~ std_normal()
+        t ~ std_normal()
+        y ~ normal(ks_long(s, t), 1.0)
+    end
+    @test stan_code(short) == stan_code(long)
+    @test stanc_compiles(short)
+end

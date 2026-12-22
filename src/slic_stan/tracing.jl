@@ -206,6 +206,11 @@ end
 _next_inline_id(info) = _next_trace_id!(info, :inline_counter)
 _next_closure_id(info) = _next_trace_id!(info, :closure_counter)
 _next_anon_id(context::TraceContext) = _next_trace_id!(context, :anon_counter)
+# `<stem><id>` for the next inline id whose name nothing in the trace binds.
+_fresh_inline_name(stem, info) = while true
+    name = Symbol(stem, _next_inline_id(info))
+    name in keys(info) || return name
+end
 
 stan_model(x::SlicModel; info=StanModel()) = _with_slic_read() do
     _stan_model(x; info)
@@ -430,9 +435,7 @@ end
 
 _try_expand_missing_stmt(arg, missing_vars, seen) = begin
     # Match: Expr(:call, :~, name::Symbol, Expr(:call, dist_fn, dist_args...))
-    Meta.isexpr(arg, :call) || return nothing
-    arg.args[1] === :~ || return nothing
-    length(arg.args) >= 3 || return nothing
+    _is_tilde_stmt(arg) || return nothing
     name = arg.args[2]
     name isa Symbol && name in keys(missing_vars) || return nothing
     dist_call = arg.args[3]
@@ -550,26 +553,18 @@ _raw_is_projection(x::Symbol) = true
 _raw_is_projection(x::Expr) = x.head === :ref && _raw_is_projection(x.args[1]) &&
     all(i -> i isa Symbol || (i isa Integer && !(i isa Bool)), x.args[2:end])
 _raw_is_projection(::Any) = false
-_raw_stmt(s) = (s isa Expr && s.head === :macrocall &&
-    (s.args[1] == GlobalRef(Core, Symbol("@doc")) || s.args[1] === Symbol("@doc"))) ?
-    _raw_stmt(s.args[end]) : s
-_raw_lhs_root(x::Symbol) = x
-_raw_lhs_root(x::Expr) = x.head in (:(::), :ref) ? _raw_lhs_root(x.args[1]) : nothing
-_raw_lhs_root(::Any) = nothing
-_is_raw_sampling(s) = s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~
 _reject_observed_definitions(stmts, where; allow_computed::Bool=false) = begin
-    stmts = Any[_raw_stmt(s) for s in stmts if !(s isa LineNumberNode)]
+    stmts = Any[_undocumented(s) for s in stmts if !(s isa LineNumberNode)]
     defined = Dict{Symbol,Any}()
     for s in stmts
         s isa Expr && s.head === :(=) || continue
-        lhs = s.args[1]
-        name = lhs isa Symbol ? lhs : (lhs isa Expr && lhs.head === :(::) && lhs.args[1] isa Symbol) ? lhs.args[1] : nothing
-        name === nothing || (defined[name] = s.args[2])
+        name = _untyped_lhs(s.args[1])
+        name isa Symbol && (defined[name] = s.args[2])
     end
     isempty(defined) && return nothing
     for s in stmts
-        _is_raw_sampling(s) || continue
-        name = _raw_lhs_root(s.args[2])
+        _is_tilde_stmt(s) || continue
+        name = _lhs_root(s.args[2])
         (name isa Symbol && haskey(defined, name)) || continue
         rhs = defined[name]
         projection = _raw_is_projection(rhs)
@@ -609,7 +604,7 @@ _prepare_model_body(x::SlicModel, info) = begin
         value isa CVMark && info isa StanModel && key in _cv_observations(info) && continue
         maybedata!(info, key, _narrow_complete(value))
     end
-    _reject_observed_definitions(Meta.isexpr(raw_body, :block) ? raw_body.args : Any[raw_body], "model";
+    _reject_observed_definitions(_block_statements(raw_body), "model";
         allow_computed=true)
     raw_body = isempty(missing_vars) ? raw_body : _expand_missing_stmts(raw_body, missing_vars)
     raw_body = isempty(series) ? raw_body : _missing_series_prelude(raw_body, series; info)
@@ -621,29 +616,6 @@ end
 isexpr(h) = Base.Fix2(isexpr, h)
 isexpr(x, h) = false
 isexpr(x::CanonicalExpr, h) = head(x) == h
-# `@plate` / `@scan` annotations on a top-level `@slic` loop. They are reserved
-# macros (`_SLIC_RESERVED_MACROS`, so `slic_macroexpand` keeps them) and are
-# recognised here by head — bare, `Module.@plate`, or a `GlobalRef` — BEFORE
-# their argument is canonicalised, because the inliner needs the RAW loop AST
-# for its syntactic pre-pass (the same reason a lambda's body stays raw).
-_annotated_loop_kind(::Any) = nothing
-_annotated_loop_kind(head::Symbol) =
-    head === Symbol("@plate") ? :plate : head === Symbol("@scan") ? :scan : nothing
-_annotated_loop_kind(head::GlobalRef) = _annotated_loop_kind(head.name)
-_annotated_loop_kind(head::Expr) =
-    (head.head === :. && length(head.args) == 2 && head.args[2] isa QuoteNode) ?
-        _annotated_loop_kind(head.args[2].value) : nothing
-
-_slic_call_symbol(x::Symbol) = x
-_slic_call_symbol(x::GlobalRef) = x.name
-_slic_call_symbol(x::Expr) = if x.head === :. && !isempty(x.args)
-    q = x.args[end]
-    q isa QuoteNode ? q.value : nothing
-else
-    nothing
-end
-_slic_call_symbol(_) = nothing
-
 # These are exactly the calls for which the Stan printer supplies a separator.
 _uses_probability_bar(name) = endswith(string(name), r"_lu?p[md]f|_l?c?cdf")
 
@@ -667,7 +639,7 @@ function _check_probability_bar(call::Expr)
     i <= length(args) || return
     parts = _probability_bar_parts(args[i])
     isnothing(parts) && return
-    name = _slic_call_symbol(args[1])
+    name = _syntax_name(args[1])
     name isa Symbol && _uses_probability_bar(name) || return
     fixed = Expr(:call, args[1:i-1]..., parts..., args[i+1:end]...)
     error("Use commas in StanBlocks probability calls. Write `", fixed,
@@ -678,11 +650,13 @@ Base.@nospecializeinfer canonical(@nospecialize(x)) = x
 canonical(x::Expr) = if x.head === :->
     # Lambdas (`(x) -> body`): keep `lhs` and `body` as raw, un-canonicalised
     # AST. `forward!(::CanonicalExprV{:->, ...})` snapshots the raw body for
-    # later substitution — `inline_substitute` walks Expr/Symbol, not
+    # later substitution — `_subst_syms` walks Expr/Symbol, not
     # CanonicalExpr.
     CanonicalExpr(x.head, x.args...)
-elseif x.head === :macrocall && _annotated_loop_kind(x.args[1]) !== nothing
-    kind = _annotated_loop_kind(x.args[1])
+elseif _annotated_loop(x) !== nothing
+    # An annotated loop's argument stays raw too: the inliner's pre-pass
+    # classifies its statements syntactically.
+    kind = _annotated_loop(x)
     args = Any[a for a in x.args[3:end] if !(a isa LineNumberNode)]
     length(args) == 1 || error(
         "`@", kind, "` takes exactly one argument (",
@@ -804,9 +778,7 @@ canonical(x::CanonicalExprV{:tuple}) = begin
     end
 end
 canonical(x::CanonicalExprV{:macrocall}) = begin
-    head = x.args[1]
-    is_doc = head == GlobalRef(Core, Symbol("@doc")) || head == Symbol("@doc")
-    @assert is_doc "canonical(:macrocall): only `@doc` macrocalls are supported in SLIC bodies, got `$(head)`."
+    @assert _syntax_name(x.args[1]) === Symbol("@doc") "canonical(:macrocall): only `@doc` macrocalls are supported in SLIC bodies, got `$(x.args[1])`."
     CanonicalExpr(:document, x.args[3:4]...)
 end
 canonical(x::CanonicalExprV{Symbol("'")}) = CanonicalExpr(:adjoint, x.args...)
@@ -820,27 +792,20 @@ canonical(x::CanonicalExprV{:ref}) = CanonicalExpr(:getindex, x.args...)
 #   `.*` / `./` / `.^` / `.÷` -> `Base.BroadcastFunction` — Stan's arithmetic is
 #                         matrix-oriented, so element-wise variants need this form.
 # Resolved once, at the `:call` canonicalization site, so adding a broadcast
-# operator is a single new method below.
+# operator is one more entry below.
 broadcast_callee(f) = f
 broadcast_callee(f::Symbol) = broadcast_callee(f, Val(f))
 broadcast_callee(::Symbol, ::Val{Symbol(".+")}) = +
 broadcast_callee(::Symbol, ::Val{Symbol(".-")}) = -
-broadcast_callee(::Symbol, ::Val{Symbol(".*")}) = .*
-broadcast_callee(::Symbol, ::Val{Symbol("./")}) = ./
-broadcast_callee(::Symbol, ::Val{Symbol(".^")}) = .^
-broadcast_callee(::Symbol, ::Val{Symbol(".÷")}) = Base.BroadcastFunction(÷)
 # Element-wise comparisons on scalar arrays produce a 0/1 `array[] int` mask (via
 # the generalised `jbroadcasted` loop, whose container inference sees the
 # `(anything,anything)=>int` comparison tracetype and stays int). Stan has no
 # native element-wise comparison operator on arrays, so — like `.÷` — these route
 # through `Base.BroadcastFunction`; the mask feeds `findall(...)` to derive a
 # transformed-data integer index array (`y[findall(cmt .== 1)]`).
-broadcast_callee(::Symbol, ::Val{Symbol(".==")}) = Base.BroadcastFunction(==)
-broadcast_callee(::Symbol, ::Val{Symbol(".!=")}) = Base.BroadcastFunction(!=)
-broadcast_callee(::Symbol, ::Val{Symbol(".<")})  = Base.BroadcastFunction(<)
-broadcast_callee(::Symbol, ::Val{Symbol(".<=")}) = Base.BroadcastFunction(<=)
-broadcast_callee(::Symbol, ::Val{Symbol(".>")})  = Base.BroadcastFunction(>)
-broadcast_callee(::Symbol, ::Val{Symbol(".>=")}) = Base.BroadcastFunction(>=)
+for op in (:*, :/, :^, :÷, :(==), :(!=), :<, :<=, :>, :>=)
+    @eval broadcast_callee(::Symbol, ::Val{$(QuoteNode(Symbol(:., op)))}) = Base.BroadcastFunction($op)
+end
 broadcast_callee(f::Symbol, ::Val) = begin
     s = string(f)
     if startswith(s, '.') && length(s) > 1 && s != ".."
@@ -857,13 +822,11 @@ end
 pretty_type_expr(T::Symbol) = string(T)
 pretty_type_expr(ref::CanonicalExprV{:getindex}) = string(ref.args[1], "[", join(ref.args[2:end], ", "), "]")
 
-_get_expr_stack(info) = _expr_stack(info)
-_get_lnn_ref(info) = _current_lnn(info)
-_get_lnn(info) = _deref_lnn(_get_lnn_ref(info))
+_get_lnn(info) = _deref_lnn(_current_lnn(info))
 _deref_lnn(r::Ref) = r[]
 _deref_lnn(_) = nothing
-_push_expr!(info, x) = (s = _get_expr_stack(info); isnothing(s) || push!(s, (x, _get_lnn(info))); nothing)
-_pop_expr!(info) = (s = _get_expr_stack(info); isnothing(s) || pop!(s); nothing)
+_push_expr!(info, x) = (s = _expr_stack(info); isnothing(s) || push!(s, (x, _get_lnn(info))); nothing)
+_pop_expr!(info) = (s = _expr_stack(info); isnothing(s) || pop!(s); nothing)
 
 forwards!(x; info) = Any[forward!(x; info)]
 forwards!(x::SplatExpr; info) = Any[forward!(x.args[1]; info)...]
@@ -880,12 +843,12 @@ Base.@nospecializeinfer forward!(@nospecialize(x::Tuple); info) = begin
     (out...,)
 end
 forward!(x::Union{Tuple,NamedTuple,Vector,Base.Pairs}; info) = map(forward!(;info), x)
-forward!(x::Union{Number,Function,Nothing}; info) = x
+forward!(::Nothing; info) = nothing
 # Wrap string literals as StanExprs so they can be passed as args to
 # Stan functions like `reject` / `print` and survive `tracetype`'s
 # `center_type(type(arg))` walk. Renders quoted at emission time.
 forward!(x::AbstractString; info) = stan_expr(x, x; qual=:data)
-forward!(x::LineNumberNode; info) = (_set_lnn!(_get_lnn_ref(info), x); x)
+forward!(x::LineNumberNode; info) = (_set_lnn!(_current_lnn(info), x); x)
 _set_lnn!(r::Ref, x) = (r[] = x; nothing)
 _set_lnn!(_, _) = nothing
 forward!(x::QuoteNode; info) = x.value

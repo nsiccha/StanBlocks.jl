@@ -1,12 +1,9 @@
-builtin_module_names(x::Symbol) = endswith(string(x), r"_lp[md]f") ? [
-    x
-    Symbol(x, "s")
-    Symbol(string(x)[1:end-length("_lpdf")])
-    Symbol(string(x)[1:end-length("_lpdf")], "_rng")
-    Symbol(string(x)[1:end-length("_lpdf")], "_cdf")
-    Symbol(string(x)[1:end-length("_lpdf")], "_lccdf")
-    Symbol(string(x)[1:end-length("_lpdf")], "_lcdf")
-] : x
+# A density in the manifest declares its whole family.
+builtin_module_names(x::Symbol) = begin
+    _is_density_name(x) || return x
+    stem = _companion_parts(x).stem
+    [x; Symbol(x, :s); stem; [Symbol(stem, suffix) for suffix in (:_rng, :_cdf, :_lccdf, :_lcdf)]]
+end
 builtin_module_names(x::Expr) = _builtin_module_names!(Any[], x)
 _builtin_module_names!(out, x::Expr) = begin
     for arg in x.args
@@ -641,17 +638,6 @@ import Statistics
     "Draw from the base distribution; likelihood weights do not change its predictive distribution."
     weighted_rng(family, weight, args...) =
         predictive(family, args...)
-    # Sized forms forward the token to the base family's own companion, so they
-    # inherit that family's guard — no guard here (audit todo 19n8abc).
-    "Draw from the base distribution; likelihood weights do not change its predictive distribution."
-    weighted_rng(real[n], family, weight, args...) =
-        predictive(family, real[n], args...)
-    "Draw from the base distribution; likelihood weights do not change its predictive distribution."
-    weighted_rng(vector[n], family, weight, args...) =
-        predictive(family, vector[n], args...)
-    "Draw from the base distribution; likelihood weights do not change its predictive distribution."
-    weighted_rng(int[n], family, weight, args...) =
-        predictive(family, int[n], args...)
 
     # Mathematical truncation (`truncated`) ---------------------------------
     # Public optional kwargs select one of these lower/upper/two-sided
@@ -674,24 +660,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval over observations."
-    lower_conditioning_lpdf(y::anything[n], family, lo, args...)::real =
-        sum(lower_conditioning_lpdfs(y, family, lo, args...))
-    "Sum the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval over observations."
-    lower_conditioning_lpmf(y::anything[n], family, lo, args...)::real =
-        sum(lower_conditioning_lpmfs(y, family, lo, args...))
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpdfs(y::real, family, lo, args...) =
-        lower_conditioning_lpdf(y, family, lo, args...)
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpmfs(y::int, family, lo, args...) =
-        lower_conditioning_lpmf(y, family, lo, args...)
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpdfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_conditioning_lpdf, y, family, lo, args...)
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpmfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_conditioning_lpmf, y, family, lo, args...)
     # A truncated draw redraws the base family until it lands in range, then,
     # after 100 misses, inverts the base CDF on the range (`*_inverse_rng`
     # below). The mixture is exact: a redraw that lands is a draw from the
@@ -711,21 +679,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_cell_rng(dummy, family, lo, args...) =
-        lower_conditioning_rng(family, lo, args...)
-    # `jbroadcasted` emits an explicit `for i in 1:n` loop of scalar cell draws,
-    # so an empty token runs zero iterations — no guard, here or in the five
-    # sibling HOF families below, which share this shape (todo 19n8abc).
-    "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_rng(vector[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_conditioning_cell_rng, rep_vector(0., n), family, lo, args...)
-    "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_rng(real[n], family, lo, args...)::real[n] =
-        to_array_1d(jbroadcasted(lower_conditioning_cell_rng, rep_vector(0., n), family, lo, args...))
-    "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_rng(int[n], family, lo, args...) =
-        jbroadcasted(lower_conditioning_cell_rng, rep_array(0, n), family, lo, args...)
 
     "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval."
     upper_conditioning_lpdf(y::real, family, hi, args...)::real = begin
@@ -745,24 +698,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval over observations."
-    upper_conditioning_lpdf(y::anything[n], family, hi, args...)::real =
-        sum(upper_conditioning_lpdfs(y, family, hi, args...))
-    "Sum the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval over observations."
-    upper_conditioning_lpmf(y::anything[n], family, hi, args...)::real =
-        sum(upper_conditioning_lpmfs(y, family, hi, args...))
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpdfs(y::real, family, hi, args...) =
-        upper_conditioning_lpdf(y, family, hi, args...)
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpmfs(y::int, family, hi, args...) =
-        upper_conditioning_lpmf(y, family, hi, args...)
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpdfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_conditioning_lpdf, y, family, hi, args...)
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpmfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_conditioning_lpmf, y, family, hi, args...)
     "Draw from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
     upper_conditioning_rng(family, hi, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -778,18 +713,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_cell_rng(dummy, family, hi, args...) =
-        upper_conditioning_rng(family, hi, args...)
-    "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_rng(vector[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_conditioning_cell_rng, rep_vector(0., n), family, hi, args...)
-    "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_rng(real[n], family, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(upper_conditioning_cell_rng, rep_vector(0., n), family, hi, args...))
-    "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_rng(int[n], family, hi, args...) =
-        jbroadcasted(upper_conditioning_cell_rng, rep_array(0, n), family, hi, args...)
 
     # Two-sided inclusive truncation.
     "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval."
@@ -824,24 +747,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval over observations."
-    conditioning_lpdf(y::anything[n], family, lo, hi, args...)::real =
-        sum(conditioning_lpdfs(y, family, lo, hi, args...))
-    "Sum the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval over observations."
-    conditioning_lpmf(y::anything[n], family, lo, hi, args...)::real =
-        sum(conditioning_lpmfs(y, family, lo, hi, args...))
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpdfs(y::real, family, lo, hi, args...) =
-        conditioning_lpdf(y, family, lo, hi, args...)
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpmfs(y::int, family, lo, hi, args...) =
-        conditioning_lpmf(y, family, lo, hi, args...)
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpdfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(conditioning_lpdf, y, family, lo, hi, args...)
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpmfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(conditioning_lpmf, y, family, lo, hi, args...)
     "Return 1 when x lies outside the inclusive interval [lo, hi], and 0 otherwise."
     conditioning_outside(x, lo, hi)::int = begin
         rv::int[1]
@@ -1062,18 +967,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_cell_rng(dummy, family, lo, hi, args...) =
-        conditioning_rng(family, lo, hi, args...)
-    "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_rng(vector[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(conditioning_cell_rng, rep_vector(0., n), family, lo, hi, args...)
-    "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_rng(real[n], family, lo, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(conditioning_cell_rng, rep_vector(0., n), family, lo, hi, args...))
-    "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_rng(int[n], family, lo, hi, args...)::int[n] =
-        jbroadcasted(conditioning_cell_rng, rep_array(0, n), family, lo, hi, args...)
 
     # Ordered re-draw by rejection (`_ordered_rejection`, passes.jl) ---------
     # `rng` is a family's resolved vector draw. Stan's `ordered` check is strict,
@@ -1133,24 +1026,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits over observations."
-    lower_clamping_lpdf(y::anything[n], family, lo, args...)::real =
-        sum(lower_clamping_lpdfs(y, family, lo, args...))
-    "Sum the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits over observations."
-    lower_clamping_lpmf(y::anything[n], family, lo, args...)::real =
-        sum(lower_clamping_lpmfs(y, family, lo, args...))
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpdfs(y::real, family, lo, args...) =
-        lower_clamping_lpdf(y, family, lo, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpmfs(y::int, family, lo, args...) =
-        lower_clamping_lpmf(y, family, lo, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpdfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_clamping_lpdf, y, family, lo, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpmfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_clamping_lpmf, y, family, lo, args...)
     "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
     lower_clamping_rng(family, lo, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -1160,18 +1035,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_cell_rng(dummy, family, lo, args...) =
-        lower_clamping_rng(family, lo, args...)
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_rng(vector[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_clamping_cell_rng, rep_vector(0., n), family, lo, args...)
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_rng(real[n], family, lo, args...)::real[n] =
-        to_array_1d(jbroadcasted(lower_clamping_cell_rng, rep_vector(0., n), family, lo, args...))
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_rng(int[n], family, lo, args...) =
-        jbroadcasted(lower_clamping_cell_rng, rep_array(0, n), family, lo, args...)
 
     "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits."
     upper_clamping_lpdf(y::real, family, hi, args...)::real = begin
@@ -1199,24 +1062,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    upper_clamping_lpdf(y::anything[n], family, hi, args...)::real =
-        sum(upper_clamping_lpdfs(y, family, hi, args...))
-    "Sum the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    upper_clamping_lpmf(y::anything[n], family, hi, args...)::real =
-        sum(upper_clamping_lpmfs(y, family, hi, args...))
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpdfs(y::real, family, hi, args...) =
-        upper_clamping_lpdf(y, family, hi, args...)
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpmfs(y::int, family, hi, args...) =
-        upper_clamping_lpmf(y, family, hi, args...)
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpdfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_clamping_lpdf, y, family, hi, args...)
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpmfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_clamping_lpmf, y, family, hi, args...)
     "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
     upper_clamping_rng(family, hi, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -1226,18 +1071,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_cell_rng(dummy, family, hi, args...) =
-        upper_clamping_rng(family, hi, args...)
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_rng(vector[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_clamping_cell_rng, rep_vector(0., n), family, hi, args...)
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_rng(real[n], family, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(upper_clamping_cell_rng, rep_vector(0., n), family, hi, args...))
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_rng(int[n], family, hi, args...) =
-        jbroadcasted(upper_clamping_cell_rng, rep_array(0, n), family, hi, args...)
 
     # Two-sided censoring.
     "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits."
@@ -1284,24 +1117,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    clamping_lpdf(y::anything[n], family, lo, hi, args...)::real =
-        sum(clamping_lpdfs(y, family, lo, hi, args...))
-    "Sum the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    clamping_lpmf(y::anything[n], family, lo, hi, args...)::real =
-        sum(clamping_lpmfs(y, family, lo, hi, args...))
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpdfs(y::real, family, lo, hi, args...) =
-        clamping_lpdf(y, family, lo, hi, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpmfs(y::int, family, lo, hi, args...) =
-        clamping_lpmf(y, family, lo, hi, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpdfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(clamping_lpdf, y, family, lo, hi, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpmfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(clamping_lpmf, y, family, lo, hi, args...)
     "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
     clamping_rng(family, lo, hi, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -1315,18 +1130,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_cell_rng(dummy, family, lo, hi, args...) =
-        clamping_rng(family, lo, hi, args...)
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_rng(vector[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(clamping_cell_rng, rep_vector(0., n), family, lo, hi, args...)
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_rng(real[n], family, lo, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(clamping_cell_rng, rep_vector(0., n), family, lo, hi, args...))
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_rng(int[n], family, lo, hi, args...)::int[n] =
-        jbroadcasted(clamping_cell_rng, rep_array(0, n), family, lo, hi, args...)
 
     # Genuine interval evidence: latent value is known only to lie in
     # `(lower, upper]`. The observed marker drives shape; predictive draws stay
@@ -1387,17 +1190,6 @@ import Statistics
     "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
     interval_evidence_impl_rng(family, lo, hi, args...) =
         predictive(family, args...)
-    # Sized forms forward the token to the base family's own companion — same
-    # inherited-guard posture as `weighted_rng` above (todo 19n8abc).
-    "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
-    interval_evidence_impl_rng(real[n], family, lo, hi, args...) =
-        predictive(family, real[n], args...)
-    "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
-    interval_evidence_impl_rng(vector[n], family, lo, hi, args...) =
-        predictive(family, vector[n], args...)
-    "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
-    interval_evidence_impl_rng(int[n], family, lo, hi, args...) =
-        predictive(family, int[n], args...)
     end
     # `dummy` no-op distribution: `y ~ dummy(args...)` contributes +0. Bodies
     # ignore their args; monomorphization emits a concrete Stan
@@ -1717,7 +1509,7 @@ import Statistics
     end
     # Shared-simplex form: n draws against one probability vector (e.g.
     # `s ~ dirichlet(…); y::int[n] ~ categorical(s)`). The scalar fallback
-    # carries the REQUIRED `::real` (rule documented below): the singular
+    # carries the REQUIRED `::real` (as the joint families' `_lpdfs` do): the singular
     # `categorical_lpmf(args...)` stub is itself unannotated (snag
     # sbbrmi-of-s-diri-78c6f9e7).
     "Return one normalized categorical log probability per observation, retaining shared distribution parameters."
@@ -1730,41 +1522,11 @@ import Statistics
         end
         rv
     end
-    # Scalar-fallback pointwise-density companions delegate to the `_lpdf`, which
-    # returns `real`; the explicit `::real` return type is REQUIRED — without it
-    # the varargs signature monomorphises to a Stan function with return type
-    # `anything`, which `stanc` rejects. This surfaced when a constrained per-cell
-    # parameter inside a plate (`cell[g] ~ dirichlet(…)`) fetched `dirichlet_lpdfs`
-    # (snag plate-constraine-90607054).
-    "Return the multi normal log density for each whole multivariate observation, without splitting its coordinates."
-    multi_normal_lpdfs(args...)::real = multi_normal_lpdf(args...)
-    "Return the multi normal cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    multi_normal_cholesky_lpdfs(args...)::real = multi_normal_cholesky_lpdf(args...)
-    "Return the multi normal prec log density for each whole multivariate observation, without splitting its coordinates."
-    multi_normal_prec_lpdfs(args...)::real = multi_normal_prec_lpdf(args...)
-    "Return the multi student t log density for each whole multivariate observation, without splitting its coordinates."
-    multi_student_t_lpdfs(args...)::real = multi_student_t_lpdf(args...)
-    "Return the multi student t cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    multi_student_t_cholesky_lpdfs(args...)::real = multi_student_t_cholesky_lpdf(args...)
-    "Return the wishart log density for each whole multivariate observation, without splitting its coordinates."
-    wishart_lpdfs(args...)::real = wishart_lpdf(args...)
-    "Return the inv wishart log density for each whole multivariate observation, without splitting its coordinates."
-    inv_wishart_lpdfs(args...)::real = inv_wishart_lpdf(args...)
-    "Return the wishart cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    wishart_cholesky_lpdfs(args...)::real = wishart_cholesky_lpdf(args...)
-    "Return the inv wishart cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    inv_wishart_cholesky_lpdfs(args...)::real = inv_wishart_cholesky_lpdf(args...)
-    "Return the lkj corr log density for each whole multivariate observation, without splitting its coordinates."
-    lkj_corr_lpdfs(args...)::real = lkj_corr_lpdf(args...)
-    "Return the dirichlet log density for each whole multivariate observation, without splitting its coordinates."
-    dirichlet_lpdfs(args...)::real = dirichlet_lpdf(args...)
     # Explicit-size spelling of the array density below; the sizes are implied by
     # `L` itself, so it delegates.
     "Evaluate the LKJ Cholesky-factor log density; the explicit size arguments describe the factor array."
     @lhs lkj_corr_cholesky_lpdf(L::cholesky_factor_corr[m,n], x::real, m::int, n::int)::real =
         lkj_corr_cholesky_lpdf(L, x)
-    "Return the lkj corr cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    lkj_corr_cholesky_lpdfs(args...)::real = lkj_corr_cholesky_lpdf(args...)
     # A CONSTRAINED-MATRIX element (`cholesky_factor_corr[K]`, e.g. a per-stratum
     # plate cell, snag stanblocks-plate-248f67d3) is itself ndim-1, so the
     # `anything[n]` broadcast form below would steal the fetch from the scalar
@@ -2977,6 +2739,84 @@ import Statistics
     end
 end
 
+# The other companions of the six bounded combinators above. All are the same
+# reductions of the scalar density and the scalar draw, so only the names, the
+# bounds and the documentation differ. `jbroadcasted` emits an explicit
+# `for i in 1:n` loop, so an empty observation or token runs zero iterations and
+# needs no guard (todo 19n8abc).
+for (head, bounds, law, draw, sized_draw) in (
+    (:lower_conditioning, (:lo,),
+        "the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval",
+        "Draw from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws.",
+        "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."),
+    (:upper_conditioning, (:hi,),
+        "the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval",
+        "Draw from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws.",
+        "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."),
+    (:conditioning, (:lo, :hi),
+        "the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval",
+        "Draw from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws.",
+        "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."),
+    (:lower_clamping, (:lo,),
+        "the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits",
+        "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits.",
+        "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."),
+    (:upper_clamping, (:hi,),
+        "the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits",
+        "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits.",
+        "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."),
+    (:clamping, (:lo, :hi),
+        "the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits",
+        "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits.",
+        "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."),
+)
+    for (kind, T) in ((:lpdf, :real), (:lpmf, :int))
+        lpxf, lpxfs = Symbol(head, :_, kind), Symbol(head, :_, kind, :s)
+        @eval @deffun @stanonly begin
+            @doc $(string("Sum ", law, " over observations.")) $lpxf(y::anything[n], family, $(bounds...), args...)::real =
+                sum($lpxfs(y, family, $(bounds...), args...))
+            @doc $(string("Return ", law, " for each observation.")) $lpxfs(y::$T, family, $(bounds...), args...) =
+                $lpxf(y, family, $(bounds...), args...)
+            @doc $(string("Return ", law, " for each observation.")) $lpxfs(y::anything[n], family, $(bounds...), args...)::vector[n] =
+                jbroadcasted($lpxf, y, family, $(bounds...), args...)
+        end
+    end
+    rng, cell = Symbol(head, :_rng), Symbol(head, :_cell_rng)
+    @eval @deffun @stanonly begin
+        @doc $draw $cell(dummy, family, $(bounds...), args...) =
+            $rng(family, $(bounds...), args...)
+        @doc $sized_draw $rng(vector[n], family, $(bounds...), args...)::vector[n] =
+            jbroadcasted($cell, rep_vector(0., n), family, $(bounds...), args...)
+        @doc $sized_draw $rng(real[n], family, $(bounds...), args...)::real[n] =
+            to_array_1d(jbroadcasted($cell, rep_vector(0., n), family, $(bounds...), args...))
+        @doc $sized_draw $rng(int[n], family, $(bounds...), args...)::int[n] =
+            jbroadcasted($cell, rep_array(0, n), family, $(bounds...), args...)
+    end
+end
+# A joint family's observation has one density however many coordinates it has, so
+# its pointwise companion is the `_lpdf` itself. The explicit `::real` is REQUIRED:
+# without it the varargs signature monomorphises to a Stan function with return type
+# `anything`, which `stanc` rejects (a constrained per-cell parameter in a plate,
+# `cell[g] ~ dirichlet(…)`, fetches `dirichlet_lpdfs`; snag
+# plate-constraine-90607054).
+for dist in (:multi_normal, :multi_normal_cholesky, :multi_normal_prec, :multi_student_t,
+             :multi_student_t_cholesky, :wishart, :inv_wishart, :wishart_cholesky,
+             :inv_wishart_cholesky, :lkj_corr, :lkj_corr_cholesky, :dirichlet)
+    doc = "Return the $(replace(string(dist), '_' => ' ')) log density for each whole multivariate observation, without splitting its coordinates."
+    @eval @deffun @stanonly @doc $doc $(Symbol(dist, :_lpdfs))(args...)::real = $(Symbol(dist, :_lpdf))(args...)
+end
+# `weighted` and `interval_censored` draw from the base family itself: a sized
+# draw forwards the token to that family's own companion and inherits its guard.
+for (rng, bounds, draw) in (
+    (:weighted_rng, (:weight,),
+        "Draw from the base distribution; likelihood weights do not change its predictive distribution."),
+    (:interval_evidence_impl_rng, (:lo, :hi),
+        "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."),
+), T in (:real, :vector, :int)
+    @eval @deffun @doc $draw @stanonly $rng($T[n], family, $(bounds...), args...) =
+        predictive(family, $T[n], args...)
+end
+
 # --- Concatenation of three or more operands ----------------------------------
 # `hcat`, `append_col` and `append_row` of three or more operands lower at trace
 # time to a balanced tree of Stan's binary `append_col` / `append_row` (snag
@@ -3381,12 +3221,22 @@ end
     ends   :: int[]
     groups :: int[]
 end
+# The columns / rows of a matrix as a container ("EachCol / EachRow" below).
+@usertype struct EachCol
+    X :: matrix
+end
+@usertype struct EachRow
+    X :: matrix
+end
+const _RaggedContainer = Union{RaggedVector,RaggedMatrix,NestedRaggedVector}
+const _MatrixView = Union{EachCol,EachRow}
+const _PairedContainer = Union{_RaggedContainer,_MatrixView}
 # Built-in usertypes get aliased into the `builtin` submodule so SLIC's
 # `_is_builtin_name` lookup picks them up at any user `@slic` site —
 # same convention used for `vector`/`real`/etc. above.
-@eval builtin const RaggedVector = $RaggedVector
-@eval builtin const RaggedMatrix = $RaggedMatrix
-@eval builtin const NestedRaggedVector = $NestedRaggedVector
+for T in Base.uniontypes(_PairedContainer)
+    @eval builtin const $(nameof(T)) = $T
+end
 
 # Ragged DATA (`Vector{Vector{<:Real}}`) → nominal `RaggedVector` at ingest, so it is a
 # first-class indexable container in ANY model body (`y[g]` slices to the g-th group
@@ -3624,55 +3474,69 @@ end
         to_vector(ragged_sum(mem, ends)) / n
 end
 
-# Constructors bind ragged StanExprs verbatim into `info` (mirrors the closure
-# verbatim-bind) so their component StanExprs survive, and emit no Stan
-# declaration (`nothing` → `forward!(::BlockExpr)` skips them).
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:RaggedVector}}; info) = begin
+# A container's constructor binds verbatim into `info` (mirrors the closure
+# verbatim-bind) so its component StanExprs survive, and emits no Stan
+# declaration (`nothing` → `forward!(::BlockExpr)` skips it).
+forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begin
     name, rhs = x.args
     name in keys(info) && _is_submodel_info(info) && return nothing
     name in keys(info) && error(
-        "RaggedVector: rebinding `$name` is not supported — a RaggedVector is a " *
-        "SLIC-side compile-time pairing of its (mem, ends) components."
-    )
+        nameof(center_type(rhs)), ": rebinding `", name, "` is not supported — it is a ",
+        "SLIC-side compile-time pairing of its components (",
+        join(keys(type(rhs).info.arg_types), ", "), ").")
     info[name] = rhs
     nothing
 end
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:RaggedMatrix}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error(
-        "RaggedMatrix: rebinding `$name` is not supported — a RaggedMatrix is a " *
-        "SLIC-side compile-time pairing of its (mem, ends, rows, cols) components."
-    )
-    info[name] = rhs
-    nothing
-end
-# Defensive: a ragged StanExpr must never be re-forwarded as a bare symbol
-# (mirrors the closure `StanExpr{Symbol,...}` passthrough).
-forward!(x::StanExpr{Symbol,<:StanType{<:RaggedVector}}; info) = x
-forward!(x::StanExpr{Symbol,<:StanType{<:RaggedMatrix}}; info) = x
 
-# A ragged StanExpr is a COMPILE-TIME CONSTRUCTION iff its `expr` is the
+# A container StanExpr is a COMPILE-TIME CONSTRUCTION iff its `expr` is the
 # constructor `CanonicalExpr` — the model-body case a verbatim-bind produces.
-# A ragged *parameter* inside a `@deffun` body is
+# A container *parameter* inside a `@deffun` body is
 # instead a bound Symbol and stays a real Stan tuple: the accessor hooks below
-# fire ONLY for constructions and fall through (to the tuple-representation UDFs
-# above) otherwise. This lets either ragged carrier be passed to a function
-# without losing its size info. Only the constructor counts: another call that
-# yields a ragged value, such as field `k` of a tuple that holds ragged values
-# (`getfield(t, k)`, from a sub-model's `return (; a = rv_a, rv)` kept per
-# cell), is bound like a Symbol, so `t.a.mem` reads `t.1.1`, not the tuple
+# fire ONLY for constructions, and a bound container reads through the
+# tuple-representation UDFs above (`_trace_container_read`). This lets a carrier be
+# passed to a function without losing its size info. Only the constructor counts:
+# another call that yields a container, such as field `k` of a tuple that holds
+# ragged values (`getfield(t, k)`, from a sub-model's `return (; a = rv_a, rv)` kept
+# per cell), is bound like a Symbol, so `t.a.mem` reads `t.1.1`, not the tuple
 # (snag `return-two-per-r-eae6be9c`).
-_is_ragged_construction(rv::StanExpr) = begin
-    e = expr(rv)
+_is_construction(c::StanExpr) = begin
+    e = expr(c)
     e isa CanonicalExpr || return false
     h = head(e)
-    h isa StanExpr && expr(h) isa Type && expr(h) <: Union{RaggedVector,RaggedMatrix,NestedRaggedVector}
+    h isa StanExpr && expr(h) isa Type && expr(h) <: _PairedContainer
 end
+_trace_container_read(x; info) = fold_shape_query(_trace_stan_expr(x, info))
 _ragged_mem(rv::StanExpr) = expr(rv).args[1]
 _ragged_ends(rv::StanExpr) = expr(rv).args[2]
-_ragged_rows(rv::StanExpr) = expr(rv).args[3]
-_ragged_cols(rv::StanExpr) = expr(rv).args[4]
+_view_matrix(v::StanExpr) = expr(v).args[1]
+# `rv.mem` / `rv.ends` / `EachCol(X).X` → the stored component; field access lowers
+# to `getfield(rv, position)`, resolved against the constructor arguments here.
+expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:_PairedContainer},<:StanExpr2{<:types.int}}}; info) =
+    _is_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : _trace_container_read(x; info)
+# `length(rv)` / `lastindex(rv)` → the number of groups, columns or rows, read off
+# one component.
+expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:_PairedContainer}}}; info) = begin
+    c = only(x.args)
+    _is_construction(c) ? _construction_length(c; info) : _trace_container_read(x; info)
+end
+_construction_length(rv::StanExpr2{<:RaggedVector}; info) = begin
+    nested = _nested_ragged_record(rv)
+    nested === nothing ? _trace_stan_call(length, _ragged_ends(rv); info) :
+        _trace_stan_call(builtin.ragged_length, nested.groups, nested.group; info)
+end
+_construction_length(rm::StanExpr2{<:RaggedMatrix}; info) = _trace_stan_call(length, _ragged_ends(rm); info)
+_construction_length(x::StanExpr2{<:NestedRaggedVector}; info) = _trace_stan_call(length, expr(x).args[3]; info)
+_construction_length(v::StanExpr2{<:EachCol}; info) = _trace_stan_call(builtin.cols, _view_matrix(v); info)
+_construction_length(v::StanExpr2{<:EachRow}; info) = _trace_stan_call(builtin.rows, _view_matrix(v); info)
+# `mem[start(tables…):stop(tables…)]`: one group of flat memory, cut at the offsets
+# `start` and `stop` read from the container's tables.
+_trace_group_span(mem, start, stop, tables...; info) = begin
+    lo = _trace_stan_call(start, tables...; info)
+    hi = _trace_stan_call(stop, tables...; info)
+    _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+end
+_trace_group(mem, ends, i; info) =
+    _trace_group_span(mem, builtin.ragged_start, builtin.ragged_end, ends, i; info)
 
 # Distribution arguments in a compiler-owned ragged prior loop are mapped only
 # when their carrier is itself ragged. This keeps shared scalar/dense arguments
@@ -3692,9 +3556,7 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(_ragged_group_arg)}; info) = begi
         # distribution arguments because auto-indexing them would be ambiguous.
         mem = forward!(CanonicalExpr(Base.getfield, arg, 1); info)
         ends = forward!(CanonicalExpr(Base.getfield, arg, 2); info)
-        lo = _trace_stan_call(builtin.ragged_start, ends, g; info)
-        hi = _trace_stan_call(builtin.ragged_end, ends, g; info)
-        _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+        _trace_group(mem, ends, g; info)
     else
         arg
     end
@@ -3799,8 +3661,7 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(_ragged_group_draw)}; info) = beg
     # `foo_rng(vector[n], args…)::vector[n]` companion (stanblocks-use §8). For an
     # integer ragged observation `ct` is `int`, so the token selects the discrete
     # `foo_rng(int[n], …)::int[n]` overload (builtin.jl `$drng(int[n], …)` block).
-    token = StanExpr(ct, StanType(types.tokenof{ct}, stan_size(proto); value=ct, qual=:data))
-    _ragged_group_rng(token, rhs, ct)
+    _ragged_group_rng(_shape_token(proto), rhs, ct)
 end
 expand_inline_or_trace(x::CanonicalExpr{typeof(_ragged_group_density)}; info) = begin
     rhs = _assert_ragged_family_carrier(_ragged_group_call(x), center_type(x.args[1]))
@@ -3830,13 +3691,10 @@ end
 # Only calls with no Stan definition take this path: a family that defines its
 # own method for the whole RaggedVector (or accepts it untyped) keeps it, so no
 # program that already compiled changes.
-const _COMPANION_KINDS = ("_lpdfs" => :pointwise, "_lpmfs" => :pointwise,
-    "_lpdf" => :density, "_lpmf" => :density, "_rng" => :draw)
 _companion_kind(f) = nothing
 _companion_kind(f::Function) = begin
-    name = String(nameof(f))
-    i = findfirst(((suffix, _),) -> endswith(name, suffix), _COMPANION_KINDS)
-    isnothing(i) ? nothing : (last(_COMPANION_KINDS[i]), name[1:end-length(first(_COMPANION_KINDS[i]))])
+    parts = _companion_parts(nameof(f))
+    parts === nothing || parts.kind === :cdf ? nothing : (parts.kind, string(parts.stem))
 end
 _is_ragged_value(a) = a isa StanExpr && center_type(a) <: RaggedVector
 # The argument whose groups the call ranges over: the variate of a density, the
@@ -3885,7 +3743,7 @@ _lower_ragged_companion(::Val{:draw}, f, base, args, i; info) = begin
     mem = forward!(CanonicalExpr(Base.getfield, layout, 1); info)
     ends = forward!(CanonicalExpr(Base.getfield, layout, 2); info)
     total = _trace_stan_call(num_elements, mem; info)
-    token = StanExpr(ct, StanType(types.tokenof{ct}, (total,); value=ct, qual=:data))
+    token = _type_token(ct, (total,))
     draws = forward!(CanonicalExpr(ragged_group_rng, token, f, layout, args...); info)
     # A draw must be made once: a RaggedVector over an unbound call would redraw
     # it at every use of the result, so the memory is bound first.
@@ -3897,11 +3755,7 @@ _bind_ragged_draw(draws, fname; info) = begin
         "`", fname, "` on a RaggedVector draws every group into one memory vector, which ",
         "needs a statement to bind it to; call it on the right of an assignment."
     )
-    id = _next_inline_id(info)
-    name = Symbol(:ragged_draw__, id)
-    while name in keys(info)
-        id = _next_inline_id(info); name = Symbol(:ragged_draw__, id)
-    end
+    name = _fresh_inline_name(:ragged_draw__, info)
     push!(pending, forward!(CanonicalExpr(:(=), name, draws); info))
     info[name]
 end
@@ -3989,11 +3843,7 @@ end
 _hoist_index(val, stem; info) = begin
     pending = _get_inline_pending(info)
     (pending === nothing || _plate_context(info) !== nothing) && return val
-    id = _next_inline_id(info)
-    name = Symbol(stem, id)
-    while name in keys(info)
-        id = _next_inline_id(info); name = Symbol(stem, id)
-    end
+    name = _fresh_inline_name(stem, info)
     push!(pending, forward!(CanonicalExpr(:(=), name, val); info))
     info[name] = remake(info[name]; index_hoist=true)
     info[name]
@@ -4001,9 +3851,7 @@ end
 # A ragged value indexed by a boolean mask selects groups like the integer indices
 # `findall(mask)`. Breaks the tie between the mask hook above and the ragged
 # getindex hooks below.
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedVector},<:StanExpr2{<:types.bool}}}; info) =
-    _getindex_bool_mask(x; info)
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedMatrix},<:StanExpr2{<:types.bool}}}; info) =
+expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_RaggedContainer},<:StanExpr2{<:types.bool}}}; info) =
     _getindex_bool_mask(x; info)
 
 # `rv[idx]` with an integer array or a range selects GROUPS, as Julia's `vv[idx]`
@@ -4029,34 +3877,44 @@ _ragged_select(rv, idx; info) = begin
     (; idx, mem, ends=sel_ends)
 end
 
+_select_groups(rv::StanExpr2{<:RaggedVector}, idx; info) = begin
+    sel = _ragged_select(rv, idx; info)
+    forward!(CanonicalExpr(RaggedVector, sel.mem, sel.ends); info)
+end
+_select_groups(rm::StanExpr2{<:RaggedMatrix}, idx; info) = begin
+    sel = _ragged_select(rm, idx; info)
+    rows = forward!(CanonicalExpr(getindex, _ragged_field(rm, 3; info), sel.idx); info)
+    cols = forward!(CanonicalExpr(getindex, _ragged_field(rm, 4; info), sel.idx); info)
+    forward!(CanonicalExpr(RaggedMatrix, sel.mem, sel.ends, rows, cols); info)
+end
+
+# `rv[i]` reads one group (`_read_group`), before `tracetype`, so a construction
+# never needs a tuple-taking UDF or a materialised tuple. A container whose groups
+# only its bound tuple holds reads through the `getindex_<container>` UDF.
+expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_RaggedContainer},<:StanExpr2{<:types.int}}}; info) = begin
+    rv, i = x.args
+    _is_group_selection(i) && return _select_groups(rv, i; info)
+    group = _read_group(rv, i; info)
+    group === nothing ? _trace_container_read(x; info) : group
+end
 # `rv[i]` → `mem[ragged_start(ends, i):ragged_end(ends, i)]` (a parameter vector
-# sliced by data bounds). Intercepts before `tracetype`, so a construction never
-# needs a tuple-taking UDF or a materialised tuple.
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    if _is_group_selection(x.args[2])
-        sel = _ragged_select(x.args...; info)
-        forward!(CanonicalExpr(RaggedVector, sel.mem, sel.ends); info)
-    elseif _is_ragged_construction(x.args[1])
-        rv, i = x.args
-        record = _ragged_elementwise_record(rv)
-        record === nothing || return _ragged_elementwise_group(record, i; info)
-        nested = _nested_ragged_record(rv)
-        nested === nothing || return forward!(CanonicalExpr(getindex,
-            CanonicalExpr(RaggedVector, nested.mem, nested.ends), _nested_ragged_inner(nested, i; info)); info)
-        ends = _ragged_ends(rv)
-        lo = _trace_stan_call(builtin.ragged_start, ends, i; info)
-        hi = _trace_stan_call(builtin.ragged_end, ends, i; info)
-        _trace_stan_call(getindex, _ragged_mem(rv), _trace_stan_call(Colon(), lo, hi; info); info)
-    else
-        fold_shape_query(_trace_stan_expr(x, info))
-    end
+# sliced by data bounds).
+_read_group(rv::StanExpr2{<:RaggedVector}, i; info) = begin
+    _is_construction(rv) || return nothing
+    record = _ragged_elementwise_record(rv)
+    record === nothing || return _ragged_elementwise_group(record, i; info)
+    nested = _nested_ragged_record(rv)
+    nested === nothing || return forward!(CanonicalExpr(getindex,
+        CanonicalExpr(RaggedVector, nested.mem, nested.ends), _nested_ragged_inner(nested, i; info)); info)
+    _trace_group(_ragged_mem(rv), _ragged_ends(rv), i; info)
+end
 # `as_matrix(rv)` on a ragged CONSTRUCTION → lower to the 2-arg `as_matrix(mem, ends)`
 # impl on the bare components, so the `matrix[ragged_length(ends,1), n]` result size
 # references the DATA `ends` symbol directly (never the param-containing tuple, which
 # stanc rejects in a size declaration). The runtime uniform-width `reject` lives in
 # that impl. Snag plate-return-tup-5c3fa1c8.
 expand_inline_or_trace(x::CanonicalExpr{typeof(as_matrix),<:Tuple{<:StanExpr2{<:RaggedVector}}}; info) =
-    if _is_ragged_construction(x.args[1])
+    if _is_construction(x.args[1])
         rv = x.args[1]
         _trace_stan_call(builtin.as_matrix, _ragged_mem(rv), _ragged_ends(rv); info)
     else
@@ -4071,26 +3929,11 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(as_matrix),<:Tuple{<:StanExpr2{<:
 # (integer matrix data, snag pass-a-vector-ma-b68fc7c9). A bound real RaggedMatrix (a
 # data tuple, a `@deffun` argument) reads through the `getindex_RaggedMatrix` UDF; a
 # bound integer one is sliced inline here, because that UDF returns a real `matrix`.
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedMatrix},<:StanExpr2{<:types.int}}}; info) =
-    if _is_group_selection(x.args[2])
-        rm = x.args[1]
-        sel = _ragged_select(rm, x.args[2]; info)
-        rows = forward!(CanonicalExpr(getindex, _ragged_field(rm, 3; info), sel.idx); info)
-        cols = forward!(CanonicalExpr(getindex, _ragged_field(rm, 4; info), sel.idx); info)
-        forward!(CanonicalExpr(RaggedMatrix, sel.mem, sel.ends, rows, cols); info)
-    elseif _is_ragged_construction(x.args[1])
-        rv, i = x.args
-        _ragged_matrix_group(_ragged_mem(rv), _ragged_ends(rv), _ragged_rows(rv), _ragged_cols(rv), i; info)
-    elseif _ragged_int_memory(x.args[1])
-        rv, i = x.args
-        _ragged_matrix_group((_ragged_field(rv, k; info) for k in 1:4)..., i; info)
-    else
-        fold_shape_query(_trace_stan_expr(x, info))
-    end
+_read_group(rm::StanExpr2{<:RaggedMatrix}, i; info) =
+    _is_construction(rm) || _ragged_int_memory(rm) ?
+        _ragged_matrix_group((_ragged_field(rm, k; info) for k in 1:4)..., i; info) : nothing
 _ragged_matrix_group(mem, ends, rows, cols, i; info) = begin
-    lo = _trace_stan_call(builtin.ragged_start, ends, i; info)
-    hi = _trace_stan_call(builtin.ragged_end, ends, i; info)
-    slice = _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+    slice = _trace_group(mem, ends, i; info)
     nr = _trace_stan_call(getindex, rows, i; info)
     nc = _trace_stan_call(getindex, cols, i; info)
     f = center_type(type(slice)) <: types.int ? builtin.reshape : builtin.to_matrix
@@ -4134,23 +3977,6 @@ expand_inline_or_trace(x::CanonicalExpr{<:_ScalarMinMax,<:Tuple{<:StanExpr2{<:ty
     isnothing(inline_body(x)) && !all(a -> center_type(a) <: types.int, x.args) ?
         forward!(CanonicalExpr(_fminmax(head(x)), x.args...); info) :
         invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
-# `length(rv)` / `lastindex(rv)` → number of groups = `num_elements(ends)`.
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:RaggedVector}}}; info) = begin
-    rv = only(x.args)
-    _is_ragged_construction(rv) || return fold_shape_query(_trace_stan_expr(x, info))
-    nested = _nested_ragged_record(rv)
-    nested === nothing || return _trace_stan_call(builtin.ragged_length, nested.groups, nested.group; info)
-    _trace_stan_call(length, _ragged_ends(rv); info)
-end
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:RaggedMatrix}}}; info) =
-    _is_ragged_construction(x.args[1]) ? _trace_stan_call(length, _ragged_ends(x.args[1]); info) : fold_shape_query(_trace_stan_expr(x, info))
-# `rv.mem` / `rv.ends` (and the matrix shape fields) → the stored component;
-# field access lowers to `getfield(rv, position)`, resolved against the
-# constructor arguments here.
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:RaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    _is_ragged_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:RaggedMatrix},<:StanExpr2{<:types.int}}}; info) =
-    _is_ragged_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
 
 # --- NestedRaggedVector: a vector of RaggedVectors ----------------------------
 # `x[e]` is outer group `e` as a RaggedVector construction: its memory is the flat
@@ -4160,13 +3986,10 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr
 # records `(x, e)`, so a read of one inner vector or of the group's length goes to
 # `x`'s own tables instead of rebuilding the shifted ends. `x[idx]` selects outer
 # groups as Julia's `vvv[idx]` does.
-_nested_ragged_field(x, i; info) = forward!(CanonicalExpr(Base.getfield, x, i); info)
 _nested_ragged_record(rv) = get(type(rv).info, :nested_ragged_group, nothing)
-_nested_ragged_group(x, e; info) = begin
-    mem, ends, groups = (_nested_ragged_field(x, k; info) for k in 1:3)
-    lo = _trace_stan_call(builtin.nested_ragged_start, ends, groups, e; info)
-    hi = _trace_stan_call(builtin.nested_ragged_end, ends, groups, e; info)
-    span = _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+_read_group(x::StanExpr2{<:NestedRaggedVector}, e; info) = begin
+    mem, ends, groups = (_ragged_field(x, k; info) for k in 1:3)
+    span = _trace_group_span(mem, builtin.nested_ragged_start, builtin.nested_ragged_end, ends, groups, e; info)
     inner = _trace_stan_call(builtin.nested_ragged_ends, ends, groups, e; info)
     rv = forward!(CanonicalExpr(RaggedVector, span, inner); info)
     remake(rv; nested_ragged_group=(; mem, ends, groups, group=e))
@@ -4177,8 +4000,8 @@ _nested_ragged_inner(record, s; info) = begin
     expr(s) isa Integer || return _trace_stan_call(+, lo, _trace_stan_call(-, s, 1; info); info)
     expr(s) == 1 ? lo : _trace_stan_call(+, lo, expr(s) - 1; info)
 end
-_nested_ragged_select(x, idx; info) = begin
-    mem, ends, groups = (_nested_ragged_field(x, k; info) for k in 1:3)
+_select_groups(x::StanExpr2{<:NestedRaggedVector}, idx; info) = begin
+    mem, ends, groups = (_ragged_field(x, k; info) for k in 1:3)
     idx = _index_array(idx; info)
     # The innermost vectors of the selected groups, in order; then their entries.
     inner = _hoist_index(_trace_stan_call(builtin.ragged_select_index, groups, idx; info), :ragged_select_index_; info)
@@ -4188,25 +4011,6 @@ _nested_ragged_select(x, idx; info) = begin
     sel_mem = forward!(CanonicalExpr(getindex, mem, sel_index); info)
     forward!(CanonicalExpr(NestedRaggedVector, sel_mem, sel_ends, sel_groups); info)
 end
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:NestedRaggedVector},<:StanExpr2{<:types.bool}}}; info) =
-    _getindex_bool_mask(x; info)
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:NestedRaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    _is_group_selection(x.args[2]) ? _nested_ragged_select(x.args...; info) : _nested_ragged_group(x.args...; info)
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:NestedRaggedVector}}}; info) =
-    _is_ragged_construction(x.args[1]) ? _trace_stan_call(length, expr(x.args[1]).args[3]; info) : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:NestedRaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    _is_ragged_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:NestedRaggedVector}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error(
-        "NestedRaggedVector: rebinding `$name` is not supported — a NestedRaggedVector is a " *
-        "SLIC-side compile-time pairing of its (mem, ends, groups) components."
-    )
-    info[name] = rhs
-    nothing
-end
-forward!(x::StanExpr{Symbol,<:StanType{<:NestedRaggedVector}}; info) = x
 
 # --- Per-element reads of a ragged group --------------------------------------
 # Snag scan-per-step-re-621a8f94 (reported by BRM). A plate cell sees a ragged
@@ -4248,7 +4052,7 @@ _ragged_bound_group(x; info) = begin
     e = _traced_call(x, getindex, 2)
     e === nothing && return nothing
     rv, g = e.args
-    (rv isa StanExpr2{<:RaggedVector} && !_is_ragged_construction(rv)) || return nothing
+    (rv isa StanExpr2{<:RaggedVector} && !_is_construction(rv)) || return nothing
     (; mem=_ragged_field(rv, 1; info), ends=_ragged_field(rv, 2; info), group=g)
 end
 _ragged_group(x; info) = something(_ragged_slice_group(x; info), _ragged_bound_group(x; info), Some(nothing))
@@ -4316,10 +4120,9 @@ end
         i
     end
 end
-_is_ragged_vector_operand(a) = a isa StanExpr && center_type(a) <: RaggedVector
 _is_ragged_arithmetic_scalar(a) = a isa StanExpr && _is_numeric_scalar(type(a))
 _ragged_arithmetic_form(f, args) = begin
-    all(a -> _is_ragged_vector_operand(a) || _is_ragged_arithmetic_scalar(a), args) || return false
+    all(a -> _is_ragged_value(a) || _is_ragged_arithmetic_scalar(a), args) || return false
     n = length(args)
     f === (-) && n == 1 && return true
     n == 2 || return false
@@ -4336,12 +4139,11 @@ _ragged_group_ends(rv; info) = begin
     record = _ragged_elementwise_record(rv)
     record === nothing ? _ragged_field(rv, 2; info) : record.group_ends
 end
-_same_ragged_ends(a, b) = sprint(show, a) == sprint(show, b)
 _ragged_common_ends(rvs; info) = begin
     ends = map(rv -> _ragged_field(rv, 2; info), rvs)
     length(ends) == 1 && return only(ends)
     a, b = ends
-    _same_ragged_ends(a, b) && return a
+    _same_rendering(a, b) && return a
     hasvalue(a) && hasvalue(b) && getvalue(a) != getvalue(b) && error(
         "RaggedVector arithmetic: the operands have different group ends (`", a, "` = ",
         getvalue(a), ", `", b, "` = ", getvalue(b), "). Elementwise arithmetic between two ",
@@ -4351,15 +4153,15 @@ _ragged_common_ends(rvs; info) = begin
     _trace_stan_call(builtin.ragged_common_ends, a, b; info)
 end
 _lower_ragged_arithmetic(x::CanonicalExpr; info) = begin
-    any(_is_ragged_vector_operand, x.args) || return nothing
+    any(_is_ragged_value, x.args) || return nothing
     f = head(x)
     # `a + b + rv` / `a * b * rv` arrive n-ary: fold left into binary steps.
     (f === (+) || f === (*)) && length(x.args) > 2 && return forward!(
         CanonicalExpr(f, CanonicalExpr(f, x.args[1], x.args[2]), x.args[3:end]...); info,
     )
     _ragged_arithmetic_form(f, x.args) || return nothing
-    rvs = filter(_is_ragged_vector_operand, collect(x.args))
-    mems = map(a -> _is_ragged_vector_operand(a) ? _ragged_field(a, 1; info) : a, x.args)
+    rvs = filter(_is_ragged_value, collect(x.args))
+    mems = map(a -> _is_ragged_value(a) ? _ragged_field(a, 1; info) : a, x.args)
     mem = forward!(CanonicalExpr(f, mems...); info)
     ends = _ragged_common_ends(rvs; info)
     rv = forward!(CanonicalExpr(RaggedVector, mem, ends); info)
@@ -4370,9 +4172,9 @@ end
 # Group `g` of an arithmetic result: the same arithmetic over each operand's group.
 _ragged_elementwise_group(record, g; info) = begin
     slices = map(record.operands) do a
-        _is_ragged_vector_operand(a) || return a
+        _is_ragged_value(a) || return a
         ends = _ragged_group_ends(a; info)
-        ag = _same_ragged_ends(ends, record.group_ends) ? g :
+        ag = _same_rendering(ends, record.group_ends) ? g :
             _trace_stan_call(builtin.ragged_matched_group, record.group_ends, ends, g; info)
         forward!(CanonicalExpr(getindex, a, ag); info)
     end
@@ -4386,15 +4188,6 @@ end
 # Like RaggedVector, a construction is a COMPILE-TIME view (verbatim-bound, emitting
 # no wrapper tuple): `[j]` lowers directly to Stan's native `col(X, j)` / `row(X, i)`,
 # `length` to `cols(X)` / `rows(X)`.
-@usertype struct EachCol
-    X :: matrix
-end
-@usertype struct EachRow
-    X :: matrix
-end
-@eval builtin const EachCol = $EachCol
-@eval builtin const EachRow = $EachRow
-
 # Accessors for a bound view (a @deffun / submodel param), rather than a
 # construction. Its single matrix field is transparent in emitted Stan.
 @deffun begin
@@ -4412,45 +4205,13 @@ end
     Base.getindex(er::EachRow, i::int)::row_vector[cols(er.X)] = row(er.X, i)
 end
 
-# Constructions bind verbatim (mirrors RaggedVector), emitting no Stan statement.
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:EachCol}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error("EachCol: rebinding `$name` is not supported — it is a compile-time view of a matrix.")
-    info[name] = rhs
-    nothing
-end
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:EachRow}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error("EachRow: rebinding `$name` is not supported — it is a compile-time view of a matrix.")
-    info[name] = rhs
-    nothing
-end
-forward!(x::StanExpr{Symbol,<:StanType{<:EachCol}}; info) = x
-forward!(x::StanExpr{Symbol,<:StanType{<:EachRow}}; info) = x
-
-# A function returning a view is a call too, but its first argument need not
-# be the backing matrix. Only an actual view constructor can be peeled here.
-_is_view_construction(v::StanExpr) =
-    expr(v) isa CanonicalExpr{<:StanExpr2{<:types.tokenof{<:Union{EachCol,EachRow}}}}
-_view_mat(v::StanExpr) = expr(v).args[1]
-
 # `EachCol(X)[j]` → `col(X, j)`; `EachRow(X)[i]` → `row(X, i)` (construction case).
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:EachCol},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.col, _view_mat(x.args[1]), x.args[2]; info) : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:EachRow},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.row, _view_mat(x.args[1]), x.args[2]; info) : fold_shape_query(_trace_stan_expr(x, info))
-# `length(EachCol(X))` / `lastindex` → `cols(X)`; EachRow → `rows(X)`.
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:EachCol}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.cols, _view_mat(x.args[1]); info) : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:EachRow}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.rows, _view_mat(x.args[1]); info) : fold_shape_query(_trace_stan_expr(x, info))
-# `EachCol(X).X` / `EachRow(X).X` → the captured matrix (construction case).
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:EachCol},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:EachRow},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
+_view_read(::StanExpr2{<:EachCol}) = builtin.col
+_view_read(::StanExpr2{<:EachRow}) = builtin.row
+expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_MatrixView},<:StanExpr2{<:types.int}}}; info) = begin
+    v, i = x.args
+    _is_construction(v) ? _trace_stan_call(_view_read(v), _view_matrix(v), i; info) : _trace_container_read(x; info)
+end
 
 # --- Sized-token rng overloads (generated via @eval @deffun) -----------------
 # gq `x::T[n] ~ dist(args...)` synthesizes `dist_rng(T[n], args...)` which
@@ -4460,158 +4221,75 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr
 # `vector[n]` / `int[n]` (not Stan's native `real[n]`), so the vector-token
 # path wraps continuous rngs in `to_vector`.
 
-# std_normal token (0-arg)
-# Empty-segment guard (todo 19n8abc): the native call mixes a container with
-# the scalar `1`, so the token-0 draw needs the same early return as the 2-arg
-# loop below. (The zero-arg `std_normal_rng()` scalar form is unaffected.)
-@deffun @doc "Draw n independent standard normal values; n = 0 returns an empty result." std_normal_rng(real[n])::real[n] = if n == 0
-    rv::real[n]
-    rv
-else
-    normal_rng(rep_vector(0, n), 1)
+# Define a family's sized draw `drng(T[n], params...)` as `draw`, an expression over
+# those names. Every such draw starts with the empty-draw guard (snag
+# sized-rng-compan-225549a9, todo 19n8abc): Stan Math ≤ 5.3.0 sizes a vectorized
+# draw off ALL its arguments, counting a scalar as size 1, so a scalar beside an
+# empty container runs the draw loop once over a null data pointer (SIGSEGV, proven
+# for student_t under ASan). Stan Math 5.4.0 fixes it (stan-dev/math#3389); until a
+# BridgeStan release ships that (todo 0s3azjb), a draw of size 0 returns at once. A
+# draw whose native call takes a single argument, or that loops over scalar calls,
+# has nothing to inflate its size and needs no guard.
+const _SIZED_DRAW_DOC = "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type."
+_define_sized_draw(drng, T, params, draw; n=:n, doc=_SIZED_DRAW_DOC) =
+    @eval @deffun @doc $doc $drng($T[$n], $(params...))::$T[$n] = if $n == 0
+        rv::$T[$n]
+        rv
+    else
+        $draw
+    end
+# Both continuous containers: the native call, whose result is `array[] real`.
+_define_continuous_draws(drng, params, args; doc=_SIZED_DRAW_DOC, native=drng) = begin
+    _define_sized_draw(drng, :real, params, :($native($(args...))); doc)
+    _define_sized_draw(drng, :vector, params, :(to_vector($native($(args...)))); doc)
 end
-@deffun @doc "Draw n independent standard normal values; n = 0 returns an empty result." std_normal_rng(vector[n])::vector[n] = if n == 0
-    rv::vector[n]
-    rv
-else
-    to_vector(normal_rng(rep_vector(0, n), 1))
-end
+
+# std_normal token (0-arg). The zero-arg `std_normal_rng()` scalar form is unaffected.
+_define_continuous_draws(:std_normal_rng, (), (:(rep_vector(0, n)), 1); native=:normal_rng,
+    doc="Draw n independent standard normal values; n = 0 returns an empty result.")
 
 # 2-arg continuous families. Two semantic cases:
 #   - all scalar: need `rep_vector` so Stan produces a shaped output
 #   - catch-all (at least one shape-[n] container): Stan native broadcasts
 # Julia dispatch picks the more-specific `(a::real, b::real)` when both scalar.
-# Empty-segment guard (todo 19n8abc — generalised from snag
-# sized-rng-compan-225549a9): Stan Math ≤5.3.0 sizes a vectorized draw off ALL
-# args with scalars counting as size 1, so a scalar arg beside an empty
-# segment runs the draw loop once over a null data pointer (SIGSEGV — proven
-# for student_t under ASan). Fixed upstream in stan-dev/math@6db3b739, after
-# the BridgeStan 2.9.0 bundle — until a fixed BridgeStan ships, return the
-# empty draw directly when the size token is 0. The `else` branch is the exact
-# previous body, so non-empty draws are unchanged. Same `if n == 0` idiom as
-# `robust_linspaced_int_array` above.
 for dist in (:normal, :cauchy, :lognormal, :gamma, :inv_gamma, :beta, :uniform,
              :weibull, :frechet, :double_exponential, :logistic, :gumbel,
              :pareto, :scaled_inv_chi_square, :von_mises, :loglogistic)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a::real, b::real)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(rep_vector(a, n), b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a::real, b::real)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(rep_vector(a, n), b))
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a, b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(a, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a, b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(a, b))
-    end
+    _define_continuous_draws(drng, (:(a::real), :(b::real)), (:(rep_vector(a, n)), :b))
+    _define_continuous_draws(drng, (:a, :b), (:a, :b))
 end
 
-# 1-arg continuous families. Single native arg, so the draw loop is bound by
-# that arg's own size — no scalar can inflate it (audit todo 19n8abc): immune
-# by construction, no guard.
+# 1-arg continuous families: immune, no guard (`_define_sized_draw`).
 for dist in (:exponential, :chi_square, :inv_chi_square, :rayleigh)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a::real)::real[n]   = $drng(rep_vector(a, n))
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a::real)::vector[n] = to_vector($drng(rep_vector(a, n)))
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a)::real[n]   = $drng(a)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a)::vector[n] = to_vector($drng(a))
+    for (param, arg) in ((:(a::real), :(rep_vector(a, n))), (:a, :a))
+        @eval @deffun @doc $_SIZED_DRAW_DOC $drng(real[n], $param)::real[n] = $drng($arg)
+        @eval @deffun @doc $_SIZED_DRAW_DOC $drng(vector[n], $param)::vector[n] = to_vector($drng($arg))
+    end
 end
 
 # 3-arg continuous families. Two leading-arg regimes:
 #   - SCALAR leading arg (`nu::real`) — `student_t`'s dof, or a scalar location:
 #     rep_vector the SECOND arg in the all-scalar case so Stan has a shape to
 #     draw against; a vector second/third arg broadcasts natively.
-#   - VECTOR leading arg — a per-observation LOCATION. `skew_double_exponential`
-#     / `skew_normal` / `exp_mod_normal` / `pareto_type_2` in a regression emit
-#     `dist(mu_vec, sigma, tau)` with a scalar OR vector scale, so the auto-GQ
-#     sized-token draw is `dist_rng(<token>, vector, scale, real)`. The location
-#     is already `vector[n]`, so delegate straight to native — the family's
-#     `@defsig` below lists `(vector[n], vector[n], real)` /
-#     `(vector[n], vector[n], vector[n])` and `(vector[n], real, real)` /
-#     `(vector[n], real, vector[n])`. Without these overloads that draw matches
-#     no method and the generated-quantities block fails to trace (snags
-#     stanblocks-skew, sbbrmi-response-f3ed0938).
+#   - VECTOR leading arg, in either orientation — a per-observation LOCATION.
+#     `skew_double_exponential` / `skew_normal` / `exp_mod_normal` /
+#     `pareto_type_2` in a regression emit `dist(mu_vec, sigma, tau)` with a
+#     scalar OR vector scale, so the auto-GQ sized-token draw is
+#     `dist_rng(<token>, vector, scale, real)`. The location is already
+#     `vector[n]`, so delegate straight to native — the family's `@defsig` below
+#     lists `(vector[n], vector[n], real)` / `(vector[n], vector[n], vector[n])`
+#     and `(vector[n], real, real)` / `(vector[n], real, vector[n])`. Without
+#     these overloads that draw matches no method and the generated-quantities
+#     block fails to trace (snags stanblocks-skew, sbbrmi-response-f3ed0938).
 for dist in (:student_t, :skew_normal, :exp_mod_normal,
              :skew_double_exponential, :pareto_type_2)
     drng = Symbol(dist, :_rng)
-    # Empty-segment guard (snag sized-rng-compan-225549a9): Stan Math ≤5.3.0
-    # sizes a vectorized draw off ALL args with scalars counting as size 1,
-    # so a scalar arg beside empty segments runs the draw loop once over a
-    # null data pointer (SIGSEGV — proven for student_t under ASan; the
-    # scalar `nu` is the whole family difference vs safe `normal_rng`).
-    # Fixed upstream in stan-dev/math@6db3b739, after the BridgeStan 2.9.0
-    # bundle — until a fixed BridgeStan ships, return the empty draw
-    # directly when the size token is 0. The `else` branch is the exact
-    # previous body, so non-empty draws are unchanged. Same `if n == 0`
-    # idiom as `robust_linspaced_int_array` above.
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   nu::real, a::real, b::real)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(nu, rep_vector(a, n), b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], nu::real, a::real, b::real)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(nu, rep_vector(a, n), b))
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   nu::real, a, b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(nu, a, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], nu::real, a, b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(nu, a, b))
-    end
-    # Either vector orientation is a per-observation leading argument.
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   loc::any_vector[n], scale::any_vector[n], b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(loc, scale, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], loc::any_vector[n], scale::any_vector[n], b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(loc, scale, b))
-    end
-    # Vector LOCATION with a scalar SCALE (`y ~ dist(mu_vec, sigma, tau)` —
-    # the SBBRMI regression shape, snag sbbrmi-response-f3ed0938): Stan
-    # broadcasts the scalar natively, so delegate straight through like the
-    # vector-vector overloads above (the family's `@defsig` lists
-    # `(vector[n], real, real)` / `(vector[n], real, vector[n])`).
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   loc::any_vector[n], scale::real, b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(loc, scale, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], loc::any_vector[n], scale::real, b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(loc, scale, b))
-    end
+    _define_continuous_draws(drng, (:(nu::real), :(a::real), :(b::real)), (:nu, :(rep_vector(a, n)), :b))
+    _define_continuous_draws(drng, (:(nu::real), :a, :b), (:nu, :a, :b))
+    _define_continuous_draws(drng, (:(loc::any_vector[n]), :(scale::any_vector[n]), :b), (:loc, :scale, :b))
+    _define_continuous_draws(drng, (:(loc::any_vector[n]), :(scale::real), :b), (:loc, :scale, :b))
 end
 
 # A matrix variate for the continuous elementwise families (snag
@@ -4675,136 +4353,55 @@ for (dist, params) in (
         to_matrix($drng(vector[m * n], $(flat_args...)), m, n)
 end
 
-# 1-arg discrete families (output is int[n]; no to_vector wrap). Single native
-# arg — same immunity as the 1-arg continuous loop above (todo 19n8abc).
+# 1-arg discrete families (output is int[n]; no to_vector wrap): immune, no guard.
 for dist in (:bernoulli, :bernoulli_logit, :poisson, :poisson_log)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], p::real)::int[n] = $drng(rep_vector(p, n))
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], p)::int[n]       = $drng(p)
+    @eval @deffun @doc $_SIZED_DRAW_DOC $drng(int[n], p::real)::int[n] = $drng(rep_vector(p, n))
+    @eval @deffun @doc $_SIZED_DRAW_DOC $drng(int[n], p)::int[n] = $drng(p)
 end
 
-# 2-arg discrete families. Same scalar+container mix as the 2-arg continuous
-# loop (todo 19n8abc) — same empty-segment guard, `else` branch unchanged.
+# 2-arg discrete families.
 for dist in (:neg_binomial, :neg_binomial_2, :neg_binomial_2_log)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], a::real, b::real)::int[n] = if n == 0
-        rv::int[n]
-        rv
-    else
-        $drng(rep_vector(a, n), b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], a, b)::int[n]             = if n == 0
-        rv::int[n]
-        rv
-    else
-        $drng(a, b)
-    end
+    _define_sized_draw(drng, :int, (:(a::real), :(b::real)), :($drng(rep_vector(a, n), b)))
+    _define_sized_draw(drng, :int, (:a, :b), :($drng(a, b)))
 end
 
-# binomial: N::int[n] is already a container, so Stan broadcasts scalar p natively.
-# Empty-segment guard (todo 19n8abc): a scalar `p` beside an empty `N`
-# replays the 2-arg-loop segfault, so both overloads early-return.
-@deffun @doc "Draw n independent binomial values, broadcasting scalar parameters across observations." binomial_rng(int[n], N::int[n], p)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(N, p)
-end
-# The lpmf also broadcasts a scalar trial count across vector observations.
-# Expand it to the observation length so Stan's native RNG returns int[n]
-# instead of the token call falling through to the scalar catch-all.
-@deffun @doc "Draw n independent binomial values, broadcasting scalar parameters across observations." binomial_rng(int[n], N::int, p)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(rep_array(N, n), p)
-end
-
-# The native GLM RNG already returns one integer per design-matrix row. The
-# generated-quantities path also passes the observed int-array's sized token;
-# unwrap that token while asserting the output and matrix row counts agree.
-# Empty-segment guard (todo 19n8abc): a 0-row design matrix early-returns
-# the empty draw instead of reaching a vectorized native over `m` rows.
-@deffun @doc "Draw one Bernoulli response per design row with log odds alpha + X*beta; an empty design gives an empty result." bernoulli_logit_glm_rng(int[m], X::matrix[m,n], alpha, beta)::int[m] = if m == 0
-    rv::int[m]
-    rv
-else
-    bernoulli_logit_glm_rng(X, alpha, beta)
+# Families with a trial count. `N::int[n]` is already a container, so Stan
+# broadcasts a scalar parameter natively. The lpmf also broadcasts a scalar trial
+# count across vector observations: expand it to the observation length, so Stan's
+# native RNG returns int[n] instead of the token call falling through to the scalar
+# catch-all. Stan ships `binomial_logit_lpmf` (and a fused `binomial_logit_glm_lpmf`)
+# but NO `binomial_logit_rng` in any flavour, so its draw is `binomial_rng(N,
+# inv_logit(eta))`; that is what makes SBBRMI's generated quantities for a
+# `BinomialLogit(N, eta)` likelihood compile under stanc.
+for (dist, params, draw) in (
+    (:binomial, (:p,), N -> :(binomial_rng($N, p))),
+    (:binomial_logit, (:eta,), N -> :(binomial_rng($N, inv_logit(eta)))),
+    (:beta_binomial, (:a, :b), N -> :(beta_binomial_rng($N, a, b))),
+)
+    drng = Symbol(dist, :_rng)
+    doc = "Draw n independent $(replace(string(dist), '_' => ' ')) values, broadcasting scalar parameters across observations."
+    _define_sized_draw(drng, :int, (:(N::int[n]), params...), draw(:N); doc)
+    _define_sized_draw(drng, :int, (:(N::int), params...), draw(:(rep_array(N, n))); doc)
 end
 
-# The other three GLM families have no native Stan rng at all; their plain
-# forms (declared with bodies above) lower to the base family's rng over
-# `alpha + X * beta`. The token path just unwraps, exactly as bernoulli does.
-@deffun @doc "Draw one normal response per design row with mean alpha + X*beta; an empty design gives an empty result." normal_id_glm_rng(vector[m], X::matrix[m,n], alpha, beta, sigma)::vector[m] = if m == 0
-    rv::vector[m]
-    rv
-else
-    normal_id_glm_rng(X, alpha, beta, sigma)
-end
-@deffun @doc "Draw one normal response per design row with mean alpha + X*beta; an empty design gives an empty result." normal_id_glm_rng(real[m], X::matrix[m,n], alpha, beta, sigma)::real[m] = if m == 0
-    rv::real[m]
-    rv
-else
-    to_array_1d(normal_id_glm_rng(X, alpha, beta, sigma))
-end
-@deffun @doc "Draw one Poisson response per design row with log mean alpha + X*beta; an empty design gives an empty result." poisson_log_glm_rng(int[m], X::matrix[m,n], alpha, beta)::int[m] = if m == 0
-    rv::int[m]
-    rv
-else
-    poisson_log_glm_rng(X, alpha, beta)
-end
-@deffun @doc "Draw one negative-binomial response per design row with log mean alpha + X*beta; an empty design gives an empty result." neg_binomial_2_log_glm_rng(int[m], X::matrix[m,n], alpha, beta, phi)::int[m] = if m == 0
-    rv::int[m]
-    rv
-else
-    neg_binomial_2_log_glm_rng(X, alpha, beta, phi)
-end
-
-# binomial_logit: Stan ships `binomial_logit_lpmf` (and a fused
-# `binomial_logit_glm_lpmf`) but NO `binomial_logit_rng` in any flavour —
-# `bernoulli_logit_glm_rng` is the only `*_glm_rng` in Stan Math at all. Lower
-# the token-path call to `binomial_rng(N, inv_logit(eta))` so SBBRMI's
-# generated_quantities for a `BinomialLogit(N, eta)` likelihood compile
-# under stanc.
-# Empty-segment guard (todo 19n8abc): same scalar-mix shape as `binomial_rng`
-# above — `inv_logit(eta)` is scalar whenever `eta` is.
-@deffun @doc "Draw n independent binomial logit values, broadcasting scalar parameters across observations." binomial_logit_rng(int[n], N::int[n], eta)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(N, inv_logit(eta))
-end
-# Stan's lpmf also broadcasts a scalar trial count across vector observations.
-# Give the RNG an array-valued argument so it returns one draw per observation;
-# this covers both vector `eta` and the all-scalar `N`/`eta` case.
-@deffun @doc "Draw n independent binomial logit values, broadcasting scalar parameters across observations." binomial_logit_rng(int[n], N::int, eta)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(rep_array(N, n), inv_logit(eta))
-end
-
-# beta_binomial: (trials, alpha, beta). Empty-segment guard (todo 19n8abc):
-# scalar shape args beside the `N` container replay the scalar-mix failure.
-@deffun @doc "Draw n independent beta binomial values, broadcasting scalar parameters across observations." beta_binomial_rng(int[n], N::int[n], a::real, b::real)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    beta_binomial_rng(N, a, b)
-end
-@deffun @doc "Draw n independent beta binomial values, broadcasting scalar parameters across observations." beta_binomial_rng(int[n], N::int[n], a, b)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    beta_binomial_rng(N, a, b)
-end
-# The lpmf also broadcasts a scalar trial count across vector observations.
-# Expand it to the observation length so Stan's native RNG returns int[n].
-@deffun @doc "Draw n independent beta binomial values, broadcasting scalar parameters across observations." beta_binomial_rng(int[n], N::int, a, b)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    beta_binomial_rng(rep_array(N, n), a, b)
+# The GLM families: one response per design-matrix row. The generated-quantities path
+# also passes the observed array's sized token; unwrap it, asserting that the output
+# and matrix row counts agree. `bernoulli_logit_glm_rng` is the only `*_glm_rng` in
+# Stan Math; the plain forms of the other three (declared with bodies above) lower to
+# the base family's rng over `alpha + X * beta`.
+for (dist, T, params, response, scale) in (
+    (:bernoulli_logit_glm, :int, (:alpha, :beta), "Bernoulli response", "log odds"),
+    (:normal_id_glm, :vector, (:alpha, :beta, :sigma), "normal response", "mean"),
+    (:normal_id_glm, :real, (:alpha, :beta, :sigma), "normal response", "mean"),
+    (:poisson_log_glm, :int, (:alpha, :beta), "Poisson response", "log mean"),
+    (:neg_binomial_2_log_glm, :int, (:alpha, :beta, :phi), "negative-binomial response", "log mean"),
+)
+    drng = Symbol(dist, :_rng)
+    draw = :($drng(X, $(params...)))
+    _define_sized_draw(drng, T, (:(X::matrix[m, n]), params...), T === :real ? :(to_array_1d($draw)) : draw; n=:m,
+        doc="Draw one $response per design row with $scale alpha + X*beta; an empty design gives an empty result.")
 end
 
 # dirichlet: native already returns vector[n]; token path just unwraps. Single
@@ -5010,113 +4607,45 @@ end
     rv
 end
 
-# multi_normal / multi_normal_cholesky: native already returns vector[n].
-# Single draws sized by the location vector alone — no scalar-inflated
-# vectorized loop, so outside the guarded class (audit todo 19n8abc).
-@deffun @doc "Draw independent multi normal vector observations, retaining the requested single-vector or array-of-vectors shape." multi_normal_rng(vector[n], loc::vector[n], cov)::vector[n]          = multi_normal_rng(loc, cov)
-@deffun @doc "Draw independent multi normal cholesky vector observations, retaining the requested single-vector or array-of-vectors shape." multi_normal_cholesky_rng(vector[n], loc::vector[n], scale)::vector[n] = multi_normal_cholesky_rng(loc, scale)
-# Precision-parameterized MVN: Stan Math ships no `multi_normal_prec_rng`
-# (verified via `stanc --dump-stan-math-signatures`), so the sized-token draw
-# routes through the covariance form. Exact: N(mu, Omega^-1) == N(mu, inv(Omega)).
-@deffun @doc "Draw independent multi normal prec vector observations, retaining the requested single-vector or array-of-vectors shape." multi_normal_prec_rng(vector[n], loc::vector[n], prec)::vector[n] =
-    multi_normal_rng(loc, inverse(prec))
-@deffun @doc "Draw independent multi student t vector observations, retaining the requested single-vector or array-of-vectors shape." multi_student_t_rng(vector[n], nu, loc::vector[n], scale)::vector[n] =
-    multi_student_t_rng(nu, loc, scale)
-@deffun @doc "Draw independent multi student t cholesky vector observations, retaining the requested single-vector or array-of-vectors shape." multi_student_t_cholesky_rng(vector[n], nu, loc::vector[n], scale)::vector[n] =
-    multi_student_t_cholesky_rng(nu, loc, scale)
-
-# Array-of-vector draws (`array[m] vector[n]`, SLIC `vector[m, n]`). The density
+# Multivariate location families. The sized token of one vector just unwraps: the
+# native already returns vector[n]. Stan Math ships no `multi_normal_prec_rng`
+# (verified via `stanc --dump-stan-math-signatures`), so that draw goes through the
+# covariance form. Exact: N(mu, Omega^-1) == N(mu, inv(Omega)).
+#
+# Array-of-vector draws (`array[m] vector[n]`, SLIC `vector[m, n]`): the density
 # side accepts the whole array, so `b::vector[m, n] ~ multi_*(…)` is one sampled
 # carrier — written by hand, or produced by a plate whose single cell is a
 # shared-argument multivariate prior (`_plate_vectorized_sample`, forward.jl).
 # When no likelihood reaches it (a prior-only program) or it is cv-held-out, it
 # is re-drawn in generated quantities, where each Stan multivariate RNG returns
 # one vector: draw row by row, from a shared location or from row `i`'s own.
-# `for i in 1:m` runs zero iterations for an empty array, and each native call is
-# sized by its location vector alone, so outside the guarded class (todo 19n8abc).
 # snag centered-ranef-p-892a7790.
-@deffun begin
-    "Draw independent multi normal vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_rng(vector[m, n], loc::vector[n], cov)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc, cov)
+#
+# `for i in 1:m` runs zero iterations for an empty array, and each native call is
+# sized by its location vector alone, so none is in the guarded class (todo 19n8abc).
+for (dist, native, lead, scale) in (
+    (:multi_normal, :multi_normal, (), :cov),
+    (:multi_normal_cholesky, :multi_normal_cholesky, (), :scale),
+    (:multi_normal_prec, :multi_normal, (), :prec),
+    (:multi_student_t, :multi_student_t, (:nu,), :scale),
+    (:multi_student_t_cholesky, :multi_student_t_cholesky, (:nu,), :scale),
+)
+    drng, native_rng = Symbol(dist, :_rng), Symbol(native, :_rng)
+    doc = "Draw independent $(replace(string(dist), '_' => ' ')) vector observations, retaining the requested single-vector or array-of-vectors shape."
+    # The inverse is taken once, ahead of an array's loop.
+    setup, arg = dist === :multi_normal_prec ? ((:(cov = inverse(prec)),), :cov) : ((), scale)
+    single = dist === :multi_normal_prec ? :(inverse(prec)) : scale
+    @eval @deffun @doc $doc $drng(vector[n], $(lead...), loc::vector[n], $scale)::vector[n] =
+        $native_rng($(lead...), loc, $single)
+    for (location, row) in ((:(loc::vector[n]), :loc), (:(loc::vector[m, n]), :(loc[i])))
+        @eval @deffun @doc $doc $drng(vector[m, n], $(lead...), $location, $scale)::vector[m, n] = begin
+            $(setup...)
+            rv::vector[m, n]
+            for i in 1:m
+                rv[i] = $native_rng($(lead...), $row, $arg)
+            end
+            rv
         end
-        rv
-    end
-    "Draw independent multi normal vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_rng(vector[m, n], loc::vector[m, n], cov)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc[i], cov)
-        end
-        rv
-    end
-    "Draw independent multi normal cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_cholesky_rng(vector[m, n], loc::vector[n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_cholesky_rng(loc, scale)
-        end
-        rv
-    end
-    "Draw independent multi normal cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_cholesky_rng(vector[m, n], loc::vector[m, n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_cholesky_rng(loc[i], scale)
-        end
-        rv
-    end
-    "Draw independent multi normal prec vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_prec_rng(vector[m, n], loc::vector[n], prec)::vector[m, n] = begin
-        cov = inverse(prec)
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc, cov)
-        end
-        rv
-    end
-    "Draw independent multi normal prec vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_prec_rng(vector[m, n], loc::vector[m, n], prec)::vector[m, n] = begin
-        cov = inverse(prec)
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc[i], cov)
-        end
-        rv
-    end
-    "Draw independent multi student t vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_rng(vector[m, n], nu, loc::vector[n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_rng(nu, loc, scale)
-        end
-        rv
-    end
-    "Draw independent multi student t vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_rng(vector[m, n], nu, loc::vector[m, n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_rng(nu, loc[i], scale)
-        end
-        rv
-    end
-    "Draw independent multi student t cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_cholesky_rng(vector[m, n], nu, loc::vector[n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_cholesky_rng(nu, loc, scale)
-        end
-        rv
-    end
-    "Draw independent multi student t cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_cholesky_rng(vector[m, n], nu, loc::vector[m, n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_cholesky_rng(nu, loc[i], scale)
-        end
-        rv
     end
 end
 
@@ -6241,9 +5770,8 @@ _pmx_adapter_call(x, cl; info) = begin
     _pmx_check_arguments(x, has_theta)
     # The short slots are a prefix of Torsten's, so `zip` names exactly those.
     user = Dict(zip(slots, cl.arg_names))
-    stmts = Meta.isexpr(cl.body, :block) ? cl.body.args : Any[cl.body]
-    referenced = Set{Symbol}()
-    _collect_all_syms!(cl.body, referenced)
+    stmts = _block_statements(cl.body)
+    referenced = _syntax_names(cl.body)
     taken = union(referenced, cl.arg_names)
     caps = [_pmx_capture(x, name, v; info) for (name, v) in cl.captures]
     names = copy(user)

@@ -115,9 +115,7 @@ _laplace_parse(name, rhs; info) = begin
     isempty(unknown) || error(
         "laplace_marginal: unknown option", length(unknown) == 1 ? " `" : "s `", join(unknown, "`, `"),
         "`; the options are ", join(map(o -> "`$o`", _LAPLACE_OPTIONS), ", "), ".")
-    used = Set{Symbol}()
-    _collect_all_syms!(body, used)
-    clash = intersect(used, _LAPLACE_RESERVED)
+    clash = intersect(_LAPLACE_RESERVED, _syntax_names(body))
     isempty(clash) || error(
         "laplace_marginal: the do block of `", name, "` uses `", first(clash), "`, a name the ",
         "generated likelihood function binds itself. Rename it.")
@@ -180,9 +178,7 @@ end
 # The do block's statements. `observed`: a bound, not held-out data variable,
 # whose density goes into the likelihood function; `held_out` (cv-marked) and
 # `simulated` (unbound) observations only replay in generated quantities.
-_laplace_lhs_base(x::Symbol) = x
-_laplace_lhs_base(x::Expr) = x.head in (:ref, :., :(::)) ? _laplace_lhs_base(x.args[1]) : nothing
-_laplace_lhs_base(_) = nothing
+_laplace_lhs_base(x) = _lhs_root(x, (:ref, :., :(::)))
 _laplace_is_submodel_call(rhs; info) = begin
     (Meta.isexpr(rhs, :call) && rhs.args[1] isa Symbol) || return false
     mod = get_module(info)
@@ -193,7 +189,7 @@ _laplace_classify(name, arg, body; info) = begin
     for s in body.args
         if s isa LineNumberNode
             push!(stmts, (; kind=:lnn, stmt=s, base=nothing))
-        elseif Meta.isexpr(s, :call) && length(s.args) == 3 && s.args[1] === :~
+        elseif _is_tilde_stmt(s)
             base = _laplace_lhs_base(s.args[2])
             base === nothing && error(
                 "laplace_marginal: the do block of `", name, "` observes `", s.args[2], "`, which ",
@@ -233,16 +229,15 @@ end
 
 # The likelihood function: the statements the bound observations need, the
 # latent read as `mean + θ`, and the sum of the observations' densities.
-_laplace_syms(x) = (s = Set{Symbol}(); _collect_all_syms!(x, s); s)
 _laplace_likelihood(name, arg, stmts, mean; info) = begin
     needed = Set{Symbol}()
     kept = Any[]
     for s in Iterators.reverse(stmts)
         if s.kind === :observed
-            union!(needed, _laplace_syms(s.stmt.args[2]), _laplace_syms(s.stmt.args[3]))
+            union!(needed, _syntax_names(s.stmt.args[2]), _syntax_names(s.stmt.args[3]))
             pushfirst!(kept, s)
         elseif s.kind === :assign && s.base in needed
-            union!(needed, _laplace_syms(s.stmt.args[2]))
+            union!(needed, _syntax_names(s.stmt.args[2]))
             pushfirst!(kept, s)
         elseif s.kind === :simulated && s.base in needed
             error(
@@ -308,22 +303,15 @@ _laplace_options(name, options, n, mean; info) = begin
 end
 
 # The do block as it replays in generated quantities: the argument names the
-# latent itself there.
-_laplace_rename(x, from, to) = x
-_laplace_rename(x::Symbol, from, to) = x === from ? to : x
-_laplace_rename(x::Expr, from, to) =
-    x.head === :kw ? Expr(:kw, x.args[1], _laplace_rename(x.args[2], from, to)) :
-    x.head === :call ? Expr(:call, x.args[1], map(a -> _laplace_rename(a, from, to), x.args[2:end])...) :
-    x.head === :. ? Expr(:., _laplace_rename(x.args[1], from, to), x.args[2:end]...) :
-    Expr(x.head, map(a -> _laplace_rename(a, from, to), x.args)...)
+# latent itself there. The latent is a vector, never a function the block calls.
 _laplace_replay_block(name, arg, stmts) =
-    Expr(:block, (_laplace_rename(s.stmt, arg, name) for s in stmts)...)
+    Expr(:block, (_subst_syms(s.stmt, Dict(arg => name), nothing, false) for s in stmts)...)
 # A raw `lhs ~ laplace_marginal(…) do arg … end` statement with `f` applied to
 # each statement of its do block; any other statement unchanged. Lets a pass
 # over a plate body's raw statements reach the observations inside the block.
 _laplace_map_body(f, s) = s
 _laplace_map_body(f, s::Expr) = begin
-    (s.head === :call && length(s.args) == 3 && s.args[1] === :~ && Meta.isexpr(s.args[3], :do)) || return s
+    (_is_tilde_stmt(s) && Meta.isexpr(s.args[3], :do)) || return s
     call, lambda = s.args[3].args
     (Meta.isexpr(call, :call) && call.args[1] === :laplace_marginal && Meta.isexpr(lambda, :->)) || return s
     lhs, body = lambda.args
@@ -355,9 +343,7 @@ _laplace_mark_observations(x::SamplingExpr, observed) =
 # ordinary statements (its observations held out or simulated).
 _forward_laplace_unconditioned!(name, spec, n, pargs, stmts; info) = begin
     prior = forward!(remake(spec.prior, spec.prior.args...); info)
-    token = StanExpr(types.vector,
-        StanType(types.tokenof{types.vector}, (n,); value=types.vector, qual=:data))
-    draw = _trace_stan_expr(expr(rng_expr(token, prior)), info)
+    draw = _trace_stan_expr(expr(rng_expr(_type_token(types.vector, (n,)), prior)), info)
     out = Any[forward!(CanonicalExpr(:(=), name, draw); info)]
     _note_laplace_latent!(name; info)
     append!(out, forward!(canonical(_laplace_replay_block(name, spec.arg, stmts)); info).args)

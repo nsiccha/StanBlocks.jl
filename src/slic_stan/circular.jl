@@ -102,8 +102,7 @@ _circular_redrawable(rhs) = begin
 end
 
 _circular_redraw(lhs, rhs, token) = begin
-    real_token = StanExpr(types.real,
-        StanType(types.tokenof{types.real}, stan_size(token); value=types.real, qual=:data))
+    real_token = _type_token(types.real, stan_size(token))
     call = expr(rhs)
     family = _sampling_head(rhs)
     if family === builtin.von_mises

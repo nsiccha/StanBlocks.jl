@@ -1,22 +1,19 @@
-# Resolve a module-level binding to a SLIC value. `@usertype`-declared types
-# live in the user's module as abstract types `<: types.anything`; treat
-# them like SLIC type tokens (same path as `vector` / `real`) so the
-# constructor call dispatches via the usertype tracetype.
-_forward_module_value(v::Function, info) = forward!(v; info)
-_forward_module_value(v::SlicModel, info) = v
-# A named sub-model function resolves to its bound value, like a `SlicModel`;
-# the call is embedded by `stan_expr(::CanonicalExpr{<:SubmodelFn})`.
-_forward_module_value(v::SubmodelFn, info) = v
-# Built-in mathematical constants (π, ℯ, … — all `Irrational`s) resolve to their
-# Float64 value via `forward!(::Irrational)`. Per user decision `3bbtrv`: only
-# built-in constants resolve this way, NOT arbitrary module-level numbers (there
-# is deliberately no `::Number` method here — a bare `const X = 2.5` referenced
-# in a model still errors loudly at `forward!(::Symbol)`).
-_forward_module_value(v::Irrational, info) = forward!(v; info)
-# `_forward_module_value(::Type{<:types.anything}, _)` is defined after
-# `include("functions.jl")` (which defines `module types`); placing it
-# here would error at module-load time with `UndefVarError: types`.
-_forward_module_value(_, _) = nothing
+# The SLIC value a module-level binding `v` stands for, or `nothing` when a model
+# cannot name it. Functions, sub-models and Julia's built-in constants (π, ℯ, …,
+# all `Irrational`s) are values. An arbitrary module-level number is not (user
+# decision `3bbtrv`): a bare `const X = 2.5` read in a model errors loudly at
+# `forward!(::Symbol)`. Types and value families add their own methods, after the
+# files that define them (closures.jl, valuefamily.jl): a `@usertype` type lives in
+# the user's module as an abstract type `<: types.anything` and reads as a type
+# token (`vector`, `real`), so its constructor call dispatches on the usertype.
+_resolve_module_value(v::Union{Function,SlicModel,SubmodelFn,Irrational}) = v
+_resolve_module_value(_) = nothing
+# That value as a reference forwards to. A sub-model stays an untraced callee,
+# which `stan_expr(::CanonicalExpr{<:Union{SlicModel,SubmodelFn}})` embeds.
+_forward_module_value(v, info) = begin
+    value = _resolve_module_value(v)
+    value === nothing || value isa Union{SlicModel,SubmodelFn} ? value : forward!(value; info)
+end
 # A call head can be a Julia FUNCTION VALUE instead of a name: a producer that
 # splices the evaluated callable into the body (BRM's model scope builds
 # `Expr(:call, f, args...)`), or an interpolated `$(f)`. Where StanBlocks
@@ -54,28 +51,16 @@ _try_symbol_lookup(x::Symbol; info, callee::Bool=false) = begin
         parameter === nothing || return parameter
     end
     _is_builtin_name(x) && return getproperty(builtin, x)
-    mod = get_module(info)
-    if isdefined(mod, x)
+    for mod in (get_module(info), Main)
+        isdefined(mod, x) || continue
         rv = _resolve_module_value(getproperty(mod, x))
-        rv === nothing || return rv
-    end
-    if mod !== Main && isdefined(Main, x)
-        rv = _resolve_module_value(getproperty(Main, x))
-        rv === nothing || return rv
+        # Two modules can hold different value families under one name, so a
+        # reference to one is read from its own module (`_globalref_value`).
+        rv === nothing || rv isa _ValueCallable || return rv
     end
     nothing
 end
-_resolve_module_value(v::Function) = v
-_resolve_module_value(v::SlicModel) = v
-_resolve_module_value(v::SubmodelFn) = v
-# Built-in constants resolve here too (the GlobalRef path), mirroring the
-# `_forward_module_value(::Irrational)` symbol path — user decision `3bbtrv`.
-_resolve_module_value(v::Irrational) = v
-# Type{<:types.anything} method defined after `include("functions.jl")`.
-_resolve_module_value(_) = nothing
-forward!(x::Colon; info) = x
-forward!(x::StanExpr{Symbol}; info) = x
-forward!(x::StanExpr; info) = x
+forward!(x::Union{Colon,StanExpr}; info) = x
 _forward_call_kwargs(x::CanonicalExpr, resolved_head; info) = forward!(x.kwargs; info)
 # A called submodel's keyword bound to a values-free `maybecv` name (a model's
 # `y = maybecv(:y)`, or a plate cell's do-block parameter bound to one) has no
@@ -101,8 +86,8 @@ _forward_call_args(x::CanonicalExpr, resolved_head; info) = forward!(x.args; inf
 # in the sub-model dies with "Could not find <name> in model, builtin, …".
 #
 # The SYMBOL path already gets this right — `forward!(::Symbol)` routes a
-# module-level binding through `_forward_module_value`, whose `SlicModel` /
-# `SubmodelFn` methods return the value untraced. A head that is ALREADY such a
+# module-level binding through `_forward_module_value`, which returns a sub-model
+# untraced. A head that is ALREADY such a
 # value (an `Expr`-spliced sub-model, the only way to reference one that has no
 # name — e.g. the result of `Base.merge` inside a generated body) skipped that
 # hook entirely and hit the eager tracer. Give it the same value semantics, so
@@ -124,7 +109,7 @@ _forward_head(v::SubmodelFn, info) = v
 # Snag `globalref-submod-4e508e79`, reported by BayesianRegressionModels.
 _forward_head(v::GlobalRef, info) = _forward_head(_globalref_value(v; info, callee=true), info)
 # Julia's built-in constants (`pi`, `ℯ`, …) are `Irrational`s that RESOLVE to a
-# scalar real literal (decision `3bbtrv`, `_forward_module_value(::Irrational)`),
+# scalar real literal (decision `3bbtrv`, `_resolve_module_value`),
 # so the bare constant already works: `pi` emits `3.141592653589793`. Written
 # `pi()` — Stan's spelling of the constant as a nullary function — the head
 # resolves to that same scalar literal but the call carries an EMPTY arg list;
@@ -179,7 +164,7 @@ _retry_shadowed_builtin_call(sym, resolved, rv; info) = begin
     mv isa Function || return rv
     mv === bv && return rv
     retried = CanonicalExpr(forward!(mv; info), resolved.args...; resolved.kwargs...)
-    s = _get_expr_stack(info)
+    s = _expr_stack(info)
     isnothing(s) || (s[end] = (retried, s[end][2]))
     rv2 = expand_inline_or_trace(retried; info)
     _retried_call_resolves(retried, rv2; info) && return rv2
@@ -210,7 +195,7 @@ forward!(x::CanonicalExpr; info) = begin
         _forward_call_args(x, resolved_head; info)...;
         _forward_call_kwargs(x, resolved_head; info)...,
     )
-    s = _get_expr_stack(info)
+    s = _expr_stack(info)
     isnothing(s) || (s[end] = (resolved, s[end][2]))
     rv = expand_inline_or_trace(resolved; info)
     rv = _retry_shadowed_builtin_call(sym, resolved, rv; info)
@@ -507,7 +492,8 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
         k in locals && continue
         subst[k] = v
     end
-    rewritten = [inline_substitute(s, subst, rename, meta.vararg_name) for s in stmts]
+    names = merge!(Dict{Symbol,Any}(rename), subst)
+    rewritten = [_subst_syms(s, names, meta.vararg_name) for s in stmts]
     _do_retrace_inline_body(rewritten; info)
 end
 
@@ -547,10 +533,13 @@ end
 # Per-callsite counter for locals (uniqueness within a trace is the only
 # requirement). The root model's TraceContext owns it.
 
-_get_inline_pending(info) = begin
-    context = _trace_context(info)
-    context === nothing ? nothing : context.inline_pending
+# Trace the raw statement `s` and queue it on `pending`, if there is a buffer.
+_emit!(pending, s; info) = begin
+    emitted = forward!(canonical(s); info)
+    pending === nothing || push!(pending, emitted)
+    emitted
 end
+_get_inline_pending(info) = _trace_field(info, :inline_pending)
 
 # Ragged informative priors are emitted as compiler-owned indexed sampling
 # statements over the constrained view. Keep the certificate trace-local: an
@@ -558,10 +547,7 @@ end
 # generic already-bound-LHS rule, while the lowering below may deliberately add
 # density to the transformed ragged value.
 # Each certificate is `name => family`, the constrained center (`:ordered`, …).
-_ragged_density_targets(info) = begin
-    context = _trace_context(info)
-    context === nothing ? () : context.ragged_density_targets
-end
+_ragged_density_targets(info) = _trace_field(info, :ragged_density_targets, ())
 _is_ragged_density_target(name::Symbol; info) =
     any(t -> first(t) === name, _ragged_density_targets(info))
 _ragged_density_family(name::Symbol; info) = begin
@@ -627,17 +613,8 @@ _ragged_rhs_is_flat(rhs) = _is_canonical_expr(rhs) && head(rhs) === :flat &&
 # argument symbols and consult their info entries instead. Fails closed: an
 # unrecognised leaf shape misses the taint (the stanc error resurfaces) rather
 # than dropping a live likelihood.
-_ragged_obs_collect_syms!(acc, _) = acc
-_ragged_obs_collect_syms!(acc, x::Symbol) = (push!(acc, x); acc)
-_ragged_obs_collect_syms!(acc, x::Expr) =
-    (for a in x.args; _ragged_obs_collect_syms!(acc, a); end; acc)
-_ragged_obs_collect_syms!(acc, x::CanonicalExpr) = begin
-    for a in x.args; _ragged_obs_collect_syms!(acc, a); end
-    for v in values(x.kwargs); _ragged_obs_collect_syms!(acc, v); end
-    acc
-end
 _ragged_obs_rhs_cv(rhs_raw; info) =
-    any(_ragged_obs_collect_syms!(Symbol[], rhs_raw)) do s
+    any(_syntax_names(rhs_raw)) do s
         s in keys(info) && cv(info[s])
     end
 
@@ -683,10 +660,7 @@ _ragged_group_marker(f, name, rhs::CanonicalExpr, g) = CanonicalExpr(
 # cell-local binding is represented there by an outer array.  Keep the mapping
 # trace-local so normal tracing stays untouched and submodels can participate:
 # their local `z` is mapped to the flattened outer key (`t_z`) before indexing.
-_plate_context(info) = begin
-    context = _trace_context(info)
-    context === nothing ? nothing : context.plate_context
-end
+_plate_context(info) = _trace_field(info, :plate_context)
 _plate_root_info(info::StanModel) = info
 _plate_root_info(info::SubModel) = _plate_root_info(parent(info))
 _plate_global_name(::StanModel, name::Symbol) = name
@@ -750,10 +724,7 @@ _plate_flat_owner(T::StanType) = get(T.info, :nested_flat_owner, nothing)
 _plate_flat_owner(_) = nothing
 # The one-axis loop this plate is traced inside — `(; idx, dim, recipes, flat_owner)`
 # — or `nothing` at model scope.
-_plate_enclosing(info) = begin
-    context = _trace_context(info)
-    context === nothing ? nothing : context.plate_enclosing
-end
+_plate_enclosing(info) = _trace_field(info, :plate_enclosing)
 # A discovery probe's names are discarded with its bindings: restore the claims
 # of every enclosing context, and the result-less plate names, after it.
 _plate_discard_probe_names(f, info) = begin
@@ -906,36 +877,6 @@ elseif x.head === :(::)
     _collect_lhs!(x.args[1], locals)
 end
 
-# Walk the body AST replacing parameter Symbols with call-site StanExprs and
-# local names with their renamed forms. Splat positions referencing the
-# vararg name (`args...`) expand into separate arguments at the parent call.
-inline_substitute(x, subst, rename, vararg_name) = x
-inline_substitute(x::Symbol, subst, rename, vararg_name) = if haskey(subst, x)
-    subst[x]
-elseif haskey(rename, x)
-    rename[x]
-else
-    x
-end
-inline_substitute(x::Expr, subst, rename, vararg_name) = begin
-    # `:kw` exprs (e.g. `(;sigma=sigma)` shorthand) have a LHS *name* that
-    # must stay literal — only the RHS *value* gets substituted.
-    if x.head === :kw && length(x.args) == 2
-        return Expr(:kw, x.args[1], inline_substitute(x.args[2], subst, rename, vararg_name))
-    end
-    new_args = []
-    for arg in x.args
-        if vararg_name !== nothing && Meta.isexpr(arg, :...) &&
-            length(arg.args) == 1 && arg.args[1] === vararg_name
-            for v in subst[vararg_name]
-                push!(new_args, v)
-            end
-        else
-            push!(new_args, inline_substitute(arg, subst, rename, vararg_name))
-        end
-    end
-    Expr(x.head, new_args...)
-end
 fold_shape_query(x) = x
 fold_shape_query(x::StanExpr) = x
 # `forward!(::BlockExpr)` pushes a fresh pending-statements buffer for its
@@ -992,8 +933,7 @@ _is_getindex_expr(_) = false
 _is_canonical_expr(::CanonicalExpr) = true
 _is_canonical_expr(_) = false
 # `_is_ntup_stan_expr(::StanExpr2{<:types.ntup})` is defined after
-# `include("functions.jl")` for the same load-order reason as
-# `_forward_module_value(::Type{<:types.anything}, _)` above.
+# `include("functions.jl")`, which defines `module types`.
 _is_ntup_stan_expr(_) = false
 _is_assign_canonical(::CanonicalExprV{:(=)}) = true
 _is_assign_canonical(_) = false
@@ -1093,15 +1033,7 @@ _is_value_iterable(x::StanExpr) =
     (stan_ndim(type(x)) >= 1 || center_type(type(x)) <: types.usertype)
 _is_value_iterable(::Any) = false
 
-function _fresh_value_index(info)
-    id = _next_inline_id(info)
-    vi = Symbol(:value_index__vi_, id)
-    while vi in keys(info)
-        id = _next_inline_id(info)
-        vi = Symbol(:value_index__vi_, id)
-    end
-    vi
-end
+_fresh_value_index(info) = _fresh_inline_name(:value_index__vi_, info)
 
 # Loop bound: `1:length(container)`. `length` dispatches per container type —
 # `num_elements(x)` for vectors/arrays, `cols(X)` / `num_elements(ends)` for the
@@ -1182,8 +1114,8 @@ struct _StmtFrame
     pos::Base.RefValue{Int}
     boundary::Bool
 end
-_stmt_frames(info) = (context = _trace_context(info); context === nothing ? nothing : context.stmt_frames)
-_branch_scopes(info) = (context = _trace_context(info); context === nothing ? nothing : context.branch_scopes)
+_stmt_frames(info) = _trace_field(info, :stmt_frames)
+_branch_scopes(info) = _trace_field(info, :branch_scopes)
 _with_stmt_frame(body::Function, info, stmts; boundary=false) = body(nothing)
 _with_stmt_frame(body::Function, info::AbstractDict, stmts; boundary=false) = begin
     frames = _stmt_frames(info)
@@ -1634,16 +1566,8 @@ end
 
 # Fresh, non-underscore-leading comprehension local names (`_is_trace_scratch_name`):
 # the result, and a ragged result's group lengths and ends.
-_comprehension_result_name(id, role=:result) = Symbol(:comprehension_, role, :__lc_, id)
-function _fresh_comprehension_result(info, role=:result)
-    id = _next_inline_id(info)
-    name = _comprehension_result_name(id, role)
-    while name in keys(info)
-        id = _next_inline_id(info)
-        name = _comprehension_result_name(id, role)
-    end
-    name
-end
+_fresh_comprehension_result(info, role=:result) =
+    _fresh_inline_name(Symbol(:comprehension_, role, :__lc_), info)
 # Output index for one dimension: the loop index for a `1:hi` range, else the
 # dense offset `(i - lo) + 1`.
 _result_index(emitted_idx, lo; info) = _is_literal_one(lo) ? emitted_idx :
@@ -2452,7 +2376,7 @@ _ragged_trivial_mem(_) = false
 # each operand (`exp_rv(x) + z .^ 2`).
 _ragged_recomputes_memory(_) = false
 _ragged_recomputes_memory(v::StanExpr) = begin
-    center_type(v) <: RaggedVector && _is_ragged_construction(v) || return false
+    center_type(v) <: RaggedVector && _is_construction(v) || return false
     record = _ragged_elementwise_record(v)
     record === nothing ? !_ragged_trivial_mem(_ragged_mem(v)) :
         any(_ragged_recomputes_memory, record.operands)
@@ -2508,8 +2432,7 @@ _forward_ragged_obs_broadcast!(name, rhs_raw; info) = begin
     id = _next_inline_id(info)
     g   = Symbol(:g, "__ro_", id)
     gg  = Symbol(:g, "__rq_", id)
-    gen = Symbol(name, :_gen)
-    lik = Symbol(name, :_likelihood)
+    gen, lik = _gen_twin_name(name), _likelihood_twin_name(name)
     for k in (gen, lik)
         k in keys(info) && error(
             "Ragged observation `", name, " ~ …` needs the compiler-owned name `", k,
@@ -2546,7 +2469,7 @@ _forward_ragged_obs_broadcast!(name, rhs_raw; info) = begin
         CanonicalExpr(_ragged_gq_pin, gen),
         CanonicalExpr(_ragged_gq_pin, lik),
         :(for $gg in 1:length($name)
-              $gen[ragged_start($name.ends, $gg):ragged_end($name.ends, $gg)] =
+              $(_ragged_span(gen, :($name.ends), gg)) =
                   $(_ragged_group_marker(_ragged_group_draw, name, rhs_raw, gg))
               $lik[$gg] = $(_ragged_group_marker(_ragged_group_density, name, rhs_raw, gg))
           end),
@@ -2584,10 +2507,8 @@ _broadcast_fresh_sample_type(at, rhs) = begin
     stan_ndim(at) == 0 || return at
     hinted = _distribution_sample_shape(at, rhs)
     stan_ndim(hinted) == 0 || return hinted
-    ct0 = center_type(at)
     draw = try
-        token = StanExpr(ct0, StanType(types.tokenof{ct0}, (); value=ct0, qual=:data))
-        rng_expr(token, rhs)
+        rng_expr(_type_token(center_type(at)), rhs)
     catch
         nothing
     end
@@ -2615,7 +2536,7 @@ end
 _sized_predictive_type(at, rhs) = begin
     for (ct, nd) in ((types.vector, 1), (types.matrix, 2))
         unknown = ntuple(_ -> StanExpr(missing, StanType(types.int)), nd)
-        token = StanExpr(ct, StanType(types.tokenof{ct}, unknown; value=ct, qual=:data))
+        token = _type_token(ct, unknown)
         draw = try
             rng_expr(token, rhs)
         catch
@@ -2714,7 +2635,7 @@ _forward_unbound_ragged!(name, rhs, ragged; info) = begin
     outer = only(stan_size(ends))
     n = scalar_group ? outer : only(stan_size(backing))
     grouped = _ragged_group_rhs(expr(rhs), g)
-    index = scalar_group ? g : :(ragged_start($ends, $g):ragged_end($ends, $g))
+    index = scalar_group ? g : _ragged_range(ends, g)
     result = scalar_group ? mem : :(RaggedVector($mem, $ends))
     stmts = Any[
         :($mem::$ct[$n]),
@@ -2756,9 +2677,6 @@ _forward_observation_submodel!(name, rhs; info) = begin
     stripped = _strip_submodel_returns(rhs)
     forward!(stripped; info=SubModel(info, name, Dict{Any,Any}(slot => info[name])))
 end
-_block_statements(b::Expr) = b.head === :block ? b.args : Any[b]
-_block_statements(b) = Any[b]
-_is_tilde_call(s) = Meta.isexpr(s, :call) && length(s.args) == 3 && s.args[1] === :~
 # Identify the OBSERVATION SLOT of a submodel embedded on a data LHS: the bare
 # name its `return` names, which must be the LHS of exactly one `~` statement.
 # Anything else is an actionable error — a data-LHS embed has no other reading.
@@ -2778,7 +2696,7 @@ _submodel_observation_slot(rhs::SlicModel) = begin
         "`<data> ~ submodel(...)`: the submodel's `return` must be a bare name that is a `~` LHS ",
         "(got `return ", ret, "`). The returned name selects which internal sampling statement ",
         "the outer data observes; a computed return has no unique slot.")
-    slots = [s for s in stmts if _is_tilde_call(s) && s.args[2] === ret]
+    slots = [s for s in stmts if _is_tilde_stmt(s) && s.args[2] === ret]
     length(slots) == 1 || error(
         "`<data> ~ submodel(...)`: the returned name `", ret, "` must be the LHS of exactly one ",
         "`~` statement in the submodel (found ", length(slots), "). That statement becomes the ",
@@ -3926,8 +3844,8 @@ _vcat_size(x) = x
 # own scan or `~` observes it there.
 _observes_cv_param(s, a::Symbol) = begin
     _is_scan_macrocall(s) && return _scan_observes_elements(s, a)
-    _is_raw_sampling(s) || return false
-    lhs = _annotated_untyped(s.args[2])
+    _is_tilde_stmt(s) || return false
+    lhs = _untyped_lhs(s.args[2])
     lhs === a && return true
     rhs = s.args[3]
     Meta.isexpr(rhs, :call) || return false
@@ -3938,7 +3856,7 @@ _observes_cv_param(s, a::Symbol) = begin
     end
 end
 _scan_observes_elements(x, a::Symbol) = x isa Expr && (
-    (_is_raw_sampling(x) && (lhs = _annotated_untyped(x.args[2]);
+    (_is_tilde_stmt(x) && (lhs = _untyped_lhs(x.args[2]);
         Meta.isexpr(lhs, :ref) && lhs.args[1] === a)) ||
     any(e -> _scan_observes_elements(e, a), x.args))
 # A positional bound to a values-free `maybecv(:y)` (snag
@@ -4009,24 +3927,16 @@ end
 # Current cell-shape scope: scalar, fixed `vector[K]`, or heterogeneous
 # one-dimensional `vector[K[i]]` values; no vararg params; a body ending in a
 # `~`/`=` statement or `nothing` collects no result.
-# The (name, type annotation) a `~`/`=` statement binds when its LHS is a bare or
-# typed Symbol, else `nothing`. Fresh binding discovery itself is trace-based
-# (`_plate_discover` below).
 # The right-hand side of a pure alias: a name, or plain indexing of a name by
 # names and integer literals (`c`, `cs[i]`). It computes nothing.
 _plate_alias_rhs(x::Symbol) = true
 _plate_alias_rhs(x) = x isa Expr && x.head === :ref && x.args[1] isa Symbol &&
     all(a -> a isa Symbol || a isa Integer, x.args[2:end])
+# The (name, type annotation) a `~`/`=` statement binds when its LHS is a bare or
+# typed Symbol, else `nothing`. Fresh binding discovery itself is trace-based
+# (`_plate_discover` below).
 _plate_fresh_info(s) = begin
-    lhs = if s isa Expr && s.head === :call && length(s.args) >= 3 && s.args[1] === :~
-        s.args[2]                         # `lhs ~ dist`  (raw `~` ⇒ Expr(:call, :~, lhs, rhs))
-    elseif s isa Expr && s.head === :(=)
-        s.args[1]                         # `lhs = rhs`
-    elseif _plate_is_bare_decl(s)
-        s                                 # `lhs::T`, a bare declaration
-    else
-        return nothing
-    end
+    lhs = _plate_is_bare_decl(s) ? s : _stmt_lhs(s)
     lhs isa Symbol && return (lhs, nothing)
     (lhs isa Expr && lhs.head === :(::) && lhs.args[1] isa Symbol) && return (lhs.args[1], lhs.args[2])
     nothing
@@ -4042,12 +3952,11 @@ _plate_is_bare_decl(s) = s isa Expr && s.head === :(::) && length(s.args) == 2 &
 # Without it, a body binding of a name bound outside is refused (a model never
 # rebinds a name): an unmarked `y ~ …` is far more often a forgotten `y[i]`.
 # Returns the statements with the wrapper removed and the names declared `local`.
-_is_doc_macro(x) = x == GlobalRef(Core, Symbol("@doc")) || x === Symbol("@doc")
 _unwrap_cell_locals(stmts, label) = begin
     names = Symbol[]
     out = Any[]
     for s in stmts
-        doc = s isa Expr && s.head === :macrocall && _is_doc_macro(s.args[1]) && Meta.isexpr(s.args[end], :local)
+        doc = _is_doc_macrocall(s) && Meta.isexpr(s.args[end], :local)
         l = doc ? s.args[end] : s
         if !Meta.isexpr(l, :local)
             push!(out, s); continue
@@ -4068,8 +3977,7 @@ _raw_reads(x::Symbol, f) = x === f
 _raw_reads(x::Expr, f) = x.head === :kw ? _raw_reads(x.args[2], f) : any(a -> _raw_reads(a, f), x.args)
 # What a binding statement reads besides the name it binds: its RHS and its type.
 _raw_binding_reads(s::Expr, f) = begin
-    lhs, rest = s.head === :(::) ? (nothing, s.args[2]) :
-        s.head === :(=) ? (s.args[1], s.args[2]) : (s.args[2], s.args[3])
+    lhs, rest = s.head === :(::) ? (nothing, s.args[2]) : (_stmt_lhs(s), _stmt_rhs(s))
     (lhs isa Expr && lhs.head === :(::) && _raw_reads(lhs.args[2], f)) || _raw_reads(rest, f)
 end
 _raw_binding_reads(_, f) = false
@@ -4105,14 +4013,11 @@ forward!(x::CanonicalExprV{:local}; info) = error(
     "`@scan` loop body, shadowing an outer name there; it is not valid at model scope or in a ",
     "function body. Drop the `local`.")
 # A raw `lhs ~ vcat(…)` statement.
-_is_raw_vcat_prior(s) = s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~ &&
+_is_raw_vcat_prior(s) = _is_tilde_stmt(s) &&
     Meta.isexpr(s.args[3], :call) && !isempty(s.args[3].args) && s.args[3].args[1] === :vcat
-# A `~` or `=` statement, whatever its LHS: a plate cell ending in one has no
-# value to collect.
-_plate_is_statement(s) = s isa Expr &&
-    (s.head === :(=) || (s.head === :call && length(s.args) >= 3 && s.args[1] === :~) ||
-     # an annotated loop (`@scan begin … end`, `@plate for … end`) has no value
-     (s.head === :macrocall && s.args[1] in (Symbol("@scan"), Symbol("@plate"))))
+# A `~` or `=` statement, whatever its LHS, or an annotated loop: a plate cell
+# ending in one has no value to collect.
+_plate_is_statement(s) = _stmt_lhs(s) !== nothing || _annotated_loop(s) !== nothing
 # Result-less plate names (global, so a sub-model called twice records two), so
 # reading one fails with the reason instead of a bare "Could not find"
 # (`forward!(::Symbol)`, tracing.jl), and a second plate under one is refused.
@@ -4165,23 +4070,6 @@ _returnless_read_error(call) = begin
         " with `return <value>` to bind `", call.lhs, "`, or read one of its quantities by ",
         "its flattened name (`", call.lhs, "_<name>`).")
 end
-# Rename cell bindings and substitute do-parameters with per-cell accessors in
-# raw syntax. Promotion during tracing also reaches names introduced inside an
-# inlined submodel (not present in this raw AST).
-_subst_syms(x, m) = x
-_subst_syms(x::Symbol, m) = get(m, x, x)
-_subst_syms(x::Expr, m) = if x.head === :kw
-    # A keyword (including a named-tuple field) names an input, not a binding
-    # in this scope. Rename only its value, as in `inline_substitute`.
-    Expr(:kw, x.args[1], _subst_syms(x.args[2], m))
-elseif x.head === :parameters
-    # Expand `f(; x)` before renaming x, retaining the implicit input label.
-    Expr(:parameters, Any[a isa Symbol ? Expr(:kw, a, _subst_syms(a, m)) :
-        _subst_syms(a, m) for a in x.args]...)
-else
-    Expr(x.head, Any[_subst_syms(a, m) for a in x.args]...)
-end
-
 # Resolve a typed plate-result annotation to a StanType. Bare result LHSs use
 # discovery's `ret_type` directly.
 _plate_annotation_type(type_expr; info) = begin
@@ -4384,6 +4272,12 @@ _ragged_offset(start, i) = begin
     n = i isa Integer ? i : i isa StanExpr && expr(i) isa Integer ? expr(i) : nothing
     n === nothing ? :($start + $i - 1) : n == 1 ? start : :($start + $(n - 1))
 end
+# Group `i` of flat memory `mem` cut at `ends`, as syntax, and element (or setup
+# slice) `ix` of that group.
+_ragged_range(ends, i) = :(ragged_start($ends, $i):ragged_end($ends, $i))
+_ragged_span(mem, ends, i) = Expr(:ref, mem, _ragged_range(ends, i))
+_ragged_entry_index(ends, i, ix) = _ragged_offset(:(ragged_start($ends, $i)), ix)
+_ragged_entry(mem, ends, i, ix) = Expr(:ref, mem, _ragged_entry_index(ends, i, ix))
 # The parts of a ragged cell accessor `mem[ragged_start(ends, i):ragged_end(ends, i)]`
 # (`_plate_ragged_plan`), or `nothing` for any other accessor.
 _ragged_accessor_parts(a) = begin
@@ -4419,12 +4313,11 @@ _ragged_cell_index(entry, ix) = (stan_ndim(ix) == 0 && center_type(ix) <: types.
 _ragged_cell_element(entry, ix) = begin
     entry === nothing && return nothing
     parts = _ragged_accessor_parts(entry.accessor)
-    parts === nothing || return Expr(:ref, parts.mem, _ragged_offset(:(ragged_start($(parts.ends), $(parts.idx))), ix))
+    parts === nothing || return _ragged_entry(parts.mem, parts.ends, parts.idx, ix)
     _plate_is_entries_cell(entry.cell_type) || return nothing
     steps = _ragged_steps_accessor_parts(entry.accessor)
     steps === nothing && return nothing
-    k = _ragged_offset(:(ragged_start($(steps.groups), $(steps.idx))), ix)
-    Expr(:ref, steps.mem, :(ragged_start($(steps.ends), $k):ragged_end($(steps.ends), $k)))
+    _ragged_span(steps.mem, steps.ends, _ragged_entry_index(steps.groups, steps.idx, ix))
 end
 # `_ragged_cell_element`, canonicalised. The `::Expr` is load-bearing: on Julia
 # 1.10 a `canonical` call whose argument infers as `Union{Nothing, Expr}` was
@@ -4487,7 +4380,7 @@ _plate_ragged_plan(f, T::StanType, outer, idxs, taken; info, mem=f, idx=nothing)
     ends = _plate_fresh_name!(Symbol(mem, :__pl_end), taken; info)
     push!(taken, ends)
     idx = something(idx, only(idxs))
-    span = _plate_ragged_span(mem, ends, idx)
+    span = _ragged_span(mem, ends, idx)
     matrix || steps || return (; logical=f, cell_type=T, mem, lens, ends,
         size_expr=expr(stan_size(T)[1]), accessor=span, fill=span, shape=nothing)
     rows = _plate_fresh_name!(Symbol(mem, :__pl_rows), taken; info)
@@ -4514,8 +4407,6 @@ _plate_ragged_plan(f, T::StanType, outer, idxs, taken; info, mem=f, idx=nothing)
        accessor=:(to_matrix($span, $rows[$idx], $cols[$idx])), fill=span,
        shape=(; rows, cols, size_exprs=(nr, nc)))
 end
-_plate_ragged_span(mem, ends, idx) = :($mem[ragged_start($ends, $idx):ragged_end($ends, $idx)])
-_plate_ragged_span(plan, idx) = _plate_ragged_span(plan.mem, plan.ends, idx)
 # The transformed-data size tables of a ragged plan, and the statements that
 # fill them for cell `idx`.
 _plate_ragged_size_carriers(plan) = _plate_ragged_size_carriers(plan, plan.shape)
@@ -4699,8 +4590,7 @@ _plate_slice_bound_carrier!(f, key, T::StanType, outer, axes, positions, cell_na
     for (idx, lo, hi) in reverse(axes)
         nest = Expr(:block, Expr(:for, Expr(:(=), idx, :($lo:$hi)), nest))
     end
-    emitted = forward!(canonical(_plate_outer_decl(carrier, T, outer)); info)
-    pending !== nothing && push!(pending, emitted)
+    _emit!(pending, _plate_outer_decl(carrier, T, outer); info)
     _plate_bound_fill!(carrier, only(nest.args), key, records, cell_names; info, pending, deferred)
     info[carrier]
 end
@@ -4719,8 +4609,7 @@ _plate_bound_fill!(carrier, fill, key, records, cell_names; info, pending, defer
         info[carrier] = remake(info[carrier]; decl_role=:fill, qual=:data)
         push!(deferred, (; fill, info))
     else
-        emitted = forward!(canonical(fill); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, fill; info)
     end
     nothing
 end
@@ -4766,8 +4655,7 @@ _plate_ragged_bound_carrier!(plan, key, T::StanType, outer, idx, cell_names; inf
     fills = _slice_bound_fills(key, plan.size_expr, default, records, Symbol(carrier, :_i),
         i -> Expr(:ref, carrier, _ragged_offset(start, i)); covered=get(T.info, :slice_tiled, false))
     loop = Expr(:for, Expr(:(=), idx, :(1:$outer)), Expr(:block, fills...))
-    emitted = forward!(canonical(Expr(:(::), carrier, :(vector[sum($(plan.lens))]))); info)
-    pending !== nothing && push!(pending, emitted)
+    _emit!(pending, Expr(:(::), carrier, :(vector[sum($(plan.lens))])); info)
     _plate_bound_fill!(carrier, loop, key, records, cell_names; info, pending, deferred)
     info[carrier]
 end
@@ -4784,14 +4672,12 @@ _plate_ragged_cell_bound_carrier!(plan, key, value, outer, idx; info, pending) =
         "plate: the `", key, "=` bound of `", plan.logical, "` depends on the cell and is ",
         "an integer array; write it as a real vector.")
     carrier = _slice_carrier_name(plan.mem, key; info)
-    lo, hi = :(ragged_start($(plan.ends), $idx)), :(ragged_end($(plan.ends), $idx))
     fill = stan_ndim(type(value)) == 0 ?
         :(rep_vector($(expr(value)), $(plan.size_expr))) : expr(value)
     loop = Expr(:for, Expr(:(=), idx, :(1:$outer)),
-        Expr(:block, :($carrier[$lo:$hi] = $fill)))
+        Expr(:block, :($(_ragged_span(carrier, plan.ends, idx)) = $fill)))
     for s in (Expr(:(::), carrier, :(vector[sum($(plan.lens))])), loop)
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, s; info)
     end
     info[carrier]
 end
@@ -4847,15 +4733,13 @@ _plate_hoist_cell_constraints!(f, T::StanType, kept, hoist, idxs, outer_dims, id
             "integer expression; only real-valued constraint hoisting is supported."
         )
         carrier = Symbol(f, :__pl_, key, :_, id)
-        emitted = forward!(canonical(:($carrier :: vector[$outer])); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($carrier :: vector[$outer]); info)
         fill_loop = Expr(
             :for,
             Expr(:(=), idx, :(1:$outer)),
             Expr(:block, :($carrier[$idx] = $(expr(value)))),
         )
-        emitted = forward!(canonical(fill_loop); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, fill_loop; info)
         push!(out, key => info[carrier])
     end
     (; out...)
@@ -4940,7 +4824,7 @@ _plate_input_accessor(it, idxs, info) = begin
     # (builtin.jl), the same `mem[ragged_start(ends, k):ragged_end(ends, k)]` slice.
     haskey(T.info, :nested_ragged_group) && return Expr(:ref, it, idxs...)
     idx = only(idxs)
-    :($it.mem[ragged_start($it.ends, $idx):ragged_end($it.ends, $idx)])
+    _ragged_span(:($it.mem), :($it.ends), idx)
 end
 
 # Trace-time positional-length validation (snag slic-plate-with-94c68761). Every
@@ -5148,27 +5032,8 @@ end
 # `~` statements are never lifted by LICM: only the ARGUMENTS of the distribution
 # call are eligible. A later, separate plate pass may vectorise one whole direct
 # multivariate sample after discovery has proved its cell type.
-_plate_stmt_lhs(s) =
-    if s isa Expr && s.head === :(=)
-        s.args[1]
-    elseif s isa Expr && s.head === :call && length(s.args) >= 3 && s.args[1] === :~
-        s.args[2]
-    else
-        nothing
-    end
-_plate_lhs_root(::Nothing) = nothing
-_plate_lhs_root(lhs::Symbol) = lhs
-_plate_lhs_root(lhs::Expr) =
-    (lhs.head === :(::) || lhs.head === :ref) ? _plate_lhs_root(lhs.args[1]) : nothing
-_plate_lhs_root(_) = nothing
-
-_plate_collect_syms!(acc, _) = acc
-_plate_collect_syms!(acc, x::Symbol) = (push!(acc, x); acc)
-_plate_collect_syms!(acc, x::GlobalRef) = (push!(acc, x.name); acc)
-_plate_collect_syms!(acc, x::Expr) =
-    (for a in x.args; _plate_collect_syms!(acc, a); end; acc)
 _plate_is_invariant(x, varying) =
-    isdisjoint(_plate_collect_syms!(Set{Symbol}(), x), varying) && !_plate_mentions_rng(x)
+    isdisjoint(_syntax_names(x, true), varying) && !_plate_mentions_rng(x)
 # A random draw is never cell-invariant, whatever its arguments read: lifting
 # `normal_rng(mu0, 1.0)` out of the loop would turn one independent draw per cell
 # into a single shared draw (snag `rng-draw-read-by-9ad81a23`). Deterministic
@@ -5229,14 +5094,10 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
     varying = Set{Symbol}(idxs)
     union!(varying, params)
     for s in body_stmts
-        r = _plate_lhs_root(_plate_stmt_lhs(s))
+        r = _lhs_root(_stmt_lhs(s))
         r === nothing || push!(varying, r)
     end
-    emit_hoist!(s) = begin
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
-        emitted
-    end
+    emit_hoist!(s) = _emit!(pending, s; info)
 
     # PASS A — lift whole cell-invariant assignments. Restricted to an UNTYPED
     # Symbol LHS: a typed `S::matrix[K,K] = …` would have to re-trace through the
@@ -5292,7 +5153,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
     walk_call_args(e) = (e isa Expr && e.head === :call && length(e.args) >= 2) ?
         Expr(:call, e.args[1], Any[walk(a) for a in @view e.args[2:end]]...) : e
     rewrite(s) =
-        if s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~
+        if _is_tilde_stmt(s)
             Expr(:call, :~, s.args[2], walk_call_args(s.args[3]))
         elseif s isa Expr && s.head === :(=)
             Expr(:(=), s.args[1], walk(s.args[2]))
@@ -5335,8 +5196,7 @@ _plate_vectorized_sample(body_stmts, ret_expr, params, idxs, outer, cell_types; 
     length(body_stmts) == 1 || return nothing
     length(outer) == 1 || return nothing
     stmt = only(body_stmts)
-    (stmt isa Expr && stmt.head === :call && length(stmt.args) == 3 &&
-        stmt.args[1] === :~) || return nothing
+    _is_tilde_stmt(stmt) || return nothing
     fresh_info = _plate_fresh_info(stmt)
     fresh_info === nothing && return nothing
     local_name = fresh_info[1]
@@ -5748,7 +5608,7 @@ end
 # only such names (its binding, declaration, fill or fill loop) is loop scratch:
 # each block copy whose statements read it recomputes it, as the annotated-loop
 # sugar's `tmp = …` (user decision `1rgglep`). Outside a plate they are unchanged.
-# LOCKSTEP: `_inline_local_name`, `_comprehension_result_name`.
+# LOCKSTEP: `_inline_local_name`, `_fresh_comprehension_result`.
 _inline_local_name(name, id) = Symbol(name, "__il_", id)
 _is_inline_local_name(s::Symbol) = occursin(r"__il_\d+$", String(s))
 _is_inline_local_name(_) = false
@@ -6323,7 +6183,7 @@ _forward_loop_core!(;
         elseif haskey(ragged_plans, rv)
             plan = ragged_plans[rv]
             # Traced in this scope, so it reads the loop index by its own name.
-            fill = _plate_ragged_span(plan, idxs[1])
+            fill = _ragged_span(plan.mem, plan.ends, idxs[1])
             push!(loop_body, plan.shape === nothing ? :($fill = $ret_cell) :
                 :($fill = to_vector($ret_cell)))
         else
@@ -6370,8 +6230,7 @@ _forward_loop_core!(;
     ragged_idx = sub_ragged ? _plate_global_name(info, idxs[1]) : idxs[1]
     bind_carrier!(name) = sub_ragged && _plate_bind_local!(info, name, rinfo[name])
     for plan in values(ragged_plans), carrier in _plate_ragged_size_carriers(plan)
-        emitted = forward!(canonical(:($carrier :: int[$ragged_outer])); info=rinfo)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($carrier :: int[$ragged_outer]); info=rinfo)
     end
     if !isempty(ragged_plans)
         sizing_body = Any[
@@ -6382,14 +6241,11 @@ _forward_loop_core!(;
             Expr(:(=), ragged_idx, :(1:$ragged_outer)),
             Expr(:block, sizing_body...),
         )
-        emitted = forward!(canonical(sizing_loop); info=rinfo)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, sizing_loop; info=rinfo)
         for plan in values(ragged_plans)
-            emitted = forward!(canonical(:($(plan.ends) = cumulative_sum($(plan.lens)))); info=rinfo)
-            pending !== nothing && push!(pending, emitted)
+            _emit!(pending, :($(plan.ends) = cumulative_sum($(plan.lens))); info=rinfo)
             for s in _plate_ragged_steps_tables(plan, ragged_idx, ragged_outer)
-                emitted = forward!(canonical(s); info=rinfo)
-                pending !== nothing && push!(pending, emitted)
+                _emit!(pending, s; info=rinfo)
             end
             # Flat storage follows the cell center: `vector[total]` for a
             # continuous cell, `array[total] int` for a sampled integer cell.
@@ -6580,8 +6436,7 @@ _forward_loop_core!(;
         pending !== nothing && push!(pending, emitted)
     end
     if two_level !== nothing
-        emitted = forward!(canonical(:($rv :: vector[$(stan_size(type(two_level.mem))[1])])); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($rv :: vector[$(stan_size(type(two_level.mem))[1])]); info)
         # `segments`: the ends of every innermost vector, as for the nested result;
         # `groups`: the ends of each outer cell, counted in those vectors.
         info[rv] = remake(info[rv]; ragged_observation_ends=expr(two_level.ends),
@@ -6589,8 +6444,7 @@ _forward_loop_core!(;
     end
     # A two-level cell binding: the same layout under its global name, at the root.
     for (f, (; record)) in two_level_cells
-        emitted = forward!(canonical(:($f :: vector[$(stan_size(type(record.mem))[1])])); info=root)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($f :: vector[$(stan_size(type(record.mem))[1])]); info=root)
         root[f] = remake(root[f]; ragged_observation_ends=expr(record.ends),
             ragged_observation_groups=expr(record.groups))
     end
@@ -6604,8 +6458,7 @@ _forward_loop_core!(;
     # outer declarations just emitted: indexed sampling / fill on a fresh
     # declaration, traced here with no promotion context, in source order.
     for s in setup_stmts
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, s; info)
     end
     if vectorized_sample !== nothing
         cell_accessors[vectorized_sample.global_name] =
@@ -6821,7 +6674,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
             (; stmt=:($g :: vector[sum($lens)]), owner=flat_owner, cons,
                marks=(; ragged_observation_ends=ends, ragged_observation_groups=nend)),
         ])
-        accessors[g] = _plate_ragged_span(g, ends, k)
+        accessors[g] = _ragged_span(g, ends, k)
         ragged[g] = (; lens, ends)
     end
     # First trace: bind the storage, and hand its declarations to the enclosing loop.
@@ -6853,7 +6706,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
     # rv_t, rv)`) still named the emit trace's last inner cell, whose size reads
     # the inner loop index (snag `return-two-per-r-eae6be9c`). At model scope the
     # root keeps naming a cell binding's whole storage, read after the outer loop.
-    span = :(ragged_start($nend, $e):ragged_end($nend, $e))
+    span = _ragged_range(nend, e)
     outer_view(g, T, f) = begin
         view_expr = haskey(ragged, g) ? :(NestedRaggedVector($g, $(ragged[g].ends), $nend)[$e]) :
             _plate_cell_shape(T, f) === :vector ? :($g[:, $span]) : :($g[$span])
@@ -6898,12 +6751,6 @@ end
 # their literal indices and are traced at model scope before the loop.
 _is_probe_junk_name(f::Symbol; info) = startswith(String(f), String(_plate_global_name(info, :__loopprobe_)))
 
-_annotated_ref_base(lhs) =
-    (lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol) ? lhs.args[1] : nothing
-_annotated_untyped(lhs) = (lhs isa Expr && lhs.head === :(::)) ? lhs.args[1] : lhs
-_annotated_rhs(s) =
-    (s isa Expr && s.head === :(=)) ? s.args[2] :
-    (s isa Expr && s.head === :call && length(s.args) >= 3 && s.args[1] === :~) ? s.args[3] : s
 _is_range_syntax(ix) = ix isa Expr && ix.head === :call && length(ix.args) == 3 && ix.args[1] === :(:)
 
 # ── A scan's setup `@plate for` (`1ntdzr8`) ───────────────────────────────────
@@ -6913,7 +6760,7 @@ _is_range_syntax(ix) = ix isa Expr && ix.head === :call && length(ix.args) == 3 
 # at model scope before its loop as `Expr(:scan_setup_plate, <raw for>, fills)`,
 # which `forward!` hands to the `@plate` inliner with `fills` as storage the
 # scan has declared (`prefilled`): written at the cell index, never re-declared.
-_is_setup_plate(s) = s isa Expr && s.head === :macrocall && _annotated_loop_kind(s.args[1]) === :plate
+_is_setup_plate(s) = _annotated_loop(s) === :plate
 _is_scan_setup_plate(s) = s isa Expr && s.head === :scan_setup_plate
 _setup_plate_index(s) = s.args[1].args[1].args[1]
 _setup_plate_body(s) = Any[a for a in s.args[1].args[2].args if !(a isa LineNumberNode)]
@@ -6949,9 +6796,9 @@ _scan_setup_plate(s, label, carried; observes, cover!, info) = begin
     v = idx
     fills = Symbol[]
     for bs in members
-        lhs = _plate_stmt_lhs(bs)
-        tl = lhs === nothing ? nothing : _annotated_untyped(lhs)
-        base = _annotated_ref_base(tl)
+        lhs = _stmt_lhs(bs)
+        tl = _untyped_lhs(lhs)
+        base = _ref_base(tl)
         (base === nothing || observes(tl, base)) && continue
         base in carried || error(
             label, ": the setup `@plate for ", v, "` fills only the scan's own arrays (",
@@ -7013,13 +6860,12 @@ end
 # default per-cell twin is replaced by a per-element `y_likelihood`
 # (`scan_observed`, passes.jl).
 _scan_stmt_lhs_name(s) = begin
-    lhs = _plate_stmt_lhs(s)
+    lhs = _stmt_lhs(s)
     lhs === nothing && return nothing
-    tl = _annotated_untyped(lhs)
-    b = _annotated_ref_base(tl)
+    tl = _untyped_lhs(lhs)
+    b = _ref_base(tl)
     b !== nothing ? b : tl isa Symbol ? tl : nothing
 end
-_is_tilde_stmt(s) = s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~
 # Every name an expression reads as a value: call heads and keyword names are
 # not reads (`normal(…; lower=lo)` reads `lo`, not `normal` or `lower`).
 _value_syms!(acc, x) = acc
@@ -7037,9 +6883,7 @@ _value_syms!(acc, x::Expr) = begin
     acc
 end
 # The flat-memory element of observed group `c` of nested-vector data `ys`.
-_ragged_element(ys, c, i, mem=:($ys.mem)) = Expr(:ref, mem, _ragged_offset(:(ragged_start($ys.ends, $c)), i))
-# The flat-memory span of vector `k` of nested-vector data `ys`.
-_ragged_span(ys, k, mem=:($ys.mem)) = Expr(:ref, mem, :(ragged_start($ys.ends, $k):ragged_end($ys.ends, $k)))
+_ragged_element(ys, c, i, mem=:($ys.mem)) = _ragged_entry(mem, :($ys.ends), c, i)
 # The flat form of observed element `o` (`_observed_scan_shadow`'s `obs_ref`) at
 # `step`, in `mem` (the data's own memory, or its shadow's): a scalar of group `c`
 # of nested-vector data; or a vector step, the data's vector `step` at top level
@@ -7047,8 +6891,8 @@ _ragged_span(ys, k, mem=:($ys.mem)) = Expr(:ref, mem, :(ragged_start($ys.ends, $
 # `ragged_start(ys.groups, c) + step - 1`.
 _observed_flat_ref(o, step, mem) =
     !o.vstep ? _ragged_element(o.name, only(o.cell), step, mem) :
-    isempty(o.cell) ? _ragged_span(o.name, step, mem) :
-    _ragged_span(o.name, _ragged_offset(:(ragged_start($(o.name).groups, $(only(o.cell)))), step), mem)
+    _ragged_span(mem, :($(o.name).ends), isempty(o.cell) ? step :
+        _ragged_entry_index(:($(o.name).groups), only(o.cell), step))
 # `ys.mem[k]`, the flat form an observed group element is rewritten to: `ys`.
 _ragged_mem_base(tl) =
     (tl isa Expr && tl.head === :ref && length(tl.args) == 2 && tl.args[1] isa Expr &&
@@ -7082,7 +6926,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         (vstep || ragged_data(b.args[1])) || return nothing
         (; name=b.args[1], step=e.args[2], cell=Any[b.args[2]], ragged=true, vstep)
     end
-    obs_lhs(s) = _is_tilde_stmt(s) ? obs_ref(_annotated_untyped(s.args[2])) : nothing
+    obs_lhs(s) = _is_tilde_stmt(s) ? obs_ref(_untyped_lhs(s.args[2])) : nothing
     # A setup plate observes an entire prefix, but runs its law once per
     # coordinate. Keep its binder on each statement until replay is ordered.
     original = setup
@@ -7119,8 +6963,8 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # observed per step and never read back (a state-space observation
     # `y[t] ~ normal(h[t], s)`) keeps its ordinary per-cell twin.
     carried = Set{Symbol}()
-    for s in setup, o in refs!(Any[], _annotated_rhs(s)); push!(carried, o.name); end
-    for s in body, o in refs!(Any[], _annotated_rhs(s))
+    for s in setup, o in refs!(Any[], _stmt_rhs(s)); push!(carried, o.name); end
+    for s in body, o in refs!(Any[], _stmt_rhs(s))
         o.step === t || push!(carried, o.name)
     end
     isempty(carried) && return none
@@ -7137,7 +6981,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         for s in det
             n = _scan_stmt_lhs_name(s)
             n in reaches && continue
-            isempty(intersect(_value_syms!(Set{Symbol}(), _annotated_rhs(s)), reaches)) && continue
+            isempty(intersect(_value_syms!(Set{Symbol}(), _stmt_rhs(s)), reaches)) && continue
             push!(reaches, n); changed = true
         end
     end
@@ -7152,13 +6996,13 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             n = _scan_stmt_lhs_name(s)
             (n in needed && n in reaches) || continue
             before = length(needed)
-            _value_syms!(needed, _annotated_rhs(s))
+            _value_syms!(needed, _stmt_rhs(s))
             changed |= length(needed) != before
         end
     end
     replayed = Set{Symbol}(n for n in (_scan_stmt_lhs_name(s) for s in det)
         if n in reaches && n in needed && !(n in carried) && !(n in observed))
-    twins = Dict{Symbol,Symbol}(n => Symbol(n, :_gen) for n in union(carried, replayed))
+    twins = Dict{Symbol,Symbol}(n => _gen_twin_name(n) for n in union(carried, replayed))
     bound_here = Set{Symbol}(n for n in (_scan_stmt_lhs_name(s) for s in stmts) if n !== nothing)
     root = _plate_root_info(info)
     for (n, g) in twins
@@ -7214,14 +7058,14 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
                 end
             else
                 o.step === t || error(
-                    label, ": `", _annotated_untyped(s.args[2]), "`: an observed array the scan reads back ",
+                    label, ": `", _untyped_lhs(s.args[2]), "`: an observed array the scan reads back ",
                     "is observed at the loop index `", t, "` in the recurrence — every element exactly once.")
                 o.name in recurring && error(label, ": the recurrence observes `", o.name, "[", t, "]` twice.")
                 push!(recurring, o.name)
             end
         end
         (is_carried_obs(s) || (s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed)) || continue
-        for r in refs!(Any[], _annotated_rhs(s))
+        for r in refs!(Any[], _stmt_rhs(s))
             r.name in carried || continue
             check_cell!(r, "a replayed statement")
             haskey(plates, s) && r.step !== plates[s].idx && error(
@@ -7267,10 +7111,10 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     end
     shadow(s) = begin
         lhs = s.head === :(=) ? s.args[1] : s.args[2]
-        untyped = _annotated_untyped(lhs)
+        untyped = _untyped_lhs(lhs)
         renamed = replay(untyped)
         lhs isa Expr && lhs.head === :(::) && (renamed = Expr(:(::), renamed, lhs.args[2]))
-        rhs = replay(_annotated_rhs(s))
+        rhs = replay(_stmt_rhs(s))
         s.head === :(=) ? Expr(:(=), renamed, rhs) : Expr(:call, :~, renamed, rhs)
     end
     # Ordering keys, in terms of the original names: a statement fills
@@ -7279,7 +7123,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     fill_key(s) = begin
         o = obs_lhs(s)
         o !== nothing && return (o.name, haskey(plates, s) ? plates[s].steps : o.step)
-        lhs = _annotated_untyped(s.args[1])
+        lhs = _untyped_lhs(s.args[1])
         lhs isa Symbol ? (lhs, nothing) : (lhs.args[1], lhs.args[2])
     end
     read_keys!(acc, e) = begin
@@ -7355,7 +7199,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         filled = Set{Any}()
         while !isempty(pending)
             i = findfirst(pending) do s
-                all(read_keys!(Set{Any}(), _annotated_rhs(s))) do key
+                all(read_keys!(Set{Any}(), _stmt_rhs(s))) do key
                     all(coordinates(key, s)) do k
                         in_setup && first(k) in carried && !(k in defined) && error(
                             label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
@@ -7432,7 +7276,7 @@ end
 # where the per-cell slice substituted only into the emit trace would hide it.
 # A group of three-level data (`ys::Vector{Vector{Vector}}`, a vector per step)
 # is spelled the same way.
-_is_scan_macrocall(s) = s isa Expr && s.head === :macrocall && s.args[1] === Symbol("@scan")
+_is_scan_macrocall(s) = _annotated_loop(s) === :scan
 _nested_scan_container(T) = _plate_is_ragged_iterable(T) ||
     (T isa StanType && center_type(T) <: NestedRaggedVector)
 _nested_scan_containers(stmts, params, iterables, idxs; info) = begin
@@ -7454,9 +7298,7 @@ _nested_scan_cell_series(stmts, idxs; info) = begin
     names = Set{Symbol}()
     collect!(e) = begin
         e isa Expr || return
-        lhs = (e.head === :call && length(e.args) == 3 && e.args[1] === :~) ? e.args[2] :
-            e.head === :(=) ? e.args[1] : nothing
-        lhs = _annotated_untyped(lhs)
+        lhs = _untyped_lhs(_stmt_lhs(e))
         (lhs isa Expr && lhs.head === :ref && cell_ref(lhs.args[1]) && !bound(lhs.args[1].args[1])) &&
             push!(names, lhs.args[1].args[1])
         foreach(collect!, e.args)
@@ -7486,8 +7328,8 @@ _scan_reads_back(b::Symbol, setup, body, t) = begin
             (found[] = true)
         foreach(a -> walk(a, in_setup), e.args)
     end
-    foreach(s -> walk(_annotated_rhs(s), true), setup)
-    foreach(s -> walk(_annotated_rhs(s), false), body)
+    foreach(s -> walk(_stmt_rhs(s), true), setup)
+    foreach(s -> walk(_stmt_rhs(s), false), body)
     found[]
 end
 _scan_data_views(setup, body, t; info) = begin
@@ -7495,7 +7337,7 @@ _scan_data_views(setup, body, t; info) = begin
     observed = Set{Symbol}()
     for s in Iterators.flatten((setup, body))
         _is_tilde_stmt(s) || continue
-        lhs = _annotated_untyped(s.args[2])
+        lhs = _untyped_lhs(s.args[2])
         (lhs isa Expr && lhs.head === :ref && length(lhs.args) == 2 && lhs.args[1] isa Symbol) &&
             push!(observed, lhs.args[1])
     end
@@ -7535,7 +7377,7 @@ _data_view(v::StanExpr) = begin
     qual(v) == :data || return nothing
     index(c) = c isa StanExpr && stan_ndim(c) == 0 && center_type(c) <: types.int
     named_data(b) = b isa StanExpr && expr(b) isa Symbol && qual(b) == :data
-    # Group `j` of three-level data `ys` (builtin.jl `_nested_ragged_group`): a
+    # Group `j` of three-level data `ys` (builtin.jl `_read_group`): a
     # RaggedVector construction that records `ys` and `j`.
     nr = _nested_ragged_record(v)
     if nr !== nothing
@@ -7576,13 +7418,10 @@ _annotated_nesting(e) = begin
     scan = _is_scan_macrocall(e) && e.args[end] isa Expr && e.args[end].head === :block
     for a in (scan ? e.args[end].args : e.args)
         chain = _annotated_nesting(a)
-        if scan && chain == [:plate] && a isa Expr && a.head === :macrocall &&
-                _annotated_loop_kind(a.args[1]) === :plate
-            continue
-        end
+        scan && chain == [:plate] && _is_setup_plate(a) && continue
         length(chain) > length(deepest) && (deepest = chain)
     end
-    kind = e.head === :macrocall ? _annotated_loop_kind(e.args[1]) : nothing
+    kind = _annotated_loop(e)
     kind === nothing ? deepest : pushfirst!(deepest, kind)
 end
 # Annotated loops nest two levels deep: an enclosing loop promotes the nested
@@ -7698,7 +7537,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
         ((b = _ref_chain_base(tl)) !== nothing && is_data(b))
     # Only a `~` observes data; an `=` fill of a data name would rebind it.
     reject_data_fill(s, base) = begin
-        base === nothing && (base = _ref_chain_base(_annotated_untyped(_plate_stmt_lhs(s))))
+        base === nothing && (base = _ref_chain_base(_untyped_lhs(_stmt_lhs(s))))
         (s.head === :(=) && base !== nothing && is_data(base)) && error(
             label, ": `", base, "[…] = …` writes to the data input `", base, "` — SB models never ",
             "mutate; give the loop's array another name.")
@@ -7725,10 +7564,10 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
     locals = Symbol[]
     scratch_locals = Set{Symbol}()    # the `=` ones: loop-local scratch (`1rgglep`)
     for s in body_raw
-        lhs = _plate_stmt_lhs(s)
+        lhs = _stmt_lhs(s)
         lhs === nothing && continue
-        tl = _annotated_untyped(lhs)
-        base = _annotated_ref_base(tl)
+        tl = _untyped_lhs(lhs)
+        base = _ref_base(tl)
         reject_data_fill(s, base)
         is_obs_or_shadow(tl, base) && continue          # `y[i] ~ …`: an observation
         if base !== nothing && base in prefilled
@@ -7794,9 +7633,9 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
                 observes=is_obs_or_shadow, cover!, info))
             continue
         end
-        lhs = _plate_stmt_lhs(s)
-        tl = lhs === nothing ? nothing : _annotated_untyped(lhs)
-        base = _annotated_ref_base(tl)
+        lhs = _stmt_lhs(s)
+        tl = _untyped_lhs(lhs)
+        base = _ref_base(tl)
         tl === nothing || reject_data_fill(s, base)
         if tl !== nothing && is_obs_or_shadow(tl, base)
             push!(setup_stmts, s)                       # an observation, traced at model scope
@@ -7877,19 +7716,19 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
         end
         nothing
     end
-    for s in body_raw;     check_reads!(_annotated_rhs(s), false, false); end
+    for s in body_raw;     check_reads!(_stmt_rhs(s), false, false); end
     for s in setup_stmts
         if _is_scan_setup_plate(s)
             cell = _setup_plate_index(s)
             for bs in _setup_plate_body(s)
-                check_reads!(_annotated_rhs(bs), false, true; cell, cell_fills=s.args[2])
+                check_reads!(_stmt_rhs(bs), false, true; cell, cell_fills=s.args[2])
             end
         elseif s isa Expr && s.head === :for
             # Only _observed_scan_shadow emits plain loops in the setup.
             # The observation and its shadow read the state at their plate index.
             check_reads!(s.args[2], false, true; cell=s.args[1].args[1], cell_fills=arrays)
         else
-            check_reads!(_annotated_rhs(s), false, true)
+            check_reads!(_stmt_rhs(s), false, true)
         end
     end
     # ── 6. Coverage / lag bounds (decidable literal cases; `1ntdzr8`) ────────
@@ -7962,7 +7801,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             :call, :getindex, e.args[1].args[1], Any[desugar(a) for a in e.args[2:end]]...)
         e.head === :(=) && return Expr(:(=), desugar(e.args[1]; target=true),
             Any[desugar(a; target) for a in e.args[2:end]]...)
-        (e.head === :call && e.args[1] === :~ && length(e.args) == 3) && return Expr(
+        _is_tilde_stmt(e) && return Expr(
             :call, :~, desugar(e.args[2]; target=true), desugar(e.args[3]; target))
         Expr(e.head, Any[desugar(a; target) for a in e.args]...)
     end
@@ -7981,7 +7820,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             lhs.args[1] isa Symbol && lhs.args[2] === idxs[1] && is_data(lhs.args[1]) &&
             _plate_is_ragged_iterable(_plate_iterable_type(lhs.args[1], info))
         ragged_rw(s) =
-            (s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~ && ragged_obs(s.args[2])) ?
+            (_is_tilde_stmt(s) && ragged_obs(s.args[2])) ?
                 Expr(:call, :~, _plate_input_accessor(s.args[2].args[1], idxs, info), s.args[3]) :
                 _laplace_map_body(ragged_rw, s)
         body_stmts = Any[ragged_rw(s) for s in body_stmts]
@@ -8005,10 +7844,10 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             hygienic = hygiene[f] =
                 _plate_fresh_name!(Symbol(ns, :_, f), Iterators.flatten((values(hygiene), arrays)); info)
             owned(hygienic) || continue
-            any(s -> (l = _plate_stmt_lhs(s); l isa Expr && l.head === :(::) && l.args[1] === f), body_raw) &&
+            any(s -> (l = _stmt_lhs(s); l isa Expr && l.head === :(::) && l.args[1] === f), body_raw) &&
                 error(label, ": a typed local (`", f, "::…`) inside a nested annotated loop is not supported yet.")
             # `f ~ vcat(…)` declares `f::vector[n]` (`_forward_vcat!`), a typed local too.
-            any(s -> _plate_stmt_lhs(s) === f && _is_raw_vcat_prior(s), body_raw) &&
+            any(s -> _stmt_lhs(s) === f && _is_raw_vcat_prior(s), body_raw) &&
                 error(label, ": `", f, " ~ vcat(…)` inside a nested annotated loop is not supported ",
                     "yet; like a typed local, it declares `", f, "::vector[n]`.")
             owned_locals[f] = Expr(:ref, hygienic, inner_ix...)
@@ -8026,7 +7865,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
     # Check each statement's RHS (and a bare statement whole): the loop licenses
     # its own indexed LHS forms, which the model-body pass would reject.
     for s in body_stmts
-        _reject_model_control_flow(canonical(_annotated_rhs(s)))
+        _reject_model_control_flow(canonical(_stmt_rhs(s)))
     end
     # ── 8. Probe transform: what the discovery trace can type ────────────────
     # Lag / literal-index reads of a loop array → the bare element name; a
@@ -8066,23 +7905,22 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             cell = _setup_plate_body(s)
             subst = Dict{Symbol,Any}(_setup_plate_index(s) => s.args[1].args[1].args[2].args[2])
             for bs in cell
-                l = _plate_stmt_lhs(bs)
-                l = l === nothing ? nothing : _annotated_untyped(l)
+                l = _untyped_lhs(_stmt_lhs(bs))
                 l isa Symbol && (subst[l] = junk())
             end
             Any[_subst_syms(bs, subst) for bs in cell]
         end : Any[s]
         out = Any[]
         for s in Iterators.flatten((Iterators.flatten(expand.(setup)), body))
-            lhs = _plate_stmt_lhs(s)
+            lhs = _stmt_lhs(s)
             if lhs === nothing
                 push!(out, lagfree(s)); continue
             end
-            tl = _annotated_untyped(lhs)
-            base = _annotated_ref_base(tl)
+            tl = _untyped_lhs(lhs)
+            base = _ref_base(tl)
             name = base === nothing ? tl : base
             is_tilde = s.head === :call
-            rhs = lagfree(_annotated_rhs(s))
+            rhs = lagfree(_stmt_rhs(s))
             newlhs = lhs
             if base !== nothing && base in prefilled
                 seeds[base] = junk()
@@ -8373,9 +8211,11 @@ _forward_return!(x::ReturnExpr, info) = let rv = forward!(x.args[1]; info)
     remake(x, rv)
 end
 forward!(x::DocumentExpr; info) = remake(x, forward!(x.args; info)...)
-forward!(x::TupleExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
+# A node that traces to itself over its traced arguments.
+forward!(x::Union{TupleExpr,NamedTupleExpr,BracesExpr,VectExpr,TernaryExpr,LogicalAndExpr,
+        LogicalOrExpr,BreakExpr,ContinueExpr}; info) =
+    _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
 forward!(x::KwExpr; info) = _trace_stan_expr(remake(x, x.args[1], forward!(x.args[2]; info)), info)
-forward!(x::NamedTupleExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
 # Dotted CALLS (`f.(args...)`) share the `:.,` head with property access
 # (`obj.field`): `Expr(:., f, Expr(:tuple, args...))` vs `Expr(:., obj,
 # QuoteNode(field))`. A tuple-headed second arg is the broadcast-call shape —
@@ -8500,7 +8340,7 @@ end
 # call — verified stanc-rejected; the dotted surface fails closed instead of
 # inheriting it.) The undotted call vectorizes natively, so it is the redirect.
 _reject_broadcast_call_density(f::Symbol) = begin
-    any(s -> endswith(string(f), s), ("_lpdf", "_lpmf", "_lupdf", "_lupmf", "_lcdf", "_lccdf", "_cdf", "_ccdf")) ||
+    occursin(r"_(lu?p[dm]f|l?c?cdf)$", string(f)) ||
         return nothing
     error(
         "SLIC: dotted call `", f, ".(...)` is not supported — the element loop would return ",
@@ -8527,8 +8367,6 @@ forward!(x::GetPropertyExpr; info) = begin
     # below — but the tracetype and method-dispatch lanes don't conflict.
     return forward!(CanonicalExpr(:getfield, x.args[1], findfirst(==(name), names)); info)
 end
-forward!(x::BracesExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::VectExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
 forward!(x::DeclExpr; info) = begin
     @assert length(x.args) == 2
     lhs, type_ann = x.args
@@ -8717,12 +8555,6 @@ forward!(x::WhileExpr; info) = begin
     body = _settle_loop_rebinds!(body, cond; info)
     _trace_stan_expr(remake(x, cond, body), info)
 end
-forward!(x::IfExpr; info) = _forward_if!(x, info)
-forward!(x::TernaryExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::Union{LogicalAndExpr,LogicalOrExpr}; info) =
-    _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::ElseIfExpr; info) = _forward_if!(x, info)
-forward!(x::BreakExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::ContinueExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
+forward!(x::Union{IfExpr,ElseIfExpr}; info) = _forward_if!(x, info)
 forward!(x::QuoteExpr; info) = x.args[1]
 forward!(x::StringExpr; info) = join(map(stan_code, forward!(x.args; info)))
