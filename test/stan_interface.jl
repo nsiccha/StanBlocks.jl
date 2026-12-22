@@ -120,6 +120,8 @@ end
             entry["ragged"]["ends"] => cumsum(length.(v))) :
         entry["encoding"] == "tuple" ?
             Dict(f["key"] => interface_encode(f, v[f["name"]]) for f in entry["fields"]) :
+        entry["encoding"] == "field" ?
+            interface_encode(only(entry["fields"]), v[only(entry["fields"])["name"]]) :
         v isa AbstractMatrix ? [collect(row) for row in eachrow(v)] : v
     interface_component(v, entry, path) = isempty(path) ? v : begin
         f = only(f for f in entry["fields"] if f["name"] == path[1])

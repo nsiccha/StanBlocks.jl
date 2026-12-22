@@ -4,6 +4,18 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.122
+
+- **A record with one component compiles.** `NamedTuple` data with one field, a
+  one-element `Tuple` and a one-column table were declared `tuple(vector[n]) df;`.
+  Stan has no tuple of one, so stanc rejected the program. Stan now sees the
+  component itself, in the declaration and in the JSON data, and the model still
+  reads `df.age` or `t[1]`. The same holds for one-component `@deffun` arguments
+  and return values, locals and plate cells. `stan_interface` marks such an
+  input with the new `"encoding": "field"`.
+- **A helper can size a local from a one-field `@usertype`.** The local was
+  declared `vector[dims(x.1)[1]]`, which reads a field Stan does not have.
+
 ## v0.2.121
 
 - **A bound given as a keyword keeps its parameter in the model.** In

@@ -6205,7 +6205,7 @@ fundef_by_head(::typeof(reduce_sum_reconstruct), x::CanonicalExpr{typeof(reduce_
 end
 
 reduce_sum_args2!(x::StanExpr2{<:types.tup}; d) = for (i, arg_type) in enumerate(x.type.info.arg_types)
-    reduce_sum_args2!(StanExpr(Symbol(expr(x), ".", i), arg_type); d)
+    reduce_sum_args2!(StanExpr(_tuple_component_access(expr(x), type(x), i), arg_type); d)
 end
 reduce_sum_args2!(x::StanExpr; d) = push!(d, x)
 fundef_by_head(::typeof(reduce_sum_deconstruct), x::CanonicalExpr{typeof(reduce_sum_deconstruct)}) = begin 

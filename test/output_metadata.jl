@@ -43,6 +43,7 @@ supplies the physical shapes by position.
         shapes
     end
     function entry_shape(path, entry, node)
+        length(entry["fields"]) == 1 && return single_shape(path, entry, node)
         dims = Int[]
         node = value_axes!(dims, path, node)
         length(dims) == length(entry["dims"]) || metadata_fail(
@@ -61,6 +62,18 @@ supplies the physical shapes by position.
         end
         isempty(fields) || metadata_fail(path, ": the interface labels tuple fields, the metadata type is ", node["name"])
         (; dims, fields=Any[])
+    end
+    # Stan has no tuple of one component: after the record's own array axes the
+    # metadata type is the component's.
+    function single_shape(path, entry, node)
+        dims = Int[]
+        for _ in entry["dims"]
+            node["name"] == "array" || metadata_fail(path, ": expected an array axis, the metadata type is ", node["name"])
+            push!(dims, metadata_size(path, node, "length"))
+            node = node["element_type"]
+        end
+        f = only(entry["fields"])
+        (; dims, fields=[entry_shape(string(path, ".", f["name"]), f, node)])
     end
     # The value's axes, outermost first, down to a scalar or a tuple.
     function value_axes!(dims, path, node)
@@ -204,6 +217,7 @@ where the interface's export `dims` differ and where no expanded name exists.
 """
 @testitem "native: BridgeStan output metadata of each bound instance matches stan_interface/2" tags=[:slic, :descriptor, :interface, :bridgestan] setup=[StanBlocksImports, OutputMetadataConsumer, NativeOutputMetadata] begin
     @deffun om_native_record(a::real, g::matrix[n, k], v::vector[m]) = (; grid = g, inner = (; v = v, s = a))
+    @deffun om_native_single(v::vector[m]) = (; v = v)
     m = @slic (; x = [0.1, 0.2], labels = [1, 3, 2], y = [0.1, -0.2, 0.3], K = 3) begin
         J = maximum(labels)
         mu ~ normal(0, 1)
@@ -212,6 +226,11 @@ where the interface's export `dims` differ and where no expanded name exists.
         grid = rep_matrix(mu, length(x), 0)
         wide = rep_matrix(mu, length(x), K)
         rec = om_native_record(mu, grid, x)
+        single = om_native_single(rep_vector(mu, length(x)))
+        singles ~ plate(x) do xi
+            c = om_native_single(rep_vector(mu + xi, K))
+            c
+        end
         cells ~ plate(x) do xi
             c = om_native_record(mu + xi, rep_matrix(xi, 2, 0), rep_vector(xi, K))
             c
@@ -242,6 +261,9 @@ where the interface's export `dims` differ and where no expanded name exists.
     @test [s["z"].dims for s in shapes] == [[3], [4], [2]]
     @test shapes[3]["wide"].dims == [0, 3]
     @test [s["rec"].fields[1].dims for s in shapes] == [[2, 0], [3, 0], [0, 0]]
+    @test [s["single"].fields for s in shapes] == [[(; dims = [n], fields = Any[])] for n in (2, 3, 0)]
+    @test [s["singles"].dims for s in shapes] == [[2], [3], [0]]
+    @test all(s["singles"].fields == [(; dims = [3], fields = Any[])] for s in shapes)
     @test [s["cells"].dims for s in shapes] == [[2], [3], [0]]
     @test all(s["cells"].fields == [(; dims = [2, 0], fields = Any[]),
         (; dims = Int[], fields = Any[(; dims = [3], fields = Any[]), (; dims = Int[], fields = Any[])])] for s in shapes)

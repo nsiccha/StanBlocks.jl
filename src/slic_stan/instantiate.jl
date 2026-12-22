@@ -58,6 +58,8 @@ prepare_for_stan(x::AbstractMatrix{<:Number}) = _stan_numeric_data(x)'
 prepare_for_stan(x::AbstractArray{<:Number}) = permutedims(_stan_numeric_data(x), ndims(x):-1:1)
 prepare_for_stan(x::NamedTuple) = prepare_for_stan(values(x))
 prepare_for_stan(x::Tuple) = prepare_for_stan(Dict(enumerate(x)))
+# One component is declared as itself, not as a tuple (`_tuple_storage_type`).
+prepare_for_stan(x::Tuple{Any}) = prepare_for_stan(only(x))
 # A real datum may be non-finite: an observation-shaped censoring bound holds
 # `-Inf`/`Inf` for a row with no bound on that side, and Stan reads `NaN` data.
 # Strict JSON has no such numbers, so JSON.jl refuses them unless `allownan`;

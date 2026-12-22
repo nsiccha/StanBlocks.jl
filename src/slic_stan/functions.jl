@@ -1949,19 +1949,23 @@ begin
         print(io, sigtype(ct))
         String(take!(io))
     end
-    # Stan has no singleton tuple. A one-field usertype keeps its nominal
-    # tracing/dispatch identity, but crosses the Stan boundary as its field.
+    # Stan has no one-component tuple. A `Tuple`, `NamedTuple` or `@usertype` with
+    # one component keeps its identity in tracing and dispatch, but Stan sees the
+    # component itself: its declaration, its data and every read of it.
     # Keep sig_expr nominal too: func_name distinguishes usertype helpers.
     # Combine array dimensions before rendering (Stan cannot nest array prefixes).
-    _singleton_usertype(x::StanType) = false
-    _singleton_usertype(x::StanType{<:types.usertype}) = length(x.info.arg_types) == 1
-    _usertype_storage_type(x::StanType) = begin
-        _singleton_usertype(x) || return x
-        field = _usertype_storage_type(only(x.info.arg_types))
+    _singleton_tuple(x::StanType) = false
+    _singleton_tuple(x::StanType{<:types.tup}) = length(x.info.arg_types) == 1
+    _tuple_storage_type(x::StanType) = begin
+        _singleton_tuple(x) || return x
+        field = _tuple_storage_type(only(x.info.arg_types))
         StanType(center_type(field), (stan_size(x)..., stan_size(field)...), info(field))
     end
+    # The Stan text that reads component `i` of the tuple `name` of type `x`.
+    _tuple_component_access(name, x::StanType, i) =
+        _singleton_tuple(x) ? Symbol(name) : Symbol(name, ".", i)
     sigtype(x::StanType{<:types.tup}) = begin
-        storage = _usertype_storage_type(x)
+        storage = _tuple_storage_type(x)
         storage === x || return sigtype(storage)
         io = IOBuffer()
         stan_ndim(x) > 0 && print(io, "array[", join(fill("", stan_ndim(x)), ", "), "] ")
@@ -4190,14 +4194,14 @@ anon_expr(key, x::StanExpr2{<:types.tokenof,S}) where {S} = StanExpr(
 )
 anon_expr(key, x::StanExpr2{<:types.tup}) = begin
     StanExpr(key, StanType(center_type(x); arg_types=([
-        anon_expr(Symbol(key, ".", i), StanExpr(:_, arg_type)).type
+        anon_expr(_tuple_component_access(key, type(x), i), StanExpr(:_, arg_type)).type
         for (i, arg_type) in enumerate(x.type.info.arg_types)
     ]...,)))
 end
 anon_expr(key, x::StanExpr2{<:types.ntup}) = begin
     # arg_types = x.type.info.arg_types
     StanExpr(key, StanType(center_type(x); arg_types=(;[
-        name=>anon_expr(Symbol(key, ".", i), StanExpr(:_, arg_type)).type
+        name=>anon_expr(_tuple_component_access(key, type(x), i), StanExpr(:_, arg_type)).type
         for (i, (name, arg_type)) in enumerate(pairs(x.type.info.arg_types))
     ]...,)))
 end

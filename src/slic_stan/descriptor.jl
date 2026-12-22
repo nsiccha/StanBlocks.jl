@@ -77,6 +77,8 @@ StanBlocks.stan_descriptor).
   per component, in Stan tuple order, keyed by the Julia field name; a
   positional `Tuple`'s components are keyed `Symbol("1")`, `Symbol("2")`, ….
   Position `i` is the key `"i"` of the input's object in the CmdStan JSON data.
+  Stan has no tuple of one component: an input with one is declared as that
+  component, and its JSON is the component's own, with no object around it.
   Each entry is a `NamedTuple` `(; type, size, value, fields)`: the component's
   center type, size expressions and bound value as for the input itself, and its
   own components (a ragged field of `NamedTuple` data nests one level). The input's own
@@ -321,7 +323,7 @@ _descriptor_size(x::Union{StanExpr,StanType}) = map(expr, stan_size(x))
 # The components of a tuple-typed entry (`fields`), one row per Stan tuple
 # component in tuple order, keyed by its Julia name; a positional `Tuple`'s
 # component `i` is keyed `Symbol(i)`. Position `i` is also the key `"i"` that
-# `prepare_for_stan` writes into the CmdStan JSON. The outer `type` (a
+# `prepare_for_stan` writes into the CmdStan JSON, unless there is only one. The outer `type` (a
 # `RaggedVector`, a `ntup`) names no component layout, and its `size` lists only
 # array dims, so without these rows a consumer can encode a tuple only by
 # reproducing the names `stan_type` gives its component sizes. Every other entry
