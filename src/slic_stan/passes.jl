@@ -166,7 +166,12 @@ backward!(x; info) = error("backward! not defined for value `$x` of type `$(type
 backward!(;info) = x->backward!(x; info)
 backward!(x::Union{Tuple,NamedTuple,Vector,Base.Pairs}; info) = map(backward!(;info), x)
 backward!(x::Union{String,Number,LineNumberNode,Symbol,Nothing,Colon}; info) = x
-backward!(x::CanonicalExpr; info) = remake(x, backward!(x.args; info)...)
+# Keywords are traversed like positional arguments: on a distribution call they are
+# the author's `lower=`/`upper=` bounds. A likelihood reads what its bounds read, so
+# `y ~ normal(mu, 1; lower=a)` keeps `a` a parameter; and a re-draw in generated
+# quantities honours the bounds from this same rhs (`redraw_rng_expr`).
+backward!(x::CanonicalExpr; info) =
+    remake(x, backward!(x.args; info)...; backward!(x.kwargs; info)...)
 backward!(x::BlockExpr; info) = remake(x, reverse(backward!.(reverse(x.args); info))...)
 # The LHS of a compiler-injected slice/element fill (`out[a:b] = rhs`, hoisted
 # from an inlined mutating helper or a plate via the trace's pending buffer) is a
@@ -275,20 +280,6 @@ backward!(x::AssignmentExpr; info) = begin
         x
     end
 end
-# `backward!(::CanonicalExpr)` rebuilds a call from its args and drops its kwargs.
-# For a SAMPLING rhs those kwargs carry the author's `lower=`/`upper=` bounds, and
-# a cv-flipped parameter that still reads `:affects_likelihood` (the reachability
-# pass runs over the unconditioned trace) is re-drawn in generated quantities
-# from exactly this rhs — with the bounds gone, `alpha ~ normal(mu, 1; lower=-2)`
-# re-drew as a plain `normal_rng`. Put the sampling call's kwargs back so
-# `redraw_rng_expr` can honour them; the model block never prints kwargs and the
-# density/pointwise companions take positional args only, so nothing else moves.
-_restore_sampling_kwargs(new::StanExpr, old::StanExpr) = begin
-    (expr(new) isa CanonicalExpr && expr(old) isa CanonicalExpr) || return new
-    isempty(expr(old).kwargs) && return new
-    StanExpr(remake(expr(new), expr(new).args...; expr(old).kwargs...), type(new))
-end
-_restore_sampling_kwargs(new, old) = new
 # A prior-only sampled symbol is re-drawn in generated quantities from its
 # family's `_rng` — which must produce a value of the symbol's declared CENTER
 # type. For `simplex ~ dirichlet` / `cholesky_factor_corr ~ lkj_corr_cholesky`
@@ -385,7 +376,7 @@ backward!(x::SamplingExpr{<:StanExpr{Symbol}}; info) = if qual(x.args[1]) == :da
     lhs, rhs = x.args
     decl = info[expr(x.args[1])]
     qual(decl) == :parameter && !_gq_redrawable(x.args...) && _reach_kept_constraints!(decl; info)
-    remake(x, decl, _truncated_sampling_rhs(decl, _restore_sampling_kwargs(backward!(rhs; info), rhs)))
+    remake(x, decl, _truncated_sampling_rhs(decl, backward!(rhs; info)))
 else
     lhs, rhs = x.args
     remake(x, remake(lhs, qual=:quantities), rhs)
@@ -416,7 +407,7 @@ backward!(x::SamplingExpr; info) = begin
             # forward.jl); this is the matching half that turns the `~` itself
             # into the generated-quantities re-draw.
             _gq_redrawable(info[key], rhs) || _reach_kept_constraints!(info[key]; info)
-            remake(x, lhs, _truncated_sampling_rhs(info[key], _restore_sampling_kwargs(backward!(rhs; info), rhs)))
+            remake(x, lhs, _truncated_sampling_rhs(info[key], backward!(rhs; info)))
         else
             # Prior-only plate locals are generated quantities, matching the
             # existing prior-predictive treatment of unused Symbol samples. The
@@ -429,7 +420,7 @@ backward!(x::SamplingExpr; info) = begin
             # path above (todo 00m5uxb).
             (_cv_observation_storage(info[key]; info) ||
              (cv(info[key]) && lqual(info[key]) == :affects_likelihood)) &&
-                (rhs = _restore_sampling_kwargs(backward!(rhs; info), rhs))
+                (rhs = backward!(rhs; info))
             info[key] = remake(info[key]; qual=:quantities)
             remake(x, remake(lhs; qual=:quantities), rhs)
         end
@@ -441,10 +432,8 @@ backward!(x::SamplingExpr; info) = begin
         remake(x, backward!(lhs; info), backward!(rhs; info))
     else
         @assert qual(lhs) == :data
-        traced = backward!(rhs; info)
-        restored = _restore_sampling_kwargs(traced, rhs)
-        truncated = _truncated_sampling_rhs(lhs, restored)
-        remake(x, backward!(lhs; info), truncated === restored ? traced : truncated)
+        rhs = _truncated_sampling_rhs(lhs, backward!(rhs; info))
+        remake(x, backward!(lhs; info), rhs)
     end
 end
 backward!(x::ReturnExpr; info) = x

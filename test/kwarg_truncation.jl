@@ -243,6 +243,31 @@ end
             @slic((; y=[0.3, 0.2, 0.1]), begin
                 mu ~ normal(0., 1.); y[1:2] ~ truncated(normal, mu, 1.0; lower=0.); y[3] ~ normal(mu, 1.0)
             end)),
+        # A parameter read only by the bound is read by the likelihood: it stays in
+        # `parameters` instead of moving to generated quantities as prior-only.
+        "parameter bound" => (
+            @slic((; y=[0.3, 0.4]), begin a ~ normal(-1., 1.); y ~ normal(0., 1.0; lower=a) end),
+            @slic((; y=[0.3, 0.4]), begin a ~ normal(-1., 1.); y ~ truncated(normal, 0., 1.0; lower=a) end)),
+        "derived bound" => (
+            @slic((; y=[0.3, 0.4]), begin
+                a ~ normal(-1., 1.); lo = a - 1.; y ~ normal(0., 1.0; lower=lo)
+            end),
+            @slic((; y=[0.3, 0.4]), begin
+                a ~ normal(-1., 1.); lo = a - 1.; y ~ truncated(normal, 0., 1.0; lower=lo)
+            end)),
+        "@plate for with a parameter bound" => (
+            @slic((; y=[0.3, 0.2]), begin
+                a ~ normal(-1., 1.)
+                @plate for i in 1:2
+                    y[i] ~ normal(0., 1.0; lower=a)
+                end
+            end),
+            @slic((; y=[0.3, 0.2]), begin
+                a ~ normal(-1., 1.)
+                @plate for i in 1:2
+                    y[i] ~ truncated(normal, 0., 1.0; lower=a)
+                end
+            end)),
     ]
     for (name, (kwarg, hof)) in spellings
         @testset "$name" begin
