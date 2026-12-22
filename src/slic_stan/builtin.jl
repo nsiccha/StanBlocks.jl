@@ -6241,7 +6241,7 @@ _pmx_adapter_call(x, cl; info) = begin
     _pmx_check_arguments(x, has_theta)
     # The short slots are a prefix of Torsten's, so `zip` names exactly those.
     user = Dict(zip(slots, cl.arg_names))
-    stmts = Meta.isexpr(cl.body, :block) ? cl.body.args : Any[cl.body]
+    stmts = _block_statements(cl.body)
     referenced = Set{Symbol}()
     _collect_all_syms!(cl.body, referenced)
     taken = union(referenced, cl.arg_names)

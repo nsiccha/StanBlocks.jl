@@ -563,7 +563,7 @@ usedin(s::Symbol, x) = false
 # `Expr(:call, :~, lhs, rhs)`, `x = rhs` to `Expr(:(=), lhs, rhs)`. `0` means
 # "not a shape whose LHS we rewrite" (a `return`, or anything unrecognised).
 _lhs_position(x::Expr) =
-    Meta.isexpr(x, :call, 3) && x.args[1] === :~ ? 2 :
+    _is_tilde_stmt(x) ? 2 :
     Meta.isexpr(x, :(=), 2) ? 1 : 0
 _lhs_position(x) = 0
 # An override's LHS declares; OMITTING a declaration means "unchanged", not

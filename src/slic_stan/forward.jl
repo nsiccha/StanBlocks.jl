@@ -2756,9 +2756,6 @@ _forward_observation_submodel!(name, rhs; info) = begin
     stripped = _strip_submodel_returns(rhs)
     forward!(stripped; info=SubModel(info, name, Dict{Any,Any}(slot => info[name])))
 end
-_block_statements(b::Expr) = b.head === :block ? b.args : Any[b]
-_block_statements(b) = Any[b]
-_is_tilde_call(s) = Meta.isexpr(s, :call) && length(s.args) == 3 && s.args[1] === :~
 # Identify the OBSERVATION SLOT of a submodel embedded on a data LHS: the bare
 # name its `return` names, which must be the LHS of exactly one `~` statement.
 # Anything else is an actionable error — a data-LHS embed has no other reading.
@@ -2778,7 +2775,7 @@ _submodel_observation_slot(rhs::SlicModel) = begin
         "`<data> ~ submodel(...)`: the submodel's `return` must be a bare name that is a `~` LHS ",
         "(got `return ", ret, "`). The returned name selects which internal sampling statement ",
         "the outer data observes; a computed return has no unique slot.")
-    slots = [s for s in stmts if _is_tilde_call(s) && s.args[2] === ret]
+    slots = [s for s in stmts if _is_tilde_stmt(s) && s.args[2] === ret]
     length(slots) == 1 || error(
         "`<data> ~ submodel(...)`: the returned name `", ret, "` must be the LHS of exactly one ",
         "`~` statement in the submodel (found ", length(slots), "). That statement becomes the ",
@@ -3926,8 +3923,8 @@ _vcat_size(x) = x
 # own scan or `~` observes it there.
 _observes_cv_param(s, a::Symbol) = begin
     _is_scan_macrocall(s) && return _scan_observes_elements(s, a)
-    _is_raw_sampling(s) || return false
-    lhs = _annotated_untyped(s.args[2])
+    _is_tilde_stmt(s) || return false
+    lhs = _untyped_lhs(s.args[2])
     lhs === a && return true
     rhs = s.args[3]
     Meta.isexpr(rhs, :call) || return false
@@ -3938,7 +3935,7 @@ _observes_cv_param(s, a::Symbol) = begin
     end
 end
 _scan_observes_elements(x, a::Symbol) = x isa Expr && (
-    (_is_raw_sampling(x) && (lhs = _annotated_untyped(x.args[2]);
+    (_is_tilde_stmt(x) && (lhs = _untyped_lhs(x.args[2]);
         Meta.isexpr(lhs, :ref) && lhs.args[1] === a)) ||
     any(e -> _scan_observes_elements(e, a), x.args))
 # A positional bound to a values-free `maybecv(:y)` (snag
@@ -4018,15 +4015,7 @@ _plate_alias_rhs(x::Symbol) = true
 _plate_alias_rhs(x) = x isa Expr && x.head === :ref && x.args[1] isa Symbol &&
     all(a -> a isa Symbol || a isa Integer, x.args[2:end])
 _plate_fresh_info(s) = begin
-    lhs = if s isa Expr && s.head === :call && length(s.args) >= 3 && s.args[1] === :~
-        s.args[2]                         # `lhs ~ dist`  (raw `~` ⇒ Expr(:call, :~, lhs, rhs))
-    elseif s isa Expr && s.head === :(=)
-        s.args[1]                         # `lhs = rhs`
-    elseif _plate_is_bare_decl(s)
-        s                                 # `lhs::T`, a bare declaration
-    else
-        return nothing
-    end
+    lhs = _plate_is_bare_decl(s) ? s : _stmt_lhs(s)
     lhs isa Symbol && return (lhs, nothing)
     (lhs isa Expr && lhs.head === :(::) && lhs.args[1] isa Symbol) && return (lhs.args[1], lhs.args[2])
     nothing
@@ -4042,12 +4031,11 @@ _plate_is_bare_decl(s) = s isa Expr && s.head === :(::) && length(s.args) == 2 &
 # Without it, a body binding of a name bound outside is refused (a model never
 # rebinds a name): an unmarked `y ~ …` is far more often a forgotten `y[i]`.
 # Returns the statements with the wrapper removed and the names declared `local`.
-_is_doc_macro(x) = x == GlobalRef(Core, Symbol("@doc")) || x === Symbol("@doc")
 _unwrap_cell_locals(stmts, label) = begin
     names = Symbol[]
     out = Any[]
     for s in stmts
-        doc = s isa Expr && s.head === :macrocall && _is_doc_macro(s.args[1]) && Meta.isexpr(s.args[end], :local)
+        doc = _is_doc_macrocall(s) && Meta.isexpr(s.args[end], :local)
         l = doc ? s.args[end] : s
         if !Meta.isexpr(l, :local)
             push!(out, s); continue
@@ -4068,8 +4056,7 @@ _raw_reads(x::Symbol, f) = x === f
 _raw_reads(x::Expr, f) = x.head === :kw ? _raw_reads(x.args[2], f) : any(a -> _raw_reads(a, f), x.args)
 # What a binding statement reads besides the name it binds: its RHS and its type.
 _raw_binding_reads(s::Expr, f) = begin
-    lhs, rest = s.head === :(::) ? (nothing, s.args[2]) :
-        s.head === :(=) ? (s.args[1], s.args[2]) : (s.args[2], s.args[3])
+    lhs, rest = s.head === :(::) ? (nothing, s.args[2]) : (_stmt_lhs(s), _stmt_rhs(s))
     (lhs isa Expr && lhs.head === :(::) && _raw_reads(lhs.args[2], f)) || _raw_reads(rest, f)
 end
 _raw_binding_reads(_, f) = false
@@ -4105,14 +4092,11 @@ forward!(x::CanonicalExprV{:local}; info) = error(
     "`@scan` loop body, shadowing an outer name there; it is not valid at model scope or in a ",
     "function body. Drop the `local`.")
 # A raw `lhs ~ vcat(…)` statement.
-_is_raw_vcat_prior(s) = s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~ &&
+_is_raw_vcat_prior(s) = _is_tilde_stmt(s) &&
     Meta.isexpr(s.args[3], :call) && !isempty(s.args[3].args) && s.args[3].args[1] === :vcat
-# A `~` or `=` statement, whatever its LHS: a plate cell ending in one has no
-# value to collect.
-_plate_is_statement(s) = s isa Expr &&
-    (s.head === :(=) || (s.head === :call && length(s.args) >= 3 && s.args[1] === :~) ||
-     # an annotated loop (`@scan begin … end`, `@plate for … end`) has no value
-     (s.head === :macrocall && s.args[1] in (Symbol("@scan"), Symbol("@plate"))))
+# A `~` or `=` statement, whatever its LHS, or an annotated loop: a plate cell
+# ending in one has no value to collect.
+_plate_is_statement(s) = _stmt_lhs(s) !== nothing || _annotated_loop(s) !== nothing
 # Result-less plate names (global, so a sub-model called twice records two), so
 # reading one fails with the reason instead of a bare "Could not find"
 # (`forward!(::Symbol)`, tracing.jl), and a second plate under one is refused.
@@ -5148,20 +5132,6 @@ end
 # `~` statements are never lifted by LICM: only the ARGUMENTS of the distribution
 # call are eligible. A later, separate plate pass may vectorise one whole direct
 # multivariate sample after discovery has proved its cell type.
-_plate_stmt_lhs(s) =
-    if s isa Expr && s.head === :(=)
-        s.args[1]
-    elseif s isa Expr && s.head === :call && length(s.args) >= 3 && s.args[1] === :~
-        s.args[2]
-    else
-        nothing
-    end
-_plate_lhs_root(::Nothing) = nothing
-_plate_lhs_root(lhs::Symbol) = lhs
-_plate_lhs_root(lhs::Expr) =
-    (lhs.head === :(::) || lhs.head === :ref) ? _plate_lhs_root(lhs.args[1]) : nothing
-_plate_lhs_root(_) = nothing
-
 _plate_collect_syms!(acc, _) = acc
 _plate_collect_syms!(acc, x::Symbol) = (push!(acc, x); acc)
 _plate_collect_syms!(acc, x::GlobalRef) = (push!(acc, x.name); acc)
@@ -5229,7 +5199,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
     varying = Set{Symbol}(idxs)
     union!(varying, params)
     for s in body_stmts
-        r = _plate_lhs_root(_plate_stmt_lhs(s))
+        r = _lhs_root(_stmt_lhs(s))
         r === nothing || push!(varying, r)
     end
     emit_hoist!(s) = begin
@@ -5292,7 +5262,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
     walk_call_args(e) = (e isa Expr && e.head === :call && length(e.args) >= 2) ?
         Expr(:call, e.args[1], Any[walk(a) for a in @view e.args[2:end]]...) : e
     rewrite(s) =
-        if s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~
+        if _is_tilde_stmt(s)
             Expr(:call, :~, s.args[2], walk_call_args(s.args[3]))
         elseif s isa Expr && s.head === :(=)
             Expr(:(=), s.args[1], walk(s.args[2]))
@@ -5335,8 +5305,7 @@ _plate_vectorized_sample(body_stmts, ret_expr, params, idxs, outer, cell_types; 
     length(body_stmts) == 1 || return nothing
     length(outer) == 1 || return nothing
     stmt = only(body_stmts)
-    (stmt isa Expr && stmt.head === :call && length(stmt.args) == 3 &&
-        stmt.args[1] === :~) || return nothing
+    _is_tilde_stmt(stmt) || return nothing
     fresh_info = _plate_fresh_info(stmt)
     fresh_info === nothing && return nothing
     local_name = fresh_info[1]
@@ -6898,12 +6867,6 @@ end
 # their literal indices and are traced at model scope before the loop.
 _is_probe_junk_name(f::Symbol; info) = startswith(String(f), String(_plate_global_name(info, :__loopprobe_)))
 
-_annotated_ref_base(lhs) =
-    (lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol) ? lhs.args[1] : nothing
-_annotated_untyped(lhs) = (lhs isa Expr && lhs.head === :(::)) ? lhs.args[1] : lhs
-_annotated_rhs(s) =
-    (s isa Expr && s.head === :(=)) ? s.args[2] :
-    (s isa Expr && s.head === :call && length(s.args) >= 3 && s.args[1] === :~) ? s.args[3] : s
 _is_range_syntax(ix) = ix isa Expr && ix.head === :call && length(ix.args) == 3 && ix.args[1] === :(:)
 
 # ── A scan's setup `@plate for` (`1ntdzr8`) ───────────────────────────────────
@@ -6913,7 +6876,7 @@ _is_range_syntax(ix) = ix isa Expr && ix.head === :call && length(ix.args) == 3 
 # at model scope before its loop as `Expr(:scan_setup_plate, <raw for>, fills)`,
 # which `forward!` hands to the `@plate` inliner with `fills` as storage the
 # scan has declared (`prefilled`): written at the cell index, never re-declared.
-_is_setup_plate(s) = s isa Expr && s.head === :macrocall && _annotated_loop_kind(s.args[1]) === :plate
+_is_setup_plate(s) = _annotated_loop(s) === :plate
 _is_scan_setup_plate(s) = s isa Expr && s.head === :scan_setup_plate
 _setup_plate_index(s) = s.args[1].args[1].args[1]
 _setup_plate_body(s) = Any[a for a in s.args[1].args[2].args if !(a isa LineNumberNode)]
@@ -6949,9 +6912,9 @@ _scan_setup_plate(s, label, carried; observes, cover!, info) = begin
     v = idx
     fills = Symbol[]
     for bs in members
-        lhs = _plate_stmt_lhs(bs)
-        tl = lhs === nothing ? nothing : _annotated_untyped(lhs)
-        base = _annotated_ref_base(tl)
+        lhs = _stmt_lhs(bs)
+        tl = _untyped_lhs(lhs)
+        base = _ref_base(tl)
         (base === nothing || observes(tl, base)) && continue
         base in carried || error(
             label, ": the setup `@plate for ", v, "` fills only the scan's own arrays (",
@@ -7013,13 +6976,12 @@ end
 # default per-cell twin is replaced by a per-element `y_likelihood`
 # (`scan_observed`, passes.jl).
 _scan_stmt_lhs_name(s) = begin
-    lhs = _plate_stmt_lhs(s)
+    lhs = _stmt_lhs(s)
     lhs === nothing && return nothing
-    tl = _annotated_untyped(lhs)
-    b = _annotated_ref_base(tl)
+    tl = _untyped_lhs(lhs)
+    b = _ref_base(tl)
     b !== nothing ? b : tl isa Symbol ? tl : nothing
 end
-_is_tilde_stmt(s) = s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~
 # Every name an expression reads as a value: call heads and keyword names are
 # not reads (`normal(…; lower=lo)` reads `lo`, not `normal` or `lower`).
 _value_syms!(acc, x) = acc
@@ -7082,7 +7044,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         (vstep || ragged_data(b.args[1])) || return nothing
         (; name=b.args[1], step=e.args[2], cell=Any[b.args[2]], ragged=true, vstep)
     end
-    obs_lhs(s) = _is_tilde_stmt(s) ? obs_ref(_annotated_untyped(s.args[2])) : nothing
+    obs_lhs(s) = _is_tilde_stmt(s) ? obs_ref(_untyped_lhs(s.args[2])) : nothing
     # A setup plate observes an entire prefix, but runs its law once per
     # coordinate. Keep its binder on each statement until replay is ordered.
     original = setup
@@ -7119,8 +7081,8 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     # observed per step and never read back (a state-space observation
     # `y[t] ~ normal(h[t], s)`) keeps its ordinary per-cell twin.
     carried = Set{Symbol}()
-    for s in setup, o in refs!(Any[], _annotated_rhs(s)); push!(carried, o.name); end
-    for s in body, o in refs!(Any[], _annotated_rhs(s))
+    for s in setup, o in refs!(Any[], _stmt_rhs(s)); push!(carried, o.name); end
+    for s in body, o in refs!(Any[], _stmt_rhs(s))
         o.step === t || push!(carried, o.name)
     end
     isempty(carried) && return none
@@ -7137,7 +7099,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         for s in det
             n = _scan_stmt_lhs_name(s)
             n in reaches && continue
-            isempty(intersect(_value_syms!(Set{Symbol}(), _annotated_rhs(s)), reaches)) && continue
+            isempty(intersect(_value_syms!(Set{Symbol}(), _stmt_rhs(s)), reaches)) && continue
             push!(reaches, n); changed = true
         end
     end
@@ -7152,7 +7114,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             n = _scan_stmt_lhs_name(s)
             (n in needed && n in reaches) || continue
             before = length(needed)
-            _value_syms!(needed, _annotated_rhs(s))
+            _value_syms!(needed, _stmt_rhs(s))
             changed |= length(needed) != before
         end
     end
@@ -7214,14 +7176,14 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
                 end
             else
                 o.step === t || error(
-                    label, ": `", _annotated_untyped(s.args[2]), "`: an observed array the scan reads back ",
+                    label, ": `", _untyped_lhs(s.args[2]), "`: an observed array the scan reads back ",
                     "is observed at the loop index `", t, "` in the recurrence — every element exactly once.")
                 o.name in recurring && error(label, ": the recurrence observes `", o.name, "[", t, "]` twice.")
                 push!(recurring, o.name)
             end
         end
         (is_carried_obs(s) || (s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed)) || continue
-        for r in refs!(Any[], _annotated_rhs(s))
+        for r in refs!(Any[], _stmt_rhs(s))
             r.name in carried || continue
             check_cell!(r, "a replayed statement")
             haskey(plates, s) && r.step !== plates[s].idx && error(
@@ -7267,10 +7229,10 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     end
     shadow(s) = begin
         lhs = s.head === :(=) ? s.args[1] : s.args[2]
-        untyped = _annotated_untyped(lhs)
+        untyped = _untyped_lhs(lhs)
         renamed = replay(untyped)
         lhs isa Expr && lhs.head === :(::) && (renamed = Expr(:(::), renamed, lhs.args[2]))
-        rhs = replay(_annotated_rhs(s))
+        rhs = replay(_stmt_rhs(s))
         s.head === :(=) ? Expr(:(=), renamed, rhs) : Expr(:call, :~, renamed, rhs)
     end
     # Ordering keys, in terms of the original names: a statement fills
@@ -7279,7 +7241,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     fill_key(s) = begin
         o = obs_lhs(s)
         o !== nothing && return (o.name, haskey(plates, s) ? plates[s].steps : o.step)
-        lhs = _annotated_untyped(s.args[1])
+        lhs = _untyped_lhs(s.args[1])
         lhs isa Symbol ? (lhs, nothing) : (lhs.args[1], lhs.args[2])
     end
     read_keys!(acc, e) = begin
@@ -7355,7 +7317,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         filled = Set{Any}()
         while !isempty(pending)
             i = findfirst(pending) do s
-                all(read_keys!(Set{Any}(), _annotated_rhs(s))) do key
+                all(read_keys!(Set{Any}(), _stmt_rhs(s))) do key
                     all(coordinates(key, s)) do k
                         in_setup && first(k) in carried && !(k in defined) && error(
                             label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
@@ -7432,7 +7394,7 @@ end
 # where the per-cell slice substituted only into the emit trace would hide it.
 # A group of three-level data (`ys::Vector{Vector{Vector}}`, a vector per step)
 # is spelled the same way.
-_is_scan_macrocall(s) = s isa Expr && s.head === :macrocall && s.args[1] === Symbol("@scan")
+_is_scan_macrocall(s) = _annotated_loop(s) === :scan
 _nested_scan_container(T) = _plate_is_ragged_iterable(T) ||
     (T isa StanType && center_type(T) <: NestedRaggedVector)
 _nested_scan_containers(stmts, params, iterables, idxs; info) = begin
@@ -7454,9 +7416,7 @@ _nested_scan_cell_series(stmts, idxs; info) = begin
     names = Set{Symbol}()
     collect!(e) = begin
         e isa Expr || return
-        lhs = (e.head === :call && length(e.args) == 3 && e.args[1] === :~) ? e.args[2] :
-            e.head === :(=) ? e.args[1] : nothing
-        lhs = _annotated_untyped(lhs)
+        lhs = _untyped_lhs(_stmt_lhs(e))
         (lhs isa Expr && lhs.head === :ref && cell_ref(lhs.args[1]) && !bound(lhs.args[1].args[1])) &&
             push!(names, lhs.args[1].args[1])
         foreach(collect!, e.args)
@@ -7486,8 +7446,8 @@ _scan_reads_back(b::Symbol, setup, body, t) = begin
             (found[] = true)
         foreach(a -> walk(a, in_setup), e.args)
     end
-    foreach(s -> walk(_annotated_rhs(s), true), setup)
-    foreach(s -> walk(_annotated_rhs(s), false), body)
+    foreach(s -> walk(_stmt_rhs(s), true), setup)
+    foreach(s -> walk(_stmt_rhs(s), false), body)
     found[]
 end
 _scan_data_views(setup, body, t; info) = begin
@@ -7495,7 +7455,7 @@ _scan_data_views(setup, body, t; info) = begin
     observed = Set{Symbol}()
     for s in Iterators.flatten((setup, body))
         _is_tilde_stmt(s) || continue
-        lhs = _annotated_untyped(s.args[2])
+        lhs = _untyped_lhs(s.args[2])
         (lhs isa Expr && lhs.head === :ref && length(lhs.args) == 2 && lhs.args[1] isa Symbol) &&
             push!(observed, lhs.args[1])
     end
@@ -7576,13 +7536,10 @@ _annotated_nesting(e) = begin
     scan = _is_scan_macrocall(e) && e.args[end] isa Expr && e.args[end].head === :block
     for a in (scan ? e.args[end].args : e.args)
         chain = _annotated_nesting(a)
-        if scan && chain == [:plate] && a isa Expr && a.head === :macrocall &&
-                _annotated_loop_kind(a.args[1]) === :plate
-            continue
-        end
+        scan && chain == [:plate] && _is_setup_plate(a) && continue
         length(chain) > length(deepest) && (deepest = chain)
     end
-    kind = e.head === :macrocall ? _annotated_loop_kind(e.args[1]) : nothing
+    kind = _annotated_loop(e)
     kind === nothing ? deepest : pushfirst!(deepest, kind)
 end
 # Annotated loops nest two levels deep: an enclosing loop promotes the nested
@@ -7698,7 +7655,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
         ((b = _ref_chain_base(tl)) !== nothing && is_data(b))
     # Only a `~` observes data; an `=` fill of a data name would rebind it.
     reject_data_fill(s, base) = begin
-        base === nothing && (base = _ref_chain_base(_annotated_untyped(_plate_stmt_lhs(s))))
+        base === nothing && (base = _ref_chain_base(_untyped_lhs(_stmt_lhs(s))))
         (s.head === :(=) && base !== nothing && is_data(base)) && error(
             label, ": `", base, "[…] = …` writes to the data input `", base, "` — SB models never ",
             "mutate; give the loop's array another name.")
@@ -7725,10 +7682,10 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
     locals = Symbol[]
     scratch_locals = Set{Symbol}()    # the `=` ones: loop-local scratch (`1rgglep`)
     for s in body_raw
-        lhs = _plate_stmt_lhs(s)
+        lhs = _stmt_lhs(s)
         lhs === nothing && continue
-        tl = _annotated_untyped(lhs)
-        base = _annotated_ref_base(tl)
+        tl = _untyped_lhs(lhs)
+        base = _ref_base(tl)
         reject_data_fill(s, base)
         is_obs_or_shadow(tl, base) && continue          # `y[i] ~ …`: an observation
         if base !== nothing && base in prefilled
@@ -7794,9 +7751,9 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
                 observes=is_obs_or_shadow, cover!, info))
             continue
         end
-        lhs = _plate_stmt_lhs(s)
-        tl = lhs === nothing ? nothing : _annotated_untyped(lhs)
-        base = _annotated_ref_base(tl)
+        lhs = _stmt_lhs(s)
+        tl = _untyped_lhs(lhs)
+        base = _ref_base(tl)
         tl === nothing || reject_data_fill(s, base)
         if tl !== nothing && is_obs_or_shadow(tl, base)
             push!(setup_stmts, s)                       # an observation, traced at model scope
@@ -7877,19 +7834,19 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
         end
         nothing
     end
-    for s in body_raw;     check_reads!(_annotated_rhs(s), false, false); end
+    for s in body_raw;     check_reads!(_stmt_rhs(s), false, false); end
     for s in setup_stmts
         if _is_scan_setup_plate(s)
             cell = _setup_plate_index(s)
             for bs in _setup_plate_body(s)
-                check_reads!(_annotated_rhs(bs), false, true; cell, cell_fills=s.args[2])
+                check_reads!(_stmt_rhs(bs), false, true; cell, cell_fills=s.args[2])
             end
         elseif s isa Expr && s.head === :for
             # Only _observed_scan_shadow emits plain loops in the setup.
             # The observation and its shadow read the state at their plate index.
             check_reads!(s.args[2], false, true; cell=s.args[1].args[1], cell_fills=arrays)
         else
-            check_reads!(_annotated_rhs(s), false, true)
+            check_reads!(_stmt_rhs(s), false, true)
         end
     end
     # ── 6. Coverage / lag bounds (decidable literal cases; `1ntdzr8`) ────────
@@ -7962,7 +7919,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             :call, :getindex, e.args[1].args[1], Any[desugar(a) for a in e.args[2:end]]...)
         e.head === :(=) && return Expr(:(=), desugar(e.args[1]; target=true),
             Any[desugar(a; target) for a in e.args[2:end]]...)
-        (e.head === :call && e.args[1] === :~ && length(e.args) == 3) && return Expr(
+        _is_tilde_stmt(e) && return Expr(
             :call, :~, desugar(e.args[2]; target=true), desugar(e.args[3]; target))
         Expr(e.head, Any[desugar(a; target) for a in e.args]...)
     end
@@ -7981,7 +7938,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             lhs.args[1] isa Symbol && lhs.args[2] === idxs[1] && is_data(lhs.args[1]) &&
             _plate_is_ragged_iterable(_plate_iterable_type(lhs.args[1], info))
         ragged_rw(s) =
-            (s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~ && ragged_obs(s.args[2])) ?
+            (_is_tilde_stmt(s) && ragged_obs(s.args[2])) ?
                 Expr(:call, :~, _plate_input_accessor(s.args[2].args[1], idxs, info), s.args[3]) :
                 _laplace_map_body(ragged_rw, s)
         body_stmts = Any[ragged_rw(s) for s in body_stmts]
@@ -8005,10 +7962,10 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             hygienic = hygiene[f] =
                 _plate_fresh_name!(Symbol(ns, :_, f), Iterators.flatten((values(hygiene), arrays)); info)
             owned(hygienic) || continue
-            any(s -> (l = _plate_stmt_lhs(s); l isa Expr && l.head === :(::) && l.args[1] === f), body_raw) &&
+            any(s -> (l = _stmt_lhs(s); l isa Expr && l.head === :(::) && l.args[1] === f), body_raw) &&
                 error(label, ": a typed local (`", f, "::…`) inside a nested annotated loop is not supported yet.")
             # `f ~ vcat(…)` declares `f::vector[n]` (`_forward_vcat!`), a typed local too.
-            any(s -> _plate_stmt_lhs(s) === f && _is_raw_vcat_prior(s), body_raw) &&
+            any(s -> _stmt_lhs(s) === f && _is_raw_vcat_prior(s), body_raw) &&
                 error(label, ": `", f, " ~ vcat(…)` inside a nested annotated loop is not supported ",
                     "yet; like a typed local, it declares `", f, "::vector[n]`.")
             owned_locals[f] = Expr(:ref, hygienic, inner_ix...)
@@ -8026,7 +7983,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
     # Check each statement's RHS (and a bare statement whole): the loop licenses
     # its own indexed LHS forms, which the model-body pass would reject.
     for s in body_stmts
-        _reject_model_control_flow(canonical(_annotated_rhs(s)))
+        _reject_model_control_flow(canonical(_stmt_rhs(s)))
     end
     # ── 8. Probe transform: what the discovery trace can type ────────────────
     # Lag / literal-index reads of a loop array → the bare element name; a
@@ -8066,23 +8023,22 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             cell = _setup_plate_body(s)
             subst = Dict{Symbol,Any}(_setup_plate_index(s) => s.args[1].args[1].args[2].args[2])
             for bs in cell
-                l = _plate_stmt_lhs(bs)
-                l = l === nothing ? nothing : _annotated_untyped(l)
+                l = _untyped_lhs(_stmt_lhs(bs))
                 l isa Symbol && (subst[l] = junk())
             end
             Any[_subst_syms(bs, subst) for bs in cell]
         end : Any[s]
         out = Any[]
         for s in Iterators.flatten((Iterators.flatten(expand.(setup)), body))
-            lhs = _plate_stmt_lhs(s)
+            lhs = _stmt_lhs(s)
             if lhs === nothing
                 push!(out, lagfree(s)); continue
             end
-            tl = _annotated_untyped(lhs)
-            base = _annotated_ref_base(tl)
+            tl = _untyped_lhs(lhs)
+            base = _ref_base(tl)
             name = base === nothing ? tl : base
             is_tilde = s.head === :call
-            rhs = lagfree(_annotated_rhs(s))
+            rhs = lagfree(_stmt_rhs(s))
             newlhs = lhs
             if base !== nothing && base in prefilled
                 seeds[base] = junk()

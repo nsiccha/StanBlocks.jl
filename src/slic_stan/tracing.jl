@@ -430,9 +430,7 @@ end
 
 _try_expand_missing_stmt(arg, missing_vars, seen) = begin
     # Match: Expr(:call, :~, name::Symbol, Expr(:call, dist_fn, dist_args...))
-    Meta.isexpr(arg, :call) || return nothing
-    arg.args[1] === :~ || return nothing
-    length(arg.args) >= 3 || return nothing
+    _is_tilde_stmt(arg) || return nothing
     name = arg.args[2]
     name isa Symbol && name in keys(missing_vars) || return nothing
     dist_call = arg.args[3]
@@ -550,26 +548,18 @@ _raw_is_projection(x::Symbol) = true
 _raw_is_projection(x::Expr) = x.head === :ref && _raw_is_projection(x.args[1]) &&
     all(i -> i isa Symbol || (i isa Integer && !(i isa Bool)), x.args[2:end])
 _raw_is_projection(::Any) = false
-_raw_stmt(s) = (s isa Expr && s.head === :macrocall &&
-    (s.args[1] == GlobalRef(Core, Symbol("@doc")) || s.args[1] === Symbol("@doc"))) ?
-    _raw_stmt(s.args[end]) : s
-_raw_lhs_root(x::Symbol) = x
-_raw_lhs_root(x::Expr) = x.head in (:(::), :ref) ? _raw_lhs_root(x.args[1]) : nothing
-_raw_lhs_root(::Any) = nothing
-_is_raw_sampling(s) = s isa Expr && s.head === :call && length(s.args) == 3 && s.args[1] === :~
 _reject_observed_definitions(stmts, where; allow_computed::Bool=false) = begin
-    stmts = Any[_raw_stmt(s) for s in stmts if !(s isa LineNumberNode)]
+    stmts = Any[_undocumented(s) for s in stmts if !(s isa LineNumberNode)]
     defined = Dict{Symbol,Any}()
     for s in stmts
         s isa Expr && s.head === :(=) || continue
-        lhs = s.args[1]
-        name = lhs isa Symbol ? lhs : (lhs isa Expr && lhs.head === :(::) && lhs.args[1] isa Symbol) ? lhs.args[1] : nothing
-        name === nothing || (defined[name] = s.args[2])
+        name = _untyped_lhs(s.args[1])
+        name isa Symbol && (defined[name] = s.args[2])
     end
     isempty(defined) && return nothing
     for s in stmts
-        _is_raw_sampling(s) || continue
-        name = _raw_lhs_root(s.args[2])
+        _is_tilde_stmt(s) || continue
+        name = _lhs_root(s.args[2])
         (name isa Symbol && haskey(defined, name)) || continue
         rhs = defined[name]
         projection = _raw_is_projection(rhs)
@@ -609,7 +599,7 @@ _prepare_model_body(x::SlicModel, info) = begin
         value isa CVMark && info isa StanModel && key in _cv_observations(info) && continue
         maybedata!(info, key, _narrow_complete(value))
     end
-    _reject_observed_definitions(Meta.isexpr(raw_body, :block) ? raw_body.args : Any[raw_body], "model";
+    _reject_observed_definitions(_block_statements(raw_body), "model";
         allow_computed=true)
     raw_body = isempty(missing_vars) ? raw_body : _expand_missing_stmts(raw_body, missing_vars)
     raw_body = isempty(series) ? raw_body : _missing_series_prelude(raw_body, series; info)
@@ -621,29 +611,6 @@ end
 isexpr(h) = Base.Fix2(isexpr, h)
 isexpr(x, h) = false
 isexpr(x::CanonicalExpr, h) = head(x) == h
-# `@plate` / `@scan` annotations on a top-level `@slic` loop. They are reserved
-# macros (`_SLIC_RESERVED_MACROS`, so `slic_macroexpand` keeps them) and are
-# recognised here by head — bare, `Module.@plate`, or a `GlobalRef` — BEFORE
-# their argument is canonicalised, because the inliner needs the RAW loop AST
-# for its syntactic pre-pass (the same reason a lambda's body stays raw).
-_annotated_loop_kind(::Any) = nothing
-_annotated_loop_kind(head::Symbol) =
-    head === Symbol("@plate") ? :plate : head === Symbol("@scan") ? :scan : nothing
-_annotated_loop_kind(head::GlobalRef) = _annotated_loop_kind(head.name)
-_annotated_loop_kind(head::Expr) =
-    (head.head === :. && length(head.args) == 2 && head.args[2] isa QuoteNode) ?
-        _annotated_loop_kind(head.args[2].value) : nothing
-
-_slic_call_symbol(x::Symbol) = x
-_slic_call_symbol(x::GlobalRef) = x.name
-_slic_call_symbol(x::Expr) = if x.head === :. && !isempty(x.args)
-    q = x.args[end]
-    q isa QuoteNode ? q.value : nothing
-else
-    nothing
-end
-_slic_call_symbol(_) = nothing
-
 # These are exactly the calls for which the Stan printer supplies a separator.
 _uses_probability_bar(name) = endswith(string(name), r"_lu?p[md]f|_l?c?cdf")
 
@@ -667,7 +634,7 @@ function _check_probability_bar(call::Expr)
     i <= length(args) || return
     parts = _probability_bar_parts(args[i])
     isnothing(parts) && return
-    name = _slic_call_symbol(args[1])
+    name = _syntax_name(args[1])
     name isa Symbol && _uses_probability_bar(name) || return
     fixed = Expr(:call, args[1:i-1]..., parts..., args[i+1:end]...)
     error("Use commas in StanBlocks probability calls. Write `", fixed,
@@ -681,8 +648,10 @@ canonical(x::Expr) = if x.head === :->
     # later substitution — `inline_substitute` walks Expr/Symbol, not
     # CanonicalExpr.
     CanonicalExpr(x.head, x.args...)
-elseif x.head === :macrocall && _annotated_loop_kind(x.args[1]) !== nothing
-    kind = _annotated_loop_kind(x.args[1])
+elseif _annotated_loop(x) !== nothing
+    # An annotated loop's argument stays raw too: the inliner's pre-pass
+    # classifies its statements syntactically.
+    kind = _annotated_loop(x)
     args = Any[a for a in x.args[3:end] if !(a isa LineNumberNode)]
     length(args) == 1 || error(
         "`@", kind, "` takes exactly one argument (",
@@ -804,9 +773,7 @@ canonical(x::CanonicalExprV{:tuple}) = begin
     end
 end
 canonical(x::CanonicalExprV{:macrocall}) = begin
-    head = x.args[1]
-    is_doc = head == GlobalRef(Core, Symbol("@doc")) || head == Symbol("@doc")
-    @assert is_doc "canonical(:macrocall): only `@doc` macrocalls are supported in SLIC bodies, got `$(head)`."
+    @assert _syntax_name(x.args[1]) === Symbol("@doc") "canonical(:macrocall): only `@doc` macrocalls are supported in SLIC bodies, got `$(x.args[1])`."
     CanonicalExpr(:document, x.args[3:4]...)
 end
 canonical(x::CanonicalExprV{Symbol("'")}) = CanonicalExpr(:adjoint, x.args...)

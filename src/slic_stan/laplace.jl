@@ -180,9 +180,7 @@ end
 # The do block's statements. `observed`: a bound, not held-out data variable,
 # whose density goes into the likelihood function; `held_out` (cv-marked) and
 # `simulated` (unbound) observations only replay in generated quantities.
-_laplace_lhs_base(x::Symbol) = x
-_laplace_lhs_base(x::Expr) = x.head in (:ref, :., :(::)) ? _laplace_lhs_base(x.args[1]) : nothing
-_laplace_lhs_base(_) = nothing
+_laplace_lhs_base(x) = _lhs_root(x, (:ref, :., :(::)))
 _laplace_is_submodel_call(rhs; info) = begin
     (Meta.isexpr(rhs, :call) && rhs.args[1] isa Symbol) || return false
     mod = get_module(info)
@@ -193,7 +191,7 @@ _laplace_classify(name, arg, body; info) = begin
     for s in body.args
         if s isa LineNumberNode
             push!(stmts, (; kind=:lnn, stmt=s, base=nothing))
-        elseif Meta.isexpr(s, :call) && length(s.args) == 3 && s.args[1] === :~
+        elseif _is_tilde_stmt(s)
             base = _laplace_lhs_base(s.args[2])
             base === nothing && error(
                 "laplace_marginal: the do block of `", name, "` observes `", s.args[2], "`, which ",
@@ -323,7 +321,7 @@ _laplace_replay_block(name, arg, stmts) =
 # over a plate body's raw statements reach the observations inside the block.
 _laplace_map_body(f, s) = s
 _laplace_map_body(f, s::Expr) = begin
-    (s.head === :call && length(s.args) == 3 && s.args[1] === :~ && Meta.isexpr(s.args[3], :do)) || return s
+    (_is_tilde_stmt(s) && Meta.isexpr(s.args[3], :do)) || return s
     call, lambda = s.args[3].args
     (Meta.isexpr(call, :call) && call.args[1] === :laplace_marginal && Meta.isexpr(lambda, :->)) || return s
     lhs, body = lambda.args

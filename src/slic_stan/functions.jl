@@ -1758,8 +1758,6 @@ begin
     _is_symbol(_) = false
     _is_expr(::Expr) = true
     _is_expr(_) = false
-    _is_quotenode(::QuoteNode) = true
-    _is_quotenode(_) = false
     _is_anything_type(::Type{<:types.anything}) = true
     _is_anything_type(_) = false
     ensure_xpair(x, default) = xiscall(x, :(=>)) ? x : xpair(x, default)
@@ -2307,26 +2305,9 @@ begin
     # otherwise the surrounding source is propagated.
     _macrocall_source(arg::LineNumberNode, source) = arg
     _macrocall_source(_, source) = source
-    _is_inline_macrocall(x, sym::Symbol) = Meta.isexpr(x, :macrocall) && (
-        x.args[1] === sym ||
-        (Meta.isexpr(x.args[1], :.) && length(x.args[1].args) == 2 &&
-         _is_quotenode(x.args[1].args[2]) && x.args[1].args[2].value === sym)
-    )
-    _is_lpxf_macrocall(x) = _is_inline_macrocall(x, Symbol("@lpxf"))
-    _is_lhs_macrocall(x) = _is_inline_macrocall(x, Symbol("@lhs"))
-    _is_at_inline_macrocall(x) = _is_inline_macrocall(x, Symbol("@inline"))
-    # Doc-macrocall recognition. Julia's parser/lowering can emit several
-    # shapes for a `@doc`-style docstring attached to a definition:
-    # `GlobalRef(Core, @doc)` (post-lowering form for `"""..."""` followed by
-    # an expr — what `slic_macroexpand` produces), bare `Symbol("@doc")`
-    # (hand-written `@doc "..." expr`), or `Core.@doc` as a `:.` expression.
-    # `slic.jl`'s `_is_doc_macro_head` covers the same set; mirror it here.
-    _is_doc_macrocall(x) = Meta.isexpr(x, :macrocall) && _is_doc_head(x.args[1])
-    _is_doc_head(h::GlobalRef) = h == GlobalRef(Core, Symbol("@doc"))
-    _is_doc_head(h::Symbol) = h === Symbol("@doc")
-    _is_doc_head(h::Expr) = h.head === :. && length(h.args) == 2 &&
-        h.args[2] isa QuoteNode && h.args[2].value === Symbol("@doc")
-    _is_doc_head(_) = false
+    _is_lpxf_macrocall(x) = _is_macrocall(x, Symbol("@lpxf"))
+    _is_lhs_macrocall(x) = _is_macrocall(x, Symbol("@lhs"))
+    _is_at_inline_macrocall(x) = _is_macrocall(x, Symbol("@inline"))
     # Reserved markers bypass Julia's macro argument checks. Both the block
     # scan and the recursive lowering must see the entire annotated expression.
     _deffun_marker_body(x) = begin
@@ -2372,8 +2353,8 @@ begin
     _ast_mentions(x, s::Symbol) = x isa Symbol ? x === s :
         (x isa Expr ? any(a -> _ast_mentions(a, s), x.args) : false)
 
-    _is_juliacompat_macrocall(x) = _is_inline_macrocall(x, Symbol("@juliacompat"))
-    _is_stanonly_macrocall(x) = _is_inline_macrocall(x, Symbol("@stanonly"))
+    _is_juliacompat_macrocall(x) = _is_macrocall(x, Symbol("@juliacompat"))
+    _is_stanonly_macrocall(x) = _is_macrocall(x, Symbol("@stanonly"))
 
     _julia_arg_name(x::Symbol) = x
     _julia_arg_name(x::Expr) = if x.head === :(::) && length(x.args) == 1
@@ -2552,7 +2533,7 @@ begin
         f === :(:) && return Expr(:call, f, args...)
         params = !isempty(args) && Meta.isexpr(args[1], :parameters) ? (args[1],) : ()
         positional = isempty(params) ? args : args[2:end]
-        s = _slic_call_symbol(f)
+        s = _syntax_name(f)
         !isnothing(s) && _deffun_julia_unsupported_call(s) && error(
             "@deffun ($fname): Julia emission does not implement `$s`. ",
             "Probability, RNG, ODE, and reduce_sum parity is outside the deterministic compatibility layer; ",
@@ -2849,7 +2830,7 @@ begin
             bind(x.args[1])
         elseif x.head === :for
             spec = x.args[1]
-            for s in (Meta.isexpr(spec, :block) ? spec.args : (spec,))
+            for s in _block_statements(spec)
                 Meta.isexpr(s, :(=)) && bind(s.args[1])
             end
         elseif x.head === :->
@@ -3457,7 +3438,7 @@ begin
     elseif x.head == :macrocall
         _is_doc_macrocall(x) || error(
             "@deffun: unexpected macrocall head `$(x.args[1])` (expected `@doc` / `@inline` / `@juliacompat` / `@stanonly` / `@lpxf` / `@lhs`). ",
-            "If a new doc-providing or annotation macro should be allowed, extend the predicate at functions.jl:_is_doc_macrocall / _is_inline_macrocall."
+            "If a new doc-providing or annotation macro should be allowed, extend `_is_doc_macrocall` (syntax.jl) or add a marker next to `_is_lpxf_macrocall` (functions.jl)."
         )
         # @assert x.args[3] isa String
         deffun(x.args[4]; docstring=:($maybedoc($(x.args[3]))), source, is_lhs, is_lpxf, is_inline, is_juliacompat, is_stanonly, emit_julia, _shim_kwarg_specs, def_mod)

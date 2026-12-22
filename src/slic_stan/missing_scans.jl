@@ -51,11 +51,10 @@ _missing_series(::Any) = nothing
 # The names §14 rewrites: a top-level `y ~ dist(…)` observing `y` whole
 # (`_try_expand_missing_stmt`).
 _elementwise_missing_lhs(raw_body) = begin
-    stmts = Meta.isexpr(raw_body, :block) ? raw_body.args : Any[raw_body]
     names = Set{Symbol}()
-    for s in stmts
-        (Meta.isexpr(s, :call) && length(s.args) >= 3 && s.args[1] === :~ &&
-            s.args[2] isa Symbol && Meta.isexpr(s.args[3], :call)) && push!(names, s.args[2])
+    for s in _block_statements(raw_body)
+        _is_tilde_stmt(s) && s.args[2] isa Symbol && Meta.isexpr(s.args[3], :call) &&
+            push!(names, s.args[2])
     end
     names
 end
@@ -168,8 +167,7 @@ _missing_series_prelude(raw_body, series; info) = begin
         end
         push!(stmts, Expr(:call, _ragged_scratch_assign, Expr(:(=), ms.head, rhs)))
     end
-    body = Meta.isexpr(raw_body, :block) ? raw_body.args : Any[raw_body]
-    Expr(:block, stmts..., body...)
+    Expr(:block, stmts..., _block_statements(raw_body)...)
 end
 
 # ── The scan rewrite (`_observed_scan_shadow`) ───────────────────────────────
@@ -228,13 +226,13 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
     headify(e) = mapref(e, o -> Expr(:ref, head[o.name], flatk(o)), identity)
     cmpify(e) = mapref(e, o -> Expr(:ref, cmp[o.name], flatk(o)),
         n -> n in replayed ? Symbol(n, :__cmp) : n)
-    reads_missing(s) = any(r -> haskey(partly, r.name), refs!(Any[], _annotated_rhs(s)))
+    reads_missing(s) = any(r -> haskey(partly, r.name), refs!(Any[], _stmt_rhs(s)))
     model(s) = begin
         o = obs_lhs(s)
         if o !== nothing && haskey(partly, o.name)
             ms = partly[o.name]
             c = code(o); k = flatk(o)
-            law = headify(_annotated_rhs(s))
+            law = headify(_stmt_rhs(s))
             lhs = ms.ragged ? Expr(:ref, Expr(:., obsv[o.name], QuoteNode(:mem)), c) : Expr(:ref, obsv[o.name], c)
             out = Any[Expr(:call, _scan_guard, :($c > 0), Expr(:call, :~, lhs, law))]
             ms.n_mis > 0 && push!(out, Expr(:call, _scan_guard, :($c < 0),
@@ -242,8 +240,8 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
             return out
         end
         reads_missing(s) || return Any[flatten(s)]
-        name = first(r.name for r in refs!(Any[], _annotated_rhs(s)) if haskey(partly, r.name))
-        (s isa Expr && s.head === :(=) && _annotated_untyped(s.args[1]) isa Symbol) || error(
+        name = first(r.name for r in refs!(Any[], _stmt_rhs(s)) if haskey(partly, r.name))
+        (s isa Expr && s.head === :(=) && _untyped_lhs(s.args[1]) isa Symbol) || error(
             label, ": `", s, "` reads `", name, "`, which holds `missing` entries. Only the ",
             "observations of a partly missing series, and per-step `=` locals they read, may read it ",
             "back yet: its missing entries have no value where this statement runs.")
@@ -254,10 +252,10 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
         if o !== nothing && haskey(partly, o.name)
             c = code(o); k = flatk(o)
             return Any[Expr(:call, _scan_pick, :($c != 0), Expr(:ref, cmp[o.name], k),
-                Expr(:ref, head[o.name], k), cmpify(_annotated_rhs(s)))]
+                Expr(:ref, head[o.name], k), cmpify(_stmt_rhs(s)))]
         end
         if s isa Expr && s.head === :(=) && _scan_stmt_lhs_name(s) in replayed
-            lhs = _annotated_untyped(s.args[1])
+            lhs = _untyped_lhs(s.args[1])
             lhs isa Symbol || error(
                 label, ": `", s, "` fills an array that the observations of a partly missing series ",
                 "read back; write it as a per-step local (`", _scan_stmt_lhs_name(s), " = …`, read at ",

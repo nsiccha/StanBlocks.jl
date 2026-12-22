@@ -398,17 +398,10 @@ const _SLIC_RESERVED_MACROS = (
     Symbol("@plate"), Symbol("@scan"),
 )
 
-_is_reserved_slic_macro(::Any) = false
-_is_reserved_slic_macro(head::Symbol) = head in _SLIC_RESERVED_MACROS
-_is_reserved_slic_macro(head::GlobalRef) = head.name in _SLIC_RESERVED_MACROS
-_is_reserved_slic_macro(head::Expr) = head.head === :. &&
-    length(head.args) == 2 && head.args[2] isa QuoteNode &&
-    head.args[2].value in _SLIC_RESERVED_MACROS
-
 slic_macroexpand(mod::Module, x) = x
 slic_macroexpand(mod::Module, x::Expr) = if x.head === :macrocall
     head = x.args[1]
-    if _is_reserved_slic_macro(head)
+    if _syntax_name(head) in _SLIC_RESERVED_MACROS
         Expr(:macrocall, head, x.args[2], (slic_macroexpand(mod, a) for a in x.args[3:end])...)
     else
         slic_macroexpand(mod, macroexpand(mod, x; recursive=false))
@@ -422,13 +415,8 @@ end
 # right Stan-side surface, so we lower a single interpolated-string arg
 # into multiple positional args at AST level: `reject("x = $x")` →
 # `reject("x = ", x)`.
-_is_reject_or_print(x) = false
-_is_reject_or_print(x::Symbol) = x === :reject || x === :print
-_is_reject_or_print(x::Expr) = x.head === :. && length(x.args) == 2 &&
-    x.args[2] isa QuoteNode && x.args[2].value in (:reject, :print)
-
 lower_string_interp(x) = x
-lower_string_interp(x::Expr) = if x.head === :call && length(x.args) >= 2 && _is_reject_or_print(x.args[1])
+lower_string_interp(x::Expr) = if x.head === :call && length(x.args) >= 2 && _syntax_name(x.args[1]) in (:reject, :print)
     new_args = Any[x.args[1]]
     for a in x.args[2:end]
         if Meta.isexpr(a, :string)
@@ -449,11 +437,6 @@ end
 # the generated Stan source. (For Julia-side `?m` lookup, users still
 # write the standard `\"\"\"docstring\"\"\" m = @slic …` form, which
 # `Core.@doc` attaches to the binding independently.)
-_is_doc_macro_head(head) = head == GlobalRef(Core, Symbol("@doc")) ||
-    head == Symbol("@doc") ||
-    (head isa Expr && head.head === :. && length(head.args) == 2 &&
-        head.args[2] isa QuoteNode && head.args[2].value === Symbol("@doc"))
-
 extract_leading_docstring(model) = ("", model)
 extract_leading_docstring(model::Expr) = if model.head === :block
     real_idx = findfirst(a -> !(a isa LineNumberNode), model.args)
@@ -464,8 +447,7 @@ extract_leading_docstring(model::Expr) = if model.head === :block
         new_args = copy(model.args)
         deleteat!(new_args, real_idx)
         return (real, Expr(:block, new_args...))
-    elseif Meta.isexpr(real, :macrocall) && length(real.args) >= 4 &&
-            _is_doc_macro_head(real.args[1]) && real.args[3] isa AbstractString
+    elseif _is_doc_macrocall(real) && length(real.args) >= 4 && real.args[3] isa AbstractString
         # Julia auto-wraps `"""..."""` followed by an expr as
         # `Core.@doc(lnn, "...", expr)`. Peel the docstring, restore the
         # bare expr in its slot.
