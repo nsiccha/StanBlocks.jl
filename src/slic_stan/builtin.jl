@@ -1509,7 +1509,7 @@ import Statistics
     end
     # Shared-simplex form: n draws against one probability vector (e.g.
     # `s ~ dirichlet(…); y::int[n] ~ categorical(s)`). The scalar fallback
-    # carries the REQUIRED `::real` (rule documented below): the singular
+    # carries the REQUIRED `::real` (as the joint families' `_lpdfs` do): the singular
     # `categorical_lpmf(args...)` stub is itself unannotated (snag
     # sbbrmi-of-s-diri-78c6f9e7).
     "Return one normalized categorical log probability per observation, retaining shared distribution parameters."
@@ -1522,41 +1522,11 @@ import Statistics
         end
         rv
     end
-    # Scalar-fallback pointwise-density companions delegate to the `_lpdf`, which
-    # returns `real`; the explicit `::real` return type is REQUIRED — without it
-    # the varargs signature monomorphises to a Stan function with return type
-    # `anything`, which `stanc` rejects. This surfaced when a constrained per-cell
-    # parameter inside a plate (`cell[g] ~ dirichlet(…)`) fetched `dirichlet_lpdfs`
-    # (snag plate-constraine-90607054).
-    "Return the multi normal log density for each whole multivariate observation, without splitting its coordinates."
-    multi_normal_lpdfs(args...)::real = multi_normal_lpdf(args...)
-    "Return the multi normal cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    multi_normal_cholesky_lpdfs(args...)::real = multi_normal_cholesky_lpdf(args...)
-    "Return the multi normal prec log density for each whole multivariate observation, without splitting its coordinates."
-    multi_normal_prec_lpdfs(args...)::real = multi_normal_prec_lpdf(args...)
-    "Return the multi student t log density for each whole multivariate observation, without splitting its coordinates."
-    multi_student_t_lpdfs(args...)::real = multi_student_t_lpdf(args...)
-    "Return the multi student t cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    multi_student_t_cholesky_lpdfs(args...)::real = multi_student_t_cholesky_lpdf(args...)
-    "Return the wishart log density for each whole multivariate observation, without splitting its coordinates."
-    wishart_lpdfs(args...)::real = wishart_lpdf(args...)
-    "Return the inv wishart log density for each whole multivariate observation, without splitting its coordinates."
-    inv_wishart_lpdfs(args...)::real = inv_wishart_lpdf(args...)
-    "Return the wishart cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    wishart_cholesky_lpdfs(args...)::real = wishart_cholesky_lpdf(args...)
-    "Return the inv wishart cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    inv_wishart_cholesky_lpdfs(args...)::real = inv_wishart_cholesky_lpdf(args...)
-    "Return the lkj corr log density for each whole multivariate observation, without splitting its coordinates."
-    lkj_corr_lpdfs(args...)::real = lkj_corr_lpdf(args...)
-    "Return the dirichlet log density for each whole multivariate observation, without splitting its coordinates."
-    dirichlet_lpdfs(args...)::real = dirichlet_lpdf(args...)
     # Explicit-size spelling of the array density below; the sizes are implied by
     # `L` itself, so it delegates.
     "Evaluate the LKJ Cholesky-factor log density; the explicit size arguments describe the factor array."
     @lhs lkj_corr_cholesky_lpdf(L::cholesky_factor_corr[m,n], x::real, m::int, n::int)::real =
         lkj_corr_cholesky_lpdf(L, x)
-    "Return the lkj corr cholesky log density for each whole multivariate observation, without splitting its coordinates."
-    lkj_corr_cholesky_lpdfs(args...)::real = lkj_corr_cholesky_lpdf(args...)
     # A CONSTRAINED-MATRIX element (`cholesky_factor_corr[K]`, e.g. a per-stratum
     # plate cell, snag stanblocks-plate-248f67d3) is itself ndim-1, so the
     # `anything[n]` broadcast form below would steal the fetch from the scalar
@@ -2801,14 +2771,14 @@ for (head, bounds, law, draw, sized_draw) in (
         "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."),
 )
     for (kind, T) in ((:lpdf, :real), (:lpmf, :int))
-        density, pointwise = Symbol(head, :_, kind), Symbol(head, :_, kind, :s)
+        lpxf, lpxfs = Symbol(head, :_, kind), Symbol(head, :_, kind, :s)
         @eval @deffun @stanonly begin
-            @doc $(string("Sum ", law, " over observations.")) $density(y::anything[n], family, $(bounds...), args...)::real =
-                sum($pointwise(y, family, $(bounds...), args...))
-            @doc $(string("Return ", law, " for each observation.")) $pointwise(y::$T, family, $(bounds...), args...) =
-                $density(y, family, $(bounds...), args...)
-            @doc $(string("Return ", law, " for each observation.")) $pointwise(y::anything[n], family, $(bounds...), args...)::vector[n] =
-                jbroadcasted($density, y, family, $(bounds...), args...)
+            @doc $(string("Sum ", law, " over observations.")) $lpxf(y::anything[n], family, $(bounds...), args...)::real =
+                sum($lpxfs(y, family, $(bounds...), args...))
+            @doc $(string("Return ", law, " for each observation.")) $lpxfs(y::$T, family, $(bounds...), args...) =
+                $lpxf(y, family, $(bounds...), args...)
+            @doc $(string("Return ", law, " for each observation.")) $lpxfs(y::anything[n], family, $(bounds...), args...)::vector[n] =
+                jbroadcasted($lpxf, y, family, $(bounds...), args...)
         end
     end
     rng, cell = Symbol(head, :_rng), Symbol(head, :_cell_rng)
@@ -2822,6 +2792,18 @@ for (head, bounds, law, draw, sized_draw) in (
         @doc $sized_draw $rng(int[n], family, $(bounds...), args...)::int[n] =
             jbroadcasted($cell, rep_array(0, n), family, $(bounds...), args...)
     end
+end
+# A joint family's observation has one density however many coordinates it has, so
+# its pointwise companion is the `_lpdf` itself. The explicit `::real` is REQUIRED:
+# without it the varargs signature monomorphises to a Stan function with return type
+# `anything`, which `stanc` rejects (a constrained per-cell parameter in a plate,
+# `cell[g] ~ dirichlet(…)`, fetches `dirichlet_lpdfs`; snag
+# plate-constraine-90607054).
+for dist in (:multi_normal, :multi_normal_cholesky, :multi_normal_prec, :multi_student_t,
+             :multi_student_t_cholesky, :wishart, :inv_wishart, :wishart_cholesky,
+             :inv_wishart_cholesky, :lkj_corr, :lkj_corr_cholesky, :dirichlet)
+    doc = "Return the $(replace(string(dist), '_' => ' ')) log density for each whole multivariate observation, without splitting its coordinates."
+    @eval @deffun @stanonly @doc $doc $(Symbol(dist, :_lpdfs))(args...)::real = $(Symbol(dist, :_lpdf))(args...)
 end
 # `weighted` and `interval_censored` draw from the base family itself: a sized
 # draw forwards the token to that family's own companion and inherits its guard.
@@ -4239,158 +4221,75 @@ end
 # `vector[n]` / `int[n]` (not Stan's native `real[n]`), so the vector-token
 # path wraps continuous rngs in `to_vector`.
 
-# std_normal token (0-arg)
-# Empty-segment guard (todo 19n8abc): the native call mixes a container with
-# the scalar `1`, so the token-0 draw needs the same early return as the 2-arg
-# loop below. (The zero-arg `std_normal_rng()` scalar form is unaffected.)
-@deffun @doc "Draw n independent standard normal values; n = 0 returns an empty result." std_normal_rng(real[n])::real[n] = if n == 0
-    rv::real[n]
-    rv
-else
-    normal_rng(rep_vector(0, n), 1)
+# Define a family's sized draw `drng(T[n], params...)` as `draw`, an expression over
+# those names. Every such draw starts with the empty-draw guard (snag
+# sized-rng-compan-225549a9, todo 19n8abc): Stan Math ≤ 5.3.0 sizes a vectorized
+# draw off ALL its arguments, counting a scalar as size 1, so a scalar beside an
+# empty container runs the draw loop once over a null data pointer (SIGSEGV, proven
+# for student_t under ASan). Stan Math 5.4.0 fixes it (stan-dev/math#3389); until a
+# BridgeStan release ships that (todo 0s3azjb), a draw of size 0 returns at once. A
+# draw whose native call takes a single argument, or that loops over scalar calls,
+# has nothing to inflate its size and needs no guard.
+const _SIZED_DRAW_DOC = "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type."
+_define_sized_draw(drng, T, params, draw; n=:n, doc=_SIZED_DRAW_DOC) =
+    @eval @deffun @doc $doc $drng($T[$n], $(params...))::$T[$n] = if $n == 0
+        rv::$T[$n]
+        rv
+    else
+        $draw
+    end
+# Both continuous containers: the native call, whose result is `array[] real`.
+_define_continuous_draws(drng, params, args; doc=_SIZED_DRAW_DOC, native=drng) = begin
+    _define_sized_draw(drng, :real, params, :($native($(args...))); doc)
+    _define_sized_draw(drng, :vector, params, :(to_vector($native($(args...)))); doc)
 end
-@deffun @doc "Draw n independent standard normal values; n = 0 returns an empty result." std_normal_rng(vector[n])::vector[n] = if n == 0
-    rv::vector[n]
-    rv
-else
-    to_vector(normal_rng(rep_vector(0, n), 1))
-end
+
+# std_normal token (0-arg). The zero-arg `std_normal_rng()` scalar form is unaffected.
+_define_continuous_draws(:std_normal_rng, (), (:(rep_vector(0, n)), 1); native=:normal_rng,
+    doc="Draw n independent standard normal values; n = 0 returns an empty result.")
 
 # 2-arg continuous families. Two semantic cases:
 #   - all scalar: need `rep_vector` so Stan produces a shaped output
 #   - catch-all (at least one shape-[n] container): Stan native broadcasts
 # Julia dispatch picks the more-specific `(a::real, b::real)` when both scalar.
-# Empty-segment guard (todo 19n8abc — generalised from snag
-# sized-rng-compan-225549a9): Stan Math ≤5.3.0 sizes a vectorized draw off ALL
-# args with scalars counting as size 1, so a scalar arg beside an empty
-# segment runs the draw loop once over a null data pointer (SIGSEGV — proven
-# for student_t under ASan). Fixed upstream in stan-dev/math@6db3b739, after
-# the BridgeStan 2.9.0 bundle — until a fixed BridgeStan ships, return the
-# empty draw directly when the size token is 0. The `else` branch is the exact
-# previous body, so non-empty draws are unchanged. Same `if n == 0` idiom as
-# `robust_linspaced_int_array` above.
 for dist in (:normal, :cauchy, :lognormal, :gamma, :inv_gamma, :beta, :uniform,
              :weibull, :frechet, :double_exponential, :logistic, :gumbel,
              :pareto, :scaled_inv_chi_square, :von_mises, :loglogistic)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a::real, b::real)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(rep_vector(a, n), b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a::real, b::real)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(rep_vector(a, n), b))
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a, b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(a, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a, b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(a, b))
-    end
+    _define_continuous_draws(drng, (:(a::real), :(b::real)), (:(rep_vector(a, n)), :b))
+    _define_continuous_draws(drng, (:a, :b), (:a, :b))
 end
 
-# 1-arg continuous families. Single native arg, so the draw loop is bound by
-# that arg's own size — no scalar can inflate it (audit todo 19n8abc): immune
-# by construction, no guard.
+# 1-arg continuous families: immune, no guard (`_define_sized_draw`).
 for dist in (:exponential, :chi_square, :inv_chi_square, :rayleigh)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a::real)::real[n]   = $drng(rep_vector(a, n))
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a::real)::vector[n] = to_vector($drng(rep_vector(a, n)))
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   a)::real[n]   = $drng(a)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], a)::vector[n] = to_vector($drng(a))
+    for (param, arg) in ((:(a::real), :(rep_vector(a, n))), (:a, :a))
+        @eval @deffun @doc $_SIZED_DRAW_DOC $drng(real[n], $param)::real[n] = $drng($arg)
+        @eval @deffun @doc $_SIZED_DRAW_DOC $drng(vector[n], $param)::vector[n] = to_vector($drng($arg))
+    end
 end
 
 # 3-arg continuous families. Two leading-arg regimes:
 #   - SCALAR leading arg (`nu::real`) — `student_t`'s dof, or a scalar location:
 #     rep_vector the SECOND arg in the all-scalar case so Stan has a shape to
 #     draw against; a vector second/third arg broadcasts natively.
-#   - VECTOR leading arg — a per-observation LOCATION. `skew_double_exponential`
-#     / `skew_normal` / `exp_mod_normal` / `pareto_type_2` in a regression emit
-#     `dist(mu_vec, sigma, tau)` with a scalar OR vector scale, so the auto-GQ
-#     sized-token draw is `dist_rng(<token>, vector, scale, real)`. The location
-#     is already `vector[n]`, so delegate straight to native — the family's
-#     `@defsig` below lists `(vector[n], vector[n], real)` /
-#     `(vector[n], vector[n], vector[n])` and `(vector[n], real, real)` /
-#     `(vector[n], real, vector[n])`. Without these overloads that draw matches
-#     no method and the generated-quantities block fails to trace (snags
-#     stanblocks-skew, sbbrmi-response-f3ed0938).
+#   - VECTOR leading arg, in either orientation — a per-observation LOCATION.
+#     `skew_double_exponential` / `skew_normal` / `exp_mod_normal` /
+#     `pareto_type_2` in a regression emit `dist(mu_vec, sigma, tau)` with a
+#     scalar OR vector scale, so the auto-GQ sized-token draw is
+#     `dist_rng(<token>, vector, scale, real)`. The location is already
+#     `vector[n]`, so delegate straight to native — the family's `@defsig` below
+#     lists `(vector[n], vector[n], real)` / `(vector[n], vector[n], vector[n])`
+#     and `(vector[n], real, real)` / `(vector[n], real, vector[n])`. Without
+#     these overloads that draw matches no method and the generated-quantities
+#     block fails to trace (snags stanblocks-skew, sbbrmi-response-f3ed0938).
 for dist in (:student_t, :skew_normal, :exp_mod_normal,
              :skew_double_exponential, :pareto_type_2)
     drng = Symbol(dist, :_rng)
-    # Empty-segment guard (snag sized-rng-compan-225549a9): Stan Math ≤5.3.0
-    # sizes a vectorized draw off ALL args with scalars counting as size 1,
-    # so a scalar arg beside empty segments runs the draw loop once over a
-    # null data pointer (SIGSEGV — proven for student_t under ASan; the
-    # scalar `nu` is the whole family difference vs safe `normal_rng`).
-    # Fixed upstream in stan-dev/math@6db3b739, after the BridgeStan 2.9.0
-    # bundle — until a fixed BridgeStan ships, return the empty draw
-    # directly when the size token is 0. The `else` branch is the exact
-    # previous body, so non-empty draws are unchanged. Same `if n == 0`
-    # idiom as `robust_linspaced_int_array` above.
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   nu::real, a::real, b::real)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(nu, rep_vector(a, n), b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], nu::real, a::real, b::real)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(nu, rep_vector(a, n), b))
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   nu::real, a, b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(nu, a, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], nu::real, a, b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(nu, a, b))
-    end
-    # Either vector orientation is a per-observation leading argument.
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   loc::any_vector[n], scale::any_vector[n], b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(loc, scale, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], loc::any_vector[n], scale::any_vector[n], b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(loc, scale, b))
-    end
-    # Vector LOCATION with a scalar SCALE (`y ~ dist(mu_vec, sigma, tau)` —
-    # the SBBRMI regression shape, snag sbbrmi-response-f3ed0938): Stan
-    # broadcasts the scalar natively, so delegate straight through like the
-    # vector-vector overloads above (the family's `@defsig` lists
-    # `(vector[n], real, real)` / `(vector[n], real, vector[n])`).
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(real[n],   loc::any_vector[n], scale::real, b)::real[n]   = if n == 0
-        rv::real[n]
-        rv
-    else
-        $drng(loc, scale, b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(vector[n], loc::any_vector[n], scale::real, b)::vector[n] = if n == 0
-        rv::vector[n]
-        rv
-    else
-        to_vector($drng(loc, scale, b))
-    end
+    _define_continuous_draws(drng, (:(nu::real), :(a::real), :(b::real)), (:nu, :(rep_vector(a, n)), :b))
+    _define_continuous_draws(drng, (:(nu::real), :a, :b), (:nu, :a, :b))
+    _define_continuous_draws(drng, (:(loc::any_vector[n]), :(scale::any_vector[n]), :b), (:loc, :scale, :b))
+    _define_continuous_draws(drng, (:(loc::any_vector[n]), :(scale::real), :b), (:loc, :scale, :b))
 end
 
 # A matrix variate for the continuous elementwise families (snag
@@ -4454,136 +4353,55 @@ for (dist, params) in (
         to_matrix($drng(vector[m * n], $(flat_args...)), m, n)
 end
 
-# 1-arg discrete families (output is int[n]; no to_vector wrap). Single native
-# arg — same immunity as the 1-arg continuous loop above (todo 19n8abc).
+# 1-arg discrete families (output is int[n]; no to_vector wrap): immune, no guard.
 for dist in (:bernoulli, :bernoulli_logit, :poisson, :poisson_log)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], p::real)::int[n] = $drng(rep_vector(p, n))
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], p)::int[n]       = $drng(p)
+    @eval @deffun @doc $_SIZED_DRAW_DOC $drng(int[n], p::real)::int[n] = $drng(rep_vector(p, n))
+    @eval @deffun @doc $_SIZED_DRAW_DOC $drng(int[n], p)::int[n] = $drng(p)
 end
 
-# 2-arg discrete families. Same scalar+container mix as the 2-arg continuous
-# loop (todo 19n8abc) — same empty-segment guard, `else` branch unchanged.
+# 2-arg discrete families.
 for dist in (:neg_binomial, :neg_binomial_2, :neg_binomial_2_log)
     drng = Symbol(dist, :_rng)
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], a::real, b::real)::int[n] = if n == 0
-        rv::int[n]
-        rv
-    else
-        $drng(rep_vector(a, n), b)
-    end
-    @eval @deffun @doc "Draw independent values of the requested size, broadcasting scalar parameters and preserving the requested container type." $drng(int[n], a, b)::int[n]             = if n == 0
-        rv::int[n]
-        rv
-    else
-        $drng(a, b)
-    end
+    _define_sized_draw(drng, :int, (:(a::real), :(b::real)), :($drng(rep_vector(a, n), b)))
+    _define_sized_draw(drng, :int, (:a, :b), :($drng(a, b)))
 end
 
-# binomial: N::int[n] is already a container, so Stan broadcasts scalar p natively.
-# Empty-segment guard (todo 19n8abc): a scalar `p` beside an empty `N`
-# replays the 2-arg-loop segfault, so both overloads early-return.
-@deffun @doc "Draw n independent binomial values, broadcasting scalar parameters across observations." binomial_rng(int[n], N::int[n], p)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(N, p)
-end
-# The lpmf also broadcasts a scalar trial count across vector observations.
-# Expand it to the observation length so Stan's native RNG returns int[n]
-# instead of the token call falling through to the scalar catch-all.
-@deffun @doc "Draw n independent binomial values, broadcasting scalar parameters across observations." binomial_rng(int[n], N::int, p)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(rep_array(N, n), p)
-end
-
-# The native GLM RNG already returns one integer per design-matrix row. The
-# generated-quantities path also passes the observed int-array's sized token;
-# unwrap that token while asserting the output and matrix row counts agree.
-# Empty-segment guard (todo 19n8abc): a 0-row design matrix early-returns
-# the empty draw instead of reaching a vectorized native over `m` rows.
-@deffun @doc "Draw one Bernoulli response per design row with log odds alpha + X*beta; an empty design gives an empty result." bernoulli_logit_glm_rng(int[m], X::matrix[m,n], alpha, beta)::int[m] = if m == 0
-    rv::int[m]
-    rv
-else
-    bernoulli_logit_glm_rng(X, alpha, beta)
+# Families with a trial count. `N::int[n]` is already a container, so Stan
+# broadcasts a scalar parameter natively. The lpmf also broadcasts a scalar trial
+# count across vector observations: expand it to the observation length, so Stan's
+# native RNG returns int[n] instead of the token call falling through to the scalar
+# catch-all. Stan ships `binomial_logit_lpmf` (and a fused `binomial_logit_glm_lpmf`)
+# but NO `binomial_logit_rng` in any flavour, so its draw is `binomial_rng(N,
+# inv_logit(eta))`; that is what makes SBBRMI's generated quantities for a
+# `BinomialLogit(N, eta)` likelihood compile under stanc.
+for (dist, params, draw) in (
+    (:binomial, (:p,), N -> :(binomial_rng($N, p))),
+    (:binomial_logit, (:eta,), N -> :(binomial_rng($N, inv_logit(eta)))),
+    (:beta_binomial, (:a, :b), N -> :(beta_binomial_rng($N, a, b))),
+)
+    drng = Symbol(dist, :_rng)
+    doc = "Draw n independent $(replace(string(dist), '_' => ' ')) values, broadcasting scalar parameters across observations."
+    _define_sized_draw(drng, :int, (:(N::int[n]), params...), draw(:N); doc)
+    _define_sized_draw(drng, :int, (:(N::int), params...), draw(:(rep_array(N, n))); doc)
 end
 
-# The other three GLM families have no native Stan rng at all; their plain
-# forms (declared with bodies above) lower to the base family's rng over
-# `alpha + X * beta`. The token path just unwraps, exactly as bernoulli does.
-@deffun @doc "Draw one normal response per design row with mean alpha + X*beta; an empty design gives an empty result." normal_id_glm_rng(vector[m], X::matrix[m,n], alpha, beta, sigma)::vector[m] = if m == 0
-    rv::vector[m]
-    rv
-else
-    normal_id_glm_rng(X, alpha, beta, sigma)
-end
-@deffun @doc "Draw one normal response per design row with mean alpha + X*beta; an empty design gives an empty result." normal_id_glm_rng(real[m], X::matrix[m,n], alpha, beta, sigma)::real[m] = if m == 0
-    rv::real[m]
-    rv
-else
-    to_array_1d(normal_id_glm_rng(X, alpha, beta, sigma))
-end
-@deffun @doc "Draw one Poisson response per design row with log mean alpha + X*beta; an empty design gives an empty result." poisson_log_glm_rng(int[m], X::matrix[m,n], alpha, beta)::int[m] = if m == 0
-    rv::int[m]
-    rv
-else
-    poisson_log_glm_rng(X, alpha, beta)
-end
-@deffun @doc "Draw one negative-binomial response per design row with log mean alpha + X*beta; an empty design gives an empty result." neg_binomial_2_log_glm_rng(int[m], X::matrix[m,n], alpha, beta, phi)::int[m] = if m == 0
-    rv::int[m]
-    rv
-else
-    neg_binomial_2_log_glm_rng(X, alpha, beta, phi)
-end
-
-# binomial_logit: Stan ships `binomial_logit_lpmf` (and a fused
-# `binomial_logit_glm_lpmf`) but NO `binomial_logit_rng` in any flavour —
-# `bernoulli_logit_glm_rng` is the only `*_glm_rng` in Stan Math at all. Lower
-# the token-path call to `binomial_rng(N, inv_logit(eta))` so SBBRMI's
-# generated_quantities for a `BinomialLogit(N, eta)` likelihood compile
-# under stanc.
-# Empty-segment guard (todo 19n8abc): same scalar-mix shape as `binomial_rng`
-# above — `inv_logit(eta)` is scalar whenever `eta` is.
-@deffun @doc "Draw n independent binomial logit values, broadcasting scalar parameters across observations." binomial_logit_rng(int[n], N::int[n], eta)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(N, inv_logit(eta))
-end
-# Stan's lpmf also broadcasts a scalar trial count across vector observations.
-# Give the RNG an array-valued argument so it returns one draw per observation;
-# this covers both vector `eta` and the all-scalar `N`/`eta` case.
-@deffun @doc "Draw n independent binomial logit values, broadcasting scalar parameters across observations." binomial_logit_rng(int[n], N::int, eta)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    binomial_rng(rep_array(N, n), inv_logit(eta))
-end
-
-# beta_binomial: (trials, alpha, beta). Empty-segment guard (todo 19n8abc):
-# scalar shape args beside the `N` container replay the scalar-mix failure.
-@deffun @doc "Draw n independent beta binomial values, broadcasting scalar parameters across observations." beta_binomial_rng(int[n], N::int[n], a::real, b::real)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    beta_binomial_rng(N, a, b)
-end
-@deffun @doc "Draw n independent beta binomial values, broadcasting scalar parameters across observations." beta_binomial_rng(int[n], N::int[n], a, b)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    beta_binomial_rng(N, a, b)
-end
-# The lpmf also broadcasts a scalar trial count across vector observations.
-# Expand it to the observation length so Stan's native RNG returns int[n].
-@deffun @doc "Draw n independent beta binomial values, broadcasting scalar parameters across observations." beta_binomial_rng(int[n], N::int, a, b)::int[n] = if n == 0
-    rv::int[n]
-    rv
-else
-    beta_binomial_rng(rep_array(N, n), a, b)
+# The GLM families: one response per design-matrix row. The generated-quantities path
+# also passes the observed array's sized token; unwrap it, asserting that the output
+# and matrix row counts agree. `bernoulli_logit_glm_rng` is the only `*_glm_rng` in
+# Stan Math; the plain forms of the other three (declared with bodies above) lower to
+# the base family's rng over `alpha + X * beta`.
+for (dist, T, params, response, scale) in (
+    (:bernoulli_logit_glm, :int, (:alpha, :beta), "Bernoulli response", "log odds"),
+    (:normal_id_glm, :vector, (:alpha, :beta, :sigma), "normal response", "mean"),
+    (:normal_id_glm, :real, (:alpha, :beta, :sigma), "normal response", "mean"),
+    (:poisson_log_glm, :int, (:alpha, :beta), "Poisson response", "log mean"),
+    (:neg_binomial_2_log_glm, :int, (:alpha, :beta, :phi), "negative-binomial response", "log mean"),
+)
+    drng = Symbol(dist, :_rng)
+    draw = :($drng(X, $(params...)))
+    _define_sized_draw(drng, T, (:(X::matrix[m, n]), params...), T === :real ? :(to_array_1d($draw)) : draw; n=:m,
+        doc="Draw one $response per design row with $scale alpha + X*beta; an empty design gives an empty result.")
 end
 
 # dirichlet: native already returns vector[n]; token path just unwraps. Single
@@ -4789,113 +4607,45 @@ end
     rv
 end
 
-# multi_normal / multi_normal_cholesky: native already returns vector[n].
-# Single draws sized by the location vector alone — no scalar-inflated
-# vectorized loop, so outside the guarded class (audit todo 19n8abc).
-@deffun @doc "Draw independent multi normal vector observations, retaining the requested single-vector or array-of-vectors shape." multi_normal_rng(vector[n], loc::vector[n], cov)::vector[n]          = multi_normal_rng(loc, cov)
-@deffun @doc "Draw independent multi normal cholesky vector observations, retaining the requested single-vector or array-of-vectors shape." multi_normal_cholesky_rng(vector[n], loc::vector[n], scale)::vector[n] = multi_normal_cholesky_rng(loc, scale)
-# Precision-parameterized MVN: Stan Math ships no `multi_normal_prec_rng`
-# (verified via `stanc --dump-stan-math-signatures`), so the sized-token draw
-# routes through the covariance form. Exact: N(mu, Omega^-1) == N(mu, inv(Omega)).
-@deffun @doc "Draw independent multi normal prec vector observations, retaining the requested single-vector or array-of-vectors shape." multi_normal_prec_rng(vector[n], loc::vector[n], prec)::vector[n] =
-    multi_normal_rng(loc, inverse(prec))
-@deffun @doc "Draw independent multi student t vector observations, retaining the requested single-vector or array-of-vectors shape." multi_student_t_rng(vector[n], nu, loc::vector[n], scale)::vector[n] =
-    multi_student_t_rng(nu, loc, scale)
-@deffun @doc "Draw independent multi student t cholesky vector observations, retaining the requested single-vector or array-of-vectors shape." multi_student_t_cholesky_rng(vector[n], nu, loc::vector[n], scale)::vector[n] =
-    multi_student_t_cholesky_rng(nu, loc, scale)
-
-# Array-of-vector draws (`array[m] vector[n]`, SLIC `vector[m, n]`). The density
+# Multivariate location families. The sized token of one vector just unwraps: the
+# native already returns vector[n]. Stan Math ships no `multi_normal_prec_rng`
+# (verified via `stanc --dump-stan-math-signatures`), so that draw goes through the
+# covariance form. Exact: N(mu, Omega^-1) == N(mu, inv(Omega)).
+#
+# Array-of-vector draws (`array[m] vector[n]`, SLIC `vector[m, n]`): the density
 # side accepts the whole array, so `b::vector[m, n] ~ multi_*(…)` is one sampled
 # carrier — written by hand, or produced by a plate whose single cell is a
 # shared-argument multivariate prior (`_plate_vectorized_sample`, forward.jl).
 # When no likelihood reaches it (a prior-only program) or it is cv-held-out, it
 # is re-drawn in generated quantities, where each Stan multivariate RNG returns
 # one vector: draw row by row, from a shared location or from row `i`'s own.
-# `for i in 1:m` runs zero iterations for an empty array, and each native call is
-# sized by its location vector alone, so outside the guarded class (todo 19n8abc).
 # snag centered-ranef-p-892a7790.
-@deffun begin
-    "Draw independent multi normal vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_rng(vector[m, n], loc::vector[n], cov)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc, cov)
+#
+# `for i in 1:m` runs zero iterations for an empty array, and each native call is
+# sized by its location vector alone, so none is in the guarded class (todo 19n8abc).
+for (dist, native, lead, scale) in (
+    (:multi_normal, :multi_normal, (), :cov),
+    (:multi_normal_cholesky, :multi_normal_cholesky, (), :scale),
+    (:multi_normal_prec, :multi_normal, (), :prec),
+    (:multi_student_t, :multi_student_t, (:nu,), :scale),
+    (:multi_student_t_cholesky, :multi_student_t_cholesky, (:nu,), :scale),
+)
+    drng, native_rng = Symbol(dist, :_rng), Symbol(native, :_rng)
+    doc = "Draw independent $(replace(string(dist), '_' => ' ')) vector observations, retaining the requested single-vector or array-of-vectors shape."
+    # The inverse is taken once, ahead of an array's loop.
+    setup, arg = dist === :multi_normal_prec ? ((:(cov = inverse(prec)),), :cov) : ((), scale)
+    single = dist === :multi_normal_prec ? :(inverse(prec)) : scale
+    @eval @deffun @doc $doc $drng(vector[n], $(lead...), loc::vector[n], $scale)::vector[n] =
+        $native_rng($(lead...), loc, $single)
+    for (location, row) in ((:(loc::vector[n]), :loc), (:(loc::vector[m, n]), :(loc[i])))
+        @eval @deffun @doc $doc $drng(vector[m, n], $(lead...), $location, $scale)::vector[m, n] = begin
+            $(setup...)
+            rv::vector[m, n]
+            for i in 1:m
+                rv[i] = $native_rng($(lead...), $row, $arg)
+            end
+            rv
         end
-        rv
-    end
-    "Draw independent multi normal vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_rng(vector[m, n], loc::vector[m, n], cov)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc[i], cov)
-        end
-        rv
-    end
-    "Draw independent multi normal cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_cholesky_rng(vector[m, n], loc::vector[n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_cholesky_rng(loc, scale)
-        end
-        rv
-    end
-    "Draw independent multi normal cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_cholesky_rng(vector[m, n], loc::vector[m, n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_cholesky_rng(loc[i], scale)
-        end
-        rv
-    end
-    "Draw independent multi normal prec vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_prec_rng(vector[m, n], loc::vector[n], prec)::vector[m, n] = begin
-        cov = inverse(prec)
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc, cov)
-        end
-        rv
-    end
-    "Draw independent multi normal prec vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_normal_prec_rng(vector[m, n], loc::vector[m, n], prec)::vector[m, n] = begin
-        cov = inverse(prec)
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_normal_rng(loc[i], cov)
-        end
-        rv
-    end
-    "Draw independent multi student t vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_rng(vector[m, n], nu, loc::vector[n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_rng(nu, loc, scale)
-        end
-        rv
-    end
-    "Draw independent multi student t vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_rng(vector[m, n], nu, loc::vector[m, n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_rng(nu, loc[i], scale)
-        end
-        rv
-    end
-    "Draw independent multi student t cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_cholesky_rng(vector[m, n], nu, loc::vector[n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_cholesky_rng(nu, loc, scale)
-        end
-        rv
-    end
-    "Draw independent multi student t cholesky vector observations, retaining the requested single-vector or array-of-vectors shape."
-    multi_student_t_cholesky_rng(vector[m, n], nu, loc::vector[m, n], scale)::vector[m, n] = begin
-        rv::vector[m, n]
-        for i in 1:m
-            rv[i] = multi_student_t_cholesky_rng(nu, loc[i], scale)
-        end
-        rv
     end
 end
 
