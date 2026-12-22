@@ -3799,8 +3799,7 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(_ragged_group_draw)}; info) = beg
     # `foo_rng(vector[n], args…)::vector[n]` companion (stanblocks-use §8). For an
     # integer ragged observation `ct` is `int`, so the token selects the discrete
     # `foo_rng(int[n], …)::int[n]` overload (builtin.jl `$drng(int[n], …)` block).
-    token = StanExpr(ct, StanType(types.tokenof{ct}, stan_size(proto); value=ct, qual=:data))
-    _ragged_group_rng(token, rhs, ct)
+    _ragged_group_rng(_shape_token(proto), rhs, ct)
 end
 expand_inline_or_trace(x::CanonicalExpr{typeof(_ragged_group_density)}; info) = begin
     rhs = _assert_ragged_family_carrier(_ragged_group_call(x), center_type(x.args[1]))
@@ -3885,7 +3884,7 @@ _lower_ragged_companion(::Val{:draw}, f, base, args, i; info) = begin
     mem = forward!(CanonicalExpr(Base.getfield, layout, 1); info)
     ends = forward!(CanonicalExpr(Base.getfield, layout, 2); info)
     total = _trace_stan_call(num_elements, mem; info)
-    token = StanExpr(ct, StanType(types.tokenof{ct}, (total,); value=ct, qual=:data))
+    token = _type_token(ct, (total,))
     draws = forward!(CanonicalExpr(ragged_group_rng, token, f, layout, args...); info)
     # A draw must be made once: a RaggedVector over an unbound call would redraw
     # it at every use of the result, so the memory is bound first.

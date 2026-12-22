@@ -1099,9 +1099,7 @@ end
 # no family defines a `row_vector` one, so the twin called an undeclared
 # `lognormal_row_vector_rng` (todo 0uc7rmf).
 rng_expr(token::StanExpr2{<:types.tokenof{types.row_vector}}, rhs::CanonicalExpr) = begin
-    column = StanExpr(types.vector,
-        StanType(types.tokenof{types.vector}, stan_size(token); value=types.vector, qual=:data))
-    stan_call(adjoint, rng_expr(column, rhs))
+    stan_call(adjoint, rng_expr(_type_token(types.vector, stan_size(token)), rhs))
 end
 rng_expr(x) = begin
     spec = _distribution_hof(x)
@@ -1232,8 +1230,7 @@ _family_selector_call(::typeof(builtin.predictive), family, rest; info) = begin
     plain = _rng_candidate(call, context)
     _resolved_rng(plain) && return call
     ct = _probability_kind(family) === :lpmf ? types.int : types.real
-    token = StanExpr(ct, StanType(types.tokenof{ct}; value=ct, qual=:data))
-    expr(_scalar_rng_fallback(token, call, plain, context))
+    expr(_scalar_rng_fallback(_type_token(ct), call, plain, context))
 end
 # A nested combinator (`weighted`'s `density(lower_clamping, y, normal, lo, mu,
 # sigma)`) has no fixed companion: its `_lpdf`/`_lpmf` twin follows its own base

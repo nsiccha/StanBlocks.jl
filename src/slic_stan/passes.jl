@@ -867,10 +867,8 @@ _declare_stick_cells!(b, x; info) = begin
     info[free_name] = free
     _declare!(b, free; info)
     tp = block(info, :transformed_parameters)
-    log_x = StanExpr(log_name, StanType(types.vector, sizes; qual=:parameter))
-    info[log_name] = log_x
-    push!(tp, StanExpr(CanonicalExpr(:(::), log_x), type(log_x)); info)
-    push!(tp, StanExpr(CanonicalExpr(:(::), x), t); info)
+    _push_declaration!(tp, log_name, StanType(types.vector, sizes; qual=:parameter); info)
+    push!(tp, _declaration(x); info)
     nothing
 end
 # A cell's indexed `~` on such a declaration.
@@ -1044,8 +1042,7 @@ distribute!(x::CanonicalExpr{typeof(_unbound_ragged_twin)}; info) = begin
     name, memory = x.args
     memory = info[expr(memory)]
     qual(memory) == :quantities || return nothing
-    _assert_twin_free(name, "_gen", info)
-    gen = Symbol(name, :_gen)
+    gen = _assert_twin_free(name, _gen_twin_name(name), info)
     twin = StanExpr(gen, remake(type(memory); value=missing))
     info[gen] = twin
     push!(block(info, :generated_quantities), CanonicalExpr(:(=), twin, memory); info)
@@ -1470,11 +1467,8 @@ end
 # collision). A DATA-qualified same-named var is exempt: it lands in another
 # block, and the descriptor's input/output clash check reports it with the
 # twin-aware message. Guards all three whole-LHS twin sites uniformly.
-_assert_twin_free(stem, suffix, info) = begin
-    stem isa Symbol || return nothing
-    twin = Symbol(stem, suffix)
-    twin in keys(info) || return nothing
-    qual(info[twin]) == :data && return nothing
+_assert_twin_free(stem, twin::Symbol, info) = begin
+    (stem isa Symbol && twin in keys(info) && qual(info[twin]) != :data) || return twin
     error(
         "Cannot emit the compiler-owned twin `", twin, "` for `", stem, " ~ …`: ",
         "the model already defines `", twin, "`. `<stem>_gen` / ",
@@ -1490,27 +1484,24 @@ Base.push!(b::GeneratedQuantitiesBlock, x::SamplingExpr; info) = begin
     if qual(lhs) != :data && expr(lhs) isa Symbol && _is_flat_rhs(rhs) &&
             !isempty(_slice_records(info[expr(lhs)]))
         t = remake(type(info[expr(lhs)]); value=missing, qual=:quantities)
-        return push!(b, StanExpr(CanonicalExpr(:(::), StanExpr(expr(lhs), t)), t); info)
+        return push!(b, _declaration(StanExpr(expr(lhs), t)); info)
     end
     # if hasvalue(lhs)
     is_observation = qual(lhs) == :data
     if is_observation
         likelihood_rhs = likelihood_expr(lhs, rhs)
-        _assert_twin_free(expr(lhs), "_likelihood", info)
+        lik = _assert_twin_free(expr(lhs), _likelihood_twin_name(expr(lhs)), info)
         push!(b, CanonicalExpr(
-            :(=),
-            StanExpr(Symbol(expr(lhs), "_likelihood"), remake(type(likelihood_rhs); value=missing)),
-            likelihood_rhs
+            :(=), StanExpr(lik, remake(type(likelihood_rhs); value=missing)), likelihood_rhs
         ); info)
-        _assert_twin_free(expr(lhs), "_gen", info)
-        lhs = StanExpr(Symbol(expr(lhs), "_gen"), remake(type(lhs); value=missing))
+        gen = _assert_twin_free(expr(lhs), _gen_twin_name(expr(lhs)), info)
+        lhs = StanExpr(gen, remake(type(lhs); value=missing))
     end
     # Build a type token carrying the wanted output shape (from lhs, which is
     # either explicitly declared via typed-LHS or inferred by autotype). This
     # token becomes the leading arg to the rng call, letting each `*_rng`
     # @deffun dispatch on the shape.
-    lhs_ct = center_type(lhs)
-    token = StanExpr(lhs_ct, StanType(types.tokenof{lhs_ct}, stan_size(lhs); value=lhs_ct, qual=:data))
+    token = _shape_token(lhs)
     # An observation's `<obs>_gen` twin draws from its own family (a bounded one
     # is already the `truncated` call, `_truncated_sampling_rhs`); a PARAMETER
     # re-draw must respect the sampled symbol's own `lower=`/`upper=` bounds —
@@ -1532,8 +1523,8 @@ Base.push!(b::GeneratedQuantitiesBlock, x::SamplingExpr; info) = begin
     # parameter never reaches generated quantities at all — both correctly
     # twinless.
     if !is_observation && expr(lhs) isa Symbol && expr(lhs) in _model_observations(info)
-        _assert_twin_free(expr(lhs), "_gen", info)
-        twin = StanExpr(Symbol(expr(lhs), "_gen"), remake(type(lhs); value=missing))
+        gen = _assert_twin_free(expr(lhs), _gen_twin_name(expr(lhs)), info)
+        twin = StanExpr(gen, remake(type(lhs); value=missing))
         push!(b, CanonicalExpr(:(=), twin, lhs); info)
     end
 end
@@ -1579,29 +1570,21 @@ _slice_obs_pointwise(k::Symbol; info) = begin
     all(r -> stan_ndim(likelihood_expr(r.lhs, r.rhs)) == stan_ndim(r.lhs), records)
 end
 _push_slice_obs_likelihood_decl!(b, k::Symbol; info) = begin
-    lik = Symbol(k, "_likelihood")
-    if lik in keys(info)
-        _obs_twin_source(info[lik]) === k && return lik
-        _assert_twin_free(k, "_likelihood", info)
-    end
-    t = StanType(types.vector, stan_size(info[k]); qual=:quantities, obs_twin_source=k)
-    decl = StanExpr(lik, t)
-    info[lik] = decl
-    push!(b, StanExpr(CanonicalExpr(:(::), decl), t); info)
+    lik = _likelihood_twin_name(k)
+    _twin_declared(k, lik; info) && return lik
+    _push_declaration!(b, lik,
+        StanType(types.vector, stan_size(info[k]); qual=:quantities, obs_twin_source=k); info)
     lik
 end
 _indexed_rng_assignment(x::SamplingExpr; info) = begin
     lhs, rhs = x.args
-    lhs_ct = center_type(lhs)
-    token = StanExpr(lhs_ct,
-        StanType(types.tokenof{lhs_ct}, stan_size(lhs); value=lhs_ct, qual=:data))
     # A cell of an `array[…] ordered[k]` declaration indexes to a plain vector;
     # re-draw it as the declaration's center (`_ordered_redraw`).
     base = _base_lhs_symbol(lhs)
     redrawn = base in keys(info) && _ordered_center(info[base]) ?
         StanExpr(expr(lhs), StanType(center_type(info[base]), stan_size(lhs), type(lhs).info)) : lhs
     # A per-cell PARAMETER re-draw: honour the cell prior's own bounds.
-    CanonicalExpr(:(=), lhs, _gq_redraw(redrawn, rhs, token))
+    CanonicalExpr(:(=), lhs, _gq_redraw(redrawn, rhs, _shape_token(lhs)))
 end
 # The one generated-quantities re-draw of a sampled symbol (top-level or
 # per-cell): bounds honoured, and the two families that CANNOT be re-drawn fail
@@ -1638,8 +1621,7 @@ _ordered_redraw(lhs, rhs, token) = begin
     support = _center_support(lhs)
     isempty(support) ||
         (rhs = StanExpr(remake(rhs_c, rhs_c.args...; support..., rhs_c.kwargs...), type(rhs)))
-    vtoken = StanExpr(types.vector,
-        StanType(types.tokenof{types.vector}, stan_size(token); value=types.vector, qual=:data))
+    vtoken = _type_token(types.vector, stan_size(token))
     draw = _check_redraw_resolves(lhs, rhs, redraw_rng_expr(vtoken, rhs))
     redrawn = exchangeable ? stan_call(builtin.sort_asc, draw) : _ordered_rejection(draw)
     StanExpr(expr(redrawn), StanType(ct, stan_size(redrawn), type(redrawn).info))
@@ -1761,12 +1743,27 @@ end
 # compiler-owned plate accessor exposes enough structure to declare flat storage.
 # RaggedMatrix and every other usertype/tuple carrier remain outside this path.
 _gen_twin_name(k::Symbol) = Symbol(k, "_gen")
+_likelihood_twin_name(k::Symbol) = Symbol(k, "_likelihood")
 # The observation a per-cell or per-slice twin declaration was minted for. The
 # three sites that declare a twin ahead of its fills (`_push_obs_gen_decl!`,
 # `_push_slice_obs_likelihood_decl!`, `_push_ragged_obs_decls!`) stamp it on the
 # twin's type. The latter two dedupe on it, and the descriptor classifies the
 # twin by it (`_generative_role`). `nothing` for every other declaration.
 _obs_twin_source(x::StanExpr) = get(type(x).info, :obs_twin_source, nothing)
+# Whether `twin` is already declared for the observation `k`. A model's own
+# binding of that name is refused.
+_twin_declared(k::Symbol, twin::Symbol; info) = begin
+    twin in keys(info) && _obs_twin_source(info[twin]) === k && return true
+    _assert_twin_free(k, twin, info)
+    false
+end
+# The statement `name::T;` that declares `x`, and a compiler-owned variable bound
+# in the model and declared in `b`, ahead of the statements that fill it.
+_declaration(x::StanExpr) = StanExpr(CanonicalExpr(:(::), x), type(x))
+_push_declaration!(b, name::Symbol, t::StanType; info) = begin
+    info[name] = StanExpr(name, t)
+    push!(b, _declaration(info[name]); info)
+end
 _is_gen_declarable(T) = T isa Type &&
     (T <: types.real || T <: types.any_vector || T <: types.matrix)
 # STRICT indexed-LHS matcher. A SAMPLING lhs may be an arbitrary data-qualified
@@ -1996,7 +1993,7 @@ _scan_joint_blocks(k; info) = get(get(meta(info), :_scan_joint_blocks, (;)), k, 
 _scan_group_step(x, k) = begin
     at = _ragged_start_entry(x, k, 2)
     if at !== nothing
-        return at.group, StanExpr(at.offset, StanType(types.int; value=at.offset, qual=:data))
+        return at.group, _literal_expr(at.offset)
     end
     e = expr(x)
     if e isa CanonicalExpr && head(e) === (-) && _literal_int(e.args[2]) == 1
@@ -2069,10 +2066,7 @@ _rename_lhs_base(x::CanonicalExpr, newname::Symbol) = begin
 end
 _indexed_obs_gen_assignment(x::SamplingExpr, k::Symbol) = begin
     lhs, rhs = x.args
-    lhs_ct = center_type(lhs)
-    token = StanExpr(lhs_ct,
-        StanType(types.tokenof{lhs_ct}, stan_size(lhs); value=lhs_ct, qual=:data))
-    CanonicalExpr(:(=), _rename_lhs_base(lhs, _gen_twin_name(k)), rng_expr(token, rhs))
+    CanonicalExpr(:(=), _rename_lhs_base(lhs, _gen_twin_name(k)), rng_expr(_shape_token(lhs), rhs))
 end
 # One RaggedVector group produces TWO generated-quantities assignments. The draw
 # uses the existing sized-token RNG protocol; the likelihood uses the aggregate
@@ -2091,15 +2085,13 @@ _indexed_ragged_obs_assignments(x::SamplingExpr, spec; info, lik_index=spec.grou
     # signature with the less relevant "missing sized RNG" error.
     density = lpxf_expr(lhs, rhs_expr)
     _check_lpxf_resolves(density)
-    token = StanExpr(lhs_ct,
-        StanType(types.tokenof{lhs_ct}, stan_size(lhs); value=lhs_ct, qual=:data))
-    draw = _ragged_group_rng(token, rhs_expr, lhs_ct)
+    draw = _ragged_group_rng(_shape_token(lhs), rhs_expr, lhs_ct)
     gen = info[_gen_twin_name(spec.base)]
     gen_lhs = StanExpr(
         CanonicalExpr(getindex, gen, spec.slice),
         remake(type(lhs); value=missing, qual=:quantities),
     )
-    lik = info[Symbol(spec.base, "_likelihood")]
+    lik = info[_likelihood_twin_name(spec.base)]
     lik_lhs = StanExpr(
         CanonicalExpr(getindex, lik, lik_index),
         remake(type(density); value=missing, qual=:quantities),
@@ -2112,11 +2104,9 @@ end
 # The draw of one element `ys.mem[pos]` of ragged data into its flat `ys_gen`.
 _ragged_element_gen_assignment(x::SamplingExpr, k::Symbol; info) = begin
     lhs, rhs = x.args
-    lhs_ct = center_type(lhs)
-    token = StanExpr(lhs_ct, StanType(types.tokenof{lhs_ct}, (); value=lhs_ct, qual=:data))
     target = StanExpr(CanonicalExpr(getindex, info[_gen_twin_name(k)], expr(lhs).args[2]),
         remake(type(lhs); value=missing, qual=:quantities))
-    CanonicalExpr(:(=), target, rng_expr(token, rhs))
+    CanonicalExpr(:(=), target, rng_expr(_type_token(center_type(lhs)), rhs))
 end
 # A `_ragged_entry_obs` observation: the draw as for any inner vector or element,
 # and its log density at its slot of `<base>_likelihood`, entry `j` of the `m`
@@ -2124,16 +2114,16 @@ end
 _ragged_entry_obs_assignments(x::SamplingExpr, layout; info) = begin
     lhs, rhs = x.args
     entry = _ragged_entry_obs(lhs; info)
-    lik = info[Symbol(entry.base, "_likelihood")]
+    lik = info[_likelihood_twin_name(entry.base)]
     offsets = layout.offsets
     j = _obs_twin_entries(lik) == offsets ? findfirst(==(entry.offset), offsets) : nothing
     j === nothing && error(
         "internal: the observation of entry ", entry.offset, " of every group of `", entry.base,
         "` reached generated quantities without its `", expr(lik), "` slot.")
     m = length(offsets)
-    lit(v) = StanExpr(v, StanType(types.int; value=v, qual=:data))
     slot = m == 1 ? entry.group : _trace_stan_call(+,
-        _trace_stan_call(*, _trace_stan_call(-, entry.group, lit(1); info), lit(m); info), lit(j); info)
+        _trace_stan_call(*, _trace_stan_call(-, entry.group, _literal_expr(1); info), _literal_expr(m); info),
+        _literal_expr(j); info)
     entry.inner === :vector && return _indexed_ragged_obs_assignments(x,
         _indexed_ragged_obs_slice(lhs; info); info, lik_index=slot)
     density = lpxf_expr(lhs, rhs)
@@ -2160,12 +2150,12 @@ _indexed_gq_assignments(x::SamplingExpr; info) = begin
             "as `", expr(lhs), "`, not a span of its flat memory.")
         density = lpxf_expr(lhs, rhs)
         _check_lpxf_resolves(density)
-        target = StanExpr(CanonicalExpr(getindex, info[Symbol(k, "_likelihood")], p.group),
+        target = StanExpr(CanonicalExpr(getindex, info[_likelihood_twin_name(k)], p.group),
             remake(type(density); value=missing, qual=:quantities))
         return Any[CanonicalExpr(:(=), target, density)]
     elseif k !== nothing
         lhs, rhs = x.args
-        lik = Symbol(k, "_likelihood")
+        lik = _likelihood_twin_name(k)
         blocks = _scan_joint_blocks(k; info)
         density = likelihood_expr(lhs, rhs)
         target = !isempty(blocks) ? _scan_compact_target(lhs, density, info[lik], blocks; info) :
@@ -2211,23 +2201,20 @@ end
 _push_obs_gen_decl!(b, k::Symbol; info) = begin
     gen = _gen_twin_name(k)
     gen in keys(info) && return
-    t = remake(type(info[k]); value=missing, qual=:quantities, obs_twin_source=k)
-    decl = StanExpr(gen, t)
-    info[gen] = decl
-    push!(b, StanExpr(CanonicalExpr(:(::), decl), t); info)
+    _push_declaration!(b, gen,
+        remake(type(info[k]); value=missing, qual=:quantities, obs_twin_source=k); info)
 end
 # Size a twin from the same field of the data tuple in Stan and in the
 # descriptor, including after rebinding.
 _ragged_field_size(base, name::Symbol; info) = begin
     fields = type(base).info.arg_types
     index = findfirst(==(name), keys(fields))
-    field = StanExpr(CanonicalExpr(Base.getfield, base,
-        StanExpr(index, StanType(types.int; value=index, qual=:data))), getfield(fields, name))
+    field = StanExpr(CanonicalExpr(Base.getfield, base, _literal_expr(index)), getfield(fields, name))
     _trace_stan_call(builtin.num_elements, field; info)
 end
 _push_ragged_obs_decls!(b, k::Symbol; info) = begin
     gen = _gen_twin_name(k)
-    lik = Symbol(k, "_likelihood")
+    lik = _likelihood_twin_name(k)
     names = (gen, lik)
     existing = filter(name -> name in keys(info), names)
     if !isempty(existing)
@@ -2252,24 +2239,17 @@ _push_ragged_obs_decls!(b, k::Symbol; info) = begin
         value=missing, qual=:quantities, obs_twin_source=k)
     lik_type = StanType(types.vector, (lik_size,);
         value=missing, qual=:quantities, obs_twin_source=k)
-    for decl in (StanExpr(gen, gen_type), StanExpr(lik, lik_type))
-        info[expr(decl)] = decl
-        push!(b, StanExpr(CanonicalExpr(:(::), decl), type(decl)); info)
-    end
+    _push_declaration!(b, gen, gen_type; info)
+    _push_declaration!(b, lik, lik_type; info)
 end
 _push_ragged_element_gen_decl!(b, k::Symbol; info) = begin
     gen = _gen_twin_name(k)
-    if gen in keys(info)
-        _obs_twin_source(info[gen]) === k && return
-        _assert_twin_free(k, "_gen", info)
-    end
+    _twin_declared(k, gen; info) && return
     base = info[k]
     mem_type = type(base).info.arg_types.mem
     size = _ragged_field_size(base, :mem; info)
-    decl = StanExpr(gen, StanType(center_type(mem_type), (size,);
-        value=missing, qual=:quantities, obs_twin_source=k))
-    info[gen] = decl
-    push!(b, StanExpr(CanonicalExpr(:(::), decl), type(decl)); info)
+    _push_declaration!(b, gen, StanType(center_type(mem_type), (size,);
+        value=missing, qual=:quantities, obs_twin_source=k); info)
 end
 # A `_ragged_entry_obs` twin: `<k>_gen` flat over the data's memory, as for any
 # observed inner vector or element, and `<k>_likelihood` with `m` log densities
@@ -2280,24 +2260,16 @@ end
 _push_ragged_entry_decls!(b, target; info) = begin
     k = target.base
     _push_ragged_element_gen_decl!(b, k; info)
-    lik = Symbol(k, "_likelihood")
+    lik = _likelihood_twin_name(k)
     offsets = target.offsets
-    if lik in keys(info)
-        decl = info[lik]
-        if _obs_twin_source(decl) === k
-            _obs_twin_entries(decl) == offsets && return lik
-            _ragged_entry_conflict(k, lik)
-        end
-        _assert_twin_free(k, "_likelihood", info)
-    end
+    _twin_declared(k, lik; info) &&
+        return _obs_twin_entries(info[lik]) == offsets ? lik : _ragged_entry_conflict(k, lik)
     base = info[k]
     n = _ragged_field_size(base, target.inner === :vector ? :groups : :ends; info)
     m = length(offsets)
-    m == 1 || (n = _trace_stan_call(*, StanExpr(m, StanType(types.int; value=m, qual=:data)), n; info))
-    t = StanType(types.vector, (n,); qual=:quantities, obs_twin_source=k, obs_twin_entries=offsets)
-    decl = StanExpr(lik, t)
-    info[lik] = decl
-    push!(b, StanExpr(CanonicalExpr(:(::), decl), t); info)
+    m == 1 || (n = _trace_stan_call(*, _literal_expr(m), n; info))
+    _push_declaration!(b, lik, StanType(types.vector, (n,);
+        qual=:quantities, obs_twin_source=k, obs_twin_entries=offsets); info)
     lik
 end
 # `_indexed_observation_layouts` gives a base one layout for the whole model, so a
@@ -2316,11 +2288,8 @@ _push_indexed_obs_twin_decls!(b, target; info) =
 # One log density per observed step, with a joint setup block counting as
 # one step. The leading axis counts steps, flat across groups for ragged data.
 _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
-    lik = Symbol(k, "_likelihood")
-    if lik in keys(info)
-        _obs_twin_source(info[lik]) === k && return lik
-        _assert_twin_free(k, "_likelihood", info)
-    end
+    lik = _likelihood_twin_name(k)
+    _twin_declared(k, lik; info) && return lik
     base = info[k]
     sz = if _scan_vector_steps(base)
         # One density per step: per vector of the data (its `ends`).
@@ -2338,10 +2307,7 @@ _push_scan_obs_likelihood_decl!(b, k::Symbol; info) = begin
     end
     ct = length(sz) == 1 ? types.vector : length(sz) == 2 ? types.matrix : error(
         "internal: an observed @scan array `", k, "` of rank ", length(sz), " has no likelihood layout.")
-    t = StanType(ct, sz; qual=:quantities, obs_twin_source=k)
-    decl = StanExpr(lik, t)
-    info[lik] = decl
-    push!(b, StanExpr(CanonicalExpr(:(::), decl), t); info)
+    _push_declaration!(b, lik, StanType(ct, sz; qual=:quantities, obs_twin_source=k); info)
     lik
 end
 

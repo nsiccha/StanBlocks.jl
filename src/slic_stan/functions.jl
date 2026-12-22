@@ -74,6 +74,12 @@ forward!(x::Type{<:types.anything}; info) = stan_expr(x)
 stan_type(expr, value::Type{T}; kwargs...) where {T<:types.anything} = StanType(
     types.tokenof{T}; value=T, qual=:data, kwargs...
 )
+# The token for a container of center type `ct`: what a sized `*_rng` companion
+# dispatches on, `foo_rng(vector[n], args…)`. `_shape_token(x)` asks for a value
+# shaped like `x`.
+_token_type(ct::Type, size::Tuple=()) = StanType(types.tokenof{ct}, size; value=ct, qual=:data)
+_type_token(ct::Type, size::Tuple=()) = StanExpr(ct, _token_type(ct, size))
+_shape_token(x) = _type_token(center_type(x), stan_size(x))
 Base.show(io::IO, ::Type{T}) where {T<:types.anything} = print(io, T.name.name)
 # A `bool` has no Stan spelling — it IS an `int` on the Stan side.
 Base.show(io::IO, ::Type{<:types.bool}) = print(io, "int")
@@ -347,8 +353,7 @@ _tracetype_by_head(::typeof(return_type_of), x::CanonicalExpr{typeof(return_type
     farg = x.args[1]
     kwargs = map(v -> v isa StanExpr ? v : stan_expr(v), x.kwargs)
     rt = _checked_return_type(getvalue(farg), x.args[2:end], context; kwargs)
-    ct = center_type(rt)
-    StanType(types.tokenof{ct}, stan_size(rt); value=ct, qual=:data)
+    _token_type(center_type(rt), stan_size(rt))
 end
 tracetype_by_head(::typeof(return_type_of), x::CanonicalExpr{typeof(return_type_of)}) = error(
     "return_type_of expects a @deffun or @defsig-registered function as its first " *
@@ -4130,8 +4135,7 @@ fetch_functions!(x::SamplingExpr; info, context=nothing) = begin
         # A parameter re-draw goes through `redraw_rng_expr` (bounds honoured),
         # exactly as the gq push does, so the truncation helpers it emits are
         # fetched too.
-        lhs_ct = center_type(lhs)
-        token = StanExpr(lhs_ct, StanType(types.tokenof{lhs_ct}, stan_size(lhs); value=lhs_ct, qual=:data))
+        token = _shape_token(lhs)
         draw = qual(lhs) == :data ? rng_expr(token, rhs) : redraw_rng_expr(token, rhs)
         fetch_functions!(expr(draw); info, context)
     end

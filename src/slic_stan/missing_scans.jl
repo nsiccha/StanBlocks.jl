@@ -89,7 +89,7 @@ _register_missing_series!(data, info; exclude) = begin
         end
         names = (; obs=Symbol(key, :_obs), codes=Symbol(key, :_ii), mis=Symbol(key, :_mis),
             mis_n=Symbol(key, :_mis_n), head=Symbol(key, :__h))
-        for n in (values(names)..., Symbol(key, :_gen), Symbol(key, :_obs_likelihood))
+        for n in (values(names)..., _gen_twin_name(key), _likelihood_twin_name(names.obs))
             n in keys(data) && error(
                 "`", key, "` holds `missing` entries, so the program names `", n, "` itself, ",
                 "but `", n, "` is already a data input. Rename that input.")
@@ -398,9 +398,7 @@ _loop_distribution_stmts(x::CanonicalExpr{typeof(_scan_pick)}, ::Val{:generated_
 # own twin draws: a bounded law truncated, a censored one clamped.
 _pick_if(x) = begin
     cond, lhs, value, law = x.args
-    ct = center_type(lhs)
-    token = StanExpr(ct, StanType(types.tokenof{ct}, stan_size(lhs); value=ct, qual=:data))
-    draw = rng_expr(token, _normalised_truncation(law; observed=true))
+    draw = rng_expr(_shape_token(lhs), _normalised_truncation(law; observed=true))
     target = StanExpr(expr(lhs), remake(type(lhs); value=missing, qual=:quantities))
     CanonicalExpr(:if, cond, CanonicalExpr(:block, CanonicalExpr(:(=), target, value)),
         CanonicalExpr(:block, CanonicalExpr(:(=), target, draw)))
@@ -416,7 +414,7 @@ _push_missing_completed_decl!(b, name::Symbol; info) = begin
     push!(context.missing_declared, name)
     cmp = context.missing_completed[name]
     t = remake(type(cmp); value=missing, qual=:quantities)
-    push!(b, StanExpr(CanonicalExpr(:(::), StanExpr(name, t)), t); info)
+    push!(b, _declaration(StanExpr(name, t)); info)
     nothing
 end
 distribute!(x::CanonicalExpr{typeof(_scan_guard)}; info) = begin

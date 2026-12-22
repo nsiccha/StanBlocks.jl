@@ -2508,8 +2508,7 @@ _forward_ragged_obs_broadcast!(name, rhs_raw; info) = begin
     id = _next_inline_id(info)
     g   = Symbol(:g, "__ro_", id)
     gg  = Symbol(:g, "__rq_", id)
-    gen = Symbol(name, :_gen)
-    lik = Symbol(name, :_likelihood)
+    gen, lik = _gen_twin_name(name), _likelihood_twin_name(name)
     for k in (gen, lik)
         k in keys(info) && error(
             "Ragged observation `", name, " ~ …` needs the compiler-owned name `", k,
@@ -2584,10 +2583,8 @@ _broadcast_fresh_sample_type(at, rhs) = begin
     stan_ndim(at) == 0 || return at
     hinted = _distribution_sample_shape(at, rhs)
     stan_ndim(hinted) == 0 || return hinted
-    ct0 = center_type(at)
     draw = try
-        token = StanExpr(ct0, StanType(types.tokenof{ct0}, (); value=ct0, qual=:data))
-        rng_expr(token, rhs)
+        rng_expr(_type_token(center_type(at)), rhs)
     catch
         nothing
     end
@@ -2615,7 +2612,7 @@ end
 _sized_predictive_type(at, rhs) = begin
     for (ct, nd) in ((types.vector, 1), (types.matrix, 2))
         unknown = ntuple(_ -> StanExpr(missing, StanType(types.int)), nd)
-        token = StanExpr(ct, StanType(types.tokenof{ct}, unknown; value=ct, qual=:data))
+        token = _type_token(ct, unknown)
         draw = try
             rng_expr(token, rhs)
         catch
@@ -7120,7 +7117,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
     end
     replayed = Set{Symbol}(n for n in (_scan_stmt_lhs_name(s) for s in det)
         if n in reaches && n in needed && !(n in carried) && !(n in observed))
-    twins = Dict{Symbol,Symbol}(n => Symbol(n, :_gen) for n in union(carried, replayed))
+    twins = Dict{Symbol,Symbol}(n => _gen_twin_name(n) for n in union(carried, replayed))
     bound_here = Set{Symbol}(n for n in (_scan_stmt_lhs_name(s) for s in stmts) if n !== nothing)
     root = _plate_root_info(info)
     for (n, g) in twins

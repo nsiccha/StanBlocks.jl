@@ -353,9 +353,7 @@ _laplace_mark_observations(x::SamplingExpr, observed) =
 # ordinary statements (its observations held out or simulated).
 _forward_laplace_unconditioned!(name, spec, n, pargs, stmts; info) = begin
     prior = forward!(remake(spec.prior, spec.prior.args...); info)
-    token = StanExpr(types.vector,
-        StanType(types.tokenof{types.vector}, (n,); value=types.vector, qual=:data))
-    draw = _trace_stan_expr(expr(rng_expr(token, prior)), info)
+    draw = _trace_stan_expr(expr(rng_expr(_type_token(types.vector, (n,)), prior)), info)
     out = Any[forward!(CanonicalExpr(:(=), name, draw); info)]
     _note_laplace_latent!(name; info)
     append!(out, forward!(canonical(_laplace_replay_block(name, spec.arg, stmts)); info).args)
