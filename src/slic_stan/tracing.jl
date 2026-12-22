@@ -650,7 +650,7 @@ Base.@nospecializeinfer canonical(@nospecialize(x)) = x
 canonical(x::Expr) = if x.head === :->
     # Lambdas (`(x) -> body`): keep `lhs` and `body` as raw, un-canonicalised
     # AST. `forward!(::CanonicalExprV{:->, ...})` snapshots the raw body for
-    # later substitution — `inline_substitute` walks Expr/Symbol, not
+    # later substitution — `_subst_syms` walks Expr/Symbol, not
     # CanonicalExpr.
     CanonicalExpr(x.head, x.args...)
 elseif _annotated_loop(x) !== nothing

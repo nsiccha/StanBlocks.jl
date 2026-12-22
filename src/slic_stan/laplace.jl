@@ -115,9 +115,7 @@ _laplace_parse(name, rhs; info) = begin
     isempty(unknown) || error(
         "laplace_marginal: unknown option", length(unknown) == 1 ? " `" : "s `", join(unknown, "`, `"),
         "`; the options are ", join(map(o -> "`$o`", _LAPLACE_OPTIONS), ", "), ".")
-    used = Set{Symbol}()
-    _collect_all_syms!(body, used)
-    clash = intersect(used, _LAPLACE_RESERVED)
+    clash = intersect(_LAPLACE_RESERVED, _syntax_names(body))
     isempty(clash) || error(
         "laplace_marginal: the do block of `", name, "` uses `", first(clash), "`, a name the ",
         "generated likelihood function binds itself. Rename it.")
@@ -231,16 +229,15 @@ end
 
 # The likelihood function: the statements the bound observations need, the
 # latent read as `mean + θ`, and the sum of the observations' densities.
-_laplace_syms(x) = (s = Set{Symbol}(); _collect_all_syms!(x, s); s)
 _laplace_likelihood(name, arg, stmts, mean; info) = begin
     needed = Set{Symbol}()
     kept = Any[]
     for s in Iterators.reverse(stmts)
         if s.kind === :observed
-            union!(needed, _laplace_syms(s.stmt.args[2]), _laplace_syms(s.stmt.args[3]))
+            union!(needed, _syntax_names(s.stmt.args[2]), _syntax_names(s.stmt.args[3]))
             pushfirst!(kept, s)
         elseif s.kind === :assign && s.base in needed
-            union!(needed, _laplace_syms(s.stmt.args[2]))
+            union!(needed, _syntax_names(s.stmt.args[2]))
             pushfirst!(kept, s)
         elseif s.kind === :simulated && s.base in needed
             error(
@@ -307,15 +304,8 @@ end
 
 # The do block as it replays in generated quantities: the argument names the
 # latent itself there.
-_laplace_rename(x, from, to) = x
-_laplace_rename(x::Symbol, from, to) = x === from ? to : x
-_laplace_rename(x::Expr, from, to) =
-    x.head === :kw ? Expr(:kw, x.args[1], _laplace_rename(x.args[2], from, to)) :
-    x.head === :call ? Expr(:call, x.args[1], map(a -> _laplace_rename(a, from, to), x.args[2:end])...) :
-    x.head === :. ? Expr(:., _laplace_rename(x.args[1], from, to), x.args[2:end]...) :
-    Expr(x.head, map(a -> _laplace_rename(a, from, to), x.args)...)
 _laplace_replay_block(name, arg, stmts) =
-    Expr(:block, (_laplace_rename(s.stmt, arg, name) for s in stmts)...)
+    Expr(:block, (_subst_syms(s.stmt, Dict(arg => name)) for s in stmts)...)
 # A raw `lhs ~ laplace_marginal(…) do arg … end` statement with `f` applied to
 # each statement of its do block; any other statement unchanged. Lets a pass
 # over a plate body's raw statements reach the observations inside the block.

@@ -6027,8 +6027,7 @@ _pmx_adapter_call(x, cl; info) = begin
     # The short slots are a prefix of Torsten's, so `zip` names exactly those.
     user = Dict(zip(slots, cl.arg_names))
     stmts = _block_statements(cl.body)
-    referenced = Set{Symbol}()
-    _collect_all_syms!(cl.body, referenced)
+    referenced = _syntax_names(cl.body)
     taken = union(referenced, cl.arg_names)
     caps = [_pmx_capture(x, name, v; info) for (name, v) in cl.captures]
     names = copy(user)

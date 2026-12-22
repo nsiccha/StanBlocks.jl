@@ -494,7 +494,8 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
         k in locals && continue
         subst[k] = v
     end
-    rewritten = [inline_substitute(s, subst, rename, meta.vararg_name) for s in stmts]
+    names = merge!(Dict{Symbol,Any}(rename), subst)
+    rewritten = [_subst_syms(s, names, meta.vararg_name) for s in stmts]
     _do_retrace_inline_body(rewritten; info)
 end
 
@@ -614,17 +615,8 @@ _ragged_rhs_is_flat(rhs) = _is_canonical_expr(rhs) && head(rhs) === :flat &&
 # argument symbols and consult their info entries instead. Fails closed: an
 # unrecognised leaf shape misses the taint (the stanc error resurfaces) rather
 # than dropping a live likelihood.
-_ragged_obs_collect_syms!(acc, _) = acc
-_ragged_obs_collect_syms!(acc, x::Symbol) = (push!(acc, x); acc)
-_ragged_obs_collect_syms!(acc, x::Expr) =
-    (for a in x.args; _ragged_obs_collect_syms!(acc, a); end; acc)
-_ragged_obs_collect_syms!(acc, x::CanonicalExpr) = begin
-    for a in x.args; _ragged_obs_collect_syms!(acc, a); end
-    for v in values(x.kwargs); _ragged_obs_collect_syms!(acc, v); end
-    acc
-end
 _ragged_obs_rhs_cv(rhs_raw; info) =
-    any(_ragged_obs_collect_syms!(Symbol[], rhs_raw)) do s
+    any(_syntax_names(rhs_raw)) do s
         s in keys(info) && cv(info[s])
     end
 
@@ -887,36 +879,6 @@ elseif x.head === :(::)
     _collect_lhs!(x.args[1], locals)
 end
 
-# Walk the body AST replacing parameter Symbols with call-site StanExprs and
-# local names with their renamed forms. Splat positions referencing the
-# vararg name (`args...`) expand into separate arguments at the parent call.
-inline_substitute(x, subst, rename, vararg_name) = x
-inline_substitute(x::Symbol, subst, rename, vararg_name) = if haskey(subst, x)
-    subst[x]
-elseif haskey(rename, x)
-    rename[x]
-else
-    x
-end
-inline_substitute(x::Expr, subst, rename, vararg_name) = begin
-    # `:kw` exprs (e.g. `(;sigma=sigma)` shorthand) have a LHS *name* that
-    # must stay literal — only the RHS *value* gets substituted.
-    if x.head === :kw && length(x.args) == 2
-        return Expr(:kw, x.args[1], inline_substitute(x.args[2], subst, rename, vararg_name))
-    end
-    new_args = []
-    for arg in x.args
-        if vararg_name !== nothing && Meta.isexpr(arg, :...) &&
-            length(arg.args) == 1 && arg.args[1] === vararg_name
-            for v in subst[vararg_name]
-                push!(new_args, v)
-            end
-        else
-            push!(new_args, inline_substitute(arg, subst, rename, vararg_name))
-        end
-    end
-    Expr(x.head, new_args...)
-end
 fold_shape_query(x) = x
 fold_shape_query(x::StanExpr) = x
 # `forward!(::BlockExpr)` pushes a fresh pending-statements buffer for its
@@ -4110,23 +4072,6 @@ _returnless_read_error(call) = begin
         " with `return <value>` to bind `", call.lhs, "`, or read one of its quantities by ",
         "its flattened name (`", call.lhs, "_<name>`).")
 end
-# Rename cell bindings and substitute do-parameters with per-cell accessors in
-# raw syntax. Promotion during tracing also reaches names introduced inside an
-# inlined submodel (not present in this raw AST).
-_subst_syms(x, m) = x
-_subst_syms(x::Symbol, m) = get(m, x, x)
-_subst_syms(x::Expr, m) = if x.head === :kw
-    # A keyword (including a named-tuple field) names an input, not a binding
-    # in this scope. Rename only its value, as in `inline_substitute`.
-    Expr(:kw, x.args[1], _subst_syms(x.args[2], m))
-elseif x.head === :parameters
-    # Expand `f(; x)` before renaming x, retaining the implicit input label.
-    Expr(:parameters, Any[a isa Symbol ? Expr(:kw, a, _subst_syms(a, m)) :
-        _subst_syms(a, m) for a in x.args]...)
-else
-    Expr(x.head, Any[_subst_syms(a, m) for a in x.args]...)
-end
-
 # Resolve a typed plate-result annotation to a StanType. Bare result LHSs use
 # discovery's `ret_type` directly.
 _plate_annotation_type(type_expr; info) = begin
@@ -5089,13 +5034,8 @@ end
 # `~` statements are never lifted by LICM: only the ARGUMENTS of the distribution
 # call are eligible. A later, separate plate pass may vectorise one whole direct
 # multivariate sample after discovery has proved its cell type.
-_plate_collect_syms!(acc, _) = acc
-_plate_collect_syms!(acc, x::Symbol) = (push!(acc, x); acc)
-_plate_collect_syms!(acc, x::GlobalRef) = (push!(acc, x.name); acc)
-_plate_collect_syms!(acc, x::Expr) =
-    (for a in x.args; _plate_collect_syms!(acc, a); end; acc)
 _plate_is_invariant(x, varying) =
-    isdisjoint(_plate_collect_syms!(Set{Symbol}(), x), varying) && !_plate_mentions_rng(x)
+    isdisjoint(_syntax_names(x), varying) && !_plate_mentions_rng(x)
 # A random draw is never cell-invariant, whatever its arguments read: lifting
 # `normal_rng(mu0, 1.0)` out of the loop would turn one independent draw per cell
 # into a single shared draw (snag `rng-draw-read-by-9ad81a23`). Deterministic

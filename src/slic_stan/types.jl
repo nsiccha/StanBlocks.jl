@@ -553,16 +553,11 @@ replace_name(::Any) = missing
 # `beta ~ std_normal(…)`, which is the whole point of a `Base.merge` splice
 # (swap one statement's distribution, keep the rest). Keying on the whole
 # `DeclExpr` made those two look like different statements — the override was
-# appended instead of replacing, and the leftover key then reached `usedin`,
-# which is `Symbol`-only, as a bare `MethodError`.
+# appended instead of replacing, and the leftover key then reached a
+# `Symbol`-only lookup as a bare `MethodError`.
 # Snag `slicmodel-value-8e7afcdb`, reported by BayesianRegressionModels.
 _replace_key(x) = x
 _replace_key(x::DeclExpr) = x.args[1]
-usedin(s::Symbol) = Base.Fix1(usedin, s)
-usedin(s::Symbol, x::Expr) = any(usedin(s), x.args)
-usedin(s::Symbol, x::Symbol) = s == x
-usedin(s::Symbol, x::CanonicalExpr) = any(usedin(s), x.args)
-usedin(s::Symbol, x) = false
 # Where a statement's LHS sits in its RAW AST: `x ~ rhs` parses to
 # `Expr(:call, :~, lhs, rhs)`, `x = rhs` to `Expr(:(=), lhs, rhs)`. `0` means
 # "not a shape whose LHS we rewrite" (a `return`, or anything unrecognised).
@@ -624,7 +619,7 @@ top_replace_components(x::Expr; rep::OrderedDict) = begin
     i = 1
     while i <= length(args)
         for key in keys(rep)
-            usedin(key, args[i]) || continue
+            key in _syntax_names(args[i]) || continue
             insert!(args, i, pop!(rep, key))
             i -= 1
             break

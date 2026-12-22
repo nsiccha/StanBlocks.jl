@@ -2012,7 +2012,7 @@ begin
     # outside itself (snag `deffun-docstring-22b77696`).
     _hygienic_doc(local_of, doc, names...) = begin
         bound = unique(n for ns in names for n in ns
-                       if n !== :_ && haskey(local_of, n) && _ast_mentions(doc, n))
+                       if n !== :_ && haskey(local_of, n) && n in _syntax_names(doc))
         isempty(bound) ? doc :
             Expr(:let, Expr(:block, (:($n = $(local_of[n])) for n in bound)...), doc)
     end
@@ -2323,11 +2323,6 @@ begin
     end
     # The signature `call`, annotated with the return type `rv` when it has one.
     _returning(call, rv) = rv === :anything ? call : Expr(:(::), call, rv)
-    # Does AST `x` mention symbol `s` anywhere? Used by both regular-UDF
-    # signature-dimension analysis and inline-body size binding so neither path
-    # materialises size locals that its own definition never references.
-    _ast_mentions(x, s::Symbol) = x isa Symbol ? x === s :
-        (x isa Expr ? any(a -> _ast_mentions(a, s), x.args) : false)
 
     _is_juliacompat_macrocall(x) = _is_macrocall(x, Symbol("@juliacompat"))
     _is_stanonly_macrocall(x) = _is_macrocall(x, Symbol("@stanonly"))
@@ -3074,7 +3069,7 @@ begin
             name = _julia_arg_name(arg)
             isnothing(name) && continue
             name === :_ && begin
-                any(dim -> dim isa Symbol && _ast_mentions(julia_source_body, dim), item[4]) && error(
+                any(dim -> dim isa Symbol && dim in _syntax_names(julia_source_body), item[4]) && error(
                     "@deffun ($f): Julia emission cannot bind a body-used dimension from anonymous argument `$arg`; name the argument or remove `@juliacompat`."
                 )
                 continue
@@ -3359,7 +3354,7 @@ begin
             end
         end
         for dim_name in keys(fun_size_candidates)
-            (_ast_mentions(body, dim_name) || _ast_mentions(rv, dim_name)) || continue
+            (dim_name in _syntax_names(body) || dim_name in _syntax_names(rv)) || continue
             push!(required_fun_sizes, dim_name)
         end
         fun_sizes = OrderedDict(
@@ -3700,7 +3695,7 @@ begin
                 tok && continue
                 for (i, dn) in enumerate(at.args[2:end])
                     (_is_symbol(dn) && dn !== :(_) && !(dn in arg_names) && !(dn in _seen_dims)) || continue
-                    _ast_mentions(original_body, dn) || continue
+                    dn in _syntax_names(original_body) || continue
                     push!(_seen_dims, dn)
                     push!(_size_binds, :($dn = $_inline_formal_dim($an, $i)))
                 end
@@ -3879,7 +3874,7 @@ begin
                 Set{Symbol}(
                     dim_name
                     for dim_name in keys(fun_size_candidates)
-                    if _ast_mentions(y_type, dim_name)
+                    if dim_name in _syntax_names(y_type)
                 ),
             ))
             push!(stmts, :(function $base_f end))

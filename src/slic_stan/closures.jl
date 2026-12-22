@@ -15,14 +15,6 @@ _is_ntup_stan_expr(::StanExpr2{<:types.ntup}) = true
 # debugging closure flow through the tracer. The root model's TraceContext owns
 # the counter, so the id is fresh per transpilation rather than session-global.
 
-# Walk the un-canonicalised body collecting *all* Symbols that appear (as
-# uses or definitions). The closure builder subtracts bound names (params
-# + locals) and intersects with the current `info` scope to produce the
-# captures dict.
-_collect_all_syms!(x, syms) = nothing
-_collect_all_syms!(x::Symbol, syms) = (push!(syms, x); nothing)
-_collect_all_syms!(x::Expr, syms) = (foreach(a -> _collect_all_syms!(a, syms), x.args); nothing)
-
 # Parse the LHS of `(args) -> body` into (arg_names, vararg_name).
 # Phase 1 handles bare `Symbol`, `Expr(:tuple, syms...)`, and a trailing
 # `args...`. Typed params and kwargs are out of scope.
@@ -58,9 +50,7 @@ end
 _closure_scope_captures(body, bound; info) = begin
     bound = copy(bound)
     _collect_locals!(body, bound)
-    all_syms = Set{Symbol}()
-    _collect_all_syms!(body, all_syms)
-    free = setdiff(all_syms, bound)
+    free = setdiff!(_syntax_names(body), bound)
     captures = OrderedDict{Symbol,Any}()
     for k in keys(info)
         k in free || continue
@@ -197,7 +187,7 @@ _capture_parameters(args::NamedTuple, body) = begin
         # A vararg pack `args...` is emitted as `args1`, `args2`, ….
         v isa Tuple && union!(taken, (Symbol(name, i) for i in eachindex(v)))
     end
-    _collect_all_syms!(body, taken)
+    _syntax_names!(taken, body)
     params = Dict(id => _fresh_name!(first(id), taken) for id in keys(captures))
     # A size that is itself captured (`v -> rep_vector(v, n) + w` with
     # `w::vector[n]`) is read from its parameter.
@@ -339,9 +329,7 @@ _fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:typ
     # the function's parameter names rather than caller-side expressions.
     # The body reads a capture by its own name, so only the captures of a
     # captured closure can need another one.
-    taken = Set{Symbol}()
-    _collect_all_syms!(cl.body, taken)
-    setdiff!(union!(taken, arg_names), keys(cl.captures))
+    taken = setdiff!(union!(_syntax_names(cl.body), arg_names), keys(cl.captures))
     params = Dict(id => _fresh_name!(first(id), taken) for id in keys(captures))
     body_captures = type(_map_captures((id, v) -> anon_expr(params[id], v), head(x))).info.value.captures
     args_nt = anon_info((;

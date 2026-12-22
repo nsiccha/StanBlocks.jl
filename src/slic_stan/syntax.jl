@@ -42,3 +42,33 @@ _lhs_root(x, through=(:(::), :ref)) = nothing
 
 # The statements of a `begin … end` block; any other expression is one statement.
 _block_statements(b) = Meta.isexpr(b, :block) ? b.args : Any[b]
+
+# Every name raw syntax spells, whether it binds, reads or calls it.
+_syntax_names(x) = _syntax_names!(Set{Symbol}(), x)
+_syntax_names!(names, x) = names
+_syntax_names!(names, x::Symbol) = push!(names, x)
+_syntax_names!(names, x::Expr) = foldl(_syntax_names!, x.args; init=names)
+_syntax_names!(names, x::CanonicalExpr) =
+    foldl(_syntax_names!, values(x.kwargs); init=foldl(_syntax_names!, x.args; init=names))
+
+# Raw syntax with its names replaced through `m`: by another name (a renamed cell or
+# inline local) or by a value (an `@inline` argument). A keyword or named-tuple
+# label names an input, not a binding of this scope, so only its value is replaced;
+# the shorthand `f(; x)` keeps its label too. Where the function's `vararg` is
+# splatted (`args...`), the call receives its values as separate arguments.
+_subst_syms(x, m, vararg=nothing) = x
+_subst_syms(x::Symbol, m, vararg=nothing) = get(m, x, x)
+_subst_syms(x::Expr, m, vararg=nothing) = begin
+    x.head === :kw && return Expr(:kw, x.args[1], _subst_syms(x.args[2], m, vararg))
+    args = Any[]
+    for a in x.args
+        if vararg !== nothing && Meta.isexpr(a, :..., 1) && a.args[1] === vararg
+            append!(args, m[vararg])
+        elseif x.head === :parameters && a isa Symbol
+            push!(args, Expr(:kw, a, _subst_syms(a, m, vararg)))
+        else
+            push!(args, _subst_syms(a, m, vararg))
+        end
+    end
+    Expr(x.head, args...)
+end
