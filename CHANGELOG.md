@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.121
+
+- **A bound given as a keyword keeps its parameter in the model.** In
+  `y ~ normal(mu, 1; lower=a)`, a parameter `a` that only the bound reads
+  moved to generated quantities while the model block still read it, so stanc
+  rejected the program. `truncated(normal(mu, 1), a, Inf)` was already right.
+- **A size inferred from a forwarded one-dimensional token is valid Stan.** A
+  vararg function that passes `int[n]` on (`f(args...) = g(args...)`) declared
+  its locals with the size `args1.1`; Stan passes such a token as a plain
+  `int`, and the size now reads that.
+- **`f(; x)` keeps its keyword in an `@inline` body and a `laplace_marginal`
+  block.** Replacing the argument or latent `x` replaced the keyword's name too.
+- **A sampling family stored in a module can be named as `M.family`.**
+
 ## v0.2.120
 
 - **Observed `@scan` recurrences can start with a slice or a setup plate.**
