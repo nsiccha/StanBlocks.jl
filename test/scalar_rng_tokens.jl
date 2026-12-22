@@ -174,3 +174,35 @@ end
     end
     @test occursin("undefined_value_rng_body", msg)
 end
+
+"""
+Stan has no tuple of one element, so a sized token with one dimension (`int[n]`)
+is passed as a plain `int`. A size inferred from such an argument has to read that
+`int`; it used to read the field `args1.1`, which stanc rejects (todo `1pty3lk`).
+A token of two dimensions is a tuple, and its sizes are the fields.
+"""
+@testitem "slic: a size inferred from a forwarded token reads what the token is passed as" tags=[:slic, :regression, :shapes, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    @deffun begin
+        token_fill(int[n], mu::real)::vector[n] = rep_vector(mu, n)
+        token_fill(int[m, n], mu::real)::matrix[m, n] = rep_matrix(mu, m, n)
+        token_forward(args...) = begin
+            filled = token_fill(args...)
+            return 2.0 * filled
+        end
+    end
+    vector_model = @slic (; y = [0.5, 0.1]) begin
+        a ~ std_normal()
+        y ~ normal(token_forward(int[2], a), 1.0)
+    end
+    matrix_model = @slic (; y = [0.5, 0.1]) begin
+        a ~ std_normal()
+        y ~ normal(token_forward(int[2, 3], a)[:, 1], 1.0)
+    end
+    code = stan_code(vector_model)
+    @test occursin(r"vector\[args1\] filled", code)
+    @test !occursin("args1.1", code)
+    @test stanc_compiles(vector_model)
+    @test occursin(r"matrix\[args1\.1, args1\.2\] filled", stan_code(matrix_model))
+    @test stanc_compiles(matrix_model)
+end

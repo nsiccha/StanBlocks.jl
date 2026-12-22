@@ -3305,16 +3305,12 @@ begin
                 dim_name == :(_) && continue
                 dim_name in arg_names && continue
                 access = if tok
-                    # Stan has no 1-element tuple type — single-dim tokens are passed
-                    # as a plain `int`, so unpack without `.1` indexing.
-                    ndims = length(arg_type.args) - 1
-                    ndims == 1 ? string(_stan_identifier(arg_name)) : string(_stan_identifier(arg_name), ".", i)
+                    _token_size_access(_stan_identifier(arg_name), length(arg_type.args) - 1, i)
                 else
                     ct, nd = actuals === nothing ?
                         (gettype(arg_type.args[1]), length(arg_type.args) - 1) :
                         (center_type(actuals[arg_index]), stan_ndim(actuals[arg_index]))
-                    axis = stan_dim_index(ct, nd, i)
-                    string("dims(", _stan_identifier(arg_name), ")[", axis, "]")
+                    _container_size_access(_stan_identifier(arg_name), ct, nd, i)
                 end
                 push!(get!(fun_size_sites, dim_name, Any[]), (arg_name, i, access, tok))
             end
@@ -4167,9 +4163,15 @@ Base.@nospecializeinfer anon_expr(key, @nospecialize(x::Tuple)) = begin
     end
     (out...,)
 end
+# The Stan text that reads size `i` of a function argument: a container's own
+# dimension, or a sized token's tuple field. Stan has no 1-element tuple type, so a
+# 1-dim token is passed as a plain `int`. `@deffun` binds its signature sizes to
+# the same text, which is how a size inferred here is recognised as that binding.
+_container_size_access(name, ct, nd, i) = string("dims(", name, ")[", stan_dim_index(ct, nd, i), "]")
+_token_size_access(name, nd, i) = nd == 1 ? string(name) : string(name, ".", i)
 anon_expr(key, x::StanExpr) = StanExpr(key, StanType(center_type(x), ([
-    StanExpr(string("dims(", _stan_reference(key), ")[", stan_dim_index(center_type(x), stan_ndim(x), i), "]"), StanType(types.int))
-    for (i, s) in enumerate(stan_size(x))
+    StanExpr(_container_size_access(_stan_reference(key), center_type(x), stan_ndim(x), i), StanType(types.int))
+    for i in eachindex(stan_size(x))
 ]...,)))
 anon_expr(key, x::StanExpr2{<:types.func}) = StanExpr(type(x).info.value, type(x))
 # Closures have no Stan-side existence (always_inline), but the record must reach
@@ -4182,7 +4184,7 @@ anon_expr(key, x::StanExpr2{<:types.closure}) = _closure_stan_expr(type(x).info.
 anon_expr(key, x::StanExpr2{<:types.tokenof,S}) where {S} = StanExpr(
     key,
     StanType(center_type(x), ([
-        StanExpr(string(_stan_reference(key), ".", i), StanType(types.int))
+        StanExpr(_token_size_access(_stan_reference(key), S, i), StanType(types.int))
         for i in 1:S
     ]...,); value=type(x).info.value),
 )
