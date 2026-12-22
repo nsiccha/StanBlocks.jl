@@ -1,22 +1,19 @@
-# Resolve a module-level binding to a SLIC value. `@usertype`-declared types
-# live in the user's module as abstract types `<: types.anything`; treat
-# them like SLIC type tokens (same path as `vector` / `real`) so the
-# constructor call dispatches via the usertype tracetype.
-_forward_module_value(v::Function, info) = forward!(v; info)
-_forward_module_value(v::SlicModel, info) = v
-# A named sub-model function resolves to its bound value, like a `SlicModel`;
-# the call is embedded by `stan_expr(::CanonicalExpr{<:SubmodelFn})`.
-_forward_module_value(v::SubmodelFn, info) = v
-# Built-in mathematical constants (π, ℯ, … — all `Irrational`s) resolve to their
-# Float64 value via `forward!(::Irrational)`. Per user decision `3bbtrv`: only
-# built-in constants resolve this way, NOT arbitrary module-level numbers (there
-# is deliberately no `::Number` method here — a bare `const X = 2.5` referenced
-# in a model still errors loudly at `forward!(::Symbol)`).
-_forward_module_value(v::Irrational, info) = forward!(v; info)
-# `_forward_module_value(::Type{<:types.anything}, _)` is defined after
-# `include("functions.jl")` (which defines `module types`); placing it
-# here would error at module-load time with `UndefVarError: types`.
-_forward_module_value(_, _) = nothing
+# The SLIC value a module-level binding `v` stands for, or `nothing` when a model
+# cannot name it. Functions, sub-models and Julia's built-in constants (π, ℯ, …,
+# all `Irrational`s) are values. An arbitrary module-level number is not (user
+# decision `3bbtrv`): a bare `const X = 2.5` read in a model errors loudly at
+# `forward!(::Symbol)`. Types and value families add their own methods, after the
+# files that define them (closures.jl, valuefamily.jl): a `@usertype` type lives in
+# the user's module as an abstract type `<: types.anything` and reads as a type
+# token (`vector`, `real`), so its constructor call dispatches on the usertype.
+_resolve_module_value(v::Union{Function,SlicModel,SubmodelFn,Irrational}) = v
+_resolve_module_value(_) = nothing
+# That value as a reference forwards to. A sub-model stays an untraced callee,
+# which `stan_expr(::CanonicalExpr{<:Union{SlicModel,SubmodelFn}})` embeds.
+_forward_module_value(v, info) = begin
+    value = _resolve_module_value(v)
+    value === nothing || value isa Union{SlicModel,SubmodelFn} ? value : forward!(value; info)
+end
 # A call head can be a Julia FUNCTION VALUE instead of a name: a producer that
 # splices the evaluated callable into the body (BRM's model scope builds
 # `Expr(:call, f, args...)`), or an interpolated `$(f)`. Where StanBlocks
@@ -65,14 +62,6 @@ _try_symbol_lookup(x::Symbol; info, callee::Bool=false) = begin
     end
     nothing
 end
-_resolve_module_value(v::Function) = v
-_resolve_module_value(v::SlicModel) = v
-_resolve_module_value(v::SubmodelFn) = v
-# Built-in constants resolve here too (the GlobalRef path), mirroring the
-# `_forward_module_value(::Irrational)` symbol path — user decision `3bbtrv`.
-_resolve_module_value(v::Irrational) = v
-# Type{<:types.anything} method defined after `include("functions.jl")`.
-_resolve_module_value(_) = nothing
 forward!(x::Colon; info) = x
 forward!(x::StanExpr{Symbol}; info) = x
 forward!(x::StanExpr; info) = x
@@ -101,8 +90,8 @@ _forward_call_args(x::CanonicalExpr, resolved_head; info) = forward!(x.args; inf
 # in the sub-model dies with "Could not find <name> in model, builtin, …".
 #
 # The SYMBOL path already gets this right — `forward!(::Symbol)` routes a
-# module-level binding through `_forward_module_value`, whose `SlicModel` /
-# `SubmodelFn` methods return the value untraced. A head that is ALREADY such a
+# module-level binding through `_forward_module_value`, which returns a sub-model
+# untraced. A head that is ALREADY such a
 # value (an `Expr`-spliced sub-model, the only way to reference one that has no
 # name — e.g. the result of `Base.merge` inside a generated body) skipped that
 # hook entirely and hit the eager tracer. Give it the same value semantics, so
@@ -124,7 +113,7 @@ _forward_head(v::SubmodelFn, info) = v
 # Snag `globalref-submod-4e508e79`, reported by BayesianRegressionModels.
 _forward_head(v::GlobalRef, info) = _forward_head(_globalref_value(v; info, callee=true), info)
 # Julia's built-in constants (`pi`, `ℯ`, …) are `Irrational`s that RESOLVE to a
-# scalar real literal (decision `3bbtrv`, `_forward_module_value(::Irrational)`),
+# scalar real literal (decision `3bbtrv`, `_resolve_module_value`),
 # so the bare constant already works: `pi` emits `3.141592653589793`. Written
 # `pi()` — Stan's spelling of the constant as a nullary function — the head
 # resolves to that same scalar literal but the call carries an EMPTY arg list;
@@ -992,8 +981,7 @@ _is_getindex_expr(_) = false
 _is_canonical_expr(::CanonicalExpr) = true
 _is_canonical_expr(_) = false
 # `_is_ntup_stan_expr(::StanExpr2{<:types.ntup})` is defined after
-# `include("functions.jl")` for the same load-order reason as
-# `_forward_module_value(::Type{<:types.anything}, _)` above.
+# `include("functions.jl")`, which defines `module types`.
 _is_ntup_stan_expr(_) = false
 _is_assign_canonical(::CanonicalExprV{:(=)}) = true
 _is_assign_canonical(_) = false

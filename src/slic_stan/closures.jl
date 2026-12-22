@@ -1,7 +1,6 @@
 # Methods that reference `types.anything` (defined inside `functions.jl`'s
 # `module types` block) live here, AFTER the include — module-load-time
 # resolution of the type parameter requires `types` to already exist.
-_forward_module_value(v::Type{<:types.anything}, info) = forward!(v; info)
 _resolve_module_value(v::Type{<:types.anything}) = v
 _is_ntup_stan_expr(::StanExpr2{<:types.ntup}) = true
 
