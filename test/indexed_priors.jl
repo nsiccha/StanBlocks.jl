@@ -98,7 +98,8 @@ draws its elements through the custom family's sized RNG (snag indexed-prior-sp)
 
     # Fixed values remove the bare declaration too. Explicit typed replacements
     # still override its shape, while the untyped replacement above inherits it.
-    fixed = Base.merge(base, (; tau=[0.25, 0.5]))(; n=2, y=0.5)
+    # Nothing reads `n` then, so binding it would be refused (`rebind_guard.jl`).
+    fixed = Base.merge(base, (; tau=[0.25, 0.5]))(; y=0.5)
     @test !occursin("tau::vector", sprint(print, StanBlocks.model(fixed)))
     @test StanBlocks.stanc_check(stan_code(fixed); warn_pedantic=false).ok
     scalar = Base.merge(@slic(begin tau::vector[n]; y ~ normal(tau[1], 1.) end),
