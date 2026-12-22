@@ -65,10 +65,12 @@ _display_output_semantics(output) = begin
     output.groups === nothing ? role : string(role, " in ", length(output.groups), " outer groups")
 end
 
-# A traced model's inputs or outputs as `(name, declaration, semantics)`.
-_display_rows(rows, semantics) = [
-    (row.name, _display_declaration(row.type, row.size, row.constraints), semantics(row)) for row in rows
-]
+# The inputs and outputs of `_display_traced_parts` as the rows a display prints:
+# `(name, declaration, semantics)`.
+_display_tables(parts) = map((; inputs=(parts.inputs, _display_input_semantics),
+        outputs=(parts.outputs, _display_output_semantics))) do (rows, semantics)
+    [(row.name, _display_declaration(row.type, row.size, row.constraints), semantics(row)) for row in rows]
+end
 
 # The semantic half of `stan_descriptor`, intentionally excluding its stable id:
 # deriving that id requires `stan_code`. These helpers inspect only the already-
@@ -84,9 +86,7 @@ _display_traced_parts(x::StanModel) = begin
     inputs, outputs = _model_rows(scope)
     operations = [op.name for op in _derive_operations(x, inputs, outputs)]
 
-    (; inputs=_display_rows(inputs, _display_input_semantics),
-        outputs=_display_rows(outputs, _display_output_semantics),
-        operations, blocks=_display_block_counts(x))
+    (; inputs, outputs, operations, blocks=_display_block_counts(x))
 end
 
 _display_model_name(x::StanModel) = begin
@@ -133,8 +133,9 @@ function _display_print_stan_plain(io::IO, x::StanModel)
     name === nothing || print(io, " `", name, "`")
     print(io, " (traced)")
     _display_print_docstring(io, _display_docstring(x))
-    _display_print_plain_rows(io, "inputs", parts.inputs)
-    _display_print_plain_rows(io, "outputs", parts.outputs)
+    tables = _display_tables(parts)
+    _display_print_plain_rows(io, "inputs", tables.inputs)
+    _display_print_plain_rows(io, "outputs", tables.outputs)
     print(io, "\n  operations: ", join(parts.operations, ", "))
     print(io, "\n  blocks:")
     for item in parts.blocks
@@ -215,8 +216,9 @@ function _display_print_stan_markdown(io::IO, x::StanModel)
     name === nothing || print(io, " `", _display_markdown_cell(name), "`")
     print(io, "\n\n`traced`\n")
     _display_print_markdown_doc(io, _display_docstring(x))
-    _display_print_markdown_rows(io, "Inputs", _DISPLAY_COLUMNS, parts.inputs)
-    _display_print_markdown_rows(io, "Outputs", _DISPLAY_COLUMNS, parts.outputs)
+    tables = _display_tables(parts)
+    _display_print_markdown_rows(io, "Inputs", _DISPLAY_COLUMNS, tables.inputs)
+    _display_print_markdown_rows(io, "Outputs", _DISPLAY_COLUMNS, tables.outputs)
     print(io, "\n#### Operations\n\n",
         join((string("`", operation, "`") for operation in parts.operations), " · "),
         "\n\n#### Stan blocks\n\n| Block | Items |\n| --- | ---: |\n")
@@ -284,8 +286,9 @@ function _display_print_stan_html(io::IO, x::StanModel)
     _display_print_html_header(io, "stan-model", "traced", "StanModel",
         name === nothing ? "" : string(" · <code>", _display_html_escape(name), "</code>"))
     _display_print_html_doc(io, _display_docstring(x))
-    _display_print_html_rows(io, "inputs", "Inputs", "input", _DISPLAY_COLUMNS, parts.inputs)
-    _display_print_html_rows(io, "outputs", "Outputs", "output", _DISPLAY_COLUMNS, parts.outputs)
+    tables = _display_tables(parts)
+    _display_print_html_rows(io, "inputs", "Inputs", "input", _DISPLAY_COLUMNS, tables.inputs)
+    _display_print_html_rows(io, "outputs", "Outputs", "output", _DISPLAY_COLUMNS, tables.outputs)
     print(io, "<section class=\"stanblocks-operations\"><h4>Operations</h4><ul>")
     for operation in parts.operations
         print(io, "<li data-stanblocks-operation=\"", _display_html_escape(operation),
