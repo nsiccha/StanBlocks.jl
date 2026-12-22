@@ -43,7 +43,22 @@ fetch_data!(x::StanType{<:types.tup}; info) = fetch_data!((stan_size(x), x.info.
 # deliberately generic: future combinators can opt in without adding new
 # sampling, likelihood, or RNG lowering methods.
 _distribution_hof(::Any) = nothing
-_distribution_hof(::typeof(builtin.weighted)) = (
+# The implementation functions of the combinator `head`, by naming convention:
+# `<head>_lpdf`/`_lpmf` and their pointwise and `_rng` companions in builtin.jl.
+_hof_companions(head::Symbol) = (; head = getfield(builtin, head), (
+    key => getfield(builtin, Symbol(head, :_, key)) for key in (:lpdf, :lpmf, :lpdfs, :lpmfs, :rng)
+)...)
+const _TRUNCATED_VARIANTS = (
+    lower = _hof_companions(:lower_conditioning),
+    upper = _hof_companions(:upper_conditioning),
+    both = _hof_companions(:conditioning),
+)
+const _CENSORED_VARIANTS = (
+    lower = _hof_companions(:lower_clamping),
+    upper = _hof_companions(:upper_clamping),
+    both = _hof_companions(:clamping),
+)
+const _WEIGHTED_HOF = (;
     name = :weighted,
     family_arg = 1,
     data_args = (2,),
@@ -53,44 +68,16 @@ _distribution_hof(::typeof(builtin.weighted)) = (
     # are written on `weighted` and forwarded to it.
     nestable = (:truncated, :censored, :interval_censored),
     forwarded_kwargs = (:lower, :upper),
-    lpdf = builtin.weighted_lpdf,
-    lpmf = builtin.weighted_lpmf,
-    lpdfs = builtin.weighted_lpdfs,
-    lpmfs = builtin.weighted_lpmfs,
-    rng = builtin.weighted_rng,
+    _hof_companions(:weighted)...,
 )
+_distribution_hof(::typeof(builtin.weighted)) = _WEIGHTED_HOF
 _distribution_hof(::typeof(builtin.truncated)) = (
     name = :truncated,
     family_arg = 1,
     data_args = (),
     requires_data_lhs = false,
     optional_kwargs = (:lower, :upper),
-    variants = (
-        lower = (
-            head = builtin.lower_conditioning,
-            lpdf = builtin.lower_conditioning_lpdf,
-            lpmf = builtin.lower_conditioning_lpmf,
-            lpdfs = builtin.lower_conditioning_lpdfs,
-            lpmfs = builtin.lower_conditioning_lpmfs,
-            rng = builtin.lower_conditioning_rng,
-        ),
-        upper = (
-            head = builtin.upper_conditioning,
-            lpdf = builtin.upper_conditioning_lpdf,
-            lpmf = builtin.upper_conditioning_lpmf,
-            lpdfs = builtin.upper_conditioning_lpdfs,
-            lpmfs = builtin.upper_conditioning_lpmfs,
-            rng = builtin.upper_conditioning_rng,
-        ),
-        both = (
-            head = builtin.conditioning,
-            lpdf = builtin.conditioning_lpdf,
-            lpmf = builtin.conditioning_lpmf,
-            lpdfs = builtin.conditioning_lpdfs,
-            lpmfs = builtin.conditioning_lpmfs,
-            rng = builtin.conditioning_rng,
-        ),
-    ),
+    variants = _TRUNCATED_VARIANTS,
 )
 _distribution_hof(::typeof(builtin.censored)) = (
     name = :censored,
@@ -100,50 +87,12 @@ _distribution_hof(::typeof(builtin.censored)) = (
     # continuously-parameterised HMC prior. It is an observation model.
     requires_data_lhs = true,
     optional_kwargs = (:lower, :upper),
-    variants = (
-        lower = (
-            head = builtin.lower_clamping,
-            lpdf = builtin.lower_clamping_lpdf,
-            lpmf = builtin.lower_clamping_lpmf,
-            lpdfs = builtin.lower_clamping_lpdfs,
-            lpmfs = builtin.lower_clamping_lpmfs,
-            rng = builtin.lower_clamping_rng,
-        ),
-        upper = (
-            head = builtin.upper_clamping,
-            lpdf = builtin.upper_clamping_lpdf,
-            lpmf = builtin.upper_clamping_lpmf,
-            lpdfs = builtin.upper_clamping_lpdfs,
-            lpmfs = builtin.upper_clamping_lpmfs,
-            rng = builtin.upper_clamping_rng,
-        ),
-        both = (
-            head = builtin.clamping,
-            lpdf = builtin.clamping_lpdf,
-            lpmf = builtin.clamping_lpmf,
-            lpdfs = builtin.clamping_lpdfs,
-            lpmfs = builtin.clamping_lpmfs,
-            rng = builtin.clamping_rng,
-        ),
-    ),
+    variants = _CENSORED_VARIANTS,
 )
-_distribution_hof(::typeof(builtin.interval_censored)) = (
-    name = :interval_censored,
-    family_arg = 1,
-    data_args = (),
-    requires_data_lhs = true,
-    lpdf = builtin.interval_evidence_impl_lpdf,
-    lpmf = builtin.interval_evidence_impl_lpmf,
-    lpdfs = builtin.interval_evidence_impl_lpdfs,
-    lpmfs = builtin.interval_evidence_impl_lpmfs,
-    rng = builtin.interval_evidence_impl_rng,
-)
-_distribution_hof(::typeof(builtin.interval_evidence_impl)) =
-    _distribution_hof(builtin.interval_censored)
 # `restricted` is Stan's `real<lower=lo> x; x ~ family(args);`: the bounds go on
 # the declaration and the model block keeps the family's plain kernel, with no
 # truncation normaliser. It never reaches the companion selection below: it
-# lowers to the bounded base-family call (`_restricted_call`).
+# lowers to the bounded base-family call (its `expand_inline_or_trace` below).
 _distribution_hof(::typeof(builtin.restricted)) = (
     name = :restricted,
     family_arg = 1,
@@ -151,38 +100,17 @@ _distribution_hof(::typeof(builtin.restricted)) = (
     requires_data_lhs = false,
     optional_kwargs = (:lower, :upper),
 )
-_fixed_distribution_hof(name, variant; requires_data_lhs = false) = (
-    name,
-    family_arg = 1,
-    data_args = (),
-    requires_data_lhs,
-    lpdf = variant.lpdf,
-    lpmf = variant.lpmf,
-    lpdfs = variant.lpdfs,
-    lpmfs = variant.lpmfs,
-    rng = variant.rng,
-)
-_distribution_hof(::typeof(builtin.lower_conditioning)) = _fixed_distribution_hof(
-    :truncated, _distribution_hof(builtin.truncated).variants.lower,
-)
-_distribution_hof(::typeof(builtin.upper_conditioning)) = _fixed_distribution_hof(
-    :truncated, _distribution_hof(builtin.truncated).variants.upper,
-)
-_distribution_hof(::typeof(builtin.conditioning)) = _fixed_distribution_hof(
-    :truncated, _distribution_hof(builtin.truncated).variants.both,
-)
-_distribution_hof(::typeof(builtin.lower_clamping)) = _fixed_distribution_hof(
-    :censored, _distribution_hof(builtin.censored).variants.lower;
-    requires_data_lhs = true,
-)
-_distribution_hof(::typeof(builtin.upper_clamping)) = _fixed_distribution_hof(
-    :censored, _distribution_hof(builtin.censored).variants.upper;
-    requires_data_lhs = true,
-)
-_distribution_hof(::typeof(builtin.clamping)) = _fixed_distribution_hof(
-    :censored, _distribution_hof(builtin.censored).variants.both;
-    requires_data_lhs = true,
-)
+# The implementation heads those combinators lower to, their bounds positional.
+for (name, requires_data_lhs, variants) in (
+        (:truncated, false, values(_TRUNCATED_VARIANTS)),
+        (:censored, true, values(_CENSORED_VARIANTS)),
+        (:interval_censored, true, (_hof_companions(:interval_evidence_impl),)),
+    ), variant in variants
+    spec = (; name, family_arg = 1, data_args = (), requires_data_lhs, variant...)
+    @eval _distribution_hof(::typeof($(variant.head))) = $spec
+end
+_distribution_hof(::typeof(builtin.interval_censored)) =
+    _distribution_hof(builtin.interval_evidence_impl)
 
 _family_function(x::StanExpr2{<:types.func}) = type(x).info.value
 _family_function(x) = error(
