@@ -3549,8 +3549,9 @@ begin
         # actionable thing for SLIC is "inline this UDF at every call site."
         f_via_bang = _is_symbol(f) && endswith(string(f), "!")
         f_via_bang && (is_inline = true)
-        f_is_lpxf_named = _is_symbol(f) && endswith(string(f), r"_lp[md]f")
-        (f_is_lpxf_named || (_is_symbol(f) && endswith(string(f), r"_l?c?cdf"))) && (rv = :real)
+        f_parts = _is_symbol(f) ? _companion_parts(f) : nothing
+        f_is_lpxf_named = f_parts !== nothing && f_parts.kind === :density
+        f_parts !== nothing && f_parts.kind in (:density, :cdf) && (rv = :real)
         if (is_lhs || is_lpxf) && !f_is_lpxf_named
             error(
                 "@deffun: @lhs/@lpxf annotation requires a `_lpdf`/`_lpmf`-suffixed function name, got `$f`"

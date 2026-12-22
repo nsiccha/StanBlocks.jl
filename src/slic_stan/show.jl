@@ -131,7 +131,7 @@ Base.show(io::StanIO, x::Union{Float16,Float32,Float64}) =
 # The ordinary `Base.show(::IO, ::SlicModel/::StanModel)` methods are semantic
 # summaries in `quarto.jl`. Stan emission is deliberately available only through
 # this `StanIO` method and the explicit `stan_code(model)` entry point.
-Base.show(io::IO, x::StanBlock) = if true#length(content(x)) > 0
+Base.show(io::IO, x::StanBlock) = begin
     print(io, name(x), " {\n")
     map(stmt->block_print(maybe_indent(io, x), x, stmt), collect(values(content(x))))
     print(io, current_indent(io), "}")
@@ -390,10 +390,10 @@ Base.show(io::StanIO, x::SamplingExpr) = begin
     print(io, lhs, " ~ ")
     rc = rhs isa CanonicalExpr ? rhs :
         (rhs isa StanExpr && expr(rhs) isa CanonicalExpr ? expr(rhs) : nothing)
-    if !isnothing(rc) &&
-       endswith(string(_emitted_func_name(io, head(rc), rc.args)), r"_lp[md]f|_l?c?cdf")
-        print(io, _emitted_func_name(io, head(rc), rc.args), "(",
-              Join(stan_call_args(rc.args), ", "), ")")
+    name = isnothing(rc) ? nothing : _emitted_func_name(io, head(rc), rc.args)
+    parts = _companion_parts(name)
+    if parts !== nothing && parts.kind in (:density, :cdf)
+        print(io, name, "(", Join(stan_call_args(rc.args), ", "), ")")
     else
         print(io, rhs)
     end

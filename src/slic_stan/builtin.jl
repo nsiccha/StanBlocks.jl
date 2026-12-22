@@ -1,12 +1,9 @@
-builtin_module_names(x::Symbol) = endswith(string(x), r"_lp[md]f") ? [
-    x
-    Symbol(x, "s")
-    Symbol(string(x)[1:end-length("_lpdf")])
-    Symbol(string(x)[1:end-length("_lpdf")], "_rng")
-    Symbol(string(x)[1:end-length("_lpdf")], "_cdf")
-    Symbol(string(x)[1:end-length("_lpdf")], "_lccdf")
-    Symbol(string(x)[1:end-length("_lpdf")], "_lcdf")
-] : x
+# A density in the manifest declares its whole family.
+builtin_module_names(x::Symbol) = begin
+    _is_density_name(x) || return x
+    stem = _companion_parts(x).stem
+    [x; Symbol(x, :s); stem; [Symbol(stem, suffix) for suffix in (:_rng, :_cdf, :_lccdf, :_lcdf)]]
+end
 builtin_module_names(x::Expr) = _builtin_module_names!(Any[], x)
 _builtin_module_names!(out, x::Expr) = begin
     for arg in x.args
@@ -3712,13 +3709,10 @@ end
 # Only calls with no Stan definition take this path: a family that defines its
 # own method for the whole RaggedVector (or accepts it untyped) keeps it, so no
 # program that already compiled changes.
-const _COMPANION_KINDS = ("_lpdfs" => :pointwise, "_lpmfs" => :pointwise,
-    "_lpdf" => :density, "_lpmf" => :density, "_rng" => :draw)
 _companion_kind(f) = nothing
 _companion_kind(f::Function) = begin
-    name = String(nameof(f))
-    i = findfirst(((suffix, _),) -> endswith(name, suffix), _COMPANION_KINDS)
-    isnothing(i) ? nothing : (last(_COMPANION_KINDS[i]), name[1:end-length(first(_COMPANION_KINDS[i]))])
+    parts = _companion_parts(nameof(f))
+    parts === nothing || parts.kind === :cdf ? nothing : (parts.kind, string(parts.stem))
 end
 _is_ragged_value(a) = a isa StanExpr && center_type(a) <: RaggedVector
 # The argument whose groups the call ranges over: the variate of a density, the

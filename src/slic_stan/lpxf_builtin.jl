@@ -387,16 +387,16 @@ _hof_sample_shape(at, rhs::CanonicalExpr) = begin
         types.int : types.vector
     StanType(ct, shape, info(at))
 end
-_probability_kind(family) = begin
-    probability = lpxf_expr(family)
-    name = string(nameof(probability))
-    endswith(name, "_lpdf") && return :lpdf
-    endswith(name, "_lpmf") && return :lpmf
-    error(
+# The parts of the name of a family's density: its stem, and `:lpdf` or `:lpmf`.
+_density_parts(family) = begin
+    name = nameof(lpxf_expr(family))
+    _is_density_name(name) || error(
         "distribution HOF: family $(nameof(family)) resolves to $name; " *
         "expected an _lpdf or _lpmf family"
     )
+    _companion_parts(name)
 end
+_probability_kind(family) = _density_parts(family).suffix
 _hof_variant(spec, rhs::CanonicalExpr) = begin
     optional = get(spec, :optional_kwargs, ())
     isempty(optional) && return spec
@@ -747,13 +747,8 @@ expand_inline_or_trace(
     invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
 end
 # Where a custom `@lpxf` family's `<base><suffix>` companion would be bound.
-_family_companion_binding(family, suffix::Symbol) = begin
-    probability = lpxf_expr(family)
-    probability_name = string(nameof(probability))
-    probability_suffix = _probability_kind(family) === :lpdf ? "_lpdf" : "_lpmf"
-    base_name = probability_name[1:end-length(probability_suffix)]
-    (parentmodule(probability), Symbol(base_name, suffix))
-end
+_family_companion_binding(family, suffix::Symbol) =
+    (parentmodule(lpxf_expr(family)), Symbol(_density_parts(family).stem, suffix))
 _family_probability_companion(family, suffix::Symbol) = begin
     if parentmodule(family) === builtin && !(family isa CdfCapableBuiltinFamily)
         error(
@@ -901,7 +896,7 @@ for lpxf_rhs in (
     :categorical_lpmf, :categorical_logit_lpmf,
     :ordered_logistic_lpmf,
 )
-    base_rhs = Symbol(string(lpxf_rhs)[1:end-5])
+    base_rhs = _companion_parts(lpxf_rhs).stem
     rng_rhs = Symbol(base_rhs, "_rng")
     lpxfs_rhs = Symbol(lpxf_rhs, "s")
 

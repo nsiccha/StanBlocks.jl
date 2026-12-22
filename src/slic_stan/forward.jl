@@ -8342,7 +8342,7 @@ end
 # call — verified stanc-rejected; the dotted surface fails closed instead of
 # inheriting it.) The undotted call vectorizes natively, so it is the redirect.
 _reject_broadcast_call_density(f::Symbol) = begin
-    any(s -> endswith(string(f), s), ("_lpdf", "_lpmf", "_lupdf", "_lupmf", "_lcdf", "_lccdf", "_cdf", "_ccdf")) ||
+    occursin(r"_(lu?p[dm]f|l?c?cdf)$", string(f)) ||
         return nothing
     error(
         "SLIC: dotted call `", f, ".(...)` is not supported — the element loop would return ",

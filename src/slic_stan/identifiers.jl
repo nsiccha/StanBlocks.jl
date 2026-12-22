@@ -35,3 +35,14 @@ _stan_reference(name::Symbol) = begin
     root = _stan_identifier(Symbol(first(parts)))
     length(parts) == 1 ? root : Symbol(root, ".", last(parts))
 end
+
+# A sampling family's functions are its stem plus a suffix: the density `_lpdf` or
+# `_lpmf`, the pointwise densities `_lpdfs`/`_lpmfs`, the draw `_rng` and the CDFs.
+# `(; stem, suffix, kind)` of such a name, `nothing` for any other.
+_companion_parts(name) = begin
+    m = match(r"^(.+?)_(?:(lp[dm]f)|(lp[dm]fs)|(rng)|(l?c?cdf))$", string(name))
+    m === nothing && return nothing
+    i = findfirst(!isnothing, m.captures[2:end])
+    (; stem=Symbol(m[1]), suffix=Symbol(m[i + 1]), kind=(:density, :pointwise, :draw, :cdf)[i])
+end
+_is_density_name(name) = (parts = _companion_parts(name); parts !== nothing && parts.kind === :density)

@@ -2316,15 +2316,14 @@ function likelihood_expr end
 # A family's call refuses keywords its `~` does not consume (`_check_call_keywords`).
 _sampling_family(f) = false
 
-const _LPXF_SUFFIXES = ("_lpdf", "_lpmf", "_lcdf", "_lccdf")
+const _LPXF_SUFFIXES = (:lpdf, :lpmf, :lcdf, :lccdf)
 _lpxf_base(name::Symbol) = begin
-    s = string(name)
-    suffix_idx = findfirst(suf -> endswith(s, suf), _LPXF_SUFFIXES)
-    isnothing(suffix_idx) && error(
-        "@lpxf/@lhs: `$name` does not end in one of $(_LPXF_SUFFIXES). ",
+    parts = _companion_parts(name)
+    parts !== nothing && parts.suffix in _LPXF_SUFFIXES || error(
+        "@lpxf/@lhs: `$name` does not end in one of $(Symbol.(:_, _LPXF_SUFFIXES)). ",
         "Pass the `_lpdf`/`_lpmf`/`_lcdf`/`_lccdf` function name itself."
     )
-    Symbol(s[1:end-length(_LPXF_SUFFIXES[suffix_idx])])
+    parts.stem
 end
 
 lpxf_register(x::LineNumberNode; source=x) = x
