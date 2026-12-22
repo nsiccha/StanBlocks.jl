@@ -1081,15 +1081,7 @@ _is_value_iterable(x::StanExpr) =
     (stan_ndim(type(x)) >= 1 || center_type(type(x)) <: types.usertype)
 _is_value_iterable(::Any) = false
 
-function _fresh_value_index(info)
-    id = _next_inline_id(info)
-    vi = Symbol(:value_index__vi_, id)
-    while vi in keys(info)
-        id = _next_inline_id(info)
-        vi = Symbol(:value_index__vi_, id)
-    end
-    vi
-end
+_fresh_value_index(info) = _fresh_inline_name(:value_index__vi_, info)
 
 # Loop bound: `1:length(container)`. `length` dispatches per container type —
 # `num_elements(x)` for vectors/arrays, `cols(X)` / `num_elements(ends)` for the
@@ -1622,16 +1614,8 @@ end
 
 # Fresh, non-underscore-leading comprehension local names (`_is_trace_scratch_name`):
 # the result, and a ragged result's group lengths and ends.
-_comprehension_result_name(id, role=:result) = Symbol(:comprehension_, role, :__lc_, id)
-function _fresh_comprehension_result(info, role=:result)
-    id = _next_inline_id(info)
-    name = _comprehension_result_name(id, role)
-    while name in keys(info)
-        id = _next_inline_id(info)
-        name = _comprehension_result_name(id, role)
-    end
-    name
-end
+_fresh_comprehension_result(info, role=:result) =
+    _fresh_inline_name(Symbol(:comprehension_, role, :__lc_), info)
 # Output index for one dimension: the loop index for a `1:hi` range, else the
 # dense offset `(i - lo) + 1`.
 _result_index(emitted_idx, lo; info) = _is_literal_one(lo) ? emitted_idx :
@@ -2440,7 +2424,7 @@ _ragged_trivial_mem(_) = false
 # each operand (`exp_rv(x) + z .^ 2`).
 _ragged_recomputes_memory(_) = false
 _ragged_recomputes_memory(v::StanExpr) = begin
-    center_type(v) <: RaggedVector && _is_ragged_construction(v) || return false
+    center_type(v) <: RaggedVector && _is_construction(v) || return false
     record = _ragged_elementwise_record(v)
     record === nothing ? !_ragged_trivial_mem(_ragged_mem(v)) :
         any(_ragged_recomputes_memory, record.operands)
@@ -2533,7 +2517,7 @@ _forward_ragged_obs_broadcast!(name, rhs_raw; info) = begin
         CanonicalExpr(_ragged_gq_pin, gen),
         CanonicalExpr(_ragged_gq_pin, lik),
         :(for $gg in 1:length($name)
-              $gen[ragged_start($name.ends, $gg):ragged_end($name.ends, $gg)] =
+              $(_ragged_span(gen, :($name.ends), gg)) =
                   $(_ragged_group_marker(_ragged_group_draw, name, rhs_raw, gg))
               $lik[$gg] = $(_ragged_group_marker(_ragged_group_density, name, rhs_raw, gg))
           end),
@@ -2699,7 +2683,7 @@ _forward_unbound_ragged!(name, rhs, ragged; info) = begin
     outer = only(stan_size(ends))
     n = scalar_group ? outer : only(stan_size(backing))
     grouped = _ragged_group_rhs(expr(rhs), g)
-    index = scalar_group ? g : :(ragged_start($ends, $g):ragged_end($ends, $g))
+    index = scalar_group ? g : _ragged_range(ends, g)
     result = scalar_group ? mem : :(RaggedVector($mem, $ends))
     stmts = Any[
         :($mem::$ct[$n]),
@@ -4353,6 +4337,12 @@ _ragged_offset(start, i) = begin
     n = i isa Integer ? i : i isa StanExpr && expr(i) isa Integer ? expr(i) : nothing
     n === nothing ? :($start + $i - 1) : n == 1 ? start : :($start + $(n - 1))
 end
+# Group `i` of flat memory `mem` cut at `ends`, as syntax, and element (or setup
+# slice) `ix` of that group.
+_ragged_range(ends, i) = :(ragged_start($ends, $i):ragged_end($ends, $i))
+_ragged_span(mem, ends, i) = Expr(:ref, mem, _ragged_range(ends, i))
+_ragged_entry_index(ends, i, ix) = _ragged_offset(:(ragged_start($ends, $i)), ix)
+_ragged_entry(mem, ends, i, ix) = Expr(:ref, mem, _ragged_entry_index(ends, i, ix))
 # The parts of a ragged cell accessor `mem[ragged_start(ends, i):ragged_end(ends, i)]`
 # (`_plate_ragged_plan`), or `nothing` for any other accessor.
 _ragged_accessor_parts(a) = begin
@@ -4388,12 +4378,11 @@ _ragged_cell_index(entry, ix) = (stan_ndim(ix) == 0 && center_type(ix) <: types.
 _ragged_cell_element(entry, ix) = begin
     entry === nothing && return nothing
     parts = _ragged_accessor_parts(entry.accessor)
-    parts === nothing || return Expr(:ref, parts.mem, _ragged_offset(:(ragged_start($(parts.ends), $(parts.idx))), ix))
+    parts === nothing || return _ragged_entry(parts.mem, parts.ends, parts.idx, ix)
     _plate_is_entries_cell(entry.cell_type) || return nothing
     steps = _ragged_steps_accessor_parts(entry.accessor)
     steps === nothing && return nothing
-    k = _ragged_offset(:(ragged_start($(steps.groups), $(steps.idx))), ix)
-    Expr(:ref, steps.mem, :(ragged_start($(steps.ends), $k):ragged_end($(steps.ends), $k)))
+    _ragged_span(steps.mem, steps.ends, _ragged_entry_index(steps.groups, steps.idx, ix))
 end
 # `_ragged_cell_element`, canonicalised. The `::Expr` is load-bearing: on Julia
 # 1.10 a `canonical` call whose argument infers as `Union{Nothing, Expr}` was
@@ -4456,7 +4445,7 @@ _plate_ragged_plan(f, T::StanType, outer, idxs, taken; info, mem=f, idx=nothing)
     ends = _plate_fresh_name!(Symbol(mem, :__pl_end), taken; info)
     push!(taken, ends)
     idx = something(idx, only(idxs))
-    span = _plate_ragged_span(mem, ends, idx)
+    span = _ragged_span(mem, ends, idx)
     matrix || steps || return (; logical=f, cell_type=T, mem, lens, ends,
         size_expr=expr(stan_size(T)[1]), accessor=span, fill=span, shape=nothing)
     rows = _plate_fresh_name!(Symbol(mem, :__pl_rows), taken; info)
@@ -4483,8 +4472,6 @@ _plate_ragged_plan(f, T::StanType, outer, idxs, taken; info, mem=f, idx=nothing)
        accessor=:(to_matrix($span, $rows[$idx], $cols[$idx])), fill=span,
        shape=(; rows, cols, size_exprs=(nr, nc)))
 end
-_plate_ragged_span(mem, ends, idx) = :($mem[ragged_start($ends, $idx):ragged_end($ends, $idx)])
-_plate_ragged_span(plan, idx) = _plate_ragged_span(plan.mem, plan.ends, idx)
 # The transformed-data size tables of a ragged plan, and the statements that
 # fill them for cell `idx`.
 _plate_ragged_size_carriers(plan) = _plate_ragged_size_carriers(plan, plan.shape)
@@ -4753,11 +4740,10 @@ _plate_ragged_cell_bound_carrier!(plan, key, value, outer, idx; info, pending) =
         "plate: the `", key, "=` bound of `", plan.logical, "` depends on the cell and is ",
         "an integer array; write it as a real vector.")
     carrier = _slice_carrier_name(plan.mem, key; info)
-    lo, hi = :(ragged_start($(plan.ends), $idx)), :(ragged_end($(plan.ends), $idx))
     fill = stan_ndim(type(value)) == 0 ?
         :(rep_vector($(expr(value)), $(plan.size_expr))) : expr(value)
     loop = Expr(:for, Expr(:(=), idx, :(1:$outer)),
-        Expr(:block, :($carrier[$lo:$hi] = $fill)))
+        Expr(:block, :($(_ragged_span(carrier, plan.ends, idx)) = $fill)))
     for s in (Expr(:(::), carrier, :(vector[sum($(plan.lens))])), loop)
         emitted = forward!(canonical(s); info)
         pending !== nothing && push!(pending, emitted)
@@ -4909,7 +4895,7 @@ _plate_input_accessor(it, idxs, info) = begin
     # (builtin.jl), the same `mem[ragged_start(ends, k):ragged_end(ends, k)]` slice.
     haskey(T.info, :nested_ragged_group) && return Expr(:ref, it, idxs...)
     idx = only(idxs)
-    :($it.mem[ragged_start($it.ends, $idx):ragged_end($it.ends, $idx)])
+    _ragged_span(:($it.mem), :($it.ends), idx)
 end
 
 # Trace-time positional-length validation (snag slic-plate-with-94c68761). Every
@@ -5702,7 +5688,7 @@ end
 # only such names (its binding, declaration, fill or fill loop) is loop scratch:
 # each block copy whose statements read it recomputes it, as the annotated-loop
 # sugar's `tmp = …` (user decision `1rgglep`). Outside a plate they are unchanged.
-# LOCKSTEP: `_inline_local_name`, `_comprehension_result_name`.
+# LOCKSTEP: `_inline_local_name`, `_fresh_comprehension_result`.
 _inline_local_name(name, id) = Symbol(name, "__il_", id)
 _is_inline_local_name(s::Symbol) = occursin(r"__il_\d+$", String(s))
 _is_inline_local_name(_) = false
@@ -6277,7 +6263,7 @@ _forward_loop_core!(;
         elseif haskey(ragged_plans, rv)
             plan = ragged_plans[rv]
             # Traced in this scope, so it reads the loop index by its own name.
-            fill = _plate_ragged_span(plan, idxs[1])
+            fill = _ragged_span(plan.mem, plan.ends, idxs[1])
             push!(loop_body, plan.shape === nothing ? :($fill = $ret_cell) :
                 :($fill = to_vector($ret_cell)))
         else
@@ -6775,7 +6761,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
             (; stmt=:($g :: vector[sum($lens)]), owner=flat_owner, cons,
                marks=(; ragged_observation_ends=ends, ragged_observation_groups=nend)),
         ])
-        accessors[g] = _plate_ragged_span(g, ends, k)
+        accessors[g] = _ragged_span(g, ends, k)
         ragged[g] = (; lens, ends)
     end
     # First trace: bind the storage, and hand its declarations to the enclosing loop.
@@ -6807,7 +6793,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
     # rv_t, rv)`) still named the emit trace's last inner cell, whose size reads
     # the inner loop index (snag `return-two-per-r-eae6be9c`). At model scope the
     # root keeps naming a cell binding's whole storage, read after the outer loop.
-    span = :(ragged_start($nend, $e):ragged_end($nend, $e))
+    span = _ragged_range(nend, e)
     outer_view(g, T, f) = begin
         view_expr = haskey(ragged, g) ? :(NestedRaggedVector($g, $(ragged[g].ends), $nend)[$e]) :
             _plate_cell_shape(T, f) === :vector ? :($g[:, $span]) : :($g[$span])
@@ -6984,9 +6970,7 @@ _value_syms!(acc, x::Expr) = begin
     acc
 end
 # The flat-memory element of observed group `c` of nested-vector data `ys`.
-_ragged_element(ys, c, i, mem=:($ys.mem)) = Expr(:ref, mem, _ragged_offset(:(ragged_start($ys.ends, $c)), i))
-# The flat-memory span of vector `k` of nested-vector data `ys`.
-_ragged_span(ys, k, mem=:($ys.mem)) = Expr(:ref, mem, :(ragged_start($ys.ends, $k):ragged_end($ys.ends, $k)))
+_ragged_element(ys, c, i, mem=:($ys.mem)) = _ragged_entry(mem, :($ys.ends), c, i)
 # The flat form of observed element `o` (`_observed_scan_shadow`'s `obs_ref`) at
 # `step`, in `mem` (the data's own memory, or its shadow's): a scalar of group `c`
 # of nested-vector data; or a vector step, the data's vector `step` at top level
@@ -6994,8 +6978,8 @@ _ragged_span(ys, k, mem=:($ys.mem)) = Expr(:ref, mem, :(ragged_start($ys.ends, $
 # `ragged_start(ys.groups, c) + step - 1`.
 _observed_flat_ref(o, step, mem) =
     !o.vstep ? _ragged_element(o.name, only(o.cell), step, mem) :
-    isempty(o.cell) ? _ragged_span(o.name, step, mem) :
-    _ragged_span(o.name, _ragged_offset(:(ragged_start($(o.name).groups, $(only(o.cell)))), step), mem)
+    _ragged_span(mem, :($(o.name).ends), isempty(o.cell) ? step :
+        _ragged_entry_index(:($(o.name).groups), only(o.cell), step))
 # `ys.mem[k]`, the flat form an observed group element is rewritten to: `ys`.
 _ragged_mem_base(tl) =
     (tl isa Expr && tl.head === :ref && length(tl.args) == 2 && tl.args[1] isa Expr &&
@@ -7480,7 +7464,7 @@ _data_view(v::StanExpr) = begin
     qual(v) == :data || return nothing
     index(c) = c isa StanExpr && stan_ndim(c) == 0 && center_type(c) <: types.int
     named_data(b) = b isa StanExpr && expr(b) isa Symbol && qual(b) == :data
-    # Group `j` of three-level data `ys` (builtin.jl `_nested_ragged_group`): a
+    # Group `j` of three-level data `ys` (builtin.jl `_read_group`): a
     # RaggedVector construction that records `ys` and `j`.
     nr = _nested_ragged_record(v)
     if nr !== nothing

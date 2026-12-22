@@ -200,7 +200,7 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
         _plate_bind_local!(info, ms.obs, obsv[y])
     end
     flatk(o) = begin
-        o.ragged && return _ragged_offset(:(ragged_start($(o.name).ends, $(only(o.cell)))), o.step)
+        o.ragged && return _ragged_entry_index(:($(o.name).ends), only(o.cell), o.step)
         isempty(o.cell) || error(label, ": `", o.name, "` holds `missing` entries; a series read in ",
             "a plate cell is supported as nested vectors (`ys[p]`), not as a matrix column.")
         o.step

@@ -206,6 +206,11 @@ end
 _next_inline_id(info) = _next_trace_id!(info, :inline_counter)
 _next_closure_id(info) = _next_trace_id!(info, :closure_counter)
 _next_anon_id(context::TraceContext) = _next_trace_id!(context, :anon_counter)
+# `<stem><id>` for the next inline id whose name nothing in the trace binds.
+_fresh_inline_name(stem, info) = while true
+    name = Symbol(stem, _next_inline_id(info))
+    name in keys(info) || return name
+end
 
 stan_model(x::SlicModel; info=StanModel()) = _with_slic_read() do
     _stan_model(x; info)

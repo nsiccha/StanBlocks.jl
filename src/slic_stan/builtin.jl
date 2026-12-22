@@ -3381,12 +3381,22 @@ end
     ends   :: int[]
     groups :: int[]
 end
+# The columns / rows of a matrix as a container ("EachCol / EachRow" below).
+@usertype struct EachCol
+    X :: matrix
+end
+@usertype struct EachRow
+    X :: matrix
+end
+const _RaggedContainer = Union{RaggedVector,RaggedMatrix,NestedRaggedVector}
+const _MatrixView = Union{EachCol,EachRow}
+const _PairedContainer = Union{_RaggedContainer,_MatrixView}
 # Built-in usertypes get aliased into the `builtin` submodule so SLIC's
 # `_is_builtin_name` lookup picks them up at any user `@slic` site —
 # same convention used for `vector`/`real`/etc. above.
-@eval builtin const RaggedVector = $RaggedVector
-@eval builtin const RaggedMatrix = $RaggedMatrix
-@eval builtin const NestedRaggedVector = $NestedRaggedVector
+for T in Base.uniontypes(_PairedContainer)
+    @eval builtin const $(nameof(T)) = $T
+end
 
 # Ragged DATA (`Vector{Vector{<:Real}}`) → nominal `RaggedVector` at ingest, so it is a
 # first-class indexable container in ANY model body (`y[g]` slices to the g-th group
@@ -3624,55 +3634,72 @@ end
         to_vector(ragged_sum(mem, ends)) / n
 end
 
-# Constructors bind ragged StanExprs verbatim into `info` (mirrors the closure
-# verbatim-bind) so their component StanExprs survive, and emit no Stan
-# declaration (`nothing` → `forward!(::BlockExpr)` skips them).
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:RaggedVector}}; info) = begin
+# A container's constructor binds verbatim into `info` (mirrors the closure
+# verbatim-bind) so its component StanExprs survive, and emits no Stan
+# declaration (`nothing` → `forward!(::BlockExpr)` skips it).
+forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begin
     name, rhs = x.args
     name in keys(info) && _is_submodel_info(info) && return nothing
     name in keys(info) && error(
-        "RaggedVector: rebinding `$name` is not supported — a RaggedVector is a " *
-        "SLIC-side compile-time pairing of its (mem, ends) components."
-    )
+        nameof(center_type(rhs)), ": rebinding `", name, "` is not supported — it is a ",
+        "SLIC-side compile-time pairing of its components (",
+        join(keys(type(rhs).info.arg_types), ", "), ").")
     info[name] = rhs
     nothing
 end
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:RaggedMatrix}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error(
-        "RaggedMatrix: rebinding `$name` is not supported — a RaggedMatrix is a " *
-        "SLIC-side compile-time pairing of its (mem, ends, rows, cols) components."
-    )
-    info[name] = rhs
-    nothing
-end
-# Defensive: a ragged StanExpr must never be re-forwarded as a bare symbol
+# Defensive: a container StanExpr must never be re-forwarded as a bare symbol
 # (mirrors the closure `StanExpr{Symbol,...}` passthrough).
-forward!(x::StanExpr{Symbol,<:StanType{<:RaggedVector}}; info) = x
-forward!(x::StanExpr{Symbol,<:StanType{<:RaggedMatrix}}; info) = x
+forward!(x::StanExpr{Symbol,<:StanType{<:_PairedContainer}}; info) = x
 
-# A ragged StanExpr is a COMPILE-TIME CONSTRUCTION iff its `expr` is the
+# A container StanExpr is a COMPILE-TIME CONSTRUCTION iff its `expr` is the
 # constructor `CanonicalExpr` — the model-body case a verbatim-bind produces.
-# A ragged *parameter* inside a `@deffun` body is
+# A container *parameter* inside a `@deffun` body is
 # instead a bound Symbol and stays a real Stan tuple: the accessor hooks below
-# fire ONLY for constructions and fall through (to the tuple-representation UDFs
-# above) otherwise. This lets either ragged carrier be passed to a function
-# without losing its size info. Only the constructor counts: another call that
-# yields a ragged value, such as field `k` of a tuple that holds ragged values
-# (`getfield(t, k)`, from a sub-model's `return (; a = rv_a, rv)` kept per
-# cell), is bound like a Symbol, so `t.a.mem` reads `t.1.1`, not the tuple
+# fire ONLY for constructions, and a bound container reads through the
+# tuple-representation UDFs above (`_trace_container_read`). This lets a carrier be
+# passed to a function without losing its size info. Only the constructor counts:
+# another call that yields a container, such as field `k` of a tuple that holds
+# ragged values (`getfield(t, k)`, from a sub-model's `return (; a = rv_a, rv)` kept
+# per cell), is bound like a Symbol, so `t.a.mem` reads `t.1.1`, not the tuple
 # (snag `return-two-per-r-eae6be9c`).
-_is_ragged_construction(rv::StanExpr) = begin
-    e = expr(rv)
+_is_construction(c::StanExpr) = begin
+    e = expr(c)
     e isa CanonicalExpr || return false
     h = head(e)
-    h isa StanExpr && expr(h) isa Type && expr(h) <: Union{RaggedVector,RaggedMatrix,NestedRaggedVector}
+    h isa StanExpr && expr(h) isa Type && expr(h) <: _PairedContainer
 end
+_trace_container_read(x; info) = fold_shape_query(_trace_stan_expr(x, info))
 _ragged_mem(rv::StanExpr) = expr(rv).args[1]
 _ragged_ends(rv::StanExpr) = expr(rv).args[2]
-_ragged_rows(rv::StanExpr) = expr(rv).args[3]
-_ragged_cols(rv::StanExpr) = expr(rv).args[4]
+_view_matrix(v::StanExpr) = expr(v).args[1]
+# `rv.mem` / `rv.ends` / `EachCol(X).X` → the stored component; field access lowers
+# to `getfield(rv, position)`, resolved against the constructor arguments here.
+expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:_PairedContainer},<:StanExpr2{<:types.int}}}; info) =
+    _is_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : _trace_container_read(x; info)
+# `length(rv)` / `lastindex(rv)` → the number of groups, columns or rows, read off
+# one component.
+expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:_PairedContainer}}}; info) = begin
+    c = only(x.args)
+    _is_construction(c) ? _construction_length(c; info) : _trace_container_read(x; info)
+end
+_construction_length(rv::StanExpr2{<:RaggedVector}; info) = begin
+    nested = _nested_ragged_record(rv)
+    nested === nothing ? _trace_stan_call(length, _ragged_ends(rv); info) :
+        _trace_stan_call(builtin.ragged_length, nested.groups, nested.group; info)
+end
+_construction_length(rm::StanExpr2{<:RaggedMatrix}; info) = _trace_stan_call(length, _ragged_ends(rm); info)
+_construction_length(x::StanExpr2{<:NestedRaggedVector}; info) = _trace_stan_call(length, expr(x).args[3]; info)
+_construction_length(v::StanExpr2{<:EachCol}; info) = _trace_stan_call(builtin.cols, _view_matrix(v); info)
+_construction_length(v::StanExpr2{<:EachRow}; info) = _trace_stan_call(builtin.rows, _view_matrix(v); info)
+# `mem[start(tables…):stop(tables…)]`: one group of flat memory, cut at the offsets
+# `start` and `stop` read from the container's tables.
+_trace_group_span(mem, start, stop, tables...; info) = begin
+    lo = _trace_stan_call(start, tables...; info)
+    hi = _trace_stan_call(stop, tables...; info)
+    _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+end
+_trace_group(mem, ends, i; info) =
+    _trace_group_span(mem, builtin.ragged_start, builtin.ragged_end, ends, i; info)
 
 # Distribution arguments in a compiler-owned ragged prior loop are mapped only
 # when their carrier is itself ragged. This keeps shared scalar/dense arguments
@@ -3692,9 +3719,7 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(_ragged_group_arg)}; info) = begi
         # distribution arguments because auto-indexing them would be ambiguous.
         mem = forward!(CanonicalExpr(Base.getfield, arg, 1); info)
         ends = forward!(CanonicalExpr(Base.getfield, arg, 2); info)
-        lo = _trace_stan_call(builtin.ragged_start, ends, g; info)
-        hi = _trace_stan_call(builtin.ragged_end, ends, g; info)
-        _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+        _trace_group(mem, ends, g; info)
     else
         arg
     end
@@ -3896,11 +3921,7 @@ _bind_ragged_draw(draws, fname; info) = begin
         "`", fname, "` on a RaggedVector draws every group into one memory vector, which ",
         "needs a statement to bind it to; call it on the right of an assignment."
     )
-    id = _next_inline_id(info)
-    name = Symbol(:ragged_draw__, id)
-    while name in keys(info)
-        id = _next_inline_id(info); name = Symbol(:ragged_draw__, id)
-    end
+    name = _fresh_inline_name(:ragged_draw__, info)
     push!(pending, forward!(CanonicalExpr(:(=), name, draws); info))
     info[name]
 end
@@ -3988,11 +4009,7 @@ end
 _hoist_index(val, stem; info) = begin
     pending = _get_inline_pending(info)
     (pending === nothing || _plate_context(info) !== nothing) && return val
-    id = _next_inline_id(info)
-    name = Symbol(stem, id)
-    while name in keys(info)
-        id = _next_inline_id(info); name = Symbol(stem, id)
-    end
+    name = _fresh_inline_name(stem, info)
     push!(pending, forward!(CanonicalExpr(:(=), name, val); info))
     info[name] = remake(info[name]; index_hoist=true)
     info[name]
@@ -4000,9 +4017,7 @@ end
 # A ragged value indexed by a boolean mask selects groups like the integer indices
 # `findall(mask)`. Breaks the tie between the mask hook above and the ragged
 # getindex hooks below.
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedVector},<:StanExpr2{<:types.bool}}}; info) =
-    _getindex_bool_mask(x; info)
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedMatrix},<:StanExpr2{<:types.bool}}}; info) =
+expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_RaggedContainer},<:StanExpr2{<:types.bool}}}; info) =
     _getindex_bool_mask(x; info)
 
 # `rv[idx]` with an integer array or a range selects GROUPS, as Julia's `vv[idx]`
@@ -4028,34 +4043,44 @@ _ragged_select(rv, idx; info) = begin
     (; idx, mem, ends=sel_ends)
 end
 
+_select_groups(rv::StanExpr2{<:RaggedVector}, idx; info) = begin
+    sel = _ragged_select(rv, idx; info)
+    forward!(CanonicalExpr(RaggedVector, sel.mem, sel.ends); info)
+end
+_select_groups(rm::StanExpr2{<:RaggedMatrix}, idx; info) = begin
+    sel = _ragged_select(rm, idx; info)
+    rows = forward!(CanonicalExpr(getindex, _ragged_field(rm, 3; info), sel.idx); info)
+    cols = forward!(CanonicalExpr(getindex, _ragged_field(rm, 4; info), sel.idx); info)
+    forward!(CanonicalExpr(RaggedMatrix, sel.mem, sel.ends, rows, cols); info)
+end
+
+# `rv[i]` reads one group (`_read_group`), before `tracetype`, so a construction
+# never needs a tuple-taking UDF or a materialised tuple. A container whose groups
+# only its bound tuple holds reads through the `getindex_<container>` UDF.
+expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_RaggedContainer},<:StanExpr2{<:types.int}}}; info) = begin
+    rv, i = x.args
+    _is_group_selection(i) && return _select_groups(rv, i; info)
+    group = _read_group(rv, i; info)
+    group === nothing ? _trace_container_read(x; info) : group
+end
 # `rv[i]` → `mem[ragged_start(ends, i):ragged_end(ends, i)]` (a parameter vector
-# sliced by data bounds). Intercepts before `tracetype`, so a construction never
-# needs a tuple-taking UDF or a materialised tuple.
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    if _is_group_selection(x.args[2])
-        sel = _ragged_select(x.args...; info)
-        forward!(CanonicalExpr(RaggedVector, sel.mem, sel.ends); info)
-    elseif _is_ragged_construction(x.args[1])
-        rv, i = x.args
-        record = _ragged_elementwise_record(rv)
-        record === nothing || return _ragged_elementwise_group(record, i; info)
-        nested = _nested_ragged_record(rv)
-        nested === nothing || return forward!(CanonicalExpr(getindex,
-            CanonicalExpr(RaggedVector, nested.mem, nested.ends), _nested_ragged_inner(nested, i; info)); info)
-        ends = _ragged_ends(rv)
-        lo = _trace_stan_call(builtin.ragged_start, ends, i; info)
-        hi = _trace_stan_call(builtin.ragged_end, ends, i; info)
-        _trace_stan_call(getindex, _ragged_mem(rv), _trace_stan_call(Colon(), lo, hi; info); info)
-    else
-        fold_shape_query(_trace_stan_expr(x, info))
-    end
+# sliced by data bounds).
+_read_group(rv::StanExpr2{<:RaggedVector}, i; info) = begin
+    _is_construction(rv) || return nothing
+    record = _ragged_elementwise_record(rv)
+    record === nothing || return _ragged_elementwise_group(record, i; info)
+    nested = _nested_ragged_record(rv)
+    nested === nothing || return forward!(CanonicalExpr(getindex,
+        CanonicalExpr(RaggedVector, nested.mem, nested.ends), _nested_ragged_inner(nested, i; info)); info)
+    _trace_group(_ragged_mem(rv), _ragged_ends(rv), i; info)
+end
 # `as_matrix(rv)` on a ragged CONSTRUCTION → lower to the 2-arg `as_matrix(mem, ends)`
 # impl on the bare components, so the `matrix[ragged_length(ends,1), n]` result size
 # references the DATA `ends` symbol directly (never the param-containing tuple, which
 # stanc rejects in a size declaration). The runtime uniform-width `reject` lives in
 # that impl. Snag plate-return-tup-5c3fa1c8.
 expand_inline_or_trace(x::CanonicalExpr{typeof(as_matrix),<:Tuple{<:StanExpr2{<:RaggedVector}}}; info) =
-    if _is_ragged_construction(x.args[1])
+    if _is_construction(x.args[1])
         rv = x.args[1]
         _trace_stan_call(builtin.as_matrix, _ragged_mem(rv), _ragged_ends(rv); info)
     else
@@ -4070,26 +4095,11 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(as_matrix),<:Tuple{<:StanExpr2{<:
 # (integer matrix data, snag pass-a-vector-ma-b68fc7c9). A bound real RaggedMatrix (a
 # data tuple, a `@deffun` argument) reads through the `getindex_RaggedMatrix` UDF; a
 # bound integer one is sliced inline here, because that UDF returns a real `matrix`.
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:RaggedMatrix},<:StanExpr2{<:types.int}}}; info) =
-    if _is_group_selection(x.args[2])
-        rm = x.args[1]
-        sel = _ragged_select(rm, x.args[2]; info)
-        rows = forward!(CanonicalExpr(getindex, _ragged_field(rm, 3; info), sel.idx); info)
-        cols = forward!(CanonicalExpr(getindex, _ragged_field(rm, 4; info), sel.idx); info)
-        forward!(CanonicalExpr(RaggedMatrix, sel.mem, sel.ends, rows, cols); info)
-    elseif _is_ragged_construction(x.args[1])
-        rv, i = x.args
-        _ragged_matrix_group(_ragged_mem(rv), _ragged_ends(rv), _ragged_rows(rv), _ragged_cols(rv), i; info)
-    elseif _ragged_int_memory(x.args[1])
-        rv, i = x.args
-        _ragged_matrix_group((_ragged_field(rv, k; info) for k in 1:4)..., i; info)
-    else
-        fold_shape_query(_trace_stan_expr(x, info))
-    end
+_read_group(rm::StanExpr2{<:RaggedMatrix}, i; info) =
+    _is_construction(rm) || _ragged_int_memory(rm) ?
+        _ragged_matrix_group((_ragged_field(rm, k; info) for k in 1:4)..., i; info) : nothing
 _ragged_matrix_group(mem, ends, rows, cols, i; info) = begin
-    lo = _trace_stan_call(builtin.ragged_start, ends, i; info)
-    hi = _trace_stan_call(builtin.ragged_end, ends, i; info)
-    slice = _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+    slice = _trace_group(mem, ends, i; info)
     nr = _trace_stan_call(getindex, rows, i; info)
     nc = _trace_stan_call(getindex, cols, i; info)
     f = center_type(type(slice)) <: types.int ? builtin.reshape : builtin.to_matrix
@@ -4133,23 +4143,6 @@ expand_inline_or_trace(x::CanonicalExpr{<:_ScalarMinMax,<:Tuple{<:StanExpr2{<:ty
     isnothing(inline_body(x)) && !all(a -> center_type(a) <: types.int, x.args) ?
         forward!(CanonicalExpr(_fminmax(head(x)), x.args...); info) :
         invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
-# `length(rv)` / `lastindex(rv)` → number of groups = `num_elements(ends)`.
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:RaggedVector}}}; info) = begin
-    rv = only(x.args)
-    _is_ragged_construction(rv) || return fold_shape_query(_trace_stan_expr(x, info))
-    nested = _nested_ragged_record(rv)
-    nested === nothing || return _trace_stan_call(builtin.ragged_length, nested.groups, nested.group; info)
-    _trace_stan_call(length, _ragged_ends(rv); info)
-end
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:RaggedMatrix}}}; info) =
-    _is_ragged_construction(x.args[1]) ? _trace_stan_call(length, _ragged_ends(x.args[1]); info) : fold_shape_query(_trace_stan_expr(x, info))
-# `rv.mem` / `rv.ends` (and the matrix shape fields) → the stored component;
-# field access lowers to `getfield(rv, position)`, resolved against the
-# constructor arguments here.
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:RaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    _is_ragged_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:RaggedMatrix},<:StanExpr2{<:types.int}}}; info) =
-    _is_ragged_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
 
 # --- NestedRaggedVector: a vector of RaggedVectors ----------------------------
 # `x[e]` is outer group `e` as a RaggedVector construction: its memory is the flat
@@ -4159,13 +4152,10 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr
 # records `(x, e)`, so a read of one inner vector or of the group's length goes to
 # `x`'s own tables instead of rebuilding the shifted ends. `x[idx]` selects outer
 # groups as Julia's `vvv[idx]` does.
-_nested_ragged_field(x, i; info) = forward!(CanonicalExpr(Base.getfield, x, i); info)
 _nested_ragged_record(rv) = get(type(rv).info, :nested_ragged_group, nothing)
-_nested_ragged_group(x, e; info) = begin
-    mem, ends, groups = (_nested_ragged_field(x, k; info) for k in 1:3)
-    lo = _trace_stan_call(builtin.nested_ragged_start, ends, groups, e; info)
-    hi = _trace_stan_call(builtin.nested_ragged_end, ends, groups, e; info)
-    span = _trace_stan_call(getindex, mem, _trace_stan_call(Colon(), lo, hi; info); info)
+_read_group(x::StanExpr2{<:NestedRaggedVector}, e; info) = begin
+    mem, ends, groups = (_ragged_field(x, k; info) for k in 1:3)
+    span = _trace_group_span(mem, builtin.nested_ragged_start, builtin.nested_ragged_end, ends, groups, e; info)
     inner = _trace_stan_call(builtin.nested_ragged_ends, ends, groups, e; info)
     rv = forward!(CanonicalExpr(RaggedVector, span, inner); info)
     remake(rv; nested_ragged_group=(; mem, ends, groups, group=e))
@@ -4176,8 +4166,8 @@ _nested_ragged_inner(record, s; info) = begin
     expr(s) isa Integer || return _trace_stan_call(+, lo, _trace_stan_call(-, s, 1; info); info)
     expr(s) == 1 ? lo : _trace_stan_call(+, lo, expr(s) - 1; info)
 end
-_nested_ragged_select(x, idx; info) = begin
-    mem, ends, groups = (_nested_ragged_field(x, k; info) for k in 1:3)
+_select_groups(x::StanExpr2{<:NestedRaggedVector}, idx; info) = begin
+    mem, ends, groups = (_ragged_field(x, k; info) for k in 1:3)
     idx = _index_array(idx; info)
     # The innermost vectors of the selected groups, in order; then their entries.
     inner = _hoist_index(_trace_stan_call(builtin.ragged_select_index, groups, idx; info), :ragged_select_index_; info)
@@ -4187,25 +4177,6 @@ _nested_ragged_select(x, idx; info) = begin
     sel_mem = forward!(CanonicalExpr(getindex, mem, sel_index); info)
     forward!(CanonicalExpr(NestedRaggedVector, sel_mem, sel_ends, sel_groups); info)
 end
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:NestedRaggedVector},<:StanExpr2{<:types.bool}}}; info) =
-    _getindex_bool_mask(x; info)
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:NestedRaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    _is_group_selection(x.args[2]) ? _nested_ragged_select(x.args...; info) : _nested_ragged_group(x.args...; info)
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:NestedRaggedVector}}}; info) =
-    _is_ragged_construction(x.args[1]) ? _trace_stan_call(length, expr(x.args[1]).args[3]; info) : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:NestedRaggedVector},<:StanExpr2{<:types.int}}}; info) =
-    _is_ragged_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:NestedRaggedVector}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error(
-        "NestedRaggedVector: rebinding `$name` is not supported — a NestedRaggedVector is a " *
-        "SLIC-side compile-time pairing of its (mem, ends, groups) components."
-    )
-    info[name] = rhs
-    nothing
-end
-forward!(x::StanExpr{Symbol,<:StanType{<:NestedRaggedVector}}; info) = x
 
 # --- Per-element reads of a ragged group --------------------------------------
 # Snag scan-per-step-re-621a8f94 (reported by BRM). A plate cell sees a ragged
@@ -4247,7 +4218,7 @@ _ragged_bound_group(x; info) = begin
     e = _traced_call(x, getindex, 2)
     e === nothing && return nothing
     rv, g = e.args
-    (rv isa StanExpr2{<:RaggedVector} && !_is_ragged_construction(rv)) || return nothing
+    (rv isa StanExpr2{<:RaggedVector} && !_is_construction(rv)) || return nothing
     (; mem=_ragged_field(rv, 1; info), ends=_ragged_field(rv, 2; info), group=g)
 end
 _ragged_group(x; info) = something(_ragged_slice_group(x; info), _ragged_bound_group(x; info), Some(nothing))
@@ -4315,10 +4286,9 @@ end
         i
     end
 end
-_is_ragged_vector_operand(a) = a isa StanExpr && center_type(a) <: RaggedVector
 _is_ragged_arithmetic_scalar(a) = a isa StanExpr && _is_numeric_scalar(type(a))
 _ragged_arithmetic_form(f, args) = begin
-    all(a -> _is_ragged_vector_operand(a) || _is_ragged_arithmetic_scalar(a), args) || return false
+    all(a -> _is_ragged_value(a) || _is_ragged_arithmetic_scalar(a), args) || return false
     n = length(args)
     f === (-) && n == 1 && return true
     n == 2 || return false
@@ -4335,12 +4305,11 @@ _ragged_group_ends(rv; info) = begin
     record = _ragged_elementwise_record(rv)
     record === nothing ? _ragged_field(rv, 2; info) : record.group_ends
 end
-_same_ragged_ends(a, b) = sprint(show, a) == sprint(show, b)
 _ragged_common_ends(rvs; info) = begin
     ends = map(rv -> _ragged_field(rv, 2; info), rvs)
     length(ends) == 1 && return only(ends)
     a, b = ends
-    _same_ragged_ends(a, b) && return a
+    _same_rendering(a, b) && return a
     hasvalue(a) && hasvalue(b) && getvalue(a) != getvalue(b) && error(
         "RaggedVector arithmetic: the operands have different group ends (`", a, "` = ",
         getvalue(a), ", `", b, "` = ", getvalue(b), "). Elementwise arithmetic between two ",
@@ -4350,15 +4319,15 @@ _ragged_common_ends(rvs; info) = begin
     _trace_stan_call(builtin.ragged_common_ends, a, b; info)
 end
 _lower_ragged_arithmetic(x::CanonicalExpr; info) = begin
-    any(_is_ragged_vector_operand, x.args) || return nothing
+    any(_is_ragged_value, x.args) || return nothing
     f = head(x)
     # `a + b + rv` / `a * b * rv` arrive n-ary: fold left into binary steps.
     (f === (+) || f === (*)) && length(x.args) > 2 && return forward!(
         CanonicalExpr(f, CanonicalExpr(f, x.args[1], x.args[2]), x.args[3:end]...); info,
     )
     _ragged_arithmetic_form(f, x.args) || return nothing
-    rvs = filter(_is_ragged_vector_operand, collect(x.args))
-    mems = map(a -> _is_ragged_vector_operand(a) ? _ragged_field(a, 1; info) : a, x.args)
+    rvs = filter(_is_ragged_value, collect(x.args))
+    mems = map(a -> _is_ragged_value(a) ? _ragged_field(a, 1; info) : a, x.args)
     mem = forward!(CanonicalExpr(f, mems...); info)
     ends = _ragged_common_ends(rvs; info)
     rv = forward!(CanonicalExpr(RaggedVector, mem, ends); info)
@@ -4369,9 +4338,9 @@ end
 # Group `g` of an arithmetic result: the same arithmetic over each operand's group.
 _ragged_elementwise_group(record, g; info) = begin
     slices = map(record.operands) do a
-        _is_ragged_vector_operand(a) || return a
+        _is_ragged_value(a) || return a
         ends = _ragged_group_ends(a; info)
-        ag = _same_ragged_ends(ends, record.group_ends) ? g :
+        ag = _same_rendering(ends, record.group_ends) ? g :
             _trace_stan_call(builtin.ragged_matched_group, record.group_ends, ends, g; info)
         forward!(CanonicalExpr(getindex, a, ag); info)
     end
@@ -4385,15 +4354,6 @@ end
 # Like RaggedVector, a construction is a COMPILE-TIME view (verbatim-bound, emitting
 # no wrapper tuple): `[j]` lowers directly to Stan's native `col(X, j)` / `row(X, i)`,
 # `length` to `cols(X)` / `rows(X)`.
-@usertype struct EachCol
-    X :: matrix
-end
-@usertype struct EachRow
-    X :: matrix
-end
-@eval builtin const EachCol = $EachCol
-@eval builtin const EachRow = $EachRow
-
 # Accessors for a bound view (a @deffun / submodel param), rather than a
 # construction. Its single matrix field is transparent in emitted Stan.
 @deffun begin
@@ -4411,45 +4371,13 @@ end
     Base.getindex(er::EachRow, i::int)::row_vector[cols(er.X)] = row(er.X, i)
 end
 
-# Constructions bind verbatim (mirrors RaggedVector), emitting no Stan statement.
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:EachCol}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error("EachCol: rebinding `$name` is not supported — it is a compile-time view of a matrix.")
-    info[name] = rhs
-    nothing
-end
-forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:EachRow}}; info) = begin
-    name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
-    name in keys(info) && error("EachRow: rebinding `$name` is not supported — it is a compile-time view of a matrix.")
-    info[name] = rhs
-    nothing
-end
-forward!(x::StanExpr{Symbol,<:StanType{<:EachCol}}; info) = x
-forward!(x::StanExpr{Symbol,<:StanType{<:EachRow}}; info) = x
-
-# A function returning a view is a call too, but its first argument need not
-# be the backing matrix. Only an actual view constructor can be peeled here.
-_is_view_construction(v::StanExpr) =
-    expr(v) isa CanonicalExpr{<:StanExpr2{<:types.tokenof{<:Union{EachCol,EachRow}}}}
-_view_mat(v::StanExpr) = expr(v).args[1]
-
 # `EachCol(X)[j]` → `col(X, j)`; `EachRow(X)[i]` → `row(X, i)` (construction case).
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:EachCol},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.col, _view_mat(x.args[1]), x.args[2]; info) : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:EachRow},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.row, _view_mat(x.args[1]), x.args[2]; info) : fold_shape_query(_trace_stan_expr(x, info))
-# `length(EachCol(X))` / `lastindex` → `cols(X)`; EachRow → `rows(X)`.
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:EachCol}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.cols, _view_mat(x.args[1]); info) : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:EachRow}}}; info) =
-    _is_view_construction(x.args[1]) ? _trace_stan_call(builtin.rows, _view_mat(x.args[1]); info) : fold_shape_query(_trace_stan_expr(x, info))
-# `EachCol(X).X` / `EachRow(X).X` → the captured matrix (construction case).
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:EachCol},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
-expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:EachRow},<:StanExpr2{<:types.int}}}; info) =
-    _is_view_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : fold_shape_query(_trace_stan_expr(x, info))
+_view_read(::StanExpr2{<:EachCol}) = builtin.col
+_view_read(::StanExpr2{<:EachRow}) = builtin.row
+expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_MatrixView},<:StanExpr2{<:types.int}}}; info) = begin
+    v, i = x.args
+    _is_construction(v) ? _trace_stan_call(_view_read(v), _view_matrix(v), i; info) : _trace_container_read(x; info)
+end
 
 # --- Sized-token rng overloads (generated via @eval @deffun) -----------------
 # gq `x::T[n] ~ dist(args...)` synthesizes `dist_rng(T[n], args...)` which
