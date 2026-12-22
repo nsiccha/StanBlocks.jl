@@ -641,17 +641,6 @@ import Statistics
     "Draw from the base distribution; likelihood weights do not change its predictive distribution."
     weighted_rng(family, weight, args...) =
         predictive(family, args...)
-    # Sized forms forward the token to the base family's own companion, so they
-    # inherit that family's guard — no guard here (audit todo 19n8abc).
-    "Draw from the base distribution; likelihood weights do not change its predictive distribution."
-    weighted_rng(real[n], family, weight, args...) =
-        predictive(family, real[n], args...)
-    "Draw from the base distribution; likelihood weights do not change its predictive distribution."
-    weighted_rng(vector[n], family, weight, args...) =
-        predictive(family, vector[n], args...)
-    "Draw from the base distribution; likelihood weights do not change its predictive distribution."
-    weighted_rng(int[n], family, weight, args...) =
-        predictive(family, int[n], args...)
 
     # Mathematical truncation (`truncated`) ---------------------------------
     # Public optional kwargs select one of these lower/upper/two-sided
@@ -674,24 +663,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval over observations."
-    lower_conditioning_lpdf(y::anything[n], family, lo, args...)::real =
-        sum(lower_conditioning_lpdfs(y, family, lo, args...))
-    "Sum the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval over observations."
-    lower_conditioning_lpmf(y::anything[n], family, lo, args...)::real =
-        sum(lower_conditioning_lpmfs(y, family, lo, args...))
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpdfs(y::real, family, lo, args...) =
-        lower_conditioning_lpdf(y, family, lo, args...)
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpmfs(y::int, family, lo, args...) =
-        lower_conditioning_lpmf(y, family, lo, args...)
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpdfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_conditioning_lpdf, y, family, lo, args...)
-    "Return the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval for each observation."
-    lower_conditioning_lpmfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_conditioning_lpmf, y, family, lo, args...)
     # A truncated draw redraws the base family until it lands in range, then,
     # after 100 misses, inverts the base CDF on the range (`*_inverse_rng`
     # below). The mixture is exact: a redraw that lands is a draw from the
@@ -711,21 +682,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_cell_rng(dummy, family, lo, args...) =
-        lower_conditioning_rng(family, lo, args...)
-    # `jbroadcasted` emits an explicit `for i in 1:n` loop of scalar cell draws,
-    # so an empty token runs zero iterations — no guard, here or in the five
-    # sibling HOF families below, which share this shape (todo 19n8abc).
-    "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_rng(vector[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_conditioning_cell_rng, rep_vector(0., n), family, lo, args...)
-    "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_rng(real[n], family, lo, args...)::real[n] =
-        to_array_1d(jbroadcasted(lower_conditioning_cell_rng, rep_vector(0., n), family, lo, args...))
-    "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."
-    lower_conditioning_rng(int[n], family, lo, args...) =
-        jbroadcasted(lower_conditioning_cell_rng, rep_array(0, n), family, lo, args...)
 
     "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval."
     upper_conditioning_lpdf(y::real, family, hi, args...)::real = begin
@@ -745,24 +701,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval over observations."
-    upper_conditioning_lpdf(y::anything[n], family, hi, args...)::real =
-        sum(upper_conditioning_lpdfs(y, family, hi, args...))
-    "Sum the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval over observations."
-    upper_conditioning_lpmf(y::anything[n], family, hi, args...)::real =
-        sum(upper_conditioning_lpmfs(y, family, hi, args...))
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpdfs(y::real, family, hi, args...) =
-        upper_conditioning_lpdf(y, family, hi, args...)
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpmfs(y::int, family, hi, args...) =
-        upper_conditioning_lpmf(y, family, hi, args...)
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpdfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_conditioning_lpdf, y, family, hi, args...)
-    "Return the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval for each observation."
-    upper_conditioning_lpmfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_conditioning_lpmf, y, family, hi, args...)
     "Draw from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
     upper_conditioning_rng(family, hi, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -778,18 +716,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_cell_rng(dummy, family, hi, args...) =
-        upper_conditioning_rng(family, hi, args...)
-    "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_rng(vector[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_conditioning_cell_rng, rep_vector(0., n), family, hi, args...)
-    "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_rng(real[n], family, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(upper_conditioning_cell_rng, rep_vector(0., n), family, hi, args...))
-    "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    upper_conditioning_rng(int[n], family, hi, args...) =
-        jbroadcasted(upper_conditioning_cell_rng, rep_array(0, n), family, hi, args...)
 
     # Two-sided inclusive truncation.
     "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval."
@@ -824,24 +750,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval over observations."
-    conditioning_lpdf(y::anything[n], family, lo, hi, args...)::real =
-        sum(conditioning_lpdfs(y, family, lo, hi, args...))
-    "Sum the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval over observations."
-    conditioning_lpmf(y::anything[n], family, lo, hi, args...)::real =
-        sum(conditioning_lpmfs(y, family, lo, hi, args...))
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpdfs(y::real, family, lo, hi, args...) =
-        conditioning_lpdf(y, family, lo, hi, args...)
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpmfs(y::int, family, lo, hi, args...) =
-        conditioning_lpmf(y, family, lo, hi, args...)
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpdfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(conditioning_lpdf, y, family, lo, hi, args...)
-    "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval for each observation."
-    conditioning_lpmfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(conditioning_lpmf, y, family, lo, hi, args...)
     "Return 1 when x lies outside the inclusive interval [lo, hi], and 0 otherwise."
     conditioning_outside(x, lo, hi)::int = begin
         rv::int[1]
@@ -1062,18 +970,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_cell_rng(dummy, family, lo, hi, args...) =
-        conditioning_rng(family, lo, hi, args...)
-    "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_rng(vector[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(conditioning_cell_rng, rep_vector(0., n), family, lo, hi, args...)
-    "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_rng(real[n], family, lo, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(conditioning_cell_rng, rep_vector(0., n), family, lo, hi, args...))
-    "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."
-    conditioning_rng(int[n], family, lo, hi, args...)::int[n] =
-        jbroadcasted(conditioning_cell_rng, rep_array(0, n), family, lo, hi, args...)
 
     # Ordered re-draw by rejection (`_ordered_rejection`, passes.jl) ---------
     # `rng` is a family's resolved vector draw. Stan's `ordered` check is strict,
@@ -1133,24 +1029,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits over observations."
-    lower_clamping_lpdf(y::anything[n], family, lo, args...)::real =
-        sum(lower_clamping_lpdfs(y, family, lo, args...))
-    "Sum the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits over observations."
-    lower_clamping_lpmf(y::anything[n], family, lo, args...)::real =
-        sum(lower_clamping_lpmfs(y, family, lo, args...))
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpdfs(y::real, family, lo, args...) =
-        lower_clamping_lpdf(y, family, lo, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpmfs(y::int, family, lo, args...) =
-        lower_clamping_lpmf(y, family, lo, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpdfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_clamping_lpdf, y, family, lo, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits for each observation."
-    lower_clamping_lpmfs(y::anything[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_clamping_lpmf, y, family, lo, args...)
     "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
     lower_clamping_rng(family, lo, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -1160,18 +1038,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_cell_rng(dummy, family, lo, args...) =
-        lower_clamping_rng(family, lo, args...)
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_rng(vector[n], family, lo, args...)::vector[n] =
-        jbroadcasted(lower_clamping_cell_rng, rep_vector(0., n), family, lo, args...)
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_rng(real[n], family, lo, args...)::real[n] =
-        to_array_1d(jbroadcasted(lower_clamping_cell_rng, rep_vector(0., n), family, lo, args...))
-    "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."
-    lower_clamping_rng(int[n], family, lo, args...) =
-        jbroadcasted(lower_clamping_cell_rng, rep_array(0, n), family, lo, args...)
 
     "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits."
     upper_clamping_lpdf(y::real, family, hi, args...)::real = begin
@@ -1199,24 +1065,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    upper_clamping_lpdf(y::anything[n], family, hi, args...)::real =
-        sum(upper_clamping_lpdfs(y, family, hi, args...))
-    "Sum the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    upper_clamping_lpmf(y::anything[n], family, hi, args...)::real =
-        sum(upper_clamping_lpmfs(y, family, hi, args...))
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpdfs(y::real, family, hi, args...) =
-        upper_clamping_lpdf(y, family, hi, args...)
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpmfs(y::int, family, hi, args...) =
-        upper_clamping_lpmf(y, family, hi, args...)
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpdfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_clamping_lpdf, y, family, hi, args...)
-    "Return the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    upper_clamping_lpmfs(y::anything[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_clamping_lpmf, y, family, hi, args...)
     "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
     upper_clamping_rng(family, hi, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -1226,18 +1074,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_cell_rng(dummy, family, hi, args...) =
-        upper_clamping_rng(family, hi, args...)
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_rng(vector[n], family, hi, args...)::vector[n] =
-        jbroadcasted(upper_clamping_cell_rng, rep_vector(0., n), family, hi, args...)
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_rng(real[n], family, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(upper_clamping_cell_rng, rep_vector(0., n), family, hi, args...))
-    "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."
-    upper_clamping_rng(int[n], family, hi, args...) =
-        jbroadcasted(upper_clamping_cell_rng, rep_array(0, n), family, hi, args...)
 
     # Two-sided censoring.
     "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits."
@@ -1284,24 +1120,6 @@ import Statistics
         end
         rv[1]
     end
-    "Sum the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    clamping_lpdf(y::anything[n], family, lo, hi, args...)::real =
-        sum(clamping_lpdfs(y, family, lo, hi, args...))
-    "Sum the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits over observations."
-    clamping_lpmf(y::anything[n], family, lo, hi, args...)::real =
-        sum(clamping_lpmfs(y, family, lo, hi, args...))
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpdfs(y::real, family, lo, hi, args...) =
-        clamping_lpdf(y, family, lo, hi, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpmfs(y::int, family, lo, hi, args...) =
-        clamping_lpmf(y, family, lo, hi, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpdfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(clamping_lpdf, y, family, lo, hi, args...)
-    "Return the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits for each observation."
-    clamping_lpmfs(y::anything[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(clamping_lpmf, y, family, lo, hi, args...)
     "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
     clamping_rng(family, lo, hi, args...) = begin
         draw::typeof(predictive(family, args...))[1]
@@ -1315,18 +1133,6 @@ import Statistics
         end
         draw[1]
     end
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_cell_rng(dummy, family, lo, hi, args...) =
-        clamping_rng(family, lo, hi, args...)
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_rng(vector[n], family, lo, hi, args...)::vector[n] =
-        jbroadcasted(clamping_cell_rng, rep_vector(0., n), family, lo, hi, args...)
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_rng(real[n], family, lo, hi, args...)::real[n] =
-        to_array_1d(jbroadcasted(clamping_cell_rng, rep_vector(0., n), family, lo, hi, args...))
-    "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."
-    clamping_rng(int[n], family, lo, hi, args...)::int[n] =
-        jbroadcasted(clamping_cell_rng, rep_array(0, n), family, lo, hi, args...)
 
     # Genuine interval evidence: latent value is known only to lie in
     # `(lower, upper]`. The observed marker drives shape; predictive draws stay
@@ -1387,17 +1193,6 @@ import Statistics
     "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
     interval_evidence_impl_rng(family, lo, hi, args...) =
         predictive(family, args...)
-    # Sized forms forward the token to the base family's own companion — same
-    # inherited-guard posture as `weighted_rng` above (todo 19n8abc).
-    "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
-    interval_evidence_impl_rng(real[n], family, lo, hi, args...) =
-        predictive(family, real[n], args...)
-    "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
-    interval_evidence_impl_rng(vector[n], family, lo, hi, args...) =
-        predictive(family, vector[n], args...)
-    "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."
-    interval_evidence_impl_rng(int[n], family, lo, hi, args...) =
-        predictive(family, int[n], args...)
     end
     # `dummy` no-op distribution: `y ~ dummy(args...)` contributes +0. Bodies
     # ignore their args; monomorphization emits a concrete Stan
@@ -2975,6 +2770,72 @@ import Statistics
         end
         y
     end
+end
+
+# The other companions of the six bounded combinators above. All are the same
+# reductions of the scalar density and the scalar draw, so only the names, the
+# bounds and the documentation differ. `jbroadcasted` emits an explicit
+# `for i in 1:n` loop, so an empty observation or token runs zero iterations and
+# needs no guard (todo 19n8abc).
+for (head, bounds, law, draw, sized_draw) in (
+    (:lower_conditioning, (:lo,),
+        "the base log probability minus log P(Y >= lo), with -infinity outside the allowed interval",
+        "Draw from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws.",
+        "Draw independently from the base distribution conditional on Y >= lo; use inverse-CDF sampling after 100 unsuccessful base draws."),
+    (:upper_conditioning, (:hi,),
+        "the base log probability minus log P(Y <= hi), with -infinity outside the allowed interval",
+        "Draw from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws.",
+        "Draw independently from the base distribution conditional on Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."),
+    (:conditioning, (:lo, :hi),
+        "the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval",
+        "Draw from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws.",
+        "Draw independently from the base distribution conditional on lo <= Y <= hi; use inverse-CDF sampling after 100 unsuccessful base draws."),
+    (:lower_clamping, (:lo,),
+        "the censored log likelihood: log P(Y <= lo) at lo, the base log probability in the interior, and -infinity outside the limits",
+        "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits.",
+        "Draw from the base distribution and return max(Y, lo), placing out-of-range draws at their censoring limits."),
+    (:upper_clamping, (:hi,),
+        "the censored log likelihood: log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits",
+        "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits.",
+        "Draw from the base distribution and return min(Y, hi), placing out-of-range draws at their censoring limits."),
+    (:clamping, (:lo, :hi),
+        "the censored log likelihood: log P(Y <= lo) at lo and log P(Y >= hi) at hi, the base log probability in the interior, and -infinity outside the limits",
+        "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits.",
+        "Draw from the base distribution and return min(max(Y, lo), hi), placing out-of-range draws at their censoring limits."),
+)
+    for (kind, T) in ((:lpdf, :real), (:lpmf, :int))
+        density, pointwise = Symbol(head, :_, kind), Symbol(head, :_, kind, :s)
+        @eval @deffun @stanonly begin
+            @doc $(string("Sum ", law, " over observations.")) $density(y::anything[n], family, $(bounds...), args...)::real =
+                sum($pointwise(y, family, $(bounds...), args...))
+            @doc $(string("Return ", law, " for each observation.")) $pointwise(y::$T, family, $(bounds...), args...) =
+                $density(y, family, $(bounds...), args...)
+            @doc $(string("Return ", law, " for each observation.")) $pointwise(y::anything[n], family, $(bounds...), args...)::vector[n] =
+                jbroadcasted($density, y, family, $(bounds...), args...)
+        end
+    end
+    rng, cell = Symbol(head, :_rng), Symbol(head, :_cell_rng)
+    @eval @deffun @stanonly begin
+        @doc $draw $cell(dummy, family, $(bounds...), args...) =
+            $rng(family, $(bounds...), args...)
+        @doc $sized_draw $rng(vector[n], family, $(bounds...), args...)::vector[n] =
+            jbroadcasted($cell, rep_vector(0., n), family, $(bounds...), args...)
+        @doc $sized_draw $rng(real[n], family, $(bounds...), args...)::real[n] =
+            to_array_1d(jbroadcasted($cell, rep_vector(0., n), family, $(bounds...), args...))
+        @doc $sized_draw $rng(int[n], family, $(bounds...), args...)::int[n] =
+            jbroadcasted($cell, rep_array(0, n), family, $(bounds...), args...)
+    end
+end
+# `weighted` and `interval_censored` draw from the base family itself: a sized
+# draw forwards the token to that family's own companion and inherits its guard.
+for (rng, bounds, draw) in (
+    (:weighted_rng, (:weight,),
+        "Draw from the base distribution; likelihood weights do not change its predictive distribution."),
+    (:interval_evidence_impl_rng, (:lo, :hi),
+        "Draw on the original base-distribution scale; interval evidence does not censor the predictive draw."),
+), T in (:real, :vector, :int)
+    @eval @deffun @doc $draw @stanonly $rng($T[n], family, $(bounds...), args...) =
+        predictive(family, $T[n], args...)
 end
 
 # --- Concatenation of three or more operands ----------------------------------

@@ -38,7 +38,7 @@ _untyped_lhs(lhs) = Meta.isexpr(lhs, :(::)) ? lhs.args[1] : lhs
 _ref_base(lhs) = Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
 _lhs_root(x::Symbol, through=(:(::), :ref)) = x
 _lhs_root(x::Expr, through=(:(::), :ref)) = x.head in through ? _lhs_root(x.args[1], through) : nothing
-_lhs_root(_, through=(:(::), :ref)) = nothing
+_lhs_root(x, through=(:(::), :ref)) = nothing
 
 # The statements of a `begin … end` block; any other expression is one statement.
 _block_statements(b) = Meta.isexpr(b, :block) ? b.args : Any[b]
