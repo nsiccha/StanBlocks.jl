@@ -13,10 +13,10 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
 
 [compat]
-SelectiveTests = "0.1.1"
+SelectiveTests = "0.1.2"
 
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"}
+SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "aee4dfba34623188dc7bb35d0e5fbac83edeaabc"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 StanBlocks = {path = "../.."}
