@@ -382,6 +382,11 @@ _attach_trace_context!(info::AbstractDict, context) = begin
     info[:__trace_context__] = _context_or_new(context)
     info
 end
+# A field of the trace's context, or `default` outside a trace.
+_trace_field(info, field::Symbol, default=nothing) = begin
+    context = _trace_context(info)
+    context === nothing ? default : getfield(context, field)
+end
 _with_trace_state(body::Function, info, field::Symbol, value) = begin
     context = _trace_context(info)
     context === nothing && return body()
@@ -403,9 +408,8 @@ _next_trace_id!(info, field::Symbol) = begin
     context === nothing && error("internal: trace state is missing while allocating `$field`.")
     _next_trace_id!(context, field)
 end
-_expr_stack(x) = (context = _trace_context(x); context === nothing ? nothing : context.expr_stack)
-_expr_stack(x::SubModel) = _expr_stack(parent(x))
-_current_lnn(x) = (context = _trace_context(x); context === nothing ? nothing : context.current_lnn)
+_expr_stack(x) = _trace_field(x, :expr_stack)
+_current_lnn(x) = _trace_field(x, :current_lnn)
 vars(x::StanModel) = x.vars
 blocks(x::StanModel) = x.blocks
 remake(x::StanModel; kwargs...) = StanModel((;x.meta..., kwargs...), x.vars, x.blocks)

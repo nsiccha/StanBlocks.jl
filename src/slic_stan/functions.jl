@@ -106,11 +106,10 @@ l_ndim(x::StanType) = stan_ndim(x) - r_ndim(x)
 lr_size(x::StanType) = stan_size(x, 1:l_ndim(x)), stan_size(x, 1+l_ndim(x):stan_ndim(x))
 canonical(x::CanonicalExpr{<:StanExpr2{<:types.func}}) = CanonicalExpr(type(x.head).info.value, x.args...; x.kwargs...)
 backward!(x::StanExpr2{<:types.func}; info) = x
-# Closures: pass through `forward!`/`backward!` like `types.func` does, but
-# crucially do NOT rewrite the call head via `canonical` — `expand_inline!`
-# pulls the closure record off `type(head(x)).info.value` and substitutes
-# captures + args into the stored body Expr.
-forward!(x::StanExpr2{<:types.closure}; info) = x
+# Closures: unlike `types.func`, the call head is NOT rewritten via `canonical`:
+# `expand_inline!` pulls the closure record off `type(head(x)).info.value` and
+# substitutes captures + args into the stored body Expr.
+#
 # `backward!` only descends into a closure when the enclosing call is itself
 # reachable from the likelihood (the `AssignmentExpr`/`SamplingExpr` methods
 # recurse into an RHS only once its LHS is `:affects_likelihood`). A LIFTED
@@ -429,7 +428,6 @@ else
     _reject_scalar_array_elementwise(x)
     _reject_ragged_vector_arithmetic(x)
     error("tracetype not defined for $(short_expr(x))!")
-    StanType(types.anything)
 end
 # Broadcast `.* ./ .^` route to `Base.BroadcastFunction` (unlike `.+`/`.-`, which
 # `broadcast_callee` rewrites to plain `+`/`-` above). The native-container operand
@@ -444,9 +442,6 @@ tracetype_by_head(::Base.BroadcastFunction, x::CanonicalExpr{<:Base.BroadcastFun
     _reject_ragged_vector_arithmetic(x)
     invoke(tracetype_by_head, Tuple{Any,CanonicalExpr}, getfield(x, :head), x)
 end
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1))
-)
 # Selecting scalar indices from the leading array-prefix of an
 # `array[...] vector/matrix` peels those array dimensions. A partial selection
 # leaves a shallower array (e.g. `array[N,T] vector[K] x; x[n]` is
@@ -462,8 +457,10 @@ tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{
 _peeled_type(t, sizes) = StanType(center_type(t), Tuple(sizes), info(t); value=missing)
 tracetype_by_head(::typeof(getindex), x::CanonicalExpr{<:typeof(getindex),<:Tuple{<:StanExpr,Vararg{Any}}}) = begin
     value = x.args[1]
-    nl = l_ndim(type(value))
     indices = x.args[2:end]
+    any(i -> i isa Colon, indices) && return tracetype(CanonicalExpr(getindex, value,
+        (i isa Colon ? _colon_range_expr(value, j) : i for (j, i) in enumerate(indices))...))
+    nl = l_ndim(type(value))
     if nl > 0 && !isempty(indices) && length(indices) < nl &&
         all(i -> i isa StanExpr2{<:types.int,0}, indices)
         return _peeled_type(type(value), stan_size(type(value))[length(indices)+1:end])
@@ -499,36 +496,9 @@ _array_multi_index_type(t::StanType, indices) = begin
     isempty(sizes) && return nothing
     StanType(center_type(t), Tuple(vcat(sizes, collect(stan_size(t)[length(indices)+1:end]))), info(t); value=missing)
 end
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], _colon_range_expr(x.args[1], 2))
-)
 # A colon on axis `j` is the full range of that axis (`index_shape`, so a
 # constrained square matrix's second axis is its one declared size).
 _colon_range_expr(x, j) = StanExpr(missing, StanType(types.int, (index_shape(x)[j],)))
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Colon,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], _colon_range_expr(x.args[1], 2), x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3], x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Colon,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3], x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Any,<:Colon}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], x.args[3], _colon_range_expr(x.args[1], 3))
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Any,<:Colon,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], x.args[2], _colon_range_expr(x.args[1], 2), x.args[4])
-)
-tracetype_by_head(::typeof(getindex), x::CanonicalExpr{typeof(getindex),<:Tuple{<:Any,<:Colon,<:Any,<:Any}}) = tracetype(
-    CanonicalExpr(head(x), x.args[1], _colon_range_expr(x.args[1], 1), x.args[3], x.args[4])
-)
 # Field access via `Base.getfield(obj, position)` — `forward!(::GetPropertyExpr)`
 # lowers `obj.name` to `getfield(obj, find_field_position(name))`. Kept on
 # its own dispatch lane (rather than reusing `getindex`) so user-defined
@@ -2339,19 +2309,20 @@ begin
         end
         (cur, is_lhs, is_lpxf, is_inline)
     end
-    _inline_fname(inner, kind::AbstractString) = begin
+    _lpxf_inline_fname(inner) = begin
         fsig = Meta.isexpr(inner, :(=)) ? inner.args[1] : inner
         fcall = Meta.isexpr(fsig, :(::)) ? fsig.args[1] : fsig
         Meta.isexpr(fcall, :call) || error(
-            "@deffun: inline @$kind annotation must precede a function call or definition, got $inner"
+            "@deffun: inline @lpxf annotation must precede a function call or definition, got $inner"
         )
         f = fcall.args[1]
         _is_symbol(f) || error(
-            "@deffun: inline @$kind annotation requires a bare-Symbol function name, got `$f`"
+            "@deffun: inline @lpxf annotation requires a bare-Symbol function name, got `$f`"
         )
         f
     end
-    _lpxf_inline_fname(inner) = _inline_fname(inner, "lpxf")
+    # The signature `call`, annotated with the return type `rv` when it has one.
+    _returning(call, rv) = rv === :anything ? call : Expr(:(::), call, rv)
     # Does AST `x` mention symbol `s` anywhere? Used by both regular-UDF
     # signature-dimension analysis and inline-body size binding so neither path
     # materialises size locals that its own definition never references.
@@ -2506,8 +2477,7 @@ begin
     end
 
     _deffun_julia_unsupported_call(s::Symbol) =
-        any(suffix -> endswith(string(s), suffix), ("_lpdf", "_lpmf", "_lcdf", "_lccdf", "_cdf", "_rng")) ||
-        startswith(string(s), "ode_") ||
+        occursin(r"_(lp[dm]f|lc?cdf|cdf|rng)$|^ode_", string(s)) ||
         s in (:reduce_sum, :reduce_sum_static, :simple_reduce_sum)
 
     # A definition whose *own* name is in the probability / RNG / ODE /
@@ -2517,19 +2487,10 @@ begin
     # can never obtain a Julia method however it is annotated.  Even an explicit
     # `@juliacompat` therefore skips the Julia target, exactly like signature-only
     # stubs, type-token glue, and qualified/existing-function extensions.  The
-    # elementwise `_lpdfs`/`_lpmfs` companions belong to the same families.
-    # Note this is deliberately *only* a definition-name test:
-    # `_deffun_julia_unsupported_call` above is unchanged.
+    # elementwise `_lpdfs`/`_lpmfs` companions belong to the same families, and
+    # only a definition of one is skipped: a call of one is not refused above.
     _deffun_julia_excluded_definition(s::Symbol) =
-        any(
-            suffix -> endswith(string(s), suffix),
-            (
-                "_lpdf", "_lpmf", "_lcdf", "_lccdf", "_cdf", "_rng",
-                "_lpdfs", "_lpmfs", "_lcdfs", "_lccdfs", "_cdfs",
-            ),
-        ) ||
-        startswith(string(s), "ode_") ||
-        s in (:reduce_sum, :reduce_sum_static, :simple_reduce_sum)
+        _deffun_julia_unsupported_call(s) || occursin(r"_(lp[dm]f|lc?cdf|cdf)s$", string(s))
 
     _deffun_julia_call(f, args, locals, def_mod, fname, rows=false) = begin
         # A Julia range keeps its syntax in the emitted body. There is no
@@ -3509,7 +3470,6 @@ begin
             # defaults are represented by the inline shim/trampolines below.
             canonical_positional = [Meta.isexpr(p, :kw) ? p.args[1] : p for p in positional]
             positional_names = [_name_of(p) for p in canonical_positional]
-            rv_part = rv === :anything ? () : (rv,)
 
             # Canonical body method. Its head is spliced as a bare Function
             # value at args[1] of the inner `:call` Expr; SLIC resolves it via
@@ -3520,13 +3480,13 @@ begin
             canonical_call = Expr(:call, kwcall, kwarg_formals...,
                 Expr(:(::), Expr(:call, :typeof, f)),
                 canonical_positional...)
-            canonical_sig = isempty(rv_part) ? canonical_call : Expr(:(::), canonical_call, rv_part[1])
+            canonical_sig = _returning(canonical_call, rv)
             canonical_def = Expr(:(=), canonical_sig, canonical_body)
 
             # Inline shim: positional-only signature; kwargs live in the
             # inline_body metadata. The body passes their values on.
             shim_call = Expr(:call, f, positional...)
-            shim_sig = isempty(rv_part) ? shim_call : Expr(:(::), shim_call, rv_part[1])
+            shim_sig = _returning(shim_call, rv)
             shim_body = Expr(:block, source,
                 Expr(:call, kwcall, (s.name for s in kwarg_specs)...,
                     f, positional_names...))
@@ -3558,7 +3518,6 @@ begin
             n = length(all_args)
             stripped = [Meta.isexpr(a, :kw) ? a.args[1] : a for a in all_args]
             arg_names_only = [_name_of(s) for s in stripped]
-            rv_part = rv === :anything ? () : (rv,)
             defs = []
             # Trampolines: `f(x, ...)` for each k in [first_default-1, n-1].
             for k in (first_default - 1):(n - 1)
@@ -3568,7 +3527,7 @@ begin
                     push!(full_call_args, all_args[i].args[2])
                 end
                 tramp_call = Expr(:call, f, tramp_args...)
-                tramp_sig = isempty(rv_part) ? tramp_call : Expr(:(::), tramp_call, rv_part[1])
+                tramp_sig = _returning(tramp_call, rv)
                 # `@deffun` expects bodies to be `begin ... end` blocks.
                 tramp_body = Expr(:block, source, Expr(:call, f, full_call_args...))
                 tramp_def = Expr(:(=), tramp_sig, tramp_body)
@@ -3578,7 +3537,7 @@ begin
             end
             # The full method, with defaults stripped to plain args.
             full_call = Expr(:call, f, stripped...)
-            full_sig = isempty(rv_part) ? full_call : Expr(:(::), full_call, rv_part[1])
+            full_sig = _returning(full_call, rv)
             push!(defs, Expr(:(=), full_sig, body))
             return Expr(:block,
                 Expr(:function, f),
@@ -4324,7 +4283,7 @@ func_name(::_KwCall{N}) where {N} = N == 1 ? "kwcall" : string("kwcall", N)
 # call signatures, in first-use order. A family and its companions share a
 # module/stem key, including a sampling head that has no emitted definition.
 # No global registry, module-name guessing, object-id suffix or AST mutation.
-_callable_stem(name) = replace(name, r"_(rng|lu?p[md]fs?|lccdf|lcdf)$" => "")
+_callable_stem(name) = replace(name, _STAN_SUFFIX => "")
 _callable_key(f::Function) = (parentmodule(f), _callable_stem(_stan_callable_name(string(func_name(f)))))
 _keeps_stan_name(f::Function) = native_backed(f) || _spells_stan_library(f)
 _collect_name_callables!(acc, x) = nothing

@@ -3647,9 +3647,6 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begi
     info[name] = rhs
     nothing
 end
-# Defensive: a container StanExpr must never be re-forwarded as a bare symbol
-# (mirrors the closure `StanExpr{Symbol,...}` passthrough).
-forward!(x::StanExpr{Symbol,<:StanType{<:_PairedContainer}}; info) = x
 
 # A container StanExpr is a COMPILE-TIME CONSTRUCTION iff its `expr` is the
 # constructor `CanonicalExpr` — the model-body case a verbatim-bind produces.

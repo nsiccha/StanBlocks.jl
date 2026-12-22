@@ -62,9 +62,7 @@ _try_symbol_lookup(x::Symbol; info, callee::Bool=false) = begin
     end
     nothing
 end
-forward!(x::Colon; info) = x
-forward!(x::StanExpr{Symbol}; info) = x
-forward!(x::StanExpr; info) = x
+forward!(x::Union{Colon,StanExpr}; info) = x
 _forward_call_kwargs(x::CanonicalExpr, resolved_head; info) = forward!(x.kwargs; info)
 # A called submodel's keyword bound to a values-free `maybecv` name (a model's
 # `y = maybecv(:y)`, or a plate cell's do-block parameter bound to one) has no
@@ -168,7 +166,7 @@ _retry_shadowed_builtin_call(sym, resolved, rv; info) = begin
     mv isa Function || return rv
     mv === bv && return rv
     retried = CanonicalExpr(forward!(mv; info), resolved.args...; resolved.kwargs...)
-    s = _get_expr_stack(info)
+    s = _expr_stack(info)
     isnothing(s) || (s[end] = (retried, s[end][2]))
     rv2 = expand_inline_or_trace(retried; info)
     _retried_call_resolves(retried, rv2; info) && return rv2
@@ -199,7 +197,7 @@ forward!(x::CanonicalExpr; info) = begin
         _forward_call_args(x, resolved_head; info)...;
         _forward_call_kwargs(x, resolved_head; info)...,
     )
-    s = _get_expr_stack(info)
+    s = _expr_stack(info)
     isnothing(s) || (s[end] = (resolved, s[end][2]))
     rv = expand_inline_or_trace(resolved; info)
     rv = _retry_shadowed_builtin_call(sym, resolved, rv; info)
@@ -536,10 +534,13 @@ end
 # Per-callsite counter for locals (uniqueness within a trace is the only
 # requirement). The root model's TraceContext owns it.
 
-_get_inline_pending(info) = begin
-    context = _trace_context(info)
-    context === nothing ? nothing : context.inline_pending
+# Trace the raw statement `s` and queue it on `pending`, if there is a buffer.
+_emit!(pending, s; info) = begin
+    emitted = forward!(canonical(s); info)
+    pending === nothing || push!(pending, emitted)
+    emitted
 end
+_get_inline_pending(info) = _trace_field(info, :inline_pending)
 
 # Ragged informative priors are emitted as compiler-owned indexed sampling
 # statements over the constrained view. Keep the certificate trace-local: an
@@ -547,10 +548,7 @@ end
 # generic already-bound-LHS rule, while the lowering below may deliberately add
 # density to the transformed ragged value.
 # Each certificate is `name => family`, the constrained center (`:ordered`, …).
-_ragged_density_targets(info) = begin
-    context = _trace_context(info)
-    context === nothing ? () : context.ragged_density_targets
-end
+_ragged_density_targets(info) = _trace_field(info, :ragged_density_targets, ())
 _is_ragged_density_target(name::Symbol; info) =
     any(t -> first(t) === name, _ragged_density_targets(info))
 _ragged_density_family(name::Symbol; info) = begin
@@ -672,10 +670,7 @@ _ragged_group_marker(f, name, rhs::CanonicalExpr, g) = CanonicalExpr(
 # cell-local binding is represented there by an outer array.  Keep the mapping
 # trace-local so normal tracing stays untouched and submodels can participate:
 # their local `z` is mapped to the flattened outer key (`t_z`) before indexing.
-_plate_context(info) = begin
-    context = _trace_context(info)
-    context === nothing ? nothing : context.plate_context
-end
+_plate_context(info) = _trace_field(info, :plate_context)
 _plate_root_info(info::StanModel) = info
 _plate_root_info(info::SubModel) = _plate_root_info(parent(info))
 _plate_global_name(::StanModel, name::Symbol) = name
@@ -739,10 +734,7 @@ _plate_flat_owner(T::StanType) = get(T.info, :nested_flat_owner, nothing)
 _plate_flat_owner(_) = nothing
 # The one-axis loop this plate is traced inside — `(; idx, dim, recipes, flat_owner)`
 # — or `nothing` at model scope.
-_plate_enclosing(info) = begin
-    context = _trace_context(info)
-    context === nothing ? nothing : context.plate_enclosing
-end
+_plate_enclosing(info) = _trace_field(info, :plate_enclosing)
 # A discovery probe's names are discarded with its bindings: restore the claims
 # of every enclosing context, and the result-less plate names, after it.
 _plate_discard_probe_names(f, info) = begin
@@ -1162,8 +1154,8 @@ struct _StmtFrame
     pos::Base.RefValue{Int}
     boundary::Bool
 end
-_stmt_frames(info) = (context = _trace_context(info); context === nothing ? nothing : context.stmt_frames)
-_branch_scopes(info) = (context = _trace_context(info); context === nothing ? nothing : context.branch_scopes)
+_stmt_frames(info) = _trace_field(info, :stmt_frames)
+_branch_scopes(info) = _trace_field(info, :branch_scopes)
 _with_stmt_frame(body::Function, info, stmts; boundary=false) = body(nothing)
 _with_stmt_frame(body::Function, info::AbstractDict, stmts; boundary=false) = begin
     frames = _stmt_frames(info)
@@ -3975,14 +3967,14 @@ end
 # Current cell-shape scope: scalar, fixed `vector[K]`, or heterogeneous
 # one-dimensional `vector[K[i]]` values; no vararg params; a body ending in a
 # `~`/`=` statement or `nothing` collects no result.
-# The (name, type annotation) a `~`/`=` statement binds when its LHS is a bare or
-# typed Symbol, else `nothing`. Fresh binding discovery itself is trace-based
-# (`_plate_discover` below).
 # The right-hand side of a pure alias: a name, or plain indexing of a name by
 # names and integer literals (`c`, `cs[i]`). It computes nothing.
 _plate_alias_rhs(x::Symbol) = true
 _plate_alias_rhs(x) = x isa Expr && x.head === :ref && x.args[1] isa Symbol &&
     all(a -> a isa Symbol || a isa Integer, x.args[2:end])
+# The (name, type annotation) a `~`/`=` statement binds when its LHS is a bare or
+# typed Symbol, else `nothing`. Fresh binding discovery itself is trace-based
+# (`_plate_discover` below).
 _plate_fresh_info(s) = begin
     lhs = _plate_is_bare_decl(s) ? s : _stmt_lhs(s)
     lhs isa Symbol && return (lhs, nothing)
@@ -4655,8 +4647,7 @@ _plate_slice_bound_carrier!(f, key, T::StanType, outer, axes, positions, cell_na
     for (idx, lo, hi) in reverse(axes)
         nest = Expr(:block, Expr(:for, Expr(:(=), idx, :($lo:$hi)), nest))
     end
-    emitted = forward!(canonical(_plate_outer_decl(carrier, T, outer)); info)
-    pending !== nothing && push!(pending, emitted)
+    _emit!(pending, _plate_outer_decl(carrier, T, outer); info)
     _plate_bound_fill!(carrier, only(nest.args), key, records, cell_names; info, pending, deferred)
     info[carrier]
 end
@@ -4675,8 +4666,7 @@ _plate_bound_fill!(carrier, fill, key, records, cell_names; info, pending, defer
         info[carrier] = remake(info[carrier]; decl_role=:fill, qual=:data)
         push!(deferred, (; fill, info))
     else
-        emitted = forward!(canonical(fill); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, fill; info)
     end
     nothing
 end
@@ -4722,8 +4712,7 @@ _plate_ragged_bound_carrier!(plan, key, T::StanType, outer, idx, cell_names; inf
     fills = _slice_bound_fills(key, plan.size_expr, default, records, Symbol(carrier, :_i),
         i -> Expr(:ref, carrier, _ragged_offset(start, i)); covered=get(T.info, :slice_tiled, false))
     loop = Expr(:for, Expr(:(=), idx, :(1:$outer)), Expr(:block, fills...))
-    emitted = forward!(canonical(Expr(:(::), carrier, :(vector[sum($(plan.lens))]))); info)
-    pending !== nothing && push!(pending, emitted)
+    _emit!(pending, Expr(:(::), carrier, :(vector[sum($(plan.lens))])); info)
     _plate_bound_fill!(carrier, loop, key, records, cell_names; info, pending, deferred)
     info[carrier]
 end
@@ -4745,8 +4734,7 @@ _plate_ragged_cell_bound_carrier!(plan, key, value, outer, idx; info, pending) =
     loop = Expr(:for, Expr(:(=), idx, :(1:$outer)),
         Expr(:block, :($(_ragged_span(carrier, plan.ends, idx)) = $fill)))
     for s in (Expr(:(::), carrier, :(vector[sum($(plan.lens))])), loop)
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, s; info)
     end
     info[carrier]
 end
@@ -4802,15 +4790,13 @@ _plate_hoist_cell_constraints!(f, T::StanType, kept, hoist, idxs, outer_dims, id
             "integer expression; only real-valued constraint hoisting is supported."
         )
         carrier = Symbol(f, :__pl_, key, :_, id)
-        emitted = forward!(canonical(:($carrier :: vector[$outer])); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($carrier :: vector[$outer]); info)
         fill_loop = Expr(
             :for,
             Expr(:(=), idx, :(1:$outer)),
             Expr(:block, :($carrier[$idx] = $(expr(value)))),
         )
-        emitted = forward!(canonical(fill_loop); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, fill_loop; info)
         push!(out, key => info[carrier])
     end
     (; out...)
@@ -5173,11 +5159,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
         r = _lhs_root(_stmt_lhs(s))
         r === nothing || push!(varying, r)
     end
-    emit_hoist!(s) = begin
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
-        emitted
-    end
+    emit_hoist!(s) = _emit!(pending, s; info)
 
     # PASS A — lift whole cell-invariant assignments. Restricted to an UNTYPED
     # Symbol LHS: a typed `S::matrix[K,K] = …` would have to re-trace through the
@@ -6310,8 +6292,7 @@ _forward_loop_core!(;
     ragged_idx = sub_ragged ? _plate_global_name(info, idxs[1]) : idxs[1]
     bind_carrier!(name) = sub_ragged && _plate_bind_local!(info, name, rinfo[name])
     for plan in values(ragged_plans), carrier in _plate_ragged_size_carriers(plan)
-        emitted = forward!(canonical(:($carrier :: int[$ragged_outer])); info=rinfo)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($carrier :: int[$ragged_outer]); info=rinfo)
     end
     if !isempty(ragged_plans)
         sizing_body = Any[
@@ -6322,14 +6303,11 @@ _forward_loop_core!(;
             Expr(:(=), ragged_idx, :(1:$ragged_outer)),
             Expr(:block, sizing_body...),
         )
-        emitted = forward!(canonical(sizing_loop); info=rinfo)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, sizing_loop; info=rinfo)
         for plan in values(ragged_plans)
-            emitted = forward!(canonical(:($(plan.ends) = cumulative_sum($(plan.lens)))); info=rinfo)
-            pending !== nothing && push!(pending, emitted)
+            _emit!(pending, :($(plan.ends) = cumulative_sum($(plan.lens))); info=rinfo)
             for s in _plate_ragged_steps_tables(plan, ragged_idx, ragged_outer)
-                emitted = forward!(canonical(s); info=rinfo)
-                pending !== nothing && push!(pending, emitted)
+                _emit!(pending, s; info=rinfo)
             end
             # Flat storage follows the cell center: `vector[total]` for a
             # continuous cell, `array[total] int` for a sampled integer cell.
@@ -6520,8 +6498,7 @@ _forward_loop_core!(;
         pending !== nothing && push!(pending, emitted)
     end
     if two_level !== nothing
-        emitted = forward!(canonical(:($rv :: vector[$(stan_size(type(two_level.mem))[1])])); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($rv :: vector[$(stan_size(type(two_level.mem))[1])]); info)
         # `segments`: the ends of every innermost vector, as for the nested result;
         # `groups`: the ends of each outer cell, counted in those vectors.
         info[rv] = remake(info[rv]; ragged_observation_ends=expr(two_level.ends),
@@ -6529,8 +6506,7 @@ _forward_loop_core!(;
     end
     # A two-level cell binding: the same layout under its global name, at the root.
     for (f, (; record)) in two_level_cells
-        emitted = forward!(canonical(:($f :: vector[$(stan_size(type(record.mem))[1])])); info=root)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, :($f :: vector[$(stan_size(type(record.mem))[1])]); info=root)
         root[f] = remake(root[f]; ragged_observation_ends=expr(record.ends),
             ragged_observation_groups=expr(record.groups))
     end
@@ -6544,8 +6520,7 @@ _forward_loop_core!(;
     # outer declarations just emitted: indexed sampling / fill on a fresh
     # declaration, traced here with no promotion context, in source order.
     for s in setup_stmts
-        emitted = forward!(canonical(s); info)
-        pending !== nothing && push!(pending, emitted)
+        _emit!(pending, s; info)
     end
     if vectorized_sample !== nothing
         cell_accessors[vectorized_sample.global_name] =
@@ -8298,9 +8273,11 @@ _forward_return!(x::ReturnExpr, info) = let rv = forward!(x.args[1]; info)
     remake(x, rv)
 end
 forward!(x::DocumentExpr; info) = remake(x, forward!(x.args; info)...)
-forward!(x::TupleExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
+# A node that traces to itself over its traced arguments.
+forward!(x::Union{TupleExpr,NamedTupleExpr,BracesExpr,VectExpr,TernaryExpr,LogicalAndExpr,
+        LogicalOrExpr,BreakExpr,ContinueExpr}; info) =
+    _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
 forward!(x::KwExpr; info) = _trace_stan_expr(remake(x, x.args[1], forward!(x.args[2]; info)), info)
-forward!(x::NamedTupleExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
 # Dotted CALLS (`f.(args...)`) share the `:.,` head with property access
 # (`obj.field`): `Expr(:., f, Expr(:tuple, args...))` vs `Expr(:., obj,
 # QuoteNode(field))`. A tuple-headed second arg is the broadcast-call shape —
@@ -8452,8 +8429,6 @@ forward!(x::GetPropertyExpr; info) = begin
     # below — but the tracetype and method-dispatch lanes don't conflict.
     return forward!(CanonicalExpr(:getfield, x.args[1], findfirst(==(name), names)); info)
 end
-forward!(x::BracesExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::VectExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
 forward!(x::DeclExpr; info) = begin
     @assert length(x.args) == 2
     lhs, type_ann = x.args
@@ -8642,12 +8617,6 @@ forward!(x::WhileExpr; info) = begin
     body = _settle_loop_rebinds!(body, cond; info)
     _trace_stan_expr(remake(x, cond, body), info)
 end
-forward!(x::IfExpr; info) = _forward_if!(x, info)
-forward!(x::TernaryExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::Union{LogicalAndExpr,LogicalOrExpr}; info) =
-    _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::ElseIfExpr; info) = _forward_if!(x, info)
-forward!(x::BreakExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
-forward!(x::ContinueExpr; info) = _trace_stan_expr(remake(x, forward!(x.args; info)...), info)
+forward!(x::Union{IfExpr,ElseIfExpr}; info) = _forward_if!(x, info)
 forward!(x::QuoteExpr; info) = x.args[1]
 forward!(x::StringExpr; info) = join(map(stan_code, forward!(x.args; info)))

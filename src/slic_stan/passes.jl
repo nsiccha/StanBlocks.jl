@@ -1052,10 +1052,7 @@ end
 # (data-only memory lands in `transformed data`). A parameter-dependent one is
 # declared as a model-block local and recorded: every generated-quantities
 # statement that reads it carries its own copy in a local scope (`_ragged_scoped`).
-_ragged_scratch(info) = begin
-    context = _trace_context(info)
-    context === nothing ? nothing : context.ragged_scratch
-end
+_ragged_scratch(info) = _trace_field(info, :ragged_scratch)
 distribute!(x::CanonicalExpr{typeof(_ragged_scratch_assign)}; info) = begin
     stmt = only(x.args)
     key = _base_lhs_symbol(stmt.args[1])

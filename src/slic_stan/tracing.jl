@@ -792,27 +792,20 @@ canonical(x::CanonicalExprV{:ref}) = CanonicalExpr(:getindex, x.args...)
 #   `.*` / `./` / `.^` / `.÷` -> `Base.BroadcastFunction` — Stan's arithmetic is
 #                         matrix-oriented, so element-wise variants need this form.
 # Resolved once, at the `:call` canonicalization site, so adding a broadcast
-# operator is a single new method below.
+# operator is one more entry below.
 broadcast_callee(f) = f
 broadcast_callee(f::Symbol) = broadcast_callee(f, Val(f))
 broadcast_callee(::Symbol, ::Val{Symbol(".+")}) = +
 broadcast_callee(::Symbol, ::Val{Symbol(".-")}) = -
-broadcast_callee(::Symbol, ::Val{Symbol(".*")}) = .*
-broadcast_callee(::Symbol, ::Val{Symbol("./")}) = ./
-broadcast_callee(::Symbol, ::Val{Symbol(".^")}) = .^
-broadcast_callee(::Symbol, ::Val{Symbol(".÷")}) = Base.BroadcastFunction(÷)
 # Element-wise comparisons on scalar arrays produce a 0/1 `array[] int` mask (via
 # the generalised `jbroadcasted` loop, whose container inference sees the
 # `(anything,anything)=>int` comparison tracetype and stays int). Stan has no
 # native element-wise comparison operator on arrays, so — like `.÷` — these route
 # through `Base.BroadcastFunction`; the mask feeds `findall(...)` to derive a
 # transformed-data integer index array (`y[findall(cmt .== 1)]`).
-broadcast_callee(::Symbol, ::Val{Symbol(".==")}) = Base.BroadcastFunction(==)
-broadcast_callee(::Symbol, ::Val{Symbol(".!=")}) = Base.BroadcastFunction(!=)
-broadcast_callee(::Symbol, ::Val{Symbol(".<")})  = Base.BroadcastFunction(<)
-broadcast_callee(::Symbol, ::Val{Symbol(".<=")}) = Base.BroadcastFunction(<=)
-broadcast_callee(::Symbol, ::Val{Symbol(".>")})  = Base.BroadcastFunction(>)
-broadcast_callee(::Symbol, ::Val{Symbol(".>=")}) = Base.BroadcastFunction(>=)
+for op in (:*, :/, :^, :÷, :(==), :(!=), :<, :<=, :>, :>=)
+    @eval broadcast_callee(::Symbol, ::Val{$(QuoteNode(Symbol(:., op)))}) = Base.BroadcastFunction($op)
+end
 broadcast_callee(f::Symbol, ::Val) = begin
     s = string(f)
     if startswith(s, '.') && length(s) > 1 && s != ".."
@@ -829,13 +822,11 @@ end
 pretty_type_expr(T::Symbol) = string(T)
 pretty_type_expr(ref::CanonicalExprV{:getindex}) = string(ref.args[1], "[", join(ref.args[2:end], ", "), "]")
 
-_get_expr_stack(info) = _expr_stack(info)
-_get_lnn_ref(info) = _current_lnn(info)
-_get_lnn(info) = _deref_lnn(_get_lnn_ref(info))
+_get_lnn(info) = _deref_lnn(_current_lnn(info))
 _deref_lnn(r::Ref) = r[]
 _deref_lnn(_) = nothing
-_push_expr!(info, x) = (s = _get_expr_stack(info); isnothing(s) || push!(s, (x, _get_lnn(info))); nothing)
-_pop_expr!(info) = (s = _get_expr_stack(info); isnothing(s) || pop!(s); nothing)
+_push_expr!(info, x) = (s = _expr_stack(info); isnothing(s) || push!(s, (x, _get_lnn(info))); nothing)
+_pop_expr!(info) = (s = _expr_stack(info); isnothing(s) || pop!(s); nothing)
 
 forwards!(x; info) = Any[forward!(x; info)]
 forwards!(x::SplatExpr; info) = Any[forward!(x.args[1]; info)...]
@@ -852,12 +843,12 @@ Base.@nospecializeinfer forward!(@nospecialize(x::Tuple); info) = begin
     (out...,)
 end
 forward!(x::Union{Tuple,NamedTuple,Vector,Base.Pairs}; info) = map(forward!(;info), x)
-forward!(x::Union{Number,Function,Nothing}; info) = x
+forward!(::Nothing; info) = nothing
 # Wrap string literals as StanExprs so they can be passed as args to
 # Stan functions like `reject` / `print` and survive `tracetype`'s
 # `center_type(type(arg))` walk. Renders quoted at emission time.
 forward!(x::AbstractString; info) = stan_expr(x, x; qual=:data)
-forward!(x::LineNumberNode; info) = (_set_lnn!(_get_lnn_ref(info), x); x)
+forward!(x::LineNumberNode; info) = (_set_lnn!(_current_lnn(info), x); x)
 _set_lnn!(r::Ref, x) = (r[] = x; nothing)
 _set_lnn!(_, _) = nothing
 forward!(x::QuoteNode; info) = x.value
