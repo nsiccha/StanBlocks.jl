@@ -84,7 +84,8 @@ No fit runs during the documentation build.
 ## Data and interfaces
 
 `stan_data_json` writes the data the emitted program reads, including derived
-sizes. `stan_interface` describes the encoding and output layout for a consumer
+sizes: `y_n` for the length of a vector `y`, or `y_n_1` when the model uses the
+name `y_n` itself. `stan_interface` describes the encoding and output layout for a consumer
 outside Julia. Generate both alongside the Stan source so their identities
 remain consistent. `stan_unc_names` lists the program's unconstrained
 coordinate names exactly as BridgeStan's `param_unc_names` does, without

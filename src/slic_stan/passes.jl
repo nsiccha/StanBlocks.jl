@@ -1354,20 +1354,24 @@ end
 # so a second binding of it with another value would silently read the first
 # (snag `submodel-instanc-09f67aba`: two submodel instances fixing `rho_iso` to
 # 0.3 and 0.9 both read 0.3).
-_check_data_binding(existing, x) = begin
-    existing === nothing || isequal(getvalue(existing), getvalue(x)) || error(
+_check_data_binding(existing, x; info) = begin
+    (existing === nothing || isequal(getvalue(existing), getvalue(x))) && return nothing
+    sized = _sized_data(info, expr(x))
+    error(
         "Two bindings declare the data variable `", expr(x), "` with different values: ",
         repr(getvalue(existing); context=:limit => true), " and ",
         repr(getvalue(x); context=:limit => true), ". A data name holds one value; ",
-        "rename one of them. (Data a submodel binds itself is declared under its ",
+        "rename one of them. (",
+        sized === nothing ? "" :
+            "`$(expr(x))` is the generated name of a size of the data `$sized`. ",
+        "Data a submodel binds itself is declared under its ",
         "receiving LHS, `hx_k` for its `k` in `hx ~ sub(…)`, so such a name can ",
         "collide with one the model binds.)"
     )
-    nothing
 end
 Base.push!(b::DataBlock, x::StanExpr{Symbol}; info) = begin
     existing = get(content(b), expr(x), nothing)
-    _check_data_binding(existing, x)
+    _check_data_binding(existing, x; info)
     # A typed `~` declares its data with the type it names (`_forward_typed_bound!`,
     # forward.jl). That declaration replaces the one inferred from the value,
     # whichever statement reached the block first, so Stan checks the data

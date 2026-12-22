@@ -278,8 +278,64 @@ _stan_model(x::SlicModel; info) = begin
     pending === nothing || _check_rebind_keys(traced_model, pending; retraced=true)
     traced_model
 end
+# --- Names of generated sizes ------------------------------------------------
+#
+# A data array declares each of its sizes as a data variable too: `y_n` for a
+# vector `y`, `x_m` and `x_n` for a matrix `x`, `df_nrow` for a table
+# (`stan_type`). That name may already mean something else: a column of trials
+# `y_n` beside the successes `y`, or a parameter the body calls `y_n` (snag
+# `data-column-name-16e1c927`). The author's names win. A size whose default
+# name is taken is `y_n_1`, `y_n_2`, … instead, also when the author's `y_n`
+# happens to equal the length: sharing one variable would make the program
+# depend on the data's values, and rebinding `y` would overwrite the author's
+# `y_n`.
+_take_names!(info, data, body) = begin
+    context = _trace_context(info)
+    context === nothing && return nothing
+    for name in _syntax_names!(Set{Symbol}(keys(data)), body)
+        push!(context.taken_names, _plate_global_name(info, name))
+    end
+    nothing
+end
+# `bound` with its sizes under the names this trace gives them. A plate traces
+# its cell twice, so the choice is recorded per data variable and default name.
+_name_sizes!(info, bound::StanExpr) = begin
+    context = _trace_context(info)
+    data = expr(bound)
+    (context === nothing || !(data isa Symbol)) && return bound
+    renamed = false
+    _foreach_declared_size(bound) do s
+        _is_named_size(s) || return
+        renamed |= _size_name!(context, data, expr(s)) !== expr(s)
+    end
+    renamed || return bound
+    StanExpr(data, _map_declared_sizes(type(bound)) do s
+        _is_named_size(s) ? StanExpr(_size_name!(context, data, expr(s)), type(s)) : s
+    end)
+end
+_is_named_size(s) = s isa StanExpr && expr(s) isa Symbol && hasvalue(s)
+_size_name!(context::TraceContext, data::Symbol, default::Symbol) =
+    get!(() -> _fresh_name!(default, context.taken_names),
+        get!(Dict{Symbol,Symbol}, context.size_names, data), default)
+_keep_size_name!(info, data, default) = begin
+    context = _trace_context(info)
+    context === nothing && return nothing
+    size = _plate_global_name(info, default)
+    names = get!(Dict{Symbol,Symbol}, context.size_names, _plate_global_name(info, data))
+    names[size] = size
+    push!(context.taken_names, size)
+    nothing
+end
+# The data variable whose generated size is named `name`, or `nothing`.
+_sized_data(info, name) = begin
+    for (data, names) in _trace_field(info, :size_names, ())
+        name in values(names) && return data
+    end
+    nothing
+end
+
 maybedata!(x::StanModel, key, value) = begin
-    bound = maybedata(key, value)
+    bound = _name_sizes!(x, maybedata(key, value))
     cv(bound) && _note_cv_marked!(x)
     x[key] = bound
 end
@@ -297,6 +353,7 @@ maybedata!(x::SubModel, key, value) = begin
     # under the receiving LHS like any other value it binds itself.
     value = own && value isa StanExpr ? _own_cv_data(x, key, value) : value
     bound = maybedata(_plate_global_name(x, key), value)
+    own && (bound = _name_sizes!(x, bound))
     cv(bound) && _note_cv_marked!(x)
     if own && expr(bound) isa Symbol
         root = _plate_root_info(x)
@@ -305,7 +362,7 @@ maybedata!(x::SubModel, key, value) = begin
         existing === nothing || qual(existing) == :data || error(
             "Sub-model data `", name, "` conflicts with an existing ", qual(existing),
             "-qualified binding. Rename one of them.")
-        _check_data_binding(existing, bound)
+        _check_data_binding(existing, bound; info=x)
         if existing === nothing
             # Backward analysis and observation twins resolve flattened names
             # at the root. A bound input is shared across plate cells, so its
@@ -386,6 +443,7 @@ _scan_and_register_missing_vars!(data, info; only=nothing) = begin
             (:_obs, "y_obs (observed values)"),
             (:_ii_obs, "y_ii_obs (observed indices)"),
             (:_ii_mis, "y_ii_mis (missing indices)"),
+            (:_ii_mis_n, "y_ii_mis_n (number of missing entries)"),
         )
             sk = Symbol(key, suffix)
             sk in keys(data) && error(
@@ -394,7 +452,9 @@ _scan_and_register_missing_vars!(data, info; only=nothing) = begin
             )
         end
         # Register the three split data arrays; their _n sizes are auto-named
-        # by stan_type (e.g. y_obs → y_obs_n, y_ii_mis → y_ii_mis_n).
+        # by stan_type (e.g. y_obs → y_obs_n, y_ii_mis → y_ii_mis_n). The body
+        # may read `y_ii_mis_n`, bound below, so that size keeps its name.
+        _keep_size_name!(info, Symbol(key, :_ii_mis), Symbol(key, :_ii_mis_n))
         maybedata!(info, Symbol(key, :_obs),    obs_vals)
         maybedata!(info, Symbol(key, :_ii_obs), ii_obs)
         maybedata!(info, Symbol(key, :_ii_mis), ii_mis)
@@ -590,6 +650,7 @@ end
 _prepare_model_body(x::SlicModel, info) = begin
     info = remake(info; mod=x.mod)
     raw_body = model(x)
+    _take_names!(info, data(x), raw_body)
     # A partly missing vector observed whole (`y ~ dist(…)`) takes §14's
     # elementwise rewrite. Every other partly missing value is a series an
     # observed `@scan` reads back (missing_scans.jl); one no scan observes is
