@@ -35,6 +35,13 @@ end
 remake(io::StanIO, p=parent(io); kwargs...) = StanIO(p; io.info..., kwargs...)
 _emitted_func_name(io::StanIO, f, args) = haskey(io.info, :callable_names) ?
     _named_func_name(f, args, io.info[:callable_names]) : func_name(f, args)
+_names_by_record(io::StanIO, f) = haskey(io.info, :callable_names) &&
+    !isempty(io.info[:callable_names].records) &&
+    haskey(io.info[:callable_names].records, _name_family(f))
+_sampled_func_name(io::StanIO, f, lhs, args) = begin
+    names = io.info[:callable_names]
+    _specialized_func_name(_named_receiver(f, (lhs, args...), names), _named_fragment(args, names))
+end
 current_indent(io) = repeat("    ", get(io, :_autoprint_indent, 0))
 current_indent(io::StanIO) = repeat("    ", current_indent_level(io))
 current_indent_level(io::StanIO) = get(io.info, :current_indent_level, 0)
@@ -237,23 +244,24 @@ Base.show(io::IO, x::CanonicalExpr) = begin
     end
 end
 # An ODE solver with a Jacobian UDF names it right after `f`. Neither function
-# takes part in the other's name: each is mangled on the arguments after both.
+# takes part in the other's name: each is mangled on the arguments Stan calls it
+# with, which are the ones its definition is collected with.
 Base.show(io::IO, x::CanonicalExpr{<:ODEJacobianCall}) = begin
-    rest = _ode_rest(x)
-    jac = _ode_has_jacobian(x) ? (_emitted_func_name(io, _ode_jacobian_arg(x), rest),) : ()
+    rest, called = _ode_rest(x), _ode_rhs_call_args(x)
+    jac = _ode_has_jacobian(x) ? (_emitted_func_name(io, _ode_jacobian_arg(x), called),) : ()
     autoprint(io, head(x), "(", Join((
-        _emitted_func_name(io, x.args[1], rest), jac..., stan_call_args(rest)...,
+        _emitted_func_name(io, x.args[1], called), jac..., stan_call_args(rest)...,
         _closure_captures(x.args[1])...), ", "
     ), ")")
 end
 Base.show(io::IO, x::CanonicalExpr{<:AlgebraSolver}) = autoprint(io, head(x), "(", Join(
     # Higher-order solvers fold the function arg into the receiver name (mangled
-    # via `func_name(args[1], rest)`), then emit the remaining args. If
+    # on the arguments Stan calls it with), then emit the remaining args. If
     # `args[1]` is a closure, its captures must *also* be threaded as
     # trailing args so Stan's solver forwards them to the lifted
     # function — `expand_call_args` only catches closures in the args
     # being rendered, not the function-position arg.
-    (_emitted_func_name(io, x.args[1], x.args[2:end]), stan_call_args(x.args[2:end])...,
+    (_emitted_func_name(io, x.args[1], _algebra_rhs_call_args(x)), stan_call_args(x.args[2:end])...,
      _closure_captures(x.args[1])...), ", "
 ), ")")
 # Torsten's functor solvers take the right-hand side by name in the first slot
@@ -391,9 +399,13 @@ Base.show(io::StanIO, x::SamplingExpr) = begin
     print(io, lhs, " ~ ")
     rc = rhs isa CanonicalExpr ? rhs :
         (rhs isa StanExpr && expr(rhs) isa CanonicalExpr ? expr(rhs) : nothing)
-    name = isnothing(rc) ? nothing : _emitted_func_name(io, head(rc), rc.args)
+    # A family whose methods differ only in their records is named by the density
+    # `~` selects, which also takes the left-hand side.
+    by_record = !isnothing(rc) && _names_by_record(io, head(rc))
+    name = isnothing(rc) ? nothing : by_record ?
+        _sampled_func_name(io, head(rc), lhs, rc.args) : _emitted_func_name(io, head(rc), rc.args)
     parts = _companion_parts(name)
-    if parts !== nothing && parts.kind in (:density, :cdf)
+    if by_record || (parts !== nothing && parts.kind in (:density, :cdf))
         print(io, name, "(", Join(stan_call_args(rc.args), ", "), ")")
     else
         print(io, rhs)

@@ -4,6 +4,17 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.125
+
+- **Methods that differ only in a record can be called in one model.** Stan does
+  not see a record's field names, and sees a one-component record as its
+  component. So `f(x::ntup)` and `f(x::vector)`, or one method called with
+  `(; a)` and `(; b)`, were declared twice with one signature, which stanc
+  rejects. The second one collected is now called `f__2`, with its companions
+  (`f__2_lpdf`, `f__2_rng`). Models without such a clash are unchanged.
+- **`reduce_sum` calls the right function** when two modules define a partial sum
+  with the same name. It used the first module's name for both.
+
 ## v0.2.124
 
 - **`/` on a negated integer, `abs(k)`, `prod(v)` or `segment(v, i, n)[j]` divides

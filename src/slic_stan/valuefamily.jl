@@ -918,6 +918,7 @@ _probability_kind(v::ValueFamily) = v.kind
 # contribute nothing, so overloads share one Stan name and Stan overloads
 # natively — exactly like `@deffun`.
 func_name(v::_ValueCallable) = string(v.label)
+_name_family(v::_ValueCallable) = (_ValueCallable, _callable_stem(_stan_callable_name(string(v.label))))
 # A value family's `<label>_rng` companion is an RNG callable exactly like a
 # `@deffun` one: a call that reads a parameter is a generated quantity (passes.jl).
 _is_rng_callee(v::ValueUDF) = endswith(String(v.label), "_rng")
