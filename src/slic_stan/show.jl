@@ -383,6 +383,7 @@ for f in (-,+,*,\,/,^,.*,./,.^,<,<=,==,!=,>=,>,&,|)
     @eval Base.show(io::IO, x::CanonicalExpr{typeof($f),Tuple{A}}) where {A} = print(io, "(", string($f), x.args[1], ")")
 end
 Base.show(io::IO, x::CanonicalExpr{typeof(÷)}) = autoprint(io, "(", Join(x.args, " %/% "), ")")
+Base.show(io::IO, x::CanonicalExpr{typeof(%)}) = autoprint(io, "(", Join(x.args, " % "), ")")
 for f in (Meta.quot(:(~)), Meta.quot(:(=)))
     @eval Base.show(io::IO, x::CanonicalExprV{$f}) = print(io, Join(x.args, prettystring($f)))
 end

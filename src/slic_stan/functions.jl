@@ -102,6 +102,19 @@ r_ndim(::Type{<:types.tup}) = 0
 # unchanged because the dispatch is on `<:types.ntup`.
 r_ndim(::Type{types.void}) = 0
 r_ndim(::StanType{T}) where {T} = r_ndim(T)
+# A container of type `ct` and sizes `dims` holding `value` everywhere
+# (`z .= s`, forward.jl `_fill_args`).
+_filled(ct, value, dims; info) = begin
+    outer, inner = dims[1:end-r_ndim(ct)], dims[end-r_ndim(ct)+1:end]
+    cell = _filled_cell(ct, value, inner; info)
+    isempty(outer) ? cell : _trace_stan_call(builtin.rep_array, cell, outer...; info)
+end
+_filled_cell(::Type, value, inner; info) = value
+_filled_cell(::Type{<:types.any_vector}, value, inner; info) = _trace_stan_call(builtin.rep_vector, value, inner...; info)
+_filled_cell(::Type{<:types.row_vector}, value, inner; info) = _trace_stan_call(builtin.rep_row_vector, value, inner...; info)
+# A square matrix has one declared size.
+_filled_cell(::Type{<:types.matrix}, value, inner; info) =
+    _trace_stan_call(builtin.rep_matrix, value, first(inner), last(inner); info)
 l_ndim(x::StanType) = stan_ndim(x) - r_ndim(x)
 lr_size(x::StanType) = stan_size(x, 1:l_ndim(x)), stan_size(x, 1+l_ndim(x):stan_ndim(x))
 canonical(x::CanonicalExpr{<:StanExpr2{<:types.func}}) = CanonicalExpr(type(x.head).info.value, x.args...; x.kwargs...)
@@ -589,7 +602,22 @@ _is_real_scalar(s::StanExpr) =
 _is_real_scalar(s) = s isa AbstractFloat
 _check_integer(s, what, role) = _is_real_scalar(s) && error(
     what, " is the real `", _stan_snippet(s), "`, but ", role, " must be an integer.",
-    s isa StanExpr ? " `/` gives a real (as in Julia); write `÷` for integer division." : "")
+    s isa StanExpr ? " `/` gives a real (as in Julia); write `÷` for integer division. " *
+        "`^` gives a real too; write `k * k` for an integer square." : "")
+# A call to a `@deffun` that no method matches has no definition, so stanc would
+# report its name as undeclared. A native Stan function StanBlocks has no
+# signature for looks the same, but stanc resolves it.
+_check_call_resolves(rv) = nothing
+_check_call_resolves(rv::StanExpr) = begin
+    center_type(rv) === types.anything && expr(rv) isa CanonicalExpr || return
+    x = expr(rv)
+    f = head(x)
+    f isa Function && udf_backed(f) && !native_backed(f) && fundef(x) === nothing || return
+    error(
+        "`", short_expr(x), "` matches no method of `", func_name(f), "`: every `@deffun` method of it ",
+        "declares other argument types. Pass the types one of them declares, or add a method for these."
+    )
+end
 _check_integer_size(s, what) = _check_integer(s, what, "a size")
 # `rep_vector(v, n)` is sized by its own argument, which Stan takes as an `int`.
 _check_result_sizes(x, rv) = nothing

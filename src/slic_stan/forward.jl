@@ -1926,12 +1926,25 @@ _tombstone_reassigned!(::Any; info) = nothing
 # did not tombstone, so `m = n; m += 1; rep_vector(0.0, m)` declared the
 # caller's result `vector[n]` for an `n + 1`-element value.
 _forward_updating_assignment!(x::CanonicalExpr; info) = begin
-    args = forward!(x.args; info)
+    args = _fill_args(x, forward!(x.args; info); info)
     _check_integer_quotient_update(x, args)
     rv = _trace_stan_expr(remake(x, args...), info)
     _tombstone_reassigned!(x.args[1]; info)
     _maybe_mark_reassigned!(x.args[1], rv; info)
     rv
+end
+# `z .= s` with a scalar `s` fills the container `z`, as in Julia. Stan assigns
+# only a value of the container's own type, so the fill is spelled out.
+_fill_args(x, args; info) = args
+_fill_args(x::CanonicalExprV{:(.=)}, args; info) = begin
+    lhs, rhs = args
+    lhs isa StanExpr && stan_ndim(lhs) > 0 || return args
+    rhs isa StanExpr && stan_ndim(rhs) == 0 && center_type(rhs) <: types.real || return args
+    ct = center_type(lhs)
+    ct <: types.int && !(center_type(rhs) <: types.int) && error(
+        "`", _stan_snippet(lhs), " .= …` fills an integer array with the real `", _stan_snippet(rhs),
+        "`. Fill it with an integer, or declare a real array.")
+    lhs, _filled(ct, rhs, stan_size(lhs); info)
 end
 # An inlined helper's body runs at the call site's scope, so at model scope its
 # locals are model-scope bindings (`acc__il_1`). Where the helper's own body
@@ -2066,7 +2079,8 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
         center_type(info[name]) <: types.int && center_type(rhs) <: types.real &&
             !(center_type(rhs) <: types.int) && error(
             "`", name, " = …` stores a real into the integer `", name, "` (`/` gives a ",
-            "real, as in Julia). Write `÷` for integer division, or bind a real local.")
+            "real, as in Julia, and so does `^`). Write `÷` for integer division, `k * k` for an ",
+            "integer square, or bind a real local.")
         _tombstone_reassigned!(name; info)
         _maybe_mark_reassigned!(name, rhs; info)
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], rhs), info)
@@ -4826,6 +4840,10 @@ _plate_is_ragged_iterable(::Nothing) = false
 _plate_is_ragged_iterable(T::StanType) =
     center_type(T) <: types.ntup && keys(T.info.arg_types) == (:mem, :ends)
 _plate_input_accessor(it, idxs, info) = begin
+    if _plate_range_end(it) !== nothing
+        length(idxs) == 1 || error("plate: the range `", _plate_spelling(it), "` has one axis, but `outer` has ", length(idxs), ".")
+        return only(idxs)
+    end
     T = _plate_iterable_type(it, info)
     (length(idxs) == 1 && _plate_is_ragged_iterable(T)) || return Expr(:ref, it, idxs...)
     # Group `e` of a NestedRaggedVector (`y = x[e]`): `y[i]` reads `x`'s own tables
@@ -4913,6 +4931,22 @@ _plate_iterable_sizes(T::StanType) = begin
 end
 _plate_iterable_lengths(T::StanType) =
     Any[(_plate_length_value(s), unit) for (s, unit) in _plate_iterable_sizes(T)]
+# The end of a plate iterable `1:n` or `eachindex(x)`, and `nothing` for a
+# container. Its elements are the plate's own indices: Stan has no range value to
+# take them from. It must start at 1, as in the `for` form.
+_plate_range_end(it) = begin
+    c = _plate_as_canonical(it)
+    isexpr(c, :eachindex) && length(c.args) == 1 && return :(length($(only(c.args))))
+    isexpr(c, :(:)) || return nothing
+    length(c.args) == 2 && first(c.args) == 1 || error(
+        "plate: a plate iterates a full `1:N` range (got `", join(_plate_spelling.(c.args), ":"),
+        "`). Write `1:N` and compute the element from the cell index.")
+    last(c.args)
+end
+_plate_iterable_count(it; info) = begin
+    n = _plate_range_end(it)
+    _plate_data_count(n === nothing ? :(length($it)) : n; info)
+end
 # A plate count read off a container — `length(x)`: the do-form's count without
 # `outer`, `eachindex(x)`, a container clause `@plate for v in x` — sizes every
 # top-level declaration and transformed-data index table the plate emits, and
@@ -4952,6 +4986,12 @@ _plate_spelling(it::Expr) =
         string(it.args[1]), "[", join(string.(it.args[2:end]), ", "), "]",
     ) : string(it)
 _plate_spelling(it) = string(it)
+_plate_probe_lengths(it, probe) = begin
+    n = _plate_range_end(it)
+    n === nothing || return Any[(_plate_probe_length(n, probe), "length")]
+    T = _plate_probe_iterable_type(it, probe)
+    T === nothing ? Any[] : _plate_iterable_lengths(T)
+end
 _plate_outer_spelling(outer_dims) = string(
     "outer=(",
     join(_plate_spelling.(outer_dims), ", "),
@@ -4983,9 +5023,7 @@ _plate_check_iterable_lengths(rv, params, iterables, outer_dims; info) = begin
             refs[j] = (; len=m, outer=true, desc=string("`", outer, "` needs ", m, " cells"))
         end
         for (a, it) in zip(params, iterables)
-            T = _plate_probe_iterable_type(it, probe)
-            T === nothing && continue
-            for (j, (n, unit)) in enumerate(_plate_iterable_lengths(T))
+            for (j, (n, unit)) in enumerate(_plate_probe_lengths(it, probe))
                 j > length(outer_dims) && break
                 n === nothing && continue
                 side = (; len=n, outer=false, desc=string(
@@ -5508,7 +5546,7 @@ _forward_plate!(rv::Symbol, rv_ct, plate; info) = begin
         isempty(dims) && error("plate: `outer=()` is invalid; pass an int or a non-empty tuple.")
         Any[_plate_data_count(d; info) for d in dims]
     elseif !isempty(iterables)
-        Any[_plate_data_count(:(length($(iterables[1]))); info)]
+        Any[_plate_iterable_count(iterables[1]; info)]
     else
         error("plate: cannot size the plate — pass `outer=N`, `outer=(dims...)`, or at least one iterable.")
     end
@@ -8215,6 +8253,7 @@ _forward_return!(x::ReturnExpr, info::SubModel) =
 _forward_return!(x::ReturnExpr, info::StanModel) =
     forward!(CanonicalExpr(:(=), :MODEL_RV, forward!(x.args[1]; info)); info)
 _forward_return!(x::ReturnExpr, info) = let rv = forward!(x.args[1]; info)
+    _check_call_resolves(rv)
     fname = get(info, :__integer_result__, nothing)
     fname === nothing || _check_integer(rv, "The result of `$fname`", "an `::int` result")
     info[RV_NAME] = rv
