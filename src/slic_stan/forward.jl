@@ -149,27 +149,33 @@ _reject_nullary_constant_call(x::CanonicalExpr, resolved_head) = error(
 # Stan knows and non-colliding calls pass through untouched, so
 # previously-working traces cannot change behavior.
 _retry_shadowed_builtin_call(sym, resolved, rv; info) = begin
-    sym isa Symbol || return rv
-    _is_builtin_name(sym) || return rv
     bv = head(resolved)
-    bv isa Function || return rv
-    bv === getproperty(builtin, sym) || return rv
+    mv = _own_function(sym, bv; info)
+    mv === nothing && return rv
     rv isa StanExpr || return rv
     center_type(rv) === types.anything || return rv
     _fundef(resolved, _trace_context(info)) === nothing || return rv
     (udf_backed(bv) && !native_backed(bv)) || return rv
-    mod = get_module(info)
-    isdefined(mod, sym) || return rv
-    mv = getproperty(mod, sym)
-    mv isa Function || return rv
-    mv === bv && return rv
     retried = CanonicalExpr(forward!(mv; info), resolved.args...; resolved.kwargs...)
     s = _expr_stack(info)
     isnothing(s) || (s[end] = (retried, s[end][2]))
     rv2 = expand_inline_or_trace(retried; info)
-    _retried_call_resolves(retried, rv2; info) && return rv2
+    _retried_call_resolves(retried, rv2; info) || _neither_fits_error(sym, bv, retried; info)
+    rv2
+end
+# The function the author's module defines under the name of the builtin `bv`, if any.
+_own_function(sym, bv; info) = begin
+    sym isa Symbol && bv isa Function && _is_builtin_name(sym) || return nothing
+    bv === getproperty(builtin, sym) || return nothing
+    mod = get_module(info)
+    isdefined(mod, sym) || return nothing
+    mv = getproperty(mod, sym)
+    mv isa Function && mv !== bv ? mv : nothing
+end
+_neither_fits_error(sym, bv, call; info) = begin
+    mod = get_module(info)
     error(
-        "slic: no registered signature matches `", short_expr(retried), "`.\n",
+        "slic: no registered signature matches `", short_expr(call), "`.\n",
         "The call resolved to `", parentmodule(typeof(bv)), ".", sym, "`, but every ",
         "builtin overload declares a different argument shape, and `", mod, "` — which ",
         "also defines `", sym, "` — has no matching overload either, so the call would be ",
@@ -187,7 +193,9 @@ end
 forward!(x::CanonicalExpr; info) = begin
     _push_expr!(info, x)
     sym = head(x)
-    resolved_head = _forward_head(sym, info)
+    builtin_head = _forward_head(sym, info)
+    own = _own_combinator(x, builtin_head; info)
+    resolved_head = own === nothing ? builtin_head : forward!(own; info)
     _nullary_constant_call(x, resolved_head) &&
         _reject_nullary_constant_call(x, resolved_head)
     resolved = CanonicalExpr(
@@ -195,9 +203,12 @@ forward!(x::CanonicalExpr; info) = begin
         _forward_call_args(x, resolved_head; info)...;
         _forward_call_kwargs(x, resolved_head; info)...,
     )
+    resolved = _own_callees(x, resolved; info)
     s = _expr_stack(info)
     isnothing(s) || (s[end] = (resolved, s[end][2]))
     rv = expand_inline_or_trace(resolved; info)
+    own === nothing || _retried_call_resolves(resolved, rv; info) ||
+        _neither_fits_error(sym, _family_function(builtin_head), resolved; info)
     rv = _retry_shadowed_builtin_call(sym, resolved, rv; info)
     _pop_expr!(info)
     rv
