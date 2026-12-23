@@ -4,6 +4,12 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.129
+
+- **Dotted calls, `jmap` and `simple_reduce_sum` use a module's own function where the
+  built-in of its name does not fit**, as direct calls, `reduce_sum` and the solvers do
+  since 0.2.128. With an own `weighted`, `weighted.(y, b)` failed with an internal error.
+
 ## v0.2.128
 
 - **A module's own function is used in more places where the built-in of its name does

@@ -13,8 +13,11 @@ call that reached the other one would change the density.
         weighted(y::vector[n], p::real)::real = sum(y) * p
         weighted(y::real[n], start::int, stop::int, p::real)::real = 2 * sum(to_vector(y)) * p
         censored(t::real, y::vector[n], k::real)::vector[n] = -k * y
+        censored(y::real)::real = 7 * y
         truncated(u::vector[n], k::real)::vector[n] = u - k
         @inline restricted(y::vector[n])::real = sum(y)
+        weighted(y::real, p::real)::real = 3 * y * p
+        @inline restricted(y::real, p::real)::real = 5 * y * p
     end
     squash(code) = replace(code, r"\s+" => "")
 
@@ -25,6 +28,20 @@ call that reached the other one would change the density.
     problem = instantiate(own)
     at(b) = LogDensityProblems.logdensity(problem, [b])
     density(b) = -abs2(b) / 2 - abs2(0.1 - (3b + 3 * 2 * 3b + 3)) / 2
+    for b in (-0.4, 1.3)
+        @test at(b) - at(0.2) ≈ density(b) - density(0.2) rtol = 1e-6
+    end
+
+    # The element loops: a dotted call over a vector and a matrix, `jmap` and
+    # `simple_reduce_sum`. `weighted` triples each product, `restricted` is inline.
+    mapped = @slic (; y = [1.0, 2.0], M = [1.0 2.0; 3.0 4.0], o = 0.1) begin
+        b ~ normal(0, 1)
+        o ~ normal(sum(weighted.(y, b)) + sum(restricted.(y, b)) + sum(weighted.(M, b)) +
+            simple_reduce_sum(weighted, y, b) + sum(jmap(censored, y)), 1)
+    end
+    problem = instantiate(mapped)
+    slope = 3 * 3 + 5 * 3 + 3 * 10 + 3 * 3
+    density(b) = -abs2(b) / 2 - abs2(0.1 - (slope * b + 7 * 3)) / 2
     for b in (-0.4, 1.3)
         @test at(b) - at(0.2) ≈ density(b) - density(0.2) rtol = 1e-6
     end
@@ -64,6 +81,10 @@ call that reached the other one would change the density.
             () -> stan_code(@slic (; y = [1.0, 2.0], o = 0.1) begin
                 b ~ normal(0, 1)
                 o ~ normal(reduce_sum(weighted, to_array_1d(y), 1, b, b), 1)
+            end),
+            () -> stan_code(@slic (; y = [1.0, 2.0], o = 0.1) begin
+                b ~ normal(0, 1)
+                o ~ normal(sum(weighted.(y, b, b)), 1)
             end),
         )
         text = message(refused)
