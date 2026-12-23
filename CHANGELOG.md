@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.124
+## v0.2.125
 
 - **Methods that differ only in a record can be called in one model.** Stan does
   not see a record's field names, and sees a one-component record as its
