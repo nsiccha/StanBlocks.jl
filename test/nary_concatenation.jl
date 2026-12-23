@@ -56,7 +56,7 @@ end
 
     # A shape the vararg definitions refuse keeps their diagnostic.
     @test_throws "`tracetype` not defined for hcat(::vector, ::matrix)" concat_code(:(hcat(c1, M, c2)), data)
-    @test_throws "tracetype not defined for X = hcat(::vector, ::vector, ::matrix)" concat_code(:(hcat(c1, c2, M)), data)
+    @test_throws "`hcat(::matrix, ::matrix)` matches no method of `hcat`" concat_code(:(hcat(c1, c2, M)), data)
     @test_throws "`tracetype` not defined for append_row(::real, ::real)" concat_code(:(append_row(1.0, 2.0, c1)), data)
 end
 
