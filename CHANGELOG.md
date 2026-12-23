@@ -4,6 +4,22 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.126
+
+- **An integer power is a real**, as Stan's `^` is, with the value Julia gives.
+  `h = k^2` declares a `real`; it declared an `int`, which stanc rejects. A size,
+  index, range bound, integer local or `::int` result made from it is refused at
+  trace time, naming `k * k`.
+- **`k % m` on integers** compiles to Stan's `%`, which keeps the dividend's sign
+  as Julia's does.
+- **`z .= s` with a scalar `s` fills a vector, matrix or array**, as in Julia. It
+  assigned the scalar to the container, which stanc rejects.
+- **`plate(1:n) do i` and `plate(eachindex(x)) do i`** bind the cell index, like
+  `@plate for i in 1:n`. The range may stand beside other iterables of its length.
+- **A `return` of a call that matches no method of a `@deffun`** is refused at
+  trace time, naming the call. It was emitted, and stanc reported the function as
+  undeclared.
+
 ## v0.2.125
 
 - **Methods that differ only in a record can be called in one model.** Stan does

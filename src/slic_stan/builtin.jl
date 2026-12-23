@@ -549,6 +549,14 @@ import Statistics
     rep_array(x::real, m, n)::real[m, n]
     rep_array(x::int[k], n)::int[n, k]
     rep_array(x::real[k], n)::real[n, k]
+    rep_array(x::int, l, m, n)::int[l, m, n]
+    rep_array(x::real, l, m, n)::real[l, m, n]
+    rep_array(x::vector[k], n)::vector[n, k]
+    rep_array(x::vector[k], m, n)::vector[m, n, k]
+    rep_array(x::row_vector[k], n)::row_vector[n, k]
+    rep_array(x::row_vector[k], m, n)::row_vector[m, n, k]
+    rep_array(x::matrix[k, l], n)::matrix[n, k, l]
+    rep_array(x::matrix[k, l], m, n)::matrix[m, n, k, l]
     rep_vector(v, n)::vector[n]
     rep_matrix(v::vector[m], n)::matrix[m, n]
     # A row vector repeats DOWN the rows: `m` copies of `rv` stacked.
@@ -5156,7 +5164,15 @@ end
     typeof(/) => begin
         (int, int) => real
     end
-    Union{typeof.((+, -, ^, *))...} => begin
+    # Stan's `int ^ int` is a real, with the value Julia gives (decision `14515l6`).
+    typeof(^) => begin
+        (int, int) => real
+    end
+    # Stan's `%` keeps the dividend's sign, as Julia's does.
+    typeof(%) => begin
+        (int, int) => int
+    end
+    Union{typeof.((+, -, *))...} => begin
         (int, int) => int
     end
     Union{typeof.((+, -, ^, *, /))...} => begin
