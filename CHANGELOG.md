@@ -11,6 +11,11 @@ breaking digit).
   replace the first without an error, so `z::vector[n][m]` declared `vector[m] z`.
   This covers the arguments, result and locals of a `@deffun`, the arguments of
   `@slic f(...)` and declarations in a model.
+- **`reduce_sum` accepts records that agree in their components.** Calling one partial
+  sum with `(; a, b)` and `(; b, a)`, or two methods with `(; a, b), c` and
+  `a, (; b, c)`, declared the generated `reduce_sum_reconstruct_…` twice, which stanc
+  rejects. The second is now called `reduce_sum_reconstruct__2_…`. Models without such a
+  clash are unchanged.
 
 ## v0.2.126
 

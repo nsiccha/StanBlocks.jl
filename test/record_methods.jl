@@ -94,6 +94,7 @@ between two modules' functions of one name.
     @test occursin("shifted__2_lpdf", family_code) && occursin("z~shifted__2(w)", family_code)
     @test occursin("shifted__2_rng(w)", family_code)
     @test occursin("part__2", reduced_code)
+    @test occursin("reduce_sum(reduce_sum_reconstruct_part,", reduced_code)
     @test occursin("ode_rk45(decay,", solved_code) && occursin("ode_rk45(decay__2,", solved_code)
     @test all(stanc_compiles, (family, reduced, solved))
 
@@ -124,6 +125,11 @@ reached the other one would change the density.
         both(x::vector[n])::real = 2 * sum(x)
         part(y::real[n], start::int, stop::int, p::ntup)::real = normal_lpdf(to_vector(y), p.mu, 1.0)
         part(y::real[n], start::int, stop::int, mu::real)::real = normal_lpdf(to_vector(y), mu, 2.0)
+        # Stan passes a partial sum the components of its records. Here two calls agree in
+        # them, and only the field names or the grouping tell the records apart.
+        named(y::real[n], start::int, stop::int, p::ntup)::real = sum(to_vector(y)) * p[1]
+        grouped(y::real[n], start::int, stop::int, p::ntup, c::real)::real = sum(to_vector(y)) * p[1]
+        grouped(y::real[n], start::int, stop::int, c::real, p::ntup)::real = 2 * sum(to_vector(y)) * p[1]
         decay(t::real, y::vector[n], p::ntup)::vector[n] = -p.k * y
         decay(t::real, y::vector[n], k::real)::vector[n] = -2 * k * y
         @lhs @lpxf shifted_lpdf(y::real, p::ntup)::real = normal_lpdf(y, p.mu, 1.0)
@@ -133,7 +139,7 @@ reached the other one would change the density.
         shifted_rng(p::ntup)::real = normal_rng(p.mu, 1.0)
         shifted_rng(mu::real)::real = normal_rng(mu, 2.0)
     end
-    clash = @slic (; df = (; a = [1.0, 2.0]), y = [3.0, 4.0], ts = [0.5, 1.0], z1 = 0.3, z2 = 0.3, z3 = 0.3, z4 = 0.3) begin
+    clash = @slic (; df = (; a = [1.0, 2.0]), y = [3.0, 4.0], ts = [0.5, 1.0], z1 = 0.3, z2 = 0.3, z3 = 0.3, z4 = 0.3, z5 = 0.3, z6 = 0.3) begin
         b ~ normal(both(df) + 3 * both(y), 1)
         u = ode_rk45(decay, y, 0.0, to_array_1d(ts), (; k = b))
         w = ode_rk45(decay, y, 0.0, to_array_1d(ts), b)
@@ -141,6 +147,10 @@ reached the other one would change the density.
         z2 ~ normal(sum(u[1]) + 3 * sum(w[1]), 1)
         z3 ~ shifted((; mu = b))
         z4 ~ shifted(b)
+        z5 ~ normal(reduce_sum(named, to_array_1d(y), 1, (; u = b, v = 2.0)) +
+            3 * reduce_sum(named, to_array_1d(y), 1, (; v = 2.0, u = b)), 10)
+        z6 ~ normal(reduce_sum(grouped, to_array_1d(y), 1, (; u = b, v = 2.0), 5.0) +
+            3 * reduce_sum(grouped, to_array_1d(y), 1, b, (; u = 2.0, v = 5.0)), 10)
     end
     normal_density(y, mu, sigma) = -abs2((y - mu) / sigma) / 2 - log(sigma) - log(2pi) / 2
     density(b) = begin
@@ -148,7 +158,9 @@ reached the other one would change the density.
         sums = sum(normal_density.(y, b, 1.0)) + 3 * sum(normal_density.(y, b, 2.0))
         solved = sum(y) * exp(-b * 0.5) + 3 * sum(y) * exp(-2b * 0.5)
         normal_density(b, 3.0 + 3 * 2 * sum(y), 1) + normal_density(0.3, sums, 10) +
-            normal_density(0.3, solved, 1) + normal_density(0.3, b, 1) + normal_density(0.3, b, 2)
+            normal_density(0.3, solved, 1) + normal_density(0.3, b, 1) + normal_density(0.3, b, 2) +
+            normal_density(0.3, sum(y) * b + 3 * sum(y) * 2, 10) +
+            normal_density(0.3, sum(y) * b + 3 * 2 * sum(y) * 2, 10)
     end
     problem = instantiate(clash)
     @test LogDensityProblems.dimension(problem) == 1
