@@ -667,6 +667,7 @@ _prepare_model_body(x::SlicModel, info) = begin
     end
     _reject_observed_definitions(_block_statements(raw_body), "model";
         allow_computed=true)
+    _check_declared_brackets(raw_body)
     raw_body = isempty(missing_vars) ? raw_body : _expand_missing_stmts(raw_body, missing_vars)
     raw_body = isempty(series) ? raw_body : _missing_series_prelude(raw_body, series; info)
     body = canonical(raw_body)

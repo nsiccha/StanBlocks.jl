@@ -254,6 +254,7 @@ _value_parse_def(label::Symbol, role::Symbol, raw_def, mod::Module) = begin
     end
     source = LineNumberNode(0, :none)
     (def, source) = _value_strip_markers(def, role, label, source)
+    _check_declared_brackets(def)
     fsig, body = ensure_xassign(def).args
     ismissing(body) && error(
         "ValueUDF `", label, "`: signature stubs (no body) have no value form — ",

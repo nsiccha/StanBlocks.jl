@@ -204,7 +204,7 @@ end
     # shared name here keeps both it and the unary overload on one callable.
     log2
 
-    reduce_sum reduce_sum_static reduce_sum_reconstruct simple_reduce_sum simple_reduce_sum_helper
+    reduce_sum reduce_sum_static simple_reduce_sum simple_reduce_sum_helper
 
     broadcasted_getindex
     jbroadcasted jmap jsum
@@ -6191,24 +6191,32 @@ _fundef_by_head(J::ODEJacobian, x::CanonicalExpr{ODEJacobian}, context) = begin
     _symbolic_ode_jacobian(J, rhs, x, context)
 end
 
-function reduce_sum_reconstruct end
+# The partial sum as Stan calls it when an argument is a record: every record is passed
+# in its components. They no longer show which records they came from, so the function
+# carries that (`records`, a `_record_shape`). Otherwise `f(…, (; a, b))` and
+# `f(…, (; b, a))` declared it twice with one signature (todo `1n3yi1y`).
+struct ReduceSumReconstruct <: Function
+    records::Tuple
+end
+Base.:(==)(a::ReduceSumReconstruct, b::ReduceSumReconstruct) = a.records == b.records
+Base.hash(r::ReduceSumReconstruct, h::UInt) = hash(r.records, hash(ReduceSumReconstruct, h))
+func_name(::ReduceSumReconstruct) = "reduce_sum_reconstruct"
+_call_record_shape(r::ReduceSumReconstruct, args) = r.records
+_reduce_sum_reconstruct(x) = ReduceSumReconstruct(_record_shape(x.args[4:end]))
 function reduce_sum_deconstruct end
 _is_tup_arg(arg::StanExpr2{<:types.tup}) = true
 _is_tup_arg(_) = false
-# Its definition and its call take the records' leaves, so neither shows the
-# record shape that could tell two of them apart.
-_name_family(::typeof(reduce_sum_reconstruct)) = nothing
 # The arguments Stan calls the partial sum with: `(x_slice, start, end, args...)`.
 _reduce_sum_call_args(x) = (x.args[2], stan_expr(1), stan_expr(1), x.args[4:end]...)
 fetch_functions!(x::CanonicalExpr{<:ReduceSumFunction}; info, context=nothing) = begin
     fetch_functions!(CanonicalExpr(x.args[1], _reduce_sum_call_args(x)...); info, context)
     if any(_is_tup_arg, x.args) 
         fetch_functions!(
-            CanonicalExpr(reduce_sum_reconstruct, x.args[1], x.args[2], stan_expr(1), stan_expr(1), x.args[4:end]...); info, context
+            CanonicalExpr(_reduce_sum_reconstruct(x), x.args[1], x.args[2], stan_expr(1), stan_expr(1), x.args[4:end]...); info, context
         )
         # Work around https://github.com/stan-dev/math/issues/3041
         fetch_functions!(
-            CanonicalExpr(reduce_sum_deconstruct, stan_expr(reduce_sum_reconstruct), x.args[2], x.args[3], x.args[1], x.args[4:end]...); info, context
+            CanonicalExpr(reduce_sum_deconstruct, stan_expr(_reduce_sum_reconstruct(x)), x.args[2], x.args[3], x.args[1], x.args[4:end]...); info, context
         )
     end
 end
@@ -6230,13 +6238,13 @@ _reduce_sum_formals(args, n) = values(_capture_parameters(
     (; (Symbol("arg", i) => a for (i, a) in enumerate(args))...), Expr(:tuple, (Symbol("arg", i) for i in 1:n)...)))
 _n_leaves(x::StanExpr2{<:types.tup}) = sum(T -> _n_leaves(StanExpr(:_, T)), type(x).info.arg_types; init=0)
 _n_leaves(_) = 1
-fundef_by_head(::typeof(reduce_sum_reconstruct), x::CanonicalExpr{typeof(reduce_sum_reconstruct)}) = if any(_is_tup_arg, x.args) 
+fundef_by_head(r::ReduceSumReconstruct, x::CanonicalExpr{ReduceSumReconstruct}) = if any(_is_tup_arg, x.args) 
     deconstructed_args = []
     reconstructed_args = reduce_sum_args!(_reduce_sum_formals(x.args, sum(_n_leaves, x.args)); d=deconstructed_args)
     StanFunction3(
         "// Work around https://github.com/stan-dev/math/issues/3041\n", 
         StanType(types.real),
-        reduce_sum_reconstruct,
+        r,
         (;deconstructed_args...),
         [
             CanonicalExpr(:return, stan_call(reconstructed_args...))
@@ -6267,7 +6275,7 @@ fundef_by_head(::typeof(reduce_sum_deconstruct), x::CanonicalExpr{typeof(reduce_
 end
 Base.show(io::IO, x::CanonicalExpr{<:ReduceSumFunction}) = if any(_is_tup_arg, x.args)
     # Work around https://github.com/stan-dev/math/issues/3041
-    print(io, CanonicalExpr(reduce_sum_deconstruct, stan_expr(reduce_sum_reconstruct), x.args[2], x.args[3], x.args[1], x.args[4:end]...))
+    print(io, CanonicalExpr(reduce_sum_deconstruct, stan_expr(_reduce_sum_reconstruct(x)), x.args[2], x.args[3], x.args[1], x.args[4:end]...))
 else
     # Phase-2 closure lifting: closures in args (typically the trailing
     # `f, args...` forwarded to the helper) expand to their capture values

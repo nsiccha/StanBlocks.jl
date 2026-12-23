@@ -1855,11 +1855,12 @@ begin
     # type. Dispatched via `<:StanExpr2{<:types.tokenof{<:T_t}, S}`.
     _is_type_token_sym(x) = _is_symbol(x) && isdefined(types, x) && _is_anything_type(getproperty(types, x))
     _is_type_token(x) = _is_type_token_sym(x) ||
-        (Meta.isexpr(x, :ref) && length(x.args) >= 1 && _is_type_token_sym(x.args[1]))
+        (Meta.isexpr(x, :ref) && _is_type_token_sym(_lhs_root(x, (:ref,))))
     _type_token_ref(x::Symbol) = xref(x)
     _type_token_ref(x::Expr) = x
     xsig_type_token(x::Expr) = begin
         @assert x.head == :ref "xsig_type_token expects a `T[dims...]` `:ref` expression, got `$x` (head `$(x.head)`)."
+        _check_type_brackets(x)
         ct, size... = x.args
         ct = gettype(ct)
         :(<:$StanExpr2{<:$types.tokenof{<:$ct},$(length(size))})
@@ -3445,6 +3446,7 @@ begin
         fcall, rv = ensure_xtyped(fsig).args
         @assert Meta.isexpr(fcall, :call) "@deffun: function signature must be a `:call` expression like `f(args...)::T`, got `$fcall`."
         f, all_args... = fcall.args
+        _check_declared_brackets(x)
         julia_surface = emit_julia && is_juliacompat && !is_stanonly ?
             _deffun_julia_expr(fcall, rv, body; source, def_mod) : nothing
 
@@ -4344,6 +4346,9 @@ _record_shape(args) = begin
     foreach(a -> _record_shape!(shape, position, a), args)
     Tuple(position[] - i => s for (i, s) in shape)
 end
+# The record shape of a call to `f`. A generated function that is not passed the records
+# themselves carries it instead (`ReduceSumReconstruct`, builtin.jl).
+_call_record_shape(f, args) = _record_shape(args)
 _record_shape!(shape, position, xs::Union{Tuple,NamedTuple}) =
     foreach(x -> _record_shape!(shape, position, x), xs)
 _record_shape!(shape, position, x) = (position[] += 1; nothing)
@@ -4427,7 +4432,7 @@ _record_names!(names, functions, reserved) = begin
     families = OrderedDict{Any,Vector{Any}}()
     for (call, def) in pairs(functions)
         family = _name_family(head(call))
-        family === nothing || push!(get!(() -> Any[], families, family), (call, def, _record_shape(call.args)))
+        family === nothing || push!(get!(() -> Any[], families, family), (call, def, _call_record_shape(head(call), call.args)))
     end
     for (family, calls) in families
         # Only definitions can clash. Other calls may have no Stan name to ask for.
@@ -4477,7 +4482,7 @@ _named_receiver(f, args, names) = begin
     family = _name_family(f)
     stems = family === nothing ? nothing : get(names.records, family, nothing)
     stems === nothing && return _named_fragment(f, names)
-    shape = _record_shape(args)
+    shape = _call_record_shape(f, args)
     haskey(stems, shape) || error(
         "StanBlocks: `", last(family), "` has methods that share one Stan signature, and a call to it ",
         "with the record arguments ", shape, " was not collected, so it cannot be told ",
