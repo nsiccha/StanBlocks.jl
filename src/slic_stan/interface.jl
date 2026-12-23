@@ -92,7 +92,10 @@ before a tuple or scalar: each `array` node contributes its `length`, a
 matrix included). Those integers are the output's current `dims`. Where that
 walk reaches a `tuple`, its `element_types` are the entries of `"fields"` in
 order (`"key"` is the 1-based position), each matched the same way, so
-`"fields"` names what the metadata only numbers.
+`"fields"` names what the metadata only numbers. Stan has no tuple of one
+component: an output with one entry in `"fields"` is declared as that component,
+so after the output's own `dims` its metadata type continues with the
+component's.
 
 A `"data"` entry:
 
@@ -113,6 +116,8 @@ A `"data"` entry:
     component keys.
   - `"tuple"` — a record. The JSON is an object keyed by component position,
     `"1"`, `"2"`, …; `"fields"` lists the components in that order.
+  - `"field"` — a record with one component. Stan has no tuple of one, so the
+    JSON is that component's own, encoded as the one entry of `"fields"` says.
 - `"fields"` — the components of a tuple-typed input (`[]` otherwise), each
   with `"key"`, `"name"`, `"type"`, `"size"`, `"encoding"` and its own
   `"fields"`.
@@ -312,7 +317,8 @@ _interface_size_rules!(rules, of::Symbol, path, size, fields) = begin
 end
 
 _interface_encoding(type::Symbol, fields) =
-    type === :RaggedVector ? "ragged" : isempty(fields) ? "value" : "tuple"
+    type === :RaggedVector ? "ragged" : isempty(fields) ? "value" :
+    length(fields) == 1 ? "field" : "tuple"
 
 # The components of a tuple-typed entry, in Stan tuple order. A ragged component
 # (a `NamedTuple` field holding groups) carries `"ragged"` like a ragged input.

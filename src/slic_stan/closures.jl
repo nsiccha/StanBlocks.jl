@@ -212,7 +212,7 @@ _parameter_type(T::StanType, ref, sizes, taken; named=true) = begin
     fields = get(info(T), :arg_types, nothing)
     fields === nothing && return remake(T, new...)
     field(i) = _parameter_type(
-        fields[i], _is_transparent_record(T) ? ref : Symbol(ref, ".", i), sizes, taken; named=false)
+        fields[i], _tuple_component_access(ref, T, i), sizes, taken; named=false)
     arg_types = map(field, Tuple(1:length(fields)))
     remake(T, new...; arg_types = fields isa NamedTuple ? NamedTuple{keys(fields)}(arg_types) : arg_types)
 end
@@ -227,9 +227,6 @@ _captured(e, T) = StanExpr(e, remake(T; captured=true))
 _is_captured(x) = false
 _is_captured(x::StanExpr) = get(info(type(x)), :captured, false) || _is_captured(expr(x))
 _is_captured(x::CanonicalExpr) = any(_is_captured, x.args)
-# A one-field `@usertype` is emitted as its field.
-_is_transparent_record(T::StanType) = false
-_is_transparent_record(T::StanType{<:types.usertype}) = length(info(T).arg_types) == 1
 
 # --- Custom types via `@usertype` (tagged ntups) ---
 
@@ -250,7 +247,7 @@ end
 # tuple literal, mirroring how `(;a, b)` named-tuple literals render. The
 # usertype's nominal tag is *Julia-side only* — Stan sees a plain
 # `tuple(T1, T2, ...)` value. With one field these parentheses already emit
-# the field itself, matching the transparent singleton usertype storage type.
+# the field itself, matching the storage type (`_tuple_storage_type`).
 Base.show(io::IO, x::CanonicalExpr{<:StanExpr2{<:types.tokenof{<:types.usertype}}}) =
     autoprint(io, "(", Join(x.args, ", "), ")")
 

@@ -144,6 +144,7 @@ end
 # input name is parsed for a `_n`/`_mem_n`/`_ends_n`/`_nrow` suffix.
 @testsnippet DescriptorJSON begin
     encoded(entry) = isempty(entry.fields) ? entry.value :
+        length(entry.fields) == 1 ? encoded(only(entry.fields)) :
         Dict(string(i) => encoded(f) for (i, f) in enumerate(values(entry.fields)))
     record_sizes!(sizes, entry) = begin
         for (axis, s) in enumerate(entry.size)
