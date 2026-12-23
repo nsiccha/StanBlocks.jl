@@ -4,6 +4,16 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.130
+
+- **The JAX translations of Stan's builtins load with ReactiveKernelsJAX**, the package
+  ReactiveKernels has had for JAX since 0.2.286. To translate a helper that calls
+  `log_sum_exp`, `lgamma`, `digamma`, `trigamma`, `lchoose`, `modified_bessel_first_kind`
+  or `matrix_exp`, add the package to the environment and load it with
+  `using ReactiveKernelsJAX` before `jax_source`. The source of `@juliacompat` functions
+  still loads with ReactiveKernels alone, from the same versions as before, so C++ and
+  FlatPPL need nothing new.
+
 ## v0.2.129
 
 - **Dotted calls, `jmap` and `simple_reduce_sum` use a module's own function where the

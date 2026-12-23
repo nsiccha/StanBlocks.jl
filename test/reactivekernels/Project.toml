@@ -3,6 +3,7 @@ MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 OutputSignatures = "86cfaae4-1704-4c69-ba62-d919d81ae5f8"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 SelectiveTests = "18e2138f-de80-4938-8692-73036667e34d"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 StanBlocks = "2e771a56-c23a-4e0b-9282-20c2e37157e9"
@@ -17,7 +18,8 @@ SelectiveTests = "0.1.2"
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
 SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "aee4dfba34623188dc7bb35d0e5fbac83edeaabc"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "ffbc621e73e1166cc2f69a0743dd3d75f0038712"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "751c3041cdb6b88abbd746363e3edcecf5b37761"}
+OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3c8788e3aaed0a7b2ad2c73181e5af6bbb4e0b3b"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "18c9f3dea37bc61892e31cd8ea66b6d711c63b8c"}
+ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "18c9f3dea37bc61892e31cd8ea66b6d711c63b8c", subdir = "packages/ReactiveKernelsJAX"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "28f97903a0890be1989a377223e60c325c7a2409"}
 StanBlocks = {path = "../.."}

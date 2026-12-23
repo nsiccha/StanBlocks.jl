@@ -1,5 +1,5 @@
 @testitem "ReactiveKernels translates log-exp Julia builtins" tags=[:reactivekernels] setup=[LogExpJuliaFixtures] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
 
     @kernel log_exp_kernel(x::Float64) = begin
         soft = softplus_value(x)
