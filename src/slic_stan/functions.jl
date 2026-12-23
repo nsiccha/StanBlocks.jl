@@ -4329,12 +4329,10 @@ _name_family(f::Function) = _callable_key(f)
 _name_family(x::StanExpr) = _name_family(_callee(x))
 # The function a solver or `reduce_sum` holds as a token.
 _callee(x::StanExpr) = always_inline(x) && hasvalue(x) ? getvalue(x) : nothing
-# The Stan argument types of a collected call, as a definition prints them: each
+# The Stan signature a definition prints: its name and its argument types. Each
 # printed argument is its type, a space and its name.
-_stan_signature_types(call, def) = _printed_types(def.args)
-_stan_signature_types(call, ::Nothing) =
-    _printed_types((; (Symbol(:x, i) => a for (i, a) in enumerate(call.args))...))
-_printed_types(args) = [String(first(rsplit(string(a), ' '; limit=2))) for a in func_args(args).iterator]
+_stan_signature(def, names) = (_named_func_name(def.parent, def.args, names),
+    [String(first(rsplit(string(a), ' '; limit=2))) for a in func_args(def.args).iterator])
 
 # The Stan names of one emission: `modules` renames a `(module, stem)` that
 # shares its stem with another module, `records` maps a family to the stem of
@@ -4396,22 +4394,18 @@ _record_names!(names, functions, reserved) = begin
         family === nothing || push!(get!(() -> Any[], families, family), (call, def, _record_shape(call.args)))
     end
     for (family, calls) in families
-        shapes = unique(last.(calls))
-        length(shapes) > 1 && any(((_, def, _),) -> def !== nothing, calls) || continue
-        signatures = OrderedDict{Any,Vector{Any}}()
-        for (call, def, shape) in calls
-            signature = (_named_func_name(head(call), call.args, names), _stan_signature_types(call, def))
-            push!(get!(() -> Any[], signatures, signature), (def, shape))
+        # Only definitions can clash. Other calls may have no Stan name to ask for.
+        defined = Set{Any}(shape for (_, def, shape) in calls if def !== nothing)
+        length(defined) > 1 || continue
+        signatures = Dict{Any,Set{Any}}()
+        for (_, def, shape) in calls
+            def === nothing || push!(get!(() -> Set{Any}(), signatures, _stan_signature(def, names)), shape)
         end
-        clashing = Set{Any}()
-        for group in values(signatures)
-            any(((def, _),) -> def !== nothing, group) || continue
-            length(unique(last.(group))) > 1 && union!(clashing, last.(group))
-        end
+        clashing = union(Set{Any}(), (group for group in values(signatures) if length(group) > 1)...)
         isempty(clashing) && continue
+        shapes = unique(last.(calls))
         # A call without a definition is Stan's own function, except the head of
         # `y ~ f(x)`, which stands for the density defined for the same records.
-        defined = Set{Any}(shape for (_, def, shape) in calls if def !== nothing)
         native = Set{Any}(shape for (call, def, shape) in calls
                           if def === nothing && (_keeps_stan_name(head(call)) || !(shape in defined)))
         keep = isempty(intersect(native, clashing)) ? first(filter(in(clashing), shapes)) : nothing
