@@ -56,6 +56,7 @@ _slic_argsig(a::Expr, fname) = begin
         "@slic ", fname, "(...): unsupported argument form `", a, "` — use `name` or `name::type`."
     )
     name, tann = a.args
+    _check_type_brackets(tann, name)
     ref = Meta.isexpr(tann, :ref) ? tann : Expr(:ref, tann)   # `real` → `real[]`
     ct = ref.args[1]
     (ct isa Symbol && isdefined(types, ct)) || error(

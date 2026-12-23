@@ -170,3 +170,92 @@ end
         @test occursin("every positional is indexed", errmsg(m)) || occursin("so the lengths agree", errmsg(m))
     end
 end
+
+"""
+Verify `slic: a type with two pairs of brackets is refused`.
+
+`vector[n][m]` was read as `vector[m]`: the last pair replaced the first without an
+error, so the program declared another shape than it spelled (todo `071c8e8`). The
+supported spelling of `m` vectors of length `n` is `vector[m, n]`.
+"""
+@testitem "slic: a type with two pairs of brackets is refused" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    cause(e) = e isa LoadError ? cause(e.error) : e
+    errmsg(f) = try (f(); "") catch e; sprint(showerror, cause(e)) end
+    defined(def) = errmsg(() -> Core.eval(@__MODULE__, def))
+    built(m) = errmsg(() -> stan_code(m))
+    names_fix(msg, wrong, right) = occursin("`$wrong` has 2 pairs of brackets", msg) &&
+        occursin("write `$right`.", msg)
+
+    # Results, arguments, type tokens and locals of a `@deffun`, as it is defined.
+    for (def, (wrong, right)) in (
+        :(@deffun two_result(m::int, n::int)::vector[n][m] = rep_array(rep_vector(0.5, n), m)) =>
+            ("two_result(m::int, n::int)::vector[n][m]", "two_result(m::int, n::int)::vector[m, n]"),
+        :(@deffun two_arg(x::vector[n][m])::real = sum(x[1])) => ("x::vector[n][m]", "x::vector[m, n]"),
+        :(@deffun two_token(vector[n][m])::real = n * 1.0) => ("vector[n][m]", "vector[m, n]"),
+        :(@deffun two_keyword(x::real; w::matrix[k, l][m]=x)::real = x) =>
+            ("w::matrix[k, l][m]", "w::matrix[m, k, l]"),
+        :(@deffun begin @inline two_inline(x::int[n][m])::int = x[1, 1] end) =>
+            ("x::int[n][m]", "x::int[m, n]"),
+        :(@deffun two_local(m::int, n::int)::real = begin
+            z::vector[n][m]
+            z .= 0.5
+            sum(z[1])
+        end) => ("z::vector[n][m]", "z::vector[m, n]"),
+        :(@deffun two_assigned(m::int, n::int)::real = begin
+            z::vector[n + 1][m] = rep_array(rep_vector(0.5, n + 1), m)
+            sum(z[1])
+        end) => ("z::vector[n + 1][m]", "z::vector[m, n + 1]"),
+        :(@deffun two_computed(x::vector[k], m::int, n::int)::real = begin
+            z::typeof(x)[n][m]
+            z[1, 1] = 0.5
+            z[1, 1]
+        end) => ("z::typeof(x)[n][m]", "z::typeof(x)[m, n]"),
+        :(@deffun begin @juliacompat two_julia(m::int, n::int)::real = begin
+            z::vector[n][m]
+            z .= 0.5
+            sum(z[1])
+        end end) => ("z::vector[n][m]", "z::vector[m, n]"),
+        :(@slic two_submodel(x::vector[n][m]) = begin b ~ normal(0, 1) end) =>
+            ("x::vector[n][m]", "x::vector[m, n]"),
+    )
+        @test names_fix(defined(def), wrong, right)
+    end
+
+    family = :(shift(x::vector[n][m])::real = sum(x[1]))
+    @test names_fix(errmsg(() -> ValueUDF(:shift, family, @__MODULE__)), "x::vector[n][m]", "x::vector[m, n]")
+
+    # Declarations in a model, when it is built.
+    data = (; m = 3, n = 2, y = 0.3)
+    for model in (
+        @slic(data, begin b ~ normal(0, 1); z::vector[n][m]; z[1] ~ normal(b, 1) end),
+        @slic(data, begin b ~ normal(0, 1); z::vector[n][m] ~ normal(b, 1) end),
+        @slic(data, begin b ~ normal(0, 1); z::vector[n][m] = rep_array(rep_vector(b, n), m) end),
+        @slic(data, begin x ~ plate(1:m) do i; z::vector[n][m] ~ normal(0, 1); sum(z[1]) end end),
+        @slic(data, begin @plate for i in 1:m; z::vector[n][m] ~ normal(0, 1) end end),
+    )
+        @test names_fix(built(model), "z::vector[n][m]", "z::vector[m, n]")
+    end
+
+    # One pair works in each of these places.
+    @deffun begin
+        one_result(m::int, n::int)::vector[m, n] = begin
+            z::vector[m, n]
+            z .= 0.5
+            z
+        end
+        one_arg(x::vector[m, n])::real = sum(x[m])
+        one_computed(x::vector[k], m::int, n::int)::real = begin
+            z::typeof(x)[m, n]
+            z .= 0.5
+            z[1, 1]
+        end
+    end
+    m = @slic data begin
+        b ~ normal(0, 1)
+        z::vector[m, n] ~ multi_normal(rep_vector(b, n), identity_matrix(n))
+        y ~ normal(sum(z[m]) + one_arg(one_result(m, n)) + one_computed(z[1], m, n), 1)
+    end
+    @test occursin("array[m] vector[n] z;", stan_code(m))
+    @test stanc_compiles(m)
+end

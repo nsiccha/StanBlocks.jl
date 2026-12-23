@@ -40,6 +40,37 @@ _lhs_root(x::Symbol, through=(:(::), :ref)) = x
 _lhs_root(x::Expr, through=(:(::), :ref)) = x.head in through ? _lhs_root(x.args[1], through) : nothing
 _lhs_root(x, through=(:(::), :ref)) = nothing
 
+# A type takes all of its sizes in one pair of brackets, an array's own before its
+# element's: `vector[m, n]` is `m` vectors of length `n`. Every reader of a type splits
+# it into a name and one list of sizes, so `vector[n][m]` was read as `vector[m]` and
+# declared the wrong shape (todo `071c8e8`).
+_check_type_brackets(T, name=nothing) = begin
+    root, pairs = T, Vector{Any}[]
+    while Meta.isexpr(root, :ref)
+        pushfirst!(pairs, root.args[2:end])
+        root = root.args[1]
+    end
+    length(pairs) > 1 || return nothing
+    spell(pairs) = string(root, ("[" * join(sizes, ", ") * "]" for sizes in pairs)...)
+    label = name === nothing ? "" : string(name, "::")
+    error(
+        "`", label, spell(pairs), "` has ", length(pairs), " pairs of brackets, but a type takes ",
+        "all of its sizes in one. An array of `", spell(pairs[1:end-1]), "` puts its own sizes ",
+        "first: write `", label, spell([reduce(vcat, reverse(pairs))]), "`."
+    )
+end
+# The same for every `x::T` within `x`. In a body `(v[1])[n]` sizes the value `v[1]`, which
+# is no type at all; `_decl_computed_type` (forward.jl) says so once it is traced.
+_check_declared_brackets(x) = nothing
+_check_declared_brackets(x::Expr) = begin
+    if x.head === :(::)
+        root = _lhs_root(x.args[end], (:ref,))
+        root isa Symbol && !isdefined(types, root) ||
+            _check_type_brackets(x.args[end], x.args[1:end-1]...)
+    end
+    foreach(_check_declared_brackets, x.args)
+end
+
 # The statements of a `begin … end` block; any other expression is one statement.
 _block_statements(b) = Meta.isexpr(b, :block) ? b.args : Any[b]
 

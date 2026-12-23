@@ -1855,11 +1855,12 @@ begin
     # type. Dispatched via `<:StanExpr2{<:types.tokenof{<:T_t}, S}`.
     _is_type_token_sym(x) = _is_symbol(x) && isdefined(types, x) && _is_anything_type(getproperty(types, x))
     _is_type_token(x) = _is_type_token_sym(x) ||
-        (Meta.isexpr(x, :ref) && length(x.args) >= 1 && _is_type_token_sym(x.args[1]))
+        (Meta.isexpr(x, :ref) && _is_type_token_sym(_lhs_root(x, (:ref,))))
     _type_token_ref(x::Symbol) = xref(x)
     _type_token_ref(x::Expr) = x
     xsig_type_token(x::Expr) = begin
         @assert x.head == :ref "xsig_type_token expects a `T[dims...]` `:ref` expression, got `$x` (head `$(x.head)`)."
+        _check_type_brackets(x)
         ct, size... = x.args
         ct = gettype(ct)
         :(<:$StanExpr2{<:$types.tokenof{<:$ct},$(length(size))})
@@ -3445,6 +3446,7 @@ begin
         fcall, rv = ensure_xtyped(fsig).args
         @assert Meta.isexpr(fcall, :call) "@deffun: function signature must be a `:call` expression like `f(args...)::T`, got `$fcall`."
         f, all_args... = fcall.args
+        _check_declared_brackets(x)
         julia_surface = emit_julia && is_juliacompat && !is_stanonly ?
             _deffun_julia_expr(fcall, rv, body; source, def_mod) : nothing
 
