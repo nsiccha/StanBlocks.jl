@@ -4287,6 +4287,7 @@ func_name(::_KwCall{N}) where {N} = N == 1 ? "kwcall" : string("kwcall", N)
 # No global registry, module-name guessing, object-id suffix or AST mutation.
 _callable_stem(name) = replace(name, _STAN_SUFFIX => "")
 _callable_key(f::Function) = (parentmodule(f), _callable_stem(_stan_callable_name(string(func_name(f)))))
+_keeps_stan_name(_) = false
 _keeps_stan_name(f::Function) = native_backed(f) || _spells_stan_library(f)
 _collect_name_callables!(acc, x) = nothing
 _collect_name_callables!(acc, f::Function) = (push!(acc, f); nothing)
@@ -4294,6 +4295,62 @@ _collect_name_callables!(acc, xs::Union{Tuple,NamedTuple}) =
     foreach(x -> _collect_name_callables!(acc, x), xs)
 _collect_name_callables!(acc, x::StanExpr) =
     always_inline(x) && hasvalue(x) ? _collect_name_callables!(acc, getvalue(x)) : nothing
+
+# Two records that differ only in what Stan does not see (a one-component record
+# and its component, or two sets of field names) reach Stan as one type, so
+# methods of one function that differ only there would share a Stan signature.
+# `_record_shape` is what Stan drops: each record argument's position, kind,
+# field names and component shapes. `()` without a record. Positions count from
+# the end, so a density and its family's draw, which has no left-hand side, agree.
+_record_shape(args) = begin
+    shape = Any[]
+    position = Ref(0)
+    foreach(a -> _record_shape!(shape, position, a), args)
+    Tuple(position[] - i => s for (i, s) in shape)
+end
+_record_shape!(shape, position, xs::Union{Tuple,NamedTuple}) =
+    foreach(x -> _record_shape!(shape, position, x), xs)
+_record_shape!(shape, position, x) = (position[] += 1; nothing)
+_record_shape!(shape, position, x::StanExpr) = begin
+    position[] += 1
+    s = _type_record_shape(type(x))
+    s === nothing || push!(shape, position[] => s)
+    nothing
+end
+_type_record_shape(T) = nothing
+_type_record_shape(T::StanType{<:types.tup}) = begin
+    fields = T.info.arg_types
+    (nameof(center_type(T)), fields isa NamedTuple ? keys(fields) : length(fields),
+     Tuple(_type_record_shape(t) for t in values(fields)))
+end
+# The functions that share one Stan stem: a function, a family and its companions.
+_name_family(f) = nothing
+_name_family(f::Function) = _callable_key(f)
+_name_family(x::StanExpr) = _name_family(_callee(x))
+# The function a solver or `reduce_sum` holds as a token.
+_callee(x::StanExpr) = always_inline(x) && hasvalue(x) ? getvalue(x) : nothing
+# The Stan argument types of a collected call, as a definition prints them: each
+# printed argument is its type, a space and its name.
+_stan_signature_types(call, def) = _printed_types(def.args)
+_stan_signature_types(call, ::Nothing) =
+    _printed_types((; (Symbol(:x, i) => a for (i, a) in enumerate(call.args))...))
+_printed_types(args) = [String(first(rsplit(string(a), ' '; limit=2))) for a in func_args(args).iterator]
+
+# The Stan names of one emission: `modules` renames a `(module, stem)` that
+# shares its stem with another module, `records` maps a family to the stem of
+# each record shape it is called with, for families whose methods would clash.
+struct _EmissionNames
+    modules::Dict{Tuple{Module,String},String}
+    records::Dict{Any,Dict{Any,String}}
+end
+_fresh_stem!(reserved, stem, i=2) = begin
+    while string(stem, "__", i) in reserved
+        i += 1
+    end
+    candidate = string(stem, "__", i)
+    push!(reserved, candidate)
+    candidate, i + 1
+end
 
 function _emission_names(functions)
     groups = OrderedDict{String,Any}()
@@ -4323,26 +4380,81 @@ function _emission_names(functions)
         i = 2
         for mod in keys(group)
             (mod in native || mod === keep) && continue
-            candidate = string(stem, "__", i)
-            while candidate in reserved
-                i += 1
-                candidate = string(stem, "__", i)
-            end
-            push!(reserved, candidate)
-            names[(mod, stem)] = candidate
-            i += 1
+            names[(mod, stem)], i = _fresh_stem!(reserved, stem, i)
         end
+    end
+    rv = _EmissionNames(names, Dict{Any,Dict{Any,String}}())
+    _record_names!(rv, functions, reserved)
+end
+# Give the record shapes of a family that share a Stan signature distinct stems.
+# The first one collected keeps the family's own, except that Stan's function
+# comes first. Every shape is listed, so a lookup that misses is a bug here.
+_record_names!(names, functions, reserved) = begin
+    families = OrderedDict{Any,Vector{Any}}()
+    for (call, def) in pairs(functions)
+        family = _name_family(head(call))
+        family === nothing || push!(get!(() -> Any[], families, family), (call, def, _record_shape(call.args)))
+    end
+    for (family, calls) in families
+        shapes = unique(last.(calls))
+        length(shapes) > 1 && any(((_, def, _),) -> def !== nothing, calls) || continue
+        signatures = OrderedDict{Any,Vector{Any}}()
+        for (call, def, shape) in calls
+            signature = (_named_func_name(head(call), call.args, names), _stan_signature_types(call, def))
+            push!(get!(() -> Any[], signatures, signature), (def, shape))
+        end
+        clashing = Set{Any}()
+        for group in values(signatures)
+            any(((def, _),) -> def !== nothing, group) || continue
+            length(unique(last.(group))) > 1 && union!(clashing, last.(group))
+        end
+        isempty(clashing) && continue
+        # A call without a definition is Stan's own function, except the head of
+        # `y ~ f(x)`, which stands for the density defined for the same records.
+        defined = Set{Any}(shape for (_, def, shape) in calls if def !== nothing)
+        native = Set{Any}(shape for (call, def, shape) in calls
+                          if def === nothing && (_keeps_stan_name(head(call)) || !(shape in defined)))
+        keep = isempty(intersect(native, clashing)) ? first(filter(in(clashing), shapes)) : nothing
+        stem = get(names.modules, family, last(family))
+        stems = Dict{Any,String}()
+        i = 2
+        for shape in shapes
+            if shape in clashing && !(shape in native) && shape != keep
+                stems[shape], i = _fresh_stem!(reserved, stem, i)
+            else
+                stems[shape] = stem
+            end
+        end
+        names.records[family] = stems
     end
     names
 end
 _named_fragment(x, names) = func_name(x)
 _named_fragment(f::Function, names) = begin
-    original = string(func_name(f))
     key = _callable_key(f)
-    alias = get(names, key, nothing)
-    alias === nothing && return original
-    escaped = _stan_callable_name(original)
-    alias * escaped[nextind(escaped, lastindex(key[2])):end]
+    alias = get(names.modules, key, nothing)
+    alias === nothing ? string(func_name(f)) : _with_stem(f, last(key), alias)
+end
+_with_stem(f, stem, alias) = begin
+    escaped = _stan_callable_name(string(func_name(f)))
+    alias * escaped[nextind(escaped, lastindex(stem)):end]
+end
+# A called function's own part of its Stan name. Only here are its arguments
+# known, so only here can a record shape select the stem.
+_named_receiver(x::StanExpr, args, names) = _name_family(x) === nothing ?
+    _named_fragment(x, names) : _named_receiver(_callee(x), args, names)
+_named_receiver(f, args, names) = begin
+    family = _name_family(f)
+    stems = family === nothing ? nothing : get(names.records, family, nothing)
+    stems === nothing && return _named_fragment(f, names)
+    shape = _record_shape(args)
+    haskey(stems, shape) || error(
+        "StanBlocks: `", last(family), "` has methods that share one Stan signature, and a call to it ",
+        "with the record arguments ", shape, " was not collected, so it cannot be told ",
+        "which one it means. This is a bug in StanBlocks; giving the methods different ",
+        "function names avoids it."
+    )
+    _with_stem(f, last(family), stems[shape])
 end
 _named_fragment(x::StanExpr, names) =
     always_inline(x) && hasvalue(x) && getvalue(x) isa Function ?
@@ -4355,7 +4467,7 @@ _named_fragment(xs::Union{Tuple,NamedTuple}, names) = begin
     out
 end
 _named_func_name(f, args, names) = _specialized_func_name(
-    _stan_callable_name(join(vcat(_named_fragment(f, names)), "_")),
+    _stan_callable_name(join(vcat(_named_receiver(f, args, names)), "_")),
     _named_fragment(args, names),
 )
 _emitted_func_name(io, f, args) = func_name(f, args)

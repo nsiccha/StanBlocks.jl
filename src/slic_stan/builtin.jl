@@ -5554,8 +5554,10 @@ for H in _head_types(AlgebraSolver)
 end
 _algebra_args(x::CanonicalExpr{<:NoTolAlgebraSolver}) = x.args[3:end]
 _algebra_args(x::CanonicalExpr{<:TolAlgebraSolver}) = x.args[6:end]
+# The arguments Stan calls the residual with.
+_algebra_rhs_call_args(x) = (x.args[2], _algebra_args(x)..., _closure_captures(x.args[1])...)
 fetch_functions!(x::CanonicalExpr{<:AlgebraSolver}; info, context=nothing) = fetch_functions!(
-    CanonicalExpr(x.args[1], x.args[2], _algebra_args(x)..., _closure_captures(x.args[1])...); info, context
+    CanonicalExpr(x.args[1], _algebra_rhs_call_args(x)...); info, context
 )
 
 # ── Torsten `pmx_solve_*` analytical (closed-form) PK solvers ──
@@ -6135,6 +6137,9 @@ _named_fragment(J::ODEJacobian, names) =
     _ode_jacobian_name(join(vcat(_named_fragment(J.f, names)), "_"), J)
 _ode_jacobian_name(base, J::ODEJacobian) = isnothing(J.sizes) ? string(base, "_jacobian") :
     string(base, "_jacobian_", join((join(s, "x") for s in J.sizes if !isempty(s)), "_"))
+_named_receiver(J::ODEJacobian, args, names) =
+    _ode_jacobian_name(join(vcat(_named_receiver(J.f, args, names)), "_"), J)
+_name_family(J::ODEJacobian) = _name_family(J.f)
 _collect_name_callables!(acc, J::ODEJacobian) = _collect_name_callables!(acc, J.f)
 
 # The derivation lives in `StanBlocksSymbolicsExt`, which adds the method.
@@ -6158,10 +6163,13 @@ function reduce_sum_reconstruct end
 function reduce_sum_deconstruct end
 _is_tup_arg(arg::StanExpr2{<:types.tup}) = true
 _is_tup_arg(_) = false
+# Its definition and its call take the records' leaves, so neither shows the
+# record shape that could tell two of them apart.
+_name_family(::typeof(reduce_sum_reconstruct)) = nothing
+# The arguments Stan calls the partial sum with: `(x_slice, start, end, args...)`.
+_reduce_sum_call_args(x) = (x.args[2], stan_expr(1), stan_expr(1), x.args[4:end]...)
 fetch_functions!(x::CanonicalExpr{<:ReduceSumFunction}; info, context=nothing) = begin
-    fetch_functions!(
-        CanonicalExpr(x.args[1], x.args[2], stan_expr(1), stan_expr(1), x.args[4:end]...); info, context
-    )
+    fetch_functions!(CanonicalExpr(x.args[1], _reduce_sum_call_args(x)...); info, context)
     if any(_is_tup_arg, x.args) 
         fetch_functions!(
             CanonicalExpr(reduce_sum_reconstruct, x.args[1], x.args[2], stan_expr(1), stan_expr(1), x.args[4:end]...); info, context
@@ -6233,6 +6241,6 @@ else
     # `f, args...` forwarded to the helper) expand to their capture values
     # so Stan's `reduce_sum` receives them as the trailing s1,s2,... args.
     autoprint(io, head(x), "(", Join(
-        (func_name(x.args[1], x.args[2:end]), stan_call_args(x.args[2:end])...), ", "
+        (_emitted_func_name(io, x.args[1], _reduce_sum_call_args(x)), stan_call_args(x.args[2:end])...), ", "
     ), ")")
 end
