@@ -581,15 +581,22 @@ autotype(x::StanExpr) = begin
     _fold_constraints(nothing, kw; implied=keys(implied))   # validates; result unused
     autotype(type(x); kw...)
 end
-# A size is an integer. `n = k / 2` is a real, as in Julia (`_lower_integer_quotient`,
-# forward.jl), and stanc refuses a real size, so it is refused here, naming `÷`.
-_check_integer_size(s::StanExpr, what) =
-    stan_ndim(s) == 0 && center_type(s) <: types.real && !(center_type(s) <: types.int) &&
-    error(what, " is the real `", expr(s), "`, but a size must be an integer. `/` ",
-        "gives a real (as in Julia); write `÷` for integer division.")
-_check_integer_size(s::AbstractFloat, what) = error(
-    what, " is the real `", s, "`, but a size must be an integer.")
-_check_integer_size(s, what) = nothing
+# A size, a range bound, an index and an `::int` result are integers. `k / 2` is a
+# real, as in Julia (`_lower_integer_quotient`, forward.jl), and stanc refuses a
+# real in each of these places, so it is refused here, naming `÷`.
+_is_real_scalar(s::StanExpr) =
+    stan_ndim(s) == 0 && center_type(s) <: types.real && !(center_type(s) <: types.int)
+_is_real_scalar(s) = s isa AbstractFloat
+_check_integer(s, what, role) = _is_real_scalar(s) && error(
+    what, " is the real `", _stan_snippet(s), "`, but ", role, " must be an integer.",
+    s isa StanExpr ? " `/` gives a real (as in Julia); write `÷` for integer division." : "")
+_check_integer_size(s, what) = _check_integer(s, what, "a size")
+# `rep_vector(v, n)` is sized by its own argument, which Stan takes as an `int`.
+_check_result_sizes(x, rv) = nothing
+_check_result_sizes(x::CanonicalExpr, rv::StanExpr) = for s in stan_size(rv)
+    _is_real_scalar(s) && any(a -> a === s, x.args) &&
+        _check_integer_size(s, "The size of `$(short_expr(x))`")
+end
 # The range every element of a transform-only center already lies in
 # (`_transform_only_constraints`, forward.jl).
 _element_range(::Type{<:Union{types.simplex,types.stochastic_matrix}}) = (0.0, 1.0)
@@ -3670,7 +3677,8 @@ begin
             deconstruct.args...,
             :(info = $merge($anon_formals(info, $(QuoteNode(body))), (; __size_alias_names__ = (; $actual_sizes.fun_size_alias_names...)))),
             _hygienic_rebind(local_of, :info, sig_names, keys(fun_sizes)),
-            :(info = $OrderedDict{Symbol,Any}($pairs(info)))
+            :(info = $OrderedDict{Symbol,Any}($pairs(info))),
+            (rv === :int ? (:(info[:__integer_result__] = $(string(f))),) : ())...
         )
 
         stmts = []

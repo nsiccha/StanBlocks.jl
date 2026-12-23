@@ -216,7 +216,14 @@ expand_inline_or_trace(x::CanonicalExpr; info) = begin
     meta = inline_body(x)
     isnothing(meta) || return expand_inline!(x, meta; info)
     rv = fold_shape_query(_stan_expr(x, _trace_context(info)))
+    _check_result_sizes(x, rv)
     something(_ragged_companion_call(x, rv; info), rv)
+end
+# A range `lo:hi` (a loop's, a comprehension's or an index) runs over integers.
+expand_inline_or_trace(x::CanonicalExpr{Colon}; info) = begin
+    isempty(x.args) || _check_integer(first(x.args), "The start of a range", "a range bound")
+    isempty(x.args) || _check_integer(last(x.args), "The end of a range", "a range bound")
+    invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
 end
 # A family companion (`foo_lpdf`, `foo_lpdfs`, `foo_rng`, …) called on a whole
 # `RaggedVector` with no Stan definition for that shape applies the family per
@@ -381,8 +388,9 @@ expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(/),typeof(^)}}; info) =
 # toward zero. A SLIC body reads as Julia, and a `@juliacompat` method runs it as
 # Julia, so the quotient is real: the numerator is promoted, `(k * 1.0) / 2`.
 # Integer division is `÷` (`%/%`). A place that needs an integer from `/` (a size,
-# an `int` local, `m /= 2`) now fails loudly there instead of rounding (decision
-# `12ehvh9`, todo 14vbs5d).
+# a range bound, an index, an `int` local or result, `m /= 2`) fails loudly there
+# instead of rounding (decision `12ehvh9`, todo 14vbs5d; `_check_integer`,
+# functions.jl).
 _quotient_lowering(::typeof(/)) = _lower_integer_quotient
 _quotient_lowering(_) = _no_arithmetic_lowering
 _lower_integer_quotient(x::CanonicalExpr; info) = begin
@@ -8207,6 +8215,8 @@ _forward_return!(x::ReturnExpr, info::SubModel) =
 _forward_return!(x::ReturnExpr, info::StanModel) =
     forward!(CanonicalExpr(:(=), :MODEL_RV, forward!(x.args[1]; info)); info)
 _forward_return!(x::ReturnExpr, info) = let rv = forward!(x.args[1]; info)
+    fname = get(info, :__integer_result__, nothing)
+    fname === nothing || _check_integer(rv, "The result of `$fname`", "an `::int` result")
     info[RV_NAME] = rv
     remake(x, rv)
 end
@@ -8399,6 +8409,7 @@ forward!(x::DeclExpr; info) = begin
     # lets one compiler-injected decl serve both inline fills and plate params.
     # A COMPUTED-type decl (`::typeof(...)`/`return_type`, merged from devibe)
     # keeps its natural qual from `_decl_computed_type` — no fresh-decl override.
+    foreach(s -> _check_integer_size(s, "The size of `$lhs`"), stan_size(t))
     center_type(t) === types.circular && _check_circular_shape(stan_size(t); name=lhs, info)
     (ct isa Symbol || typed_center) && _is_model_decl_scope(info) &&
         (t = remake(t; fresh_decl=true, decl_role=:unfilled, qual=:parameter))
