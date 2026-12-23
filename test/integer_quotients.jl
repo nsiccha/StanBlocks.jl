@@ -5,7 +5,8 @@ a model-scope binding or a bound meant `1` where its source reads `1.5`, even
 with a declared `::real` result. The quotient is now emitted with a promoted
 numerator, `(k * 1.0) / 2`, and the Julia layer agrees. Integer division is `÷`
 (Stan's `%/%`). Where an integer is needed from `/`, the program fails at trace
-time naming `÷`: a size, `m = m / 2` and `m /= 2` on an integer local.
+time naming `÷`: a size, `m = m / 2` and `m /= 2` on an integer local, and the
+positions of the second item below.
 """
 @testitem "slic: two integers divide as in Julia, and ÷ is integer division" tags=[:slic, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     using .StanBlocksTestSetup: stan_block, stanc_compiles
@@ -23,9 +24,14 @@ time naming `÷`: a size, `m = m / 2` and `m /= 2` on an integer local.
     end
     errmsg(m) = try (stan_code(m); "") catch e; sprint(showerror, e) end
 
-    m = @slic (; k = 3, y = 0.3) begin
+    m = @slic (; k = 3, v = [3, 1, 2], y = 0.3) begin
         h = k / 2
         s ~ normal(0.0, 1.0)
+        half = s + k / 2
+        neg = s + -k / 2
+        mag = s + abs(k) / 2
+        product = s + prod(v[1:2]) / 2
+        part = s + segment(v, 1, 2)[1] / 2
         y ~ normal(s + h + iq_half(k) + iq_quot(k), 1.0)
     end
     code = stan_code(m)
@@ -35,11 +41,19 @@ time naming `÷`: a size, `m = m / 2` and `m /= 2` on an integer local.
     @test stanc_compiles(m)
     # The Julia method agrees with the emitted Stan.
     @test Base.invokelatest(iq_half, 3) === 1.5
-    # BridgeStan reads the transformed data back: 1.5, not 1.
+    # BridgeStan reads the quotients back at `s = 0`: 1.5, not 1. An integer that
+    # was typed `real` (`-k`, `abs(k)`, `prod(v)`, `segment(v, i, n)`) skipped the
+    # promotion, and Stan truncated its quotient.
     p = instantiate(stan_model(m))
     names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-    @test !("h" in names) || BridgeStan.param_constrain(p.model, [0.0];
-        include_tp=true, include_gq=true)[findfirst(==("h"), names)] == 1.5
+    values = BridgeStan.param_constrain(p.model, [0.0]; include_tp=true, include_gq=true,
+        rng=BridgeStan.StanRNG(p.model, 1))
+    at_zero(name) = values[findfirst(==(name), names)]
+    @test at_zero("half") == 1.5
+    @test at_zero("neg") == -1.5
+    @test at_zero("mag") == 1.5
+    @test at_zero("product") == 1.5
+    @test at_zero("part") == 1.5
 
     # Refused where an integer is needed from `/`.
     @test occursin("stores a real into the integer `m`", errmsg(@slic((; k = 3, y = 0.3), begin
@@ -59,4 +73,89 @@ time naming `÷`: a size, `m = m / 2` and `m /= 2` on an integer local.
     end
     @test occursin("vector[(k %/% 2)] v;", stan_code(halved))
     @test stanc_compiles(halved)
+end
+
+"""
+A range bound, an index, a declared or built size and an `::int` result need an
+integer too (snag `integer-slash-as-1d583c5c`). A real there traced and only
+stanc refused it, against the generated program. Each refusal has a `÷` twin
+that stanc accepts, and integer-valued calls stay valid bounds.
+"""
+@testitem "slic: a real range bound, index, size or int result is refused, naming ÷" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    @deffun begin
+        iqp_upper(x::vector[n], m::int)::real = begin; s = 0.0; for j in 1:(n / m); s += x[j]; end; s; end
+        iqp_upper_int(x::vector[n], m::int)::real = begin; s = 0.0; for j in 1:(n ÷ m); s += x[j]; end; s; end
+        iqp_lower(x::vector[n], m::int)::real = begin; s = 0.0; for j in (n / m):n; s += x[j]; end; s; end
+        iqp_lower_int(x::vector[n], m::int)::real = begin; s = 0.0; for j in (n ÷ m):n; s += x[j]; end; s; end
+        iqp_collect(x::vector[n], m::int)::real = sum([x[j] for j in 1:(n / m)])
+        iqp_collect_int(x::vector[n], m::int)::real = sum([x[j] for j in 1:(n ÷ m)])
+        iqp_index(x::vector[n], m::int)::real = x[n / m]
+        iqp_index_int(x::vector[n], m::int)::real = x[n ÷ m]
+        iqp_store(x::vector[n], m::int)::real = begin; z = x; z[n / m] = 1.0; sum(z); end
+        iqp_store_int(x::vector[n], m::int)::real = begin; z = x; z[n ÷ m] = 1.0; sum(z); end
+        iqp_local(x::vector[n], m::int)::real = begin; z::vector[n / m]; z .= x[1:m]; sum(z); end
+        iqp_local_int(x::vector[n], m::int)::real = begin; z::vector[n ÷ m]; z .= x[1:m]; sum(z); end
+        iqp_built(x::vector[n], m::int)::real = sum(rep_vector(1.0, n / m))
+        iqp_built_int(x::vector[n], m::int)::real = sum(rep_vector(1.0, n ÷ m))
+        iqp_result(x::vector[n], m::int)::int = begin; if m > 1; return n / m; end; return 1; end
+        iqp_result_int(x::vector[n], m::int)::int = begin; if m > 1; return n ÷ m; end; return 1; end
+        # `while` takes a condition, not an integer: a real comparison is valid.
+        iqp_while(x::vector[n], m::int)::real = begin
+            j = 1
+            s = 0.0
+            while j <= n / m
+                s += x[j]
+                j += 1
+            end
+            s
+        end
+        # Integer-valued calls stay integers, so they stay valid bounds.
+        iqp_integers(x::vector[n], m::int, k::int[p])::real = begin
+            s = 0.0
+            for j in abs(-m):(-m + 4); s += x[j]; end
+            for j in 1:prod(k); s += x[j]; end
+            for j in 1:max(segment(k, 1, 2)); s += x[j]; end
+            s
+        end
+    end
+    errmsg(m) = try (stan_code(m); "") catch e; sprint(showerror, e) end
+    model(f) = @slic (; f, y = 0.3) begin
+        x ~ std_normal(; n = 4)
+        y ~ normal(f(x, 2), 1.0)
+    end
+    for (f, f_int, what) in (
+        (iqp_upper, iqp_upper_int, "The end of a range is the real `((n * 1.0) / m)`, but a range bound"),
+        (iqp_lower, iqp_lower_int, "The start of a range is the real `((n * 1.0) / m)`, but a range bound"),
+        (iqp_collect, iqp_collect_int, "The end of a range"),
+        (iqp_index, iqp_index_int, "The index of `x` is the real `((n * 1.0) / m)`, but an index"),
+        (iqp_store, iqp_store_int, "The index of `z`"),
+        (iqp_local, iqp_local_int, "The size of `z` is the real `((n * 1.0) / m)`, but a size"),
+        (iqp_built, iqp_built_int, "The size of `rep_vector(::real, ::real)`"),
+        (iqp_result, iqp_result_int, "The result of `iqp_result`"),
+    )
+        message = errmsg(model(f))
+        @test occursin(what, message)
+        @test occursin("must be an integer. `/` gives a real (as in Julia); write `÷`", message)
+        @test stanc_compiles(model(f_int))
+    end
+    @test stanc_compiles(model(iqp_while))
+    @test stanc_compiles(@slic((; k = [2, 1], y = 0.3), begin
+        x ~ std_normal(; n = 4); y ~ normal(iqp_integers(x, 2, k), 1.0)
+    end))
+
+    # The same positions in a model body.
+    @test occursin("The end of a range", errmsg(@slic((; m = 2, y = 0.3), begin
+        x ~ std_normal(; n = 4); y ~ normal(sum(x[1:(4 / m)]), 1.0)
+    end)))
+    @test occursin("The index of `x`", errmsg(@slic((; m = 2, y = 0.3), begin
+        x ~ std_normal(; n = 4); y ~ normal(x[4 / m], 1.0)
+    end)))
+    @test occursin("The end of a range", errmsg(@slic((; m = 2, y = [0.3, 0.1]), begin
+        s ~ std_normal()
+        @plate for i in 1:(4 / m); y[i] ~ normal(s, 1.0); end
+    end)))
+    @test occursin("The size of `x`", errmsg(@slic((; m = 2, y = 0.3), begin
+        x::vector[4 / m]; x[1:2] ~ std_normal(); y ~ normal(sum(x), 1.0)
+    end)))
 end

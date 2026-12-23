@@ -2622,6 +2622,7 @@ import Statistics
     sub_row(A::matrix[m,n], i, j, ncol)::row_vector[ncol]
     segment(v::vector[m], i::int, n)::vector[n]
     segment(v::row_vector[m], i::int, n)::row_vector[n]
+    segment(v::int[m], i::int, n)::int[n]
     segment(v::anything[m], i::int, n)::real[n]
 
     # num_elements
@@ -4059,8 +4060,15 @@ _ragged_group(x; info) = something(_ragged_slice_group(x; info), _ragged_bound_g
 _is_scalar_int(x) = x isa StanExpr2{<:types.int} && stan_ndim(type(x)) == 0
 _is_index_array(x) = x isa StanExpr2{<:types.int} && stan_ndim(type(x)) == 1 &&
     !(expr(x) isa CanonicalExpr && head(expr(x)) isa Colon)
+# An index no signature takes (a `getindex` a module defines may take a real).
+_check_integer_index(x, rv) = center_type(rv) === types.anything && foreach(
+    i -> _check_integer(i, "The index of `$(_stan_snippet(x.args[1]))`", "an index"), x.args[2:end])
 expand_inline_or_trace(x::CanonicalExpr{typeof(getindex)}; info) = begin
-    length(x.args) == 2 && _is_scalar_int(x.args[2]) || return invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
+    if !(length(x.args) == 2 && _is_scalar_int(x.args[2]))
+        rv = invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
+        _check_integer_index(x, rv)
+        return rv
+    end
     sliced, t = x.args
     g = _ragged_group(sliced; info)
     g === nothing || return forward!(canonical(
@@ -4937,6 +4945,13 @@ end
         (real[n],)=>real[n]
         (matrix[m,n],)=>matrix[m,n]
     end
+    # An integer keeps its type, as in Stan and Julia. Typed `real`, `abs(k) / 2`
+    # skipped the promotion of `_lower_integer_quotient` (forward.jl) and Stan
+    # truncated it; the same goes for unary `+` / `-`, `prod` and `segment`.
+    typeof(abs) => begin
+        (int,) => int
+        (int[n],) => int[n]
+    end
     # real -> int conversion. Stan's `to_int` requires a `data`-qualified
     # argument; StanBlocks places deterministic functions of data in
     # `transformed data`, where the argument is data-qualified, so a data-side
@@ -5170,6 +5185,7 @@ end
         (matrix[m,n], real) => matrix[m,n]
     end
     Union{typeof.((+, -))...} => begin 
+        (int,) => int
         (matrix[m,n],) => matrix[m,n]
         (matrix[m,n],matrix[m,n]) => matrix[m,n]
     end
@@ -5382,7 +5398,7 @@ end
     # prod/variance: Base.prod and Statistics.var are exported; must use @defsig not @deffun
     typeof(prod) => begin
         (real[n],) => real
-        (int[n],) => real
+        (int[n],) => int
         (vector[n],) => real
         (row_vector[n],) => real
         (matrix[m,n],) => real

@@ -15,6 +15,21 @@ breaking digit).
 - **`reduce_sum` calls the right function** when two modules define a partial sum
   with the same name. It used the first module's name for both.
 
+## v0.2.124
+
+- **`/` on a negated integer, `abs(k)`, `prod(v)` or `segment(v, i, n)[j]` divides
+  as in Julia.** With `k = 3`, `-k / 2` gave `-1` instead of `-1.5`, without a
+  warning: these integers were typed `real`, so v0.2.35's promotion skipped them
+  and Stan truncated. They are typed `int` now, so `h = -k` declares an `int`, and
+  a `@deffun` local that starts as `-k` can no longer take a real value (start it
+  from `-1.0 * k`).
+- **A real range bound, index, size or `::int` result fails at trace time.**
+  `for j in 1:(n / m)`, `x[n / m]`, `x[1:(n / m)]`, a `@deffun` local
+  `z::vector[n / m]`, `rep_vector(v, n / m)` and `return n / m` from an `::int`
+  function reached stanc, which refused the generated program. The error now names
+  the expression and `÷`, as v0.2.35 already did for declared parameter sizes and
+  `int` locals.
+
 ## v0.2.123
 
 - **A record with one component compiles.** `NamedTuple` data with one field, a
