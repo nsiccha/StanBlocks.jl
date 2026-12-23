@@ -146,29 +146,35 @@ _names_family(x::CanonicalExpr; info) = begin
     f isa StanExpr2{<:types.func} || return _family_value_token(f) !== nothing
     _sampling_family(_family_function(f)) || _hof_spec_of(f) !== nothing
 end
-# A function passed to `reduce_sum` or a solver is looked up before its arguments are
-# known. `_passed_callees` (builtin.jl) gives its argument positions and what Stan calls
-# it with.
+# A function passed to `reduce_sum`, a solver or an element loop (`f.(x)`, `jmap`) is
+# looked up before its arguments are known. `_passed_callees` (builtin.jl) gives its
+# argument positions, what it is called with, and whether an `@inline` one can be passed:
+# Stan's own functions need a definition to call.
 _passed_callees(_) = nothing
 _own_callees(x, resolved; info) = begin
     passed = _passed_callees(resolved)
     passed === nothing && return resolved
     args = collect(Any, resolved.args)
+    changed = false
     for i in passed.slots
         args[i] isa StanExpr2{<:types.func} || continue
         bv = _family_function(args[i])
         own = _own_function(x.args[i], bv; info)
         own === nothing && continue
         called = passed.args(resolved)
-        (native_backed(bv) || _defines(bv, called; info)) && continue
+        (native_backed(bv) || _defines(bv, called, passed.inline; info)) && continue
         token = forward!(own; info)
-        _defines(token, called; info) ||
+        _defines(token, called, passed.inline; info) ||
             _neither_fits_error(x.args[i], bv, CanonicalExpr(token, called...); info)
         args[i] = token
+        changed = true
     end
-    CanonicalExpr(head(resolved), args...; resolved.kwargs...)
+    changed ? CanonicalExpr(head(resolved), args...; resolved.kwargs...) : resolved
 end
-_defines(f, args; info) = _fundef(CanonicalExpr(f, args...), _trace_context(info)) !== nothing
+_defines(f, args, inline; info) = begin
+    call = CanonicalExpr(f, args...)
+    inline && inline_body(call) !== nothing || _fundef(call, _trace_context(info)) !== nothing
+end
 _is_compile_time_nothing(x) = x === nothing || x === :nothing ||
     (x isa QuoteNode && x.value === nothing)
 _forward_call_kwargs(
