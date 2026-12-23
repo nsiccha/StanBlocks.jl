@@ -5573,6 +5573,11 @@ _ode_variadic(x::CanonicalExpr{<:ODESolver}) =
 # The arguments Stan calls `f` and `jac` with: `(t, y, args...)`.
 _ode_rhs_call_args(x::CanonicalExpr{<:ODEJacobianCall}) = (_ode_t0(x), _ode_y0(x), _ode_variadic(x)...)
 
+_passed_callees(x::CanonicalExpr{<:ReduceSumFunction}) = (; slots=(1,), args=_reduce_sum_call_args)
+_passed_callees(x::CanonicalExpr{<:ODESolver}) =
+    (; slots=_ode_has_jacobian(x) ? (1, 2) : (1,), args=_ode_rhs_call_args)
+_passed_callees(x::CanonicalExpr{<:AlgebraSolver}) = (; slots=(1,), args=_algebra_rhs_call_args)
+
 tracetype_by_head(::ODESolver, x::CanonicalExpr{<:ODESolver}) = StanType(
     types.vector, (stan_size(_ode_times(x), 1), stan_size(_ode_y0(x), 1))
 )

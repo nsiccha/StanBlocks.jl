@@ -119,6 +119,56 @@ _family_function(x) = error(
 # The HOF spec of a resolved call head, or `nothing` for any other head.
 _hof_spec_of(x::StanExpr2{<:types.func}) = _distribution_hof(_family_function(x))
 _hof_spec_of(x) = nothing
+# The same rule as `_retry_shadowed_builtin_call` (forward.jl) for two calls it cannot
+# reach (todo `0vjh4md`): the author's own function is used where the builtin of its name
+# does not fit. A combinator (`weighted`, `truncated`, …) refuses an argument that is no
+# family before the call is traced, so what stands in its family slot decides first.
+_own_combinator(x, builtin_head; info) = begin
+    spec = _hof_spec_of(builtin_head)
+    spec === nothing && return nothing
+    own = _own_function(head(x), _family_function(builtin_head); info)
+    own !== nothing && (udf_backed(own) || _has_inline_body(own)) || return nothing
+    i = spec.family_arg
+    i <= length(x.args) && _names_family(x.args[i]; info) ? nothing : own
+end
+# An `@inline` function has no Stan definition to mark it (`udf_backed`), only its body.
+_has_inline_body(f) = any(methods(inline_body_by_head, Tuple{typeof(f),CanonicalExpr})) do m
+    Base.unwrap_unionall(m.sig).parameters[2] !== Any
+end
+_names_family(x; info) = _family_value_token(x) !== nothing
+_names_family(x::StanExpr2{<:types.func}; info) = true
+_names_family(x::Union{Symbol,GlobalRef}; info) = begin
+    f = _forward_family_slot(x, info)
+    f isa StanExpr2{<:types.func} || _family_value_token(f) !== nothing
+end
+_names_family(x::CanonicalExpr; info) = begin
+    f = _forward_head(head(x), info)
+    f isa StanExpr2{<:types.func} || return _family_value_token(f) !== nothing
+    _sampling_family(_family_function(f)) || _hof_spec_of(f) !== nothing
+end
+# A function passed to `reduce_sum` or a solver is looked up before its arguments are
+# known. `_passed_callees` (builtin.jl) gives its argument positions and what Stan calls
+# it with.
+_passed_callees(_) = nothing
+_own_callees(x, resolved; info) = begin
+    passed = _passed_callees(resolved)
+    passed === nothing && return resolved
+    args = collect(Any, resolved.args)
+    for i in passed.slots
+        args[i] isa StanExpr2{<:types.func} || continue
+        bv = _family_function(args[i])
+        own = _own_function(x.args[i], bv; info)
+        own === nothing && continue
+        called = passed.args(resolved)
+        (native_backed(bv) || _defines(bv, called; info)) && continue
+        token = forward!(own; info)
+        _defines(token, called; info) ||
+            _neither_fits_error(x.args[i], bv, CanonicalExpr(token, called...); info)
+        args[i] = token
+    end
+    CanonicalExpr(head(resolved), args...; resolved.kwargs...)
+end
+_defines(f, args; info) = _fundef(CanonicalExpr(f, args...), _trace_context(info)) !== nothing
 _is_compile_time_nothing(x) = x === nothing || x === :nothing ||
     (x isa QuoteNode && x.value === nothing)
 _forward_call_kwargs(

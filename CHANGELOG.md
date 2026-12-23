@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.128
+
+- **A module's own function is used in more places where the built-in of its name does
+  not fit.** With an own `weighted`, `weighted(y, b)` failed with an error about the
+  likelihood combinator, and `reduce_sum(weighted, …)` emitted a program stanc rejects.
+  Direct calls, and functions passed to `reduce_sum`, the ODE solvers and the algebraic
+  solvers, now follow the rule other calls have. `weighted(normal(mu, s), w)` is still the
+  combinator, and a call that fits neither names both.
+
 ## v0.2.127
 
 - **A type with two pairs of brackets is refused**, naming the spelling to use:
