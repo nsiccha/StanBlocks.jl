@@ -54,8 +54,10 @@ ReactiveKernels' `jax_source` can translate their loops and branches, including
 host `prepare_data`; dimension guards remain active. Source follows Julia
 dispatch and survives precompilation. Replacing a method stops use of its old
 source. Keyword, default, vararg and anonymous arguments retain the existing
-lowered-code route. Ordinary dense `matrix_exp` calls use JAX/SciPy's matrix
-exponential; padded ragged matrices are unsupported. See the
+lowered-code route. Helpers that call `log_sum_exp`, `lgamma`, `digamma`,
+`trigamma`, `lchoose`, `modified_bessel_first_kind` or `matrix_exp` also need
+`using ReactiveKernelsJAX` before `jax_source`. Dense `matrix_exp` calls then use
+JAX/SciPy's matrix exponential; padded ragged matrices are unsupported. See the
 [ReactiveKernels JAX guide](https://nsiccha.github.io/ReactiveKernels.jl/dev/jax)
 for the supported source subset. Native execution and Stan emission retain
 their existing implementations.
