@@ -406,18 +406,8 @@ text changes.
 stick_simplex_include(dir=joinpath(_default_build_dir(), "include")) = begin
     text = string("// Log-space stick-breaking simplex for x ~ dirichlet(a), written by ",
         "StanBlocks.stick_simplex_include()\n", stick_simplex_stan())
-    path = joinpath(mkpath(dir), "stick_simplex.stan")
-    isfile(path) && read(path, String) == text && return path
-    tmp, io = mktemp(dir)
-    try
-        write(io, text)
-        close(io)
-        mv(tmp, path; force=true)
-    catch
-        close(io)
-        rm(tmp; force=true)
-        rethrow()
-    end
+    path = joinpath(dir, "stick_simplex.stan")
+    isfile(path) && read(path, String) == text || _atomic_build_write(path, text)
     path
 end
 """
