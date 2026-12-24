@@ -10,12 +10,12 @@ breaking digit).
   Stan: `out[i, j]` is `out[i][j]`, for arrays of vectors, rows and matrices.
   - The read `out[i, 1]` gave the whole vector `out[i]` without a message, because Julia
     allows trailing ones. So `x .* out[i, 1]` multiplied by a vector instead of a number,
-    also for the solution of an ODE. `out[i, end]` read the wrong entry.
+    also for the solution of an ODE. `out[i, end]` gave the whole vector as well.
   - The write `out[i, j] = v` stopped with a `MethodError`. It now works, with `+=` and
     the other updates too.
-- **`apply!!` copies the entries of an array of vectors.** For a helper that fills
-  `out = rep_array(x, n)` and then writes `out[1][1] = 0.0`, the method that reuses a
-  result array still changed the caller's `x` and every other entry.
+- **`apply!!` with a result array to reuse keeps the caller's data.** For a helper that
+  fills `out = rep_array(x, n)` with a vector and then writes `out[1][1] = 0.0`, it changed
+  the caller's `x` and every other entry of the result.
 
 ## v0.2.131
 

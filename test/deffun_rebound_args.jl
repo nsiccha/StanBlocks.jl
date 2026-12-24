@@ -222,6 +222,7 @@ the read `out[i, 1]` gave the whole entry `out[i]`, because Julia allows trailin
             out = rep_array(x, n)
             x .* out[n, 1]
         end
+        # Stan emission refuses `end` in a function body, so this one is Julia only.
         ei_last(x::vector[k], n::int)::real = begin
             out = rep_array(x, n)
             out[1, end]
@@ -243,7 +244,7 @@ the read `out[i, 1]` gave the whole entry `out[i]`, because Julia allows trailin
         ei_update(x::vector[k], n::int)::vector[n, k] = begin
             out = rep_array(x, n)
             out[1, 2] += 1.0
-            out[2, end] *= 3.0
+            out[2, k] *= 3.0
             out
         end
         ei_fill(x::vector[k], n::int)::vector[n, k] = begin
@@ -315,10 +316,18 @@ end
     end
     @test ei_captured(x, 2) == [9.0, 10.0]
     # Neither the caller's array nor another entry changes, also in the method that
-    # reuses a result array.
+    # reuses a result array, which every spelling of the write reaches.
     @test x == [1.0, 2.0] && A == [1.0 2.0; 3.0 4.0]
-    @test StanBlocks.MutatingFunctions.apply!!(nothing, ei_write, x, 2) == [[0.0, 2.0], [1.0, 2.0]]
-    @test x == [1.0, 2.0]
+    @deffun @juliacompat ei_nested(x::vector[k], n::int)::vector[n, k] = begin
+        out = rep_array(x, n)
+        out[1][1] = 0.0
+        out
+    end
+    for f in (ei_write, ei_nested)
+        old = [[9.0, 9.0], [9.0, 9.0]]
+        @test StanBlocks.MutatingFunctions.apply!!(old, f, x, 2) == [[0.0, 2.0], [1.0, 2.0]]
+        @test x == [1.0, 2.0]
+    end
 end
 
 @testitem "slic: several indices into an array of vectors match the emitted Stan" tags=[:slic, :deffun, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup, JuliaCompatEntryIndices] begin
@@ -328,13 +337,12 @@ end
         obs ~ normal(mu, 1.0)
         first_entry = ei_read(exp(mu) * w, 2, 1)
         scaled = sum(ei_scale(exp(mu) * w, 2))
-        last_entry = ei_last(exp(mu) * w, 2)
         sliced = sum(ei_slice(exp(mu) * w, 2))
         column = ei_column(exp(mu) * w, 2)
         written = ei_write(exp(mu) * w, 2)
         updated = ei_update(exp(mu) * w, 2)
         filled = ei_fill(exp(mu) * w, 2)
-        static = ei_static(exp(mu) * v, 2)
+        fixed = ei_static(exp(mu) * v, 2)
         stored = ei_stored(exp(mu) * w, 2)
         matrices = ei_matrices(exp(mu) * A, 2)
     end
@@ -346,12 +354,12 @@ end
         rng=BridgeStan.StanRNG(p.model, 1))
     w, v, A = exp(mu) * [1.0, 2.0, 4.0], exp(mu) * [1.5, 2.5], exp(mu) * [1.0 2.0; 3.0 4.0]
     for (name, value) in (("first_entry", ei_read(w, 2, 1)), ("scaled", sum(ei_scale(w, 2))),
-                          ("last_entry", ei_last(w, 2)), ("sliced", sum(ei_slice(w, 2))),
+                          ("sliced", sum(ei_slice(w, 2))),
                           ("column", ei_column(w, 2)), ("matrices", ei_matrices(A, 2)))
         @test only(draw[names .== name]) ≈ value rtol=1e-13
     end
     for (name, value) in (("written", ei_write(w, 2)), ("updated", ei_update(w, 2)), ("filled", ei_fill(w, 2)),
-                          ("static", ei_static(v, 2)), ("stored", ei_stored(w, 2)))
+                          ("fixed", ei_static(v, 2)), ("stored", ei_stored(w, 2)))
         for i in eachindex(value), j in eachindex(value[i])
             @test only(draw[names .== "$name.$i.$j"]) ≈ value[i][j] rtol=1e-13
         end
