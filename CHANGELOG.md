@@ -19,8 +19,8 @@ breaking digit).
   Stan Math such as `EIGEN` and `BOOST`, the search lists of the compiler such as `CPATH`,
   `GNUMAKEFLAGS`, `MAKEFILES`, `BS_ROOT`, and the file that `BASH_ENV` names. A change in
   one of them could reuse a program built without it.
-- **An entry of `PATH` that can't be looked up no longer stops a build.** An example is a
-  folder closed to the process.
+- **Two odd things in `PATH` no longer stop a build:** an entry with a name too long for
+  the file system, and a link to itself where a compiler is expected.
 - **`stick_simplex_include` never leaves a moment without its file.** On Julia 1.10 and 1.11
   it removed the old file before the new one was in place. A folder at that path was
   deleted with its contents; now the call stops with an error.
