@@ -1675,6 +1675,9 @@ end
 _deffun_julia_mutable(x::StaticArrays.SArray) = StaticArrays.MArray(x)
 _deffun_julia_mutable(x::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}) = transpose(StaticArrays.MArray(parent(x)))
 _deffun_julia_mutable(x) = x
+# Such a write changes the array itself: one that made a new array would be lost.
+_deffun_julia_in_place(A, written) = A === written ? A : throw(ArgumentError(
+    "a local that a closure reads holds a `$(typeof(A))`, which cannot be written in place"))
 # A local rebound inside an `if` branch or a loop body, below the binding it
 # replaces (`_deffun_julia_mark_rebinds`): a value of the other kind (static or
 # dense) takes the kind of the one it replaces, so the paths that join
@@ -1705,22 +1708,27 @@ _deffun_julia_rebind(old::_JuliaRow, new::Union{AbstractVector,LinearAlgebra.Adj
 _deffun_julia_own(value, others::Vararg{Any,N}) where {N} = value
 _deffun_julia_own(value::AbstractArray, others::Vararg{Any,N}) where {N} =
     any(o -> _deffun_julia_shares(value, o), others) ? _deffun_julia_owned_copy(value) : value
-_deffun_julia_own(value::Tuple, others::Vararg{Any,N}) where {N} = _deffun_julia_own_parts((), value, others...)
-_deffun_julia_own(value::NamedTuple{names}, others::Vararg{Any,N}) where {names,N} =
-    NamedTuple{names}(_deffun_julia_own_parts((), values(value), others...))
-_deffun_julia_own_parts(done, ::Tuple{}, others::Vararg{Any,N}) where {N} = done
-_deffun_julia_own_parts(done, rest, others::Vararg{Any,N}) where {N} =
-    _deffun_julia_own_parts((done..., _deffun_julia_own(first(rest), done..., others...)), Base.tail(rest), others...)
-# `A[i] = value` stores a reference only in an array of arrays (or of records);
-# any other array copies the numbers.
+_deffun_julia_own(value::Union{Tuple,NamedTuple}, others::Vararg{Any,N}) where {N} =
+    _deffun_julia_own_parts(_deffun_julia_own, value, others...)
+_deffun_julia_own_parts(own::F, value::Tuple, others::Vararg{Any,N}) where {F,N} =
+    _deffun_julia_own_rest(own, (), value, others...)
+_deffun_julia_own_parts(own::F, value::NamedTuple{names}, others::Vararg{Any,N}) where {F,names,N} =
+    NamedTuple{names}(_deffun_julia_own_rest(own, (), values(value), others...))
+_deffun_julia_own_rest(own::F, done, ::Tuple{}, others::Vararg{Any,N}) where {F,N} = done
+_deffun_julia_own_rest(own::F, done, rest, others::Vararg{Any,N}) where {F,N} =
+    _deffun_julia_own_rest(own, (done..., own(first(rest), done..., others...)), Base.tail(rest), others...)
+# `A[i] = value` stores a reference only in an array of arrays (or of records),
+# or below a tuple; any other array copies the numbers.
 _deffun_julia_own_entry(A, value, others::Vararg{Any,N}) where {N} = value
-_deffun_julia_own_entry(A::AbstractArray{<:_JuliaCompound}, value, others::Vararg{Any,N}) where {N} =
+_deffun_julia_own_entry(A::Union{AbstractArray{<:_JuliaCompound},Tuple,NamedTuple}, value, others::Vararg{Any,N}) where {N} =
     _deffun_julia_own_entries(value, others...)
 # A local whose entries are written in place: `rep_array(x, n)` holds `x` n times,
 # also as a part of a tuple, or as the value of `A[1:n]`.
 _deffun_julia_own_entries(value, others::Vararg{Any,N}) where {N} = _deffun_julia_own(value, others...)
-_deffun_julia_own_entries(value::Union{AbstractArray{<:_JuliaCompound},Tuple,NamedTuple}, others::Vararg{Any,N}) where {N} =
+_deffun_julia_own_entries(value::AbstractArray{<:_JuliaCompound}, others::Vararg{Any,N}) where {N} =
     _deffun_julia_owned_copy(value)
+_deffun_julia_own_entries(value::Union{Tuple,NamedTuple}, others::Vararg{Any,N}) where {N} =
+    _deffun_julia_own_parts(_deffun_julia_own_entries, value, others...)
 _deffun_julia_shares(a, b) = false
 _deffun_julia_shares(a, b::Union{Tuple,NamedTuple}) = any(y -> _deffun_julia_shares(a, y), values(b))
 _deffun_julia_shares(a::Union{Tuple,NamedTuple}, b::AbstractArray) = any(x -> _deffun_julia_shares(x, b), values(a))
@@ -2700,6 +2708,14 @@ begin
     end
     _deffun_julia_mentions_bound(x) = x === :end || x === :begin
     _deffun_julia_mentions_bound(x::Expr) = x.head !== :ref && any(_deffun_julia_mentions_bound, x.args)
+    # `_julia_index`: a row read of a matrix, or a slice of a row, is a row. An
+    # array of indices reads an array of a base that may be either.
+    _deffun_julia_read_kind(base, indices, static) = begin
+        ranges = any(i -> _deffun_julia_range(i) || i === :(:), indices)
+        kind = base in static.oriented && !(base in static.arrays) ? :matrix :
+            base in static.arrays || !ranges ? :array : :value
+        :($Val{$(QuoteNode(kind))}())
+    end
     _deffun_julia_slice(x, locals, def_mod, fname, promote_args, static) = begin
         recur(a) = _deffun_julia_transform(a, locals, def_mod, fname, promote_args, static)
         size(a) = _deffun_julia_size(a, locals, def_mod, fname, promote_args, static)
@@ -2714,12 +2730,8 @@ begin
             _deffun_julia_range(i) || return recur(i)
             :($stan._julia_static_range($(size(i.args[2])), $(size(i.args[3]))))
         end
-        # `_julia_index`: a row read of a matrix, or a slice of a row, is a row. An
-        # array of indices reads an array of a base that may be either.
-        ranges = any(i -> _deffun_julia_range(i) || i === :(:), indices)
-        kind = base in static.oriented && !(base in static.arrays) ? :matrix :
-            base in static.arrays || !ranges ? :array : :value
-        call = :($stan._julia_index($Val{$(QuoteNode(kind))}(), $(bind ? name : recur(base)), $(lowered...)))
+        kind = _deffun_julia_read_kind(base, indices, static)
+        call = :($stan._julia_index($kind, $(bind ? name : recur(base)), $(lowered...)))
         bind ? Expr(:let, Expr(:(=), name, recur(base)), Expr(:block, call)) : call
     end
 
@@ -2769,6 +2781,7 @@ begin
         # A written local in the static lowering (`_deffun_julia_setindex!!`).
         holds(base) = !isnothing(static) && base isa Symbol && base in static.locals
         rebinds(base) = holds(base) && !(base in static.captured)
+        stored(base, write) = rebinds(base) ? :($base = $write) : :($stan._deffun_julia_in_place($base, $write))
         # A write with several indices, which may reach into an entry.
         reaches(lhs) = holds(lhs.args[1]) && length(lhs.args) >= 3 && !(lhs.args[1] in static.numeric)
         # A local a closure reads holds a mutable copy of a static value.
@@ -2816,23 +2829,23 @@ begin
             stmts = Any[:($t = $(recur(_deffun_julia_index(i, base, d, n))))
                         for (d, (t, i)) in enumerate(zip(temps, indices))]
             # Julia's own lowering of `a[i] op= v`: `op` as the definition
-            # module binds it.
-            old = reaches(x.args[1]) ? :($stan._julia_index($Val{:value}(), $base, $(temps...))) : :($base[$(temps...)])
+            # module binds it, and `a[i]` as the right-hand side would read it.
+            old = _deffun_julia_static_slice(x.args[1], static) ?
+                :($stan._julia_index($(_deffun_julia_read_kind(base, indices, static)), $base, $(temps...))) :
+                :($base[$(temps...)])
             push!(stmts, :($value = $(isnothing(update_op) ? rhs : Expr(:call, update_op, old, rhs))))
             write = :($stan._deffun_julia_setindex!!($base, $value, $(temps...)))
-            push!(stmts, rebinds(base) ? :($base = $write) : write)
+            push!(stmts, stored(base, write))
             push!(stmts, value)
             return Expr(:block, stmts...)
         elseif x.head === :.= && holds(x.args[1])
-            write = :($stan._deffun_julia_dotassign!!($(x.args[1]), $(recur(x.args[2]))))
-            return rebinds(x.args[1]) ? :($(x.args[1]) = $write) : write
+            return stored(x.args[1], :($stan._deffun_julia_dotassign!!($(x.args[1]), $(recur(x.args[2])))))
         elseif x.head === :.= && Meta.isexpr(x.args[1], :ref) && holds(x.args[1].args[1]) &&
                 _deffun_julia_plain_args(x.args[1].args[2:end])
             base, indices = x.args[1].args[1], x.args[1].args[2:end]
             n = length(indices)
             indices = [recur(_deffun_julia_index(i, base, d, n)) for (d, i) in enumerate(indices)]
-            write = :($stan._deffun_julia_dotsetindex!!($base, $(recur(x.args[2])), $(indices...)))
-            return rebinds(base) ? :($base = $write) : write
+            return stored(base, :($stan._deffun_julia_dotsetindex!!($base, $(recur(x.args[2])), $(indices...))))
         elseif x.head === :vect && !isnothing(static) && !isempty(x.args) && _deffun_julia_plain_args(x.args)
             return :($stan._deffun_julia_vect($(map(recur, x.args)...)))
         elseif !isnothing(static) && x.head === :__deffun_julia_bound__
@@ -2868,6 +2881,13 @@ begin
             ))))
         elseif x.head === :(=) && x.args[1] isa Symbol
             return Expr(:(=), x.args[1], mutable_rhs(x.args[1], recur(x.args[2])))
+        elseif !isnothing(static) && x.head === :(=) && Meta.isexpr(x.args[1], :tuple) &&
+                any(a -> a isa Symbol && a in static.captured, x.args[1].args)
+            # The parts a closure reads, each bound once: a second binding would box it.
+            parts = Dict{Symbol,Symbol}(a => gensym(a) for a in x.args[1].args if a isa Symbol && a in static.captured)
+            lhs = Expr(:tuple, (get(parts, a, a) for a in x.args[1].args)...)
+            return Expr(:block, Expr(:(=), lhs, recur(x.args[2])),
+                (Expr(:(=), name, mutable_rhs(name, part)) for (name, part) in parts)...)
         elseif x.head === :(::) && length(x.args) == 2 && x.args[1] isa Symbol
             name, t = x.args
             ct, dims = _deffun_julia_local_type(t)
