@@ -846,6 +846,8 @@ for f in (:+, :-)
             _julia_rowwise($bf.(x, y), x, y)
         jcall(::Val{$(QuoteNode(f))}, ::_JuliaOrientedScope, x::Number, y::AbstractArray) =
             _julia_rowwise($bf.(x, y), x, y)
+        jcall(::Val{$(QuoteNode(f))}, ::_JuliaOrientedScope, x::LinearAlgebra.AdjOrTransAbsVec, y::LinearAlgebra.AdjOrTransAbsVec) =
+            _julia_rowwise($bf(x, y), x, y)
     end
 end
 
@@ -1017,6 +1019,7 @@ _julia_dims(x) = eltype(x) <: AbstractArray ?
 jcall(::Val{:rows}, ::_JuliaScope, x) = size(x, 1)
 jcall(::Val{:cols}, ::_JuliaScope, x) = size(x, 2)
 jcall(::Val{:num_elements}, ::_JuliaScope, x) = _julia_size_int(_julia_num_elements(x))
+jcall(::Val{:length}, ::_JuliaRowScope, x::AbstractArray{<:AbstractArray}) = _julia_size_int(_julia_num_elements(x))
 _julia_num_elements(x) = eltype(x) <: AbstractArray ?
     (isempty(x) ? 0 : length(x) * _julia_size_int(_julia_num_elements(first(x)))) : _julia_static_length(x)
 # Static sizes (snag `juliacompat-fixe-b2a30659`). The `@juliacompat` lowering
@@ -1099,16 +1102,19 @@ _julia_external_array(::Type, x) = x
 _julia_external_array(::Type{<:_JuliaRow}, x) = map(parent, x)
 # An empty `SVector{0,Union{}}` (`rep_vector(0., 0)`) holds no rows.
 _julia_external_array(::Type{Union{}}, x) = x
-# Broadcasting over a row gives a 1×n `Matrix`. A broadcast whose arrays are
-# all rows, `x'` among them, is a row again; a column or a matrix among them
-# makes it a matrix, as in Stan.
-_julia_row_operands(found::Bool) = found
-_julia_row_operands(found::Bool, x::LinearAlgebra.AdjOrTransAbsVec, rest::Vararg{Any,N}) where {N} =
-    _julia_row_operands(true, rest...)
-_julia_row_operands(found::Bool, x::AbstractArray, rest::Vararg{Any,N}) where {N} = false
-_julia_row_operands(found::Bool, x, rest::Vararg{Any,N}) where {N} = _julia_row_operands(found, rest...)
-_julia_rowwise(result, args::Vararg{Any,N}) where {N} =
-    _julia_row_operands(false, args...) ? _julia_row(result) : result
+# Broadcasting over a row gives a 1×n `Matrix`, and so do `+`, `-` and `hcat` of
+# a row and an `x'`. Where all arrays among the operands are rows, the result is a
+# row again; a column or a matrix among them makes it a matrix, as in Stan. What
+# comes from `x'` alone is an adjoint like it, which a body returns as it is.
+_julia_row_operands(kind) = kind
+_julia_row_operands(kind, x::LinearAlgebra.AdjointAbsVec, rest::Vararg{Any,N}) where {N} =
+    _julia_row_operands(kind === nothing ? adjoint : kind, rest...)
+_julia_row_operands(kind, x::_JuliaRow, rest::Vararg{Any,N}) where {N} = _julia_row_operands(transpose, rest...)
+_julia_row_operands(kind, x::AbstractArray, rest::Vararg{Any,N}) where {N} = nothing
+_julia_row_operands(kind, x, rest::Vararg{Any,N}) where {N} = _julia_row_operands(kind, rest...)
+_julia_rowwise(result, args::Vararg{Any,N}) where {N} = _julia_as_kind(_julia_row_operands(nothing, args...), result)
+_julia_as_kind(::Nothing, result) = result
+_julia_as_kind(kind::F, result) where {F} = kind(_julia_row_entries(result))
 # `f.(x...)` written in a body.
 _julia_broadcast(f::F, args::Vararg{Any,N}) where {F,N} = _julia_rowwise(broadcast(f, args...), args...)
 # A Stan row vector result, held as a row in a body's own scope.
@@ -1316,6 +1322,7 @@ jcall(::Val{:append_row}, ::_JuliaScope, x::AbstractMatrix, y::AbstractVector) =
 jcall(::Val{:append_row}, ::_JuliaScope, x::AbstractVector, y::AbstractMatrix) =
     vcat(_julia_as_row(x), y)
 jcall(::Val{:append_col}, ::_JuliaScope, xs...) = Base.hcat(xs...)
+jcall(::Val{:append_col}, ::_JuliaOrientedScope, xs...) = _julia_rowwise(Base.hcat(xs...), xs...)
 jcall(::Val{:hcat}, ::_JuliaScope, xs...) = Base.hcat(xs...)
 jcall(::Val{:reshape}, ::_JuliaScope, x, dims::Integer...) = Base.reshape(x, dims...)
 # The dot-product family.  Julia arrays carry no vector/row-vector distinction,
@@ -1662,10 +1669,15 @@ _deffun_julia_store!!(A, v, I::Vararg{Any,N}) where {N} =
 _deffun_julia_store!!(A::Tuple, v, i::Integer) = Base.setindex(A, v, i)
 # An entry keeps its size, as in Stan, unless it is empty.
 _deffun_julia_check_entry(A, v, I::Tuple) = nothing
-function _deffun_julia_check_entry(A::AbstractArray{<:AbstractArray,N}, v::AbstractArray, I::NTuple{N,Integer}) where {N}
-    isassigned(A, I...) || return nothing
-    old, new = _julia_entry_size(A[I...]), _julia_entry_size(v)
-    old == new || prod(old) == 0 || throw(DimensionMismatch("a value of size $new is assigned to an entry of size $old"))
+function _deffun_julia_check_entry(A::AbstractArray{<:AbstractArray}, v::AbstractArray, I::Tuple)
+    if I isa Tuple{Vararg{Integer}}
+        isassigned(A, I...) || return nothing
+        old, new = _julia_entry_size(A[I...]), _julia_entry_size(v)
+        old == new || prod(old) == 0 ||
+            throw(DimensionMismatch("a value of size $new is assigned to an entry of size $old"))
+    elseif eltype(v) <: AbstractArray
+        foreach((place, entry) -> _deffun_julia_check_entry(A, entry, Tuple(place)), CartesianIndices(A)[I...], v)
+    end
     nothing
 end
 _julia_entry_size(x) = size(x)
@@ -1806,17 +1818,19 @@ _deffun_julia_own_entries(value::AbstractArray{<:_JuliaCompound}, others::Vararg
     _deffun_julia_owned_copy(value)
 _deffun_julia_own_entries(value::Union{Tuple,NamedTuple}, others::Vararg{Any,N}) where {N} =
     _deffun_julia_own_parts(_deffun_julia_own_entries, value, others...)
-# A record of another type shares memory through its fields.
-_deffun_julia_shares(a, b) = a isa Union{Tuple,NamedTuple} ? any(x -> _deffun_julia_shares(x, b), values(a)) :
-    a isa AbstractArray && !(b isa Union{Number,AbstractString,Symbol,Module,Type}) && !isbits(b) &&
-    any(ntuple(i -> isdefined(b, i) && _deffun_julia_shares_field(a, getfield(b, i)), Val(fieldcount(typeof(b)))))
-_deffun_julia_shares_field(a, b) = false
-_deffun_julia_shares_field(a, b::Union{AbstractArray,Tuple,NamedTuple}) = _deffun_julia_shares(a, b)
+# What a struct or a dictionary holds is not looked at: an array computed from one is
+# taken to share its memory.
+_deffun_julia_shares(a, b) =
+    a isa Union{Tuple,NamedTuple} ? any(x -> _deffun_julia_shares(x, b), values(a)) :
+    a isa AbstractArray && !isbits(a) && _deffun_julia_opaque(typeof(b))
+_deffun_julia_opaque(::Type{T}) where {T} =
+    !isbitstype(T) && !(T <: Union{Number,AbstractString,Symbol,Module,Type,Function})
 _deffun_julia_shares(a, b::Union{Tuple,NamedTuple}) = any(y -> _deffun_julia_shares(a, y), values(b))
 _deffun_julia_shares(a::Union{Tuple,NamedTuple}, b::AbstractArray) = any(x -> _deffun_julia_shares(x, b), values(a))
 _deffun_julia_shares(a::AbstractArray, b::AbstractArray) =
     eltype(a) <: _JuliaCompound ? any(x -> _deffun_julia_shares(x, b), a) || Base.mightalias(a, b) :
-    eltype(b) <: _JuliaCompound ? any(y -> _deffun_julia_shares(a, y), b) : Base.mightalias(a, b)
+    eltype(b) <: _JuliaCompound ? any(y -> _deffun_julia_shares(a, y), b) :
+    Base.mightalias(a, b) || !isbits(a) && _deffun_julia_opaque(eltype(b))
 _deffun_julia_owned_copy(x) = x
 _deffun_julia_owned_copy(x::AbstractArray) = Base.unaliascopy(x)
 _deffun_julia_owned_copy(x::Union{Tuple,NamedTuple}) = map(_deffun_julia_owned_copy, x)

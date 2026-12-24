@@ -5581,6 +5581,8 @@ end
         (matrix[m,n],) => int
         (real[n],) => int
         (int[n],) => int
+        (anything[m,n],) => int
+        (anything[m,n,o],) => int
     end
     Union{typeof.((minimum, maximum))...} => begin
         (real[n],) => real
