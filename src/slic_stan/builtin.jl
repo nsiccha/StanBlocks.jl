@@ -59,6 +59,10 @@ end
     neg_binomial_2_lccdf_precise neg_binomial_lccdf_precise binomial_lccdf_precise
     beta_lccdf_precise beta_proportion_lccdf_precise cauchy_lccdf_precise
     logistic_lccdf_precise gumbel_lccdf_precise frechet_lccdf_precise
+    neg_binomial_2_lcdf_precise neg_binomial_lcdf_precise binomial_lcdf_precise
+    beta_lcdf_precise beta_proportion_lcdf_precise cauchy_lcdf_precise
+    logistic_lcdf_precise gumbel_lcdf_precise frechet_lcdf_precise
+    positive_parameter log_inc_beta_lower log_inc_beta std_gumbel_lccdf std_gumbel_lcdf
     ordered_rejection_rng ordered_rejection_unsorted
     # Circular declarations (circular.jl): the exposed angle, the auxiliary
     # radius law, and the wrap of a generated draw onto the principal interval.
@@ -2442,40 +2446,137 @@ import Statistics
     "Return the variance of a lognormal conditional on Y >= lb; a nonpositive bound leaves the original distribution."
     lognormal_truncated_variance(mu::real, sigma::real, lb::real)::real =
         lognormal_truncated_moments(mu, sigma, lb)[2]
-    # Stan Math computes the CCDFs of these families as `log(1 - F(y))`, which is
-    # -Inf once the upper-tail mass falls below ~1e-16
-    # (`neg_binomial_2_lccdf(249 | 70, 50)` is -Inf; the mass is 5.1e-21), so a
-    # truncated density there was +Inf. Each is written so that it evaluates the
-    # tail itself: the incomplete-beta families by the symmetry
-    # 1 - I_p(a, b) = I_{1-p}(b, a), the others in closed form. Selected by
-    # `logccdf_expr` (lpxf_builtin.jl). snag truncated-rng-re-bd555cae.
-    "Compute log P(Y > n) for a negative binomial with mean mu and precision phi using the complementary incomplete-beta identity."
+    # Both log tails of nine families, for conditioning and censoring
+    # (`logcdf_expr`/`logccdf_expr`, lpxf_builtin.jl; snag truncated-rng-re-bd555cae).
+    # Stan Math computes one tail as `log(1 - …)` of the other, which is -Inf below
+    # ~1e-16 of mass (`neg_binomial_2_lccdf(249 | 70, 50)`; the mass is 5.1e-21).
+    # For the incomplete-beta families its derivatives in the shapes, and those of
+    # `inc_beta`, come from a series whose prefactor underflows. They are NaN in
+    # the bulk already for large shapes (`neg_binomial_2_lccdf(300 | 300, 1e5)`),
+    # and wrong without a message where the series is cut off.
+    "Return a shape or scale; reject one that is not positive, as Stan's distribution functions do."
+    positive_parameter(x::real)::real = begin
+        if is_nan(x) == 1 || x <= 0
+            reject("a shape or scale parameter must be positive, but is ", x)
+        end
+        x
+    end
+    # DLMF 8.17.22 by the modified Lentz method. It converges in about
+    # sqrt(max(a, b)) steps for x < (a + 1) / (a + b + 2), and automatic
+    # differentiation of the loop gives the derivatives. For a whole b the
+    # fraction ends after b steps while its derivative in b goes on, so the loop
+    # carries that derivative too (`dc` and `dd`, of log c and log d) and runs
+    # until both have converged.
+    "Compute the log of the regularized incomplete beta function I_x(a, b) for x below its mean, with y = 1 - x."
+    log_inc_beta_lower(a::real, b::real, x::real, y::real)::real = begin
+        c = 1.0
+        d = inv(1 - (a + b) * x / (a + 1))
+        h = d
+        dc = 0.0
+        dd = x * d / (a + 1)
+        change = 1.0
+        slope = 1.0
+        m = 0
+        while (abs(change) > 1e-16 || abs(slope) > 1e-16) && m < 100000
+            m = m + 1
+            q = m * x / ((a + 2 * m - 1) * (a + 2 * m))
+            k = q * (b - m)
+            dd = -(q + k * dd) * d
+            d = inv(1 + k * d)
+            dd = dd * d
+            dc = (q - k * dc) / c
+            c = 1 + k / c
+            dc = dc / c
+            h = h * c * d
+            slope = dc + dd
+            q = -(a + m) * x / ((a + 2 * m) * (a + 2 * m + 1))
+            k = q * (a + b + m)
+            dd = -(q + k * dd) * d
+            d = inv(1 + k * d)
+            dd = dd * d
+            dc = (q - k * dc) / c
+            c = 1 + k / c
+            dc = dc / c
+            h = h * c * d
+            change = c * d - 1
+            slope = b * (slope + dc + dd)
+        end
+        if m == 100000
+            reject("the incomplete beta function did not converge at shapes ", a, " and ", b)
+        end
+        a * (x < 0.5 ? log(x) : log1m(y)) + b * (y < 0.5 ? log(y) : log1m(x)) - lbeta(a, b) - log(a) + log(h)
+    end
+    # I_x(a, b) = 1 - I_y(b, a). Both x and y are passed, so neither is formed by
+    # subtraction where the caller knows it.
+    "Compute the log of the regularized incomplete beta function I_x(a, b), with y = 1 - x."
+    log_inc_beta(a::real, b::real, x::real, y::real)::real =
+        x < (a + 1) / (a + b + 2) ? log_inc_beta_lower(positive_parameter(a), positive_parameter(b), x, y) :
+            log1m_exp(log_inc_beta_lower(positive_parameter(b), positive_parameter(a), y, x))
+    "Compute log P(Y > n) for a negative binomial with mean mu and precision phi."
     neg_binomial_2_lccdf_precise(n::int, mu::real, phi::real)::real =
-        n < 0 ? 0.0 : log(inc_beta(n + 1.0, phi, mu / (mu + phi)))
-    "Compute log P(Y > n) for a negative binomial with shape alpha and inverse scale beta using the complementary incomplete-beta identity."
+        n < 0 ? 0.0 : log_inc_beta(n + 1.0, phi, mu / (mu + phi), phi / (mu + phi))
+    "Compute log P(Y <= n) for a negative binomial with mean mu and precision phi."
+    neg_binomial_2_lcdf_precise(n::int, mu::real, phi::real)::real =
+        n < 0 ? negative_infinity() : log_inc_beta(phi, n + 1.0, phi / (mu + phi), mu / (mu + phi))
+    "Compute log P(Y > n) for a negative binomial with shape alpha and inverse scale beta."
     neg_binomial_lccdf_precise(n::int, alpha::real, beta::real)::real =
-        n < 0 ? 0.0 : log(inc_beta(n + 1.0, alpha, 1.0 / (1.0 + beta)))
-    "Compute log P(Y > n) for Binomial(N, theta) directly from the appropriate incomplete-beta tail."
+        n < 0 ? 0.0 : log_inc_beta(n + 1.0, alpha, inv(1 + beta), beta / (1 + beta))
+    "Compute log P(Y <= n) for a negative binomial with shape alpha and inverse scale beta."
+    neg_binomial_lcdf_precise(n::int, alpha::real, beta::real)::real =
+        n < 0 ? negative_infinity() : log_inc_beta(alpha, n + 1.0, beta / (1 + beta), inv(1 + beta))
+    "Compute log P(Y > n) for Binomial(N, theta)."
     binomial_lccdf_precise(n::int, N::int, theta::real)::real =
-        n < 0 ? 0.0 : (n >= N ? negative_infinity() : log(inc_beta(n + 1.0, N - n, theta)))
-    "Compute log P(Y > y) for a beta distribution using the complementary incomplete-beta identity."
+        n < 0 ? 0.0 : (n >= N ? negative_infinity() : log_inc_beta(n + 1.0, N - n, theta, 1 - theta))
+    "Compute log P(Y <= n) for Binomial(N, theta)."
+    binomial_lcdf_precise(n::int, N::int, theta::real)::real =
+        n < 0 ? negative_infinity() : (n >= N ? 0.0 : log_inc_beta(N - n, n + 1.0, 1 - theta, theta))
+    "Compute log P(Y > y) for a beta distribution."
     beta_lccdf_precise(y::real, alpha::real, beta::real)::real =
-        y <= 0 ? 0.0 : (y >= 1 ? negative_infinity() : log(inc_beta(beta, alpha, 1 - y)))
+        y <= 0 ? 0.0 : (y >= 1 ? negative_infinity() : log_inc_beta(beta, alpha, 1 - y, y))
+    "Compute log P(Y <= y) for a beta distribution."
+    beta_lcdf_precise(y::real, alpha::real, beta::real)::real =
+        y <= 0 ? negative_infinity() : (y >= 1 ? 0.0 : log_inc_beta(alpha, beta, y, 1 - y))
     "Compute log P(Y > y) for a beta distribution with mean mu and precision kappa."
     beta_proportion_lccdf_precise(y::real, mu::real, kappa::real)::real =
         beta_lccdf_precise(y, mu * kappa, (1 - mu) * kappa)
+    "Compute log P(Y <= y) for a beta distribution with mean mu and precision kappa."
+    beta_proportion_lcdf_precise(y::real, mu::real, kappa::real)::real =
+        beta_lcdf_precise(y, mu * kappa, (1 - mu) * kappa)
+    # An infinite y is answered before y - mu is formed: that node's derivative in
+    # the scale is infinite there.
     "Compute log P(Y > y) for a Cauchy distribution from the angle of its upper tail."
     cauchy_lccdf_precise(y::real, mu::real, sigma::real)::real =
-        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : log(atan2(sigma, y - mu)) - log(pi)
+        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : log(atan2(positive_parameter(sigma), y - mu)) - log(pi)
+    "Compute log P(Y <= y) for a Cauchy distribution from the angle of its lower tail."
+    cauchy_lcdf_precise(y::real, mu::real, sigma::real)::real =
+        is_inf(y) ? (y > 0 ? 0.0 : negative_infinity()) : log(atan2(positive_parameter(sigma), mu - y)) - log(pi)
     "Compute log P(Y > y) for a logistic distribution."
     logistic_lccdf_precise(y::real, mu::real, sigma::real)::real =
-        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : -log1p_exp((y - mu) / sigma)
+        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : -log1p_exp((y - mu) / positive_parameter(sigma))
+    "Compute log P(Y <= y) for a logistic distribution."
+    logistic_lcdf_precise(y::real, mu::real, sigma::real)::real =
+        is_inf(y) ? (y > 0 ? 0.0 : negative_infinity()) : -log1p_exp((mu - y) / positive_parameter(sigma))
+    # The two ends are answered before exp(-z) is formed, which overflows on one
+    # side; at both cuts the answer already is the value to the last digit.
+    "Compute log P(Z > z) for a standard Gumbel variable."
+    std_gumbel_lccdf(z::real)::real = z < -7 ? 0.0 : (z > 37 ? -z : log1m_exp(-exp(-z)))
+    "Compute log P(Z <= z) for a standard Gumbel variable."
+    std_gumbel_lcdf(z::real)::real = z < -700 ? negative_infinity() : -exp(-z)
     "Compute log P(Y > y) for a Gumbel distribution."
     gumbel_lccdf_precise(y::real, mu::real, beta::real)::real =
-        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : log1m_exp(-exp(-(y - mu) / beta))
+        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : std_gumbel_lccdf((y - mu) / positive_parameter(beta))
+    "Compute log P(Y <= y) for a Gumbel distribution."
+    gumbel_lcdf_precise(y::real, mu::real, beta::real)::real =
+        is_inf(y) ? (y > 0 ? 0.0 : negative_infinity()) : std_gumbel_lcdf((y - mu) / positive_parameter(beta))
+    # The log of a Frechet variable is a Gumbel variable.
     "Compute log P(Y > y) for a Frechet distribution."
     frechet_lccdf_precise(y::real, alpha::real, sigma::real)::real =
-        y <= 0 ? 0.0 : (is_inf(y) ? negative_infinity() : log1m_exp(-(y / sigma)^(-alpha)))
+        y <= 0 ? 0.0 : (is_inf(y) ? negative_infinity() :
+            std_gumbel_lccdf(positive_parameter(alpha) * log(y / positive_parameter(sigma))))
+    "Compute log P(Y <= y) for a Frechet distribution."
+    frechet_lcdf_precise(y::real, alpha::real, sigma::real)::real =
+        y <= 0 ? negative_infinity() : (is_inf(y) ? 0.0 :
+            std_gumbel_lcdf(positive_parameter(alpha) * log(y / positive_parameter(sigma))))
     end
     student_t_lcdf(args...)
     student_t_lccdf(args...)

@@ -143,3 +143,63 @@ local that shares memory with another value is now a copy if either is written.
     @test lc_matrix(x) == [0.0 2.0; 3.0 4.0]
     @test x == [1.0 2.0; 3.0 4.0]
 end
+
+@testitem "slic: values stored in a @juliacompat array, tuple or record are copies" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    @deffun begin
+        @juliacompat sc_steps(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            state = x .* 1.0
+            for t in 1:n
+                state[1] += 1.0
+                out[t] = state
+            end
+            out
+        end
+        # An entry written in place: neither the argument nor another entry changes.
+        @juliacompat sc_entry(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1][1] = 0.0
+            out
+        end
+        @juliacompat sc_zeros(k::int, n::int)::vector[n, k] = begin
+            out = rep_array(rep_vector(0.0, k), n)
+            out[1][1] = 1.0
+            out
+        end
+        @juliacompat sc_stored_entry(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(rep_vector(0.0, k), n)
+            out[1] = x
+            out[1][1] = 0.0
+            out
+        end
+        @juliacompat sc_start(n::int) = begin
+            z = rep_vector(0.0, n)
+            (z, z)
+        end
+        @juliacompat sc_pair(n::int)::vector[n] = begin
+            (m, s) = sc_start(n)
+            m[1] = 1.0
+            s
+        end
+        @juliacompat sc_field(p, n::int)::vector[n] = begin
+            q = p.v
+            q[1] = 0.0
+            q
+        end
+        @juliacompat sc_record(x::vector[n])::vector[n] = begin
+            m = x .* 1.0
+            r = (; m = m)
+            m[1] = 0.0
+            r.m
+        end
+    end
+    x = [1.0, 2.0]
+    @test @inferred(sc_steps(x, 3)) == [[2.0, 2.0], [3.0, 2.0], [4.0, 2.0]]
+    @test @inferred(sc_entry(x, 2)) == [[0.0, 2.0], [1.0, 2.0]]
+    @test @inferred(sc_zeros(2, 2)) == [[1.0, 0.0], [0.0, 0.0]]
+    @test @inferred(sc_stored_entry(x, 2)) == [[0.0, 2.0], [0.0, 0.0]]
+    @test @inferred(sc_pair(2)) == [0.0, 0.0]
+    @test @inferred(sc_field((; v=x), 2)) == [0.0, 2.0]
+    @test @inferred(sc_record(x)) == [1.0, 2.0]
+    @test x == [1.0, 2.0]
+end

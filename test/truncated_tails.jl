@@ -20,12 +20,16 @@ neighbouring probabilities, a continuous one from its closed form.
     end
     nb2(y, lo, hi) = (mu, phi) -> conditional(k -> (k + phi) / (k + 1) * mu / (mu + phi), y, lo, hi)
     nb(y, lo, hi) = (a, b) -> conditional(k -> (k + a) / (k + 1) / (b + 1), y, lo, hi)
-    bin(y, lo, hi) = odds -> conditional(k -> big(50 - k) / (k + 1) * odds, y, lo, hi)
+    bin(y, lo, hi) = odds -> conditional(k -> big(hi - k) / (k + 1) * odds, y, lo, hi)
     located(logpdf, upper, y, lo, hi) = (m, s) -> (z(x) = (big(x) - m) / s;
         logpdf(z(y)) - log(s) - log(upper(z(lo)) - upper(z(hi))))
     # P(Y > x) of a gamma(2, b) is exp(-b x) (1 + b x), of a beta(2, b) (1 - x)^b (1 + b x).
     gamma2(y, lo, hi) = b -> (S(x) = exp(-b * x) * (1 + b * x); 2log(b) + log(big(y)) - b * y - log(S(lo) - S(hi)))
     beta2(y, lo) = b -> log(b) + log(b + 1) + log(big(y)) + (b - 1) * log(1 - big(y)) - b * log(1 - big(lo)) - log(1 + b * lo)
+
+    # P(Y > x) of a beta(a, 2) is 1 - x^a (1 + a (1 - x)).
+    beta_a(y, lo) = a -> log(a) + log(a + 1) + (a - 1) * log(big(y)) + log(1 - big(y)) -
+        log(1 - big(lo)^a * (1 + a * (1 - big(lo))))
 
     # An outcome, its law in positive parameters `a` and `b`, their values, and the
     # exact density. The mass above 249 is 5e-21 for the first law, and an upper bound of
@@ -49,6 +53,24 @@ neighbouring probabilities, a continuous one from its closed form.
         (2e17, :(truncated(cauchy, a, b; lower=1e17, upper=1e30)), [0.5, 1.1],
             located(z -> -log(big(pi)) - log1p(z^2), z -> atan(1 / z) / big(pi), 2e17, 1e17, 1e30)),
         (0.7, :(truncated(beta, 2.0, a; lower=0.5, upper=1.0)), [1.3], beta2(0.7, 0.5)),
+        # A lower bound far below the bulk takes nothing away, and neither does its
+        # gradient.
+        (2000, :(truncated(neg_binomial_2, a, b; lower=1)), [2000.0, 1000.0], nb2(2000, 1, 6000)),
+        (520, :(truncated(binomial, 1000, a / (1 + a); lower=1)), [0.52 / 0.48], bin(520, 1, 1000)),
+        (0.3, :(truncated(beta, a, 2.0; lower=1e-6)), [2.0], beta_a(0.3, 1e-6)),
+        (1001.0, :(truncated(gumbel, a, b; lower=0.0)), [1000.0, 1.4],
+            located(z -> -z - exp(-z), z -> -expm1(-exp(-z)), 1001, 0, big"1e6")),
+        (1001.0, :(truncated(gumbel, a, b; lower=0.0, upper=1010.0)), [1000.0, 1.4],
+            located(z -> -z - exp(-z), z -> -expm1(-exp(-z)), 1001, 0, 1010)),
+        # Shapes for which Stan's own gradient is NaN, in the bulk and in the tail,
+        # and a whole one.
+        (310, :(truncated(neg_binomial_2, a, b; lower=300)), [300.0, 100_000.0], nb2(310, 300, 1000)),
+        (250, :(truncated(neg_binomial_2, a, b; lower=243, upper=100_000)), [70.0, 1000.0], nb2(250, 243, 1000)),
+        (7, :(truncated(neg_binomial_2, a, b; lower=5)), [5.0, 1.0], nb2(7, 5, 1500)),
+        (3, :(truncated(neg_binomial_2, a, b; upper=4)), [5.0, 1.0], nb2(3, 0, 4)),
+        # An upper bound far out in the lower tail.
+        (-2e17, :(truncated(cauchy, a, b; upper=-1e17)), [0.5, 1.1],
+            (m, s) -> -log(big(pi)) - log1p(((m + big"2e17") / s)^2) - log(s) - log(atan(s / (m + big"1e17")) / big(pi))),
     ]
     # One program for all of them. Each law has its own parameters, so the gradient
     # separates them, and the predictive block their values.

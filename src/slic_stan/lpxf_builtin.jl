@@ -856,11 +856,12 @@ logcdf_expr(::typeof(builtin.skew_normal)) = builtin.skew_normal_lcdf_stable
 logccdf_expr(::typeof(builtin.skew_normal)) = builtin.skew_normal_lccdf_stable
 logcdf_expr(::typeof(builtin.exp_mod_normal)) = builtin.exp_mod_normal_lcdf_stable
 logccdf_expr(::typeof(builtin.exp_mod_normal)) = builtin.exp_mod_normal_lccdf_stable
-# Stan's CCDFs of these families are the log of one minus a CDF and are -Inf below
-# ~1e-16 of mass; the builtin.jl versions evaluate the tail itself.
-# snag truncated-rng-re-bd555cae.
+# Stan's CDFs and CCDFs of these families lose a small tail, and those of the
+# incomplete-beta ones have NaN or wrong gradients in the shapes; the builtin.jl
+# versions evaluate each tail itself. snag truncated-rng-re-bd555cae.
 for family in (:neg_binomial_2, :neg_binomial, :binomial, :beta, :beta_proportion,
                :cauchy, :logistic, :gumbel, :frechet)
+    @eval logcdf_expr(::typeof(builtin.$family)) = builtin.$(Symbol(family, :_lcdf_precise))
     @eval logccdf_expr(::typeof(builtin.$family)) = builtin.$(Symbol(family, :_lccdf_precise))
 end
 

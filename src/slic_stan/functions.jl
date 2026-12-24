@@ -1640,18 +1640,37 @@ _deffun_julia_rebind(old::_JuliaRow, new::Union{AbstractVector,LinearAlgebra.Adj
 # Stan assigns by value; a Julia assignment names the same array again. A local
 # bound to a value of which either side is written later therefore holds a copy
 # where the value shares memory with a name it was computed from
-# (`_deffun_julia_mark_owned`). A new array is kept as it is.
+# (`_deffun_julia_mark_owned`). A new array is kept as it is. The parts of a tuple
+# or a record also share no memory with each other.
 _deffun_julia_own(value, others::Vararg{Any,N}) where {N} = value
 _deffun_julia_own(value::AbstractArray, others::Vararg{Any,N}) where {N} =
     any(o -> _deffun_julia_shares(value, o), others) ? _deffun_julia_owned_copy(value) : value
-_deffun_julia_own(value::Tuple, others::Vararg{Any,N}) where {N} = map(v -> _deffun_julia_own(v, others...), value)
+_deffun_julia_own(value::Tuple, others::Vararg{Any,N}) where {N} = _deffun_julia_own_parts((), value, others...)
+_deffun_julia_own(value::NamedTuple{names}, others::Vararg{Any,N}) where {names,N} =
+    NamedTuple{names}(_deffun_julia_own_parts((), values(value), others...))
+_deffun_julia_own_parts(done, ::Tuple{}, others::Vararg{Any,N}) where {N} = done
+_deffun_julia_own_parts(done, rest, others::Vararg{Any,N}) where {N} =
+    _deffun_julia_own_parts((done..., _deffun_julia_own(first(rest), done..., others...)), Base.tail(rest), others...)
+# `A[i] = value` stores a reference only in an array of arrays (or of records);
+# any other array copies the numbers.
+const _JuliaCompound = Union{AbstractArray,Tuple,NamedTuple}
+_deffun_julia_own_entry(A, value, others::Vararg{Any,N}) where {N} = value
+_deffun_julia_own_entry(A::AbstractArray{<:_JuliaCompound}, value, others::Vararg{Any,N}) where {N} =
+    _deffun_julia_own(value, others...)
+# A local whose entries are written in place: `rep_array(x, n)` holds `x` n times.
+_deffun_julia_own_entries(value, others::Vararg{Any,N}) where {N} = _deffun_julia_own(value, others...)
+_deffun_julia_own_entries(value::AbstractArray{<:_JuliaCompound}, others::Vararg{Any,N}) where {N} =
+    _deffun_julia_owned_copy(value)
 _deffun_julia_shares(a, b) = false
-_deffun_julia_shares(a, b::Tuple) = any(y -> _deffun_julia_shares(a, y), b)
+_deffun_julia_shares(a, b::Union{Tuple,NamedTuple}) = any(y -> _deffun_julia_shares(a, y), values(b))
+_deffun_julia_shares(a::Union{Tuple,NamedTuple}, b::AbstractArray) = any(x -> _deffun_julia_shares(x, b), values(a))
 _deffun_julia_shares(a::AbstractArray, b::AbstractArray) =
-    eltype(a) <: AbstractArray ? any(x -> _deffun_julia_shares(x, b), a) || Base.mightalias(a, b) :
-    eltype(b) <: AbstractArray ? any(y -> _deffun_julia_shares(a, y), b) : Base.mightalias(a, b)
+    eltype(a) <: _JuliaCompound ? any(x -> _deffun_julia_shares(x, b), a) || Base.mightalias(a, b) :
+    eltype(b) <: _JuliaCompound ? any(y -> _deffun_julia_shares(a, y), b) : Base.mightalias(a, b)
+_deffun_julia_owned_copy(x) = x
 _deffun_julia_owned_copy(x::AbstractArray) = Base.unaliascopy(x)
-_deffun_julia_owned_copy(x::AbstractArray{<:AbstractArray}) = map(_deffun_julia_owned_copy, x)
+_deffun_julia_owned_copy(x::Union{Tuple,NamedTuple}) = map(_deffun_julia_owned_copy, x)
+_deffun_julia_owned_copy(x::AbstractArray{<:_JuliaCompound}) = map(_deffun_julia_owned_copy, x)
 # A vector literal of numbers is a static vector.
 _deffun_julia_vect(xs::Vararg{Number,N}) where {N} =
     N <= _JULIA_STATIC_LENGTH ? StaticArrays.SVector{N}(xs...) : Base.vect(xs...)
@@ -2707,8 +2726,11 @@ begin
             return :($stan._julia_broadcast($(recur(x.args[1])), $(map(recur, x.args[2].args)...)))
         elseif x.head === :__deffun_julia_own__
             # `_deffun_julia_mark_owned`; a name no path has bound yet is skipped.
-            others = map(n -> Expr(:if, Expr(:isdefined, n), n, nothing), x.args[2:end])
-            return :($stan._deffun_julia_own($(recur(x.args[1])), $(others...)))
+            others = map(n -> Expr(:if, Expr(:isdefined, n), n, nothing), x.args[3:end])
+            return :($stan.$(x.args[2])($(recur(x.args[1])), $(others...)))
+        elseif x.head === :__deffun_julia_own_entry__
+            others = map(n -> Expr(:if, Expr(:isdefined, n), n, nothing), x.args[3:end])
+            return :($stan._deffun_julia_own_entry($(x.args[1]), $(recur(x.args[2])), $(others...)))
         elseif x.head === :__deffun_julia_rebind__
             # `_deffun_julia_mark_rebinds`; an update `x op= v` is Julia's
             # `x = op(x, v)`, with `op` as the definition module binds it.
@@ -2841,7 +2863,8 @@ begin
         if x.head === :(=) || x.head === :.= || !isnothing(_deffun_julia_update_op(x.head))
             lhs = target(x.args[1])
             if Meta.isexpr(lhs, :ref)
-                lhs.args[1] isa Symbol && push!(written, lhs.args[1])
+                root = _deffun_julia_write_root(lhs)
+                root isa Symbol && push!(written, root)
             elseif x.head === :.=
                 lhs isa Symbol && push!(written, lhs)
             else
@@ -2861,25 +2884,51 @@ begin
         foreach(a -> _deffun_julia_bindings!(counts, written, a), x.args)
         counts
     end
+    # The local that `out[i] = v` or `out[i][j] = v` writes into, and all locals of
+    # which an entry is itself written in place (`out[i][j] = v`, `out[i] .= v`).
+    _deffun_julia_write_root(x) = Meta.isexpr(x, :ref) ? _deffun_julia_write_root(x.args[1]) : x
+    _deffun_julia_entry_writes!(out, x) = out
+    _deffun_julia_entry_writes!(out, x::Expr) = begin
+        if x.head === :.= || x.head === :(=) || !isnothing(_deffun_julia_update_op(x.head))
+            lhs = x.args[1]
+            root = _deffun_julia_write_root(lhs)
+            Meta.isexpr(lhs, :ref) && root isa Symbol &&
+                (x.head === :.= || Meta.isexpr(lhs.args[1], :ref)) && push!(out, root)
+        end
+        foreach(a -> _deffun_julia_entry_writes!(out, a), x.args)
+        out
+    end
     # Marks the assignments whose value must not share memory with a name it reads
     # (`_deffun_julia_own`): those where the assigned local, or such a name, is
-    # written by index or `.=` somewhere in the body. The fill of a destination
-    # method is its own memory already (`_julia_into_owned`).
-    _deffun_julia_mark_owned(x, written) = x
-    _deffun_julia_mark_owned(x::Expr, written) = begin
-        recur(a) = _deffun_julia_mark_owned(a, written)
+    # written by index or `.=` somewhere in the body. So does the value of
+    # `A[i] = value` (`_deffun_julia_own_entry`), and the parts of a tuple of which
+    # one is written. A local in `entries` has its entries written in place, so
+    # they share no memory with each other either (`_deffun_julia_own_entries`).
+    # The fill of a destination method is its own memory already
+    # (`_julia_into_owned`).
+    _deffun_julia_mark_owned(x, written, entries) = x
+    _deffun_julia_mark_owned(x::Expr, written, entries) = begin
+        recur(a) = _deffun_julia_mark_owned(a, written, entries)
         x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
         x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
-        x.head === :(=) && !Meta.isexpr(x.args[1], (:ref, :call, :where)) &&
+        x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where)) &&
             !Meta.isexpr(x.args[2], :__deffun_julia_into__) || return Expr(x.head, map(recur, x.args)...)
         lhs, rhs = x.args
+        if Meta.isexpr(lhs, :ref)
+            names = _deffun_julia_value_names!(Symbol[], rhs)
+            lhs.args[1] isa Symbol && !isempty(names) &&
+                (lhs.args[1] in entries || any(in(written), names)) || return Expr(:(=), lhs, recur(rhs))
+            return Expr(:(=), lhs, Expr(:__deffun_julia_own_entry__, lhs.args[1], recur(rhs), names...))
+        end
         target(a) = Meta.isexpr(a, :(::)) ? a.args[1] : a
         targets = Meta.isexpr(lhs, :tuple) ? map(target, lhs.args) : Any[target(lhs)]
         names = _deffun_julia_value_names!(Symbol[], rhs)
         # The array a local held before is no longer reached through its name.
         length(targets) == 1 && filter!(!=(only(targets)), names)
-        shared = !isempty(names) && any(in(written), Iterators.flatten((targets, names)))
-        Expr(:(=), lhs, shared ? Expr(:__deffun_julia_own__, recur(rhs), names...) : recur(rhs))
+        any(in(entries), targets) &&
+            return Expr(:(=), lhs, Expr(:__deffun_julia_own__, recur(rhs), :_deffun_julia_own_entries, names...))
+        shared = (!isempty(names) || length(targets) > 1) && any(in(written), Iterators.flatten((targets, names)))
+        Expr(:(=), lhs, shared ? Expr(:__deffun_julia_own__, recur(rhs), :_deffun_julia_own, names...) : recur(rhs))
     end
     # The names whose memory the value of an expression can share. An index and a
     # callee are none, and a broadcast makes a new array.
@@ -3223,6 +3272,7 @@ begin
         # twin, so `n_states(x)::int = 3` sizes `rep_vector(0., n_states(x))`.
         counts, written = Dict{Symbol,Int}(), Set{Symbol}()
         _deffun_julia_bindings!(counts, written, julia_source_body)
+        entries = _deffun_julia_entry_writes!(Set{Symbol}(), julia_source_body)
         # A size twin needs plain positional arguments; an anonymous one, as
         # in `n_states(::typeof(system))::int = 3`, is fine.
         twin_body = isnothing(params) && rv === :int &&
@@ -3266,7 +3316,7 @@ begin
         size_preamble = Any[:($(sizes[dim]) = $stan._julia_static_dim($name, $Val{$i}()))
             for (dim, (name, i)) in dim_origin if haskey(sizes, dim)]
         # The arguments are bound on entry, at the body's own level.
-        marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(b, written), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
+        marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(b, written, entries), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
         static_body(b) = Expr(:block, source, row_entries..., dim_preamble..., size_preamble...,
                 _deffun_julia_holding(row_holds, map(marked(b).args) do st
             name = top_name(st)

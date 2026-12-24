@@ -11,13 +11,14 @@ Eight faults that gave a wrong density, simulation or size without a message.
 - **`truncated` far out in the upper tail.** The mass between the bounds was the
   difference of two CDFs that both round to one, so the log density was `+Inf`: for
   `gamma(2, 1)` between 45 and 60, and for a lower bound alone with `neg_binomial`,
-  `neg_binomial_2` and `binomial`. It is now computed from survival probabilities there,
-  with accurate tails for these families and for `beta`, `beta_proportion`, `cauchy`,
-  `logistic`, `gumbel` and `frechet`. Where floating point holds no mass at all, the
-  density is rejected, as the draw already was. Two wrong gradients are gone as well: in
-  the shape of a `neg_binomial` or `neg_binomial_2` with a very large upper bound such as
-  ten million, also where the bounds hold most of the probability, and an infinite one
-  with `upper=1` on a `beta`.
+  `neg_binomial_2` and `binomial`. It is now computed from survival probabilities there.
+  Where floating point holds no mass at all, the density is rejected, as the draw already
+  was.
+- **Log CDFs of nine families for `truncated` and censoring.** Those of `neg_binomial`,
+  `neg_binomial_2`, `binomial`, `beta`, `beta_proportion`, `cauchy`, `logistic`, `gumbel`
+  and `frechet` are computed for each tail by itself. For the first five, Stan's
+  gradients were NaN or wrong for large shapes, also where most of the probability is, as
+  with `truncated(neg_binomial_2, 300, 1e5; lower=300)`.
 - **`truncated_normal` beyond its limits** uses the accurate normal tails. Its gradient was
   off by 2 in 100,000 at ten standard deviations.
 - **An observed `@scan` replays a dotted read of the series.** With `tanh.(y[t-1])`,
@@ -29,8 +30,10 @@ Eight faults that gave a wrong density, simulation or size without a message.
   operator (`n += k[i]`) or by rebinding (`n = n + k[i]`) in a loop. It reported the size
   that the starting value gives.
 - **A `@juliacompat` local is a copy.** After `out = x`, writing `out[1] = 0.0` changed the
-  caller's array in Julia, where Stan copies. The copy is made only if the two share
-  memory and one of them is written.
+  caller's array in Julia, where Stan copies. The same holds for `out[t] = state` in an
+  array of vectors, for the parts of a tuple or a record, and for a write to one entry,
+  `out[1][1] = 0.0`. The copy is made only if the two share memory and one of them is
+  written.
 - **`Base.merge` sees documented statements.** Fixing `"doc" theta ~ normal(mu, tau)` to a
   value kept its prior as a likelihood term, and a documented assignment stopped with an
   internal error. A replacement without a docstring keeps the original one.
