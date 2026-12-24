@@ -178,11 +178,13 @@ stan_interface(d::ModelDescriptor) = begin
 end
 
 """
-    stan_unc_names(model) -> Vector{String}
+    stan_unc_names(model; order=:bridgestan) -> Vector{String}
 
 The names of the program's unconstrained coordinates for the bound data, in the
-order and spelling BridgeStan's `param_unc_names` lists them, without compiling
-the program. `model` is a `SlicModel`, a `StanModel` or a
+spelling of BridgeStan's `param_unc_names`, without compiling the program. With
+`order=:bridgestan` they come in the order BridgeStan lists them; with
+`order=:values` the `i`-th name labels the `i`-th entry of an unconstrained
+vector. `model` is a `SlicModel`, a `StanModel` or a
 [`ModelDescriptor`](@ref StanBlocks.ModelDescriptor). An RK or other Julia-side
 consumer of a fit's unconstrained draws can name them before, or without, a
 BridgeStan build of the same program.
@@ -205,8 +207,8 @@ a parameter with an array axis and at least one more axis (`array[N, K] real`,
 `array[N] vector[K]`, `array[N] simplex[K]`) one array element after another,
 last array index fastest, each element's own coordinates together, while its
 names run first index fastest. There the `i`-th name does not label the `i`-th
-entry, and a consumer that positions values by these names inherits that,
-exactly as with `param_unc_names`. A scalar, a vector, a matrix (stored first
+entry: use `order=:values` to label draws or gradients, which lists that `s` as
+`s.1.1, s.1.2, s.2.1, s.2.2`. A scalar, a vector, a matrix (stored first
 index fastest) and a one-axis array of scalars agree. A program without
 parameters has no names (BridgeStan lists `[""]`).
 
@@ -217,13 +219,16 @@ projection (a size computed by a Stan-only definition; see
 declared type has no unconstrained rule here throws, naming it.
 """
 function stan_unc_names end
-stan_unc_names(x::Union{SlicModel,StanModel}; kwargs...) = stan_unc_names(stan_descriptor(x; kwargs...))
-stan_unc_names(d::ModelDescriptor) = begin
+stan_unc_names(x::Union{SlicModel,StanModel}; order::Symbol=:bridgestan, kwargs...) =
+    stan_unc_names(stan_descriptor(x; kwargs...); order)
+stan_unc_names(d::ModelDescriptor; order::Symbol=:bridgestan) = begin
+    order in (:bridgestan, :values) || throw(ArgumentError(
+        "stan_unc_names: `order` is `:bridgestan` or `:values`, got `$(repr(order))`."))
     names = String[]
     for o in d.outputs
         o.kind === :parameter || continue
         array, element = _unc_shape(Val(o.type), o)
-        _unc_names!(names, string(o.stan_name), (array..., element...))
+        _unc_names!(names, string(o.stan_name), array, element, Val(order))
     end
     names
 end
@@ -253,18 +258,18 @@ _unc_split(o, n, f) = begin
     o.dims[1:end-n], max.(0, f(o.dims[end-n+1:end]...))
 end
 
-# Stan's spelling: a scalar is its name, a coordinate `name.i.j…`, first index
-# fastest (Julia's `CartesianIndices` order).
-_unc_names!(names, name, axes::Tuple{}) = push!(names, name)
-_unc_names!(names, name, axes::Tuple) = begin
-    for I in CartesianIndices(axes)
-        push!(names, join((name, Tuple(I)...), '.'))
-    end
-    names
-end
+# Stan's spelling: a scalar is its name, a coordinate `name.i.j…`. BridgeStan
+# lists them first index fastest (Julia's `CartesianIndices` order); the values
+# hold one array element after another, last array index fastest.
+_unc_names!(names, name, array, element, ::Val{:bridgestan}) =
+    append!(names, (join((name, Tuple(I)...), '.') for I in CartesianIndices((array..., element...))))
+_unc_names!(names, name, array, element, ::Val{:values}) =
+    append!(names, (join((name, Base.reverse(Tuple(I))..., Tuple(J)...), '.')
+        for I in CartesianIndices(Base.reverse(array)) for J in CartesianIndices(element)))
 
 """
     stan_data_json(model) -> String
+    stan_data_json(data::AbstractDict; prepared::Bool) -> String
 
 The data `model` binds, as the Stan JSON data file its program reads — the same
 bytes `instantiate` hands BridgeStan. Matrices
@@ -278,10 +283,18 @@ BridgeStan's `StanModel`. A non-finite real is written as the bare token
 with `JSON.parse(text; allownan=true)`.
 [`stan_interface`](@ref StanBlocks.stan_interface) describes how each entry is
 encoded.
+
+The second form writes data a caller holds as a dictionary, under the names of the
+Stan program. `prepared=false` is for values as Julia holds them, as
+`StanBlocks.stan_data(model)` returns them, possibly with some replaced.
+`prepared=true` is for the result of `StanBlocks.prepare_for_stan`, which has its
+matrices turned to Stan's order already. The keyword has no default: preparing data
+twice turns every matrix back, and nothing reports it for a square one.
 """
 function stan_data_json end
 stan_data_json(x::Union{SlicModel,StanModel}) = bridgestan_data(stan_data(x))
 stan_data_json(d::ModelDescriptor) = stan_data_json(d.model)
+stan_data_json(data::AbstractDict; prepared::Bool) = prepared ? _stan_json(data) : bridgestan_data(data)
 
 # A size or bound as the Stan source the program spells it with. A name or a
 # literal is its own spelling (the Stan printer shows a bare `Symbol` quoted).

@@ -203,3 +203,435 @@ end
     @test @inferred(sc_record(x)) == [1.0, 2.0]
     @test x == [1.0, 2.0]
 end
+
+"""
+Stan indexes through an array into its entries: `out[i, j]` of an array of vectors is
+`out[i][j]`. In the Julia version `out[1, 1] = 0.0` stopped with a `MethodError`, and
+the read `out[i, 1]` gave the whole entry `out[i]`, because Julia allows trailing ones.
+"""
+@testsnippet JuliaCompatEntryIndices begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun
+    @deffun @juliacompat begin
+        ei_read(x::vector[k], n::int, j::int)::real = begin
+            out = rep_array(x, n)
+            out[n, j]
+        end
+        # The first index is the one that Julia read as a trailing one.
+        ei_scale(x::vector[k], n::int)::vector[k] = begin
+            out = rep_array(x, n)
+            x .* out[n, 1]
+        end
+        # Stan emission refuses `end` in a function body, so this one is Julia only.
+        ei_last(x::vector[k], n::int)::real = begin
+            out = rep_array(x, n)
+            out[1, end]
+        end
+        ei_slice(x::vector[k], n::int)::vector[2] = begin
+            out = rep_array(x, n)
+            out[n, 1:2]
+        end
+        ei_column(x::vector[k], n::int)::real = begin
+            out = rep_array(x, n)
+            out[2] = 2.0 * x
+            sum(out[1:2, 1])
+        end
+        ei_write(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1, 1] = 0.0
+            out
+        end
+        ei_update(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1, 2] += 1.0
+            out[2, k] *= 3.0
+            out
+        end
+        ei_fill(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(rep_vector(0.0, k), n)
+            for i in 1:n
+                for j in 1:k
+                    out[i, j] = i * x[j]
+                end
+            end
+            out
+        end
+        # Entries whose size the compiler knows are static vectors.
+        ei_static(x::vector[k], n::int)::vector[n, 2] = begin
+            out = rep_array(rep_vector(0.0, 2), n)
+            out[1, 1] = x[1]
+            out[2, 2] += x[2]
+            out
+        end
+        # The number of entries is known, so the array itself is static.
+        ei_two(x::vector[k])::vector[2, k] = begin
+            out = rep_array(x, 2)
+            out[1, 1] = 0.0
+            out
+        end
+        ei_stored(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(rep_vector(0.0, k), n)
+            out[1] = x
+            out[1, 1] = 0.0
+            out
+        end
+        # Ranges: one number for each of two entries, a part of each, a part of one.
+        ei_ranges(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1:2, 1] = rep_array(3.0, 2)
+            out[2:3, 1:2] = rep_array(2.0 * x[1:2], 2)
+            out[3, 1:2] = x[1:2] + 1.0
+            out
+        end
+        ei_dotted(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1, 1:2] .= 0.0
+            out
+        end
+        ei_matrices(A::matrix[m, k], n::int)::real = begin
+            out = rep_array(A, n)
+            out[1, 2, 1] = 10.0
+            out[1, 2, 1] + out[2, 2, 1] + sum(out[1, 1, 1:2])
+        end
+        # `.=` and a range of entries store copies too, which share no memory with
+        # each other or with the array they come from.
+        ei_dotcopy(x::vector[k], n::int)::vector[k] = begin
+            w = rep_array(x, n)
+            out = rep_array(x, n)
+            out .= w
+            out[1, 1] = 0.0
+            w[1]
+        end
+        ei_shared(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1:2] = rep_array(2.0 * x, 2)
+            out[1, 1] = 0.0
+            out
+        end
+        ei_refilled(x::vector[k], n::int)::vector[n, k] = begin
+            y = 2.0 * x
+            out = rep_array(y, n)
+            y[1] = 0.0
+            out
+        end
+        # An array of numbers read with an array of indices stays an array.
+        ei_total(v::real[k])::real = sum(v)
+        ei_picked(idx::int[k], n::int)::real = begin
+            A = rep_array(0.5, 2, n)
+            ei_total(A[1, idx])
+        end
+        # An update reads the old numbers as its right-hand side reads them.
+        ei_row_updates(B::matrix[m, k], idx::int[j])::matrix[m, k] = begin
+            M = 2.0 * B
+            M[1, idx] += 2.0 * M[2, idx]
+            M[2, 1:2] += M[1, 1:2]
+            M
+        end
+        ei_mixed_updates(B::matrix[m, k], idx::int[j])::matrix[m, k] = begin
+            M = 2.0 * B
+            M[1, 1:2] += 2.0 * M[2, idx]
+            M[2, idx] -= 2.0 * B[1, idx]
+            M[1, :] *= B
+            M
+        end
+        # A matrix has two indices of its own.
+        ei_matrix(A::matrix[m, k])::matrix[m, k] = begin
+            out = A
+            out[1, 2] += 1.0
+            out[2, 1] = out[1, 2]
+            out
+        end
+    end
+end
+
+@testitem "slic: several indices reach into an array of vectors in @juliacompat" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup, JuliaCompatEntryIndices] begin
+    x, A = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
+    @test @inferred(ei_read(x, 3, 1)) == 1.0
+    @test @inferred(ei_read(x, 3, 2)) == 2.0
+    @test @inferred(ei_scale([3.0, 4.0], 2)) == [9.0, 12.0]
+    @test @inferred(ei_last([1.0, 2.0, 3.0], 2)) == 3.0
+    @test ei_slice([1.0, 2.0, 3.0], 2) == [1.0, 2.0]
+    @test @inferred(ei_column(x, 2)) == 3.0
+    @test @inferred(ei_write(x, 2)) == [[0.0, 2.0], [1.0, 2.0]]
+    @test @inferred(ei_update(x, 2)) == [[1.0, 3.0], [1.0, 6.0]]
+    @test @inferred(ei_fill(x, 2)) == [[1.0, 2.0], [2.0, 4.0]]
+    @test @inferred(ei_static(x, 2)) == [[1.0, 0.0], [0.0, 2.0]]
+    @test ei_two(x) == [[0.0, 2.0], [1.0, 2.0]]
+    @test @inferred(ei_stored(x, 2)) == [[0.0, 2.0], [0.0, 0.0]]
+    @test ei_ranges(x, 4) == [[3.0, 2.0], [2.0, 4.0], [2.0, 3.0], [1.0, 2.0]]
+    @test_throws DimensionMismatch StanBlocks._deffun_julia_setindex!!([[1.0], [2.0]], [1.0, 2.0, 3.0], 1:2, 1)
+    @test ei_dotted(x, 2) == [[0.0, 0.0], [1.0, 2.0]]
+    @test @inferred(ei_matrices(A, 2)) == 16.0
+    @test @inferred(ei_matrix(A)) == [1.0 3.0; 3.0 4.0]
+    @test_throws BoundsError ei_read(x, 3, 3)
+    # A local that a closure reads is written in place.
+    @deffun @juliacompat ei_captured(x::vector[k], n::int)::vector[k] = begin
+        out = rep_array(x, n)
+        out[1, 2] += 1.0
+        out[2, 1] = 5.0
+        jmap(xi -> xi + out[1, 2] + out[2, 1], x)
+    end
+    @test ei_captured(x, 2) == [9.0, 10.0]
+    # Neither the caller's array nor another entry changes, also in the method that
+    # reuses a result array, which every spelling of the write reaches.
+    @test x == [1.0, 2.0] && A == [1.0 2.0; 3.0 4.0]
+    @deffun @juliacompat ei_nested(x::vector[k], n::int)::vector[n, k] = begin
+        out = rep_array(x, n)
+        out[1][1] = 0.0
+        out
+    end
+    for f in (ei_write, ei_nested)
+        old = [[9.0, 9.0], [9.0, 9.0]]
+        @test StanBlocks.MutatingFunctions.apply!!(old, f, x, 2) == [[0.0, 2.0], [1.0, 2.0]]
+        @test x == [1.0, 2.0]
+    end
+end
+
+@testitem "slic: writes through several indices reach one entry, and other reads keep their shape" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup, JuliaCompatEntryIndices] begin
+    # Each call gets an array of its own, which must stay as it is.
+    reuse(f, args...) = StanBlocks.MutatingFunctions.apply!!([[9.0, 9.0], [9.0, 9.0]], f, args...)
+    kept(call) = (x = [1.0, 2.0]; result = call(x); (result, x == [1.0, 2.0]))
+    @test kept(x -> ei_dotcopy(x, 2)) == ([1.0, 2.0], true)
+    @test kept(x -> ei_shared(x, 2)) == ([[0.0, 4.0], [2.0, 4.0]], true)
+    @test kept(x -> reuse(ei_shared, x, 2)) == ([[0.0, 4.0], [2.0, 4.0]], true)
+    @test kept(x -> ei_refilled(x, 2)) == ([[2.0, 4.0], [2.0, 4.0]], true)
+    @test kept(x -> reuse(ei_refilled, x, 2)) == ([[2.0, 4.0], [2.0, 4.0]], true)
+    @test ei_picked([1, 3], 3) == 1.0
+    @test ei_row_updates([1.0 2.0; 3.0 4.0], [2, 1]) == [14.0 20.0; 20.0 28.0]
+    # [2 4; 6 8], then row 1 plus 2 * [8 6], row 2 minus 2 * [1 2], row 1 times B.
+    @test ei_mixed_updates([1.0 2.0; 3.0 4.0], [2, 1]) == [66.0 100.0; 4.0 4.0]
+    # A declared matrix is updated by whole rows as well, also when a closure reads it.
+    @deffun @juliacompat begin
+        ei_add_row(B::matrix[m, k])::matrix[m, k] = begin
+            M::matrix[m, k] = 2.0 * B
+            M[1, :] += M[2, :]
+            M
+        end
+    end
+    @test ei_add_row([1.0 2.0; 3.0 4.0]) == [8.0 12.0; 6.0 8.0]
+    @deffun @juliacompat begin
+        ei_captured_row(B::matrix[m, k], x::vector[k])::vector[k] = begin
+            M::matrix[m, k] = 2.0 * B
+            M[1, :] += M[2, :]
+            jmap(xi -> xi + M[1, 1], x)
+        end
+        ei_two(x::vector[k]) = (x[1], 2.0 * x)
+        # An entry, or a row, takes a part of a tuple.
+        ei_tuple_target(B::matrix[m, k], x::vector[k])::matrix[m, k] = begin
+            M = 2.0 * B
+            (M[1, 2], v) = ei_two(x)
+            (s, M[2, 1:2]) = ei_two(v)
+            M[1, 1] = s
+            M
+        end
+    end
+    @test ei_captured_row([1.0 2.0; 3.0 4.0], [1.0, 2.0]) == [9.0, 10.0]
+    @test ei_tuple_target([1.0 2.0; 3.0 4.0], [5.0, 6.0]) == [10.0 5.0; 20.0 24.0]
+    # The names a comprehension, a loop or a `let` binds are no such targets, and an
+    # assignment has its tuple as value.
+    @deffun @juliacompat begin
+        ei_pairs(x::vector[n])::vector[n] = [i * xi for (i, xi) in enumerate(x)]
+        ei_pairs_if(x::vector[n])::real = sum([i * xi for (i, xi) in enumerate(x) if i > 1])
+        ei_pair_loops(x::vector[n], m::int)::real = begin
+            s = 0.0
+            for (i, xi) in enumerate(x), j in 1:m
+                s += i * xi * j
+            end
+            s
+        end
+        ei_pair_let(x::vector[n])::real = let (a, b) = ei_two(x), c = 1.0
+            a + b[2] + c
+        end
+        ei_pair_value(x::vector[k]) = begin
+            v = 2.0 * x
+            (v[1], w) = ei_two(x)
+        end
+        ei_nested_target(B::matrix[m, n])::matrix[m, n] = begin
+            M = 2.0 * B
+            ((M[1, 1], b), c) = ((5.0, 2.0), 1.0)
+            M[1, 2] = b + c
+            M
+        end
+        ei_inner_size(x::real) = begin
+            n = 2
+            ((n, s), c) = ((3, 1.0), 2.0)
+            rep_vector(s * x, n)
+        end
+        ei_captured_part(x::vector[k])::vector[k] = begin
+            v = 2.0 * x
+            (v[1], s) = (5.0, 1.0)
+            jmap(xi -> xi + v[1] + s, x)
+        end
+        # A vector stored through a tuple is a copy, and so are the entries.
+        ei_stored_part(x::vector[k]) = begin
+            out = rep_array(2.0 * x, 2)
+            (out[1], s) = (x, 1.0)
+            out[1][1] = 0.0
+            out
+        end
+        ei_moved_part(x::vector[k]) = begin
+            out = rep_array(2.0 * x, 2)
+            (out[1],) = (out[2],)
+            out[1][1] = 0.0
+            out
+        end
+        ei_entry_part(x::vector[k]) = begin
+            out = rep_array(2.0 * x, 2)
+            (out[1, 1], s) = (0.0, 1.0)
+            out
+        end
+        ei_let_captured(x::vector[n])::vector[n] = let (a, s) = (rep_vector(0.0, 2), 1.0)
+            a .= 5.0
+            jmap(xi -> xi + a[1] + s, x)
+        end
+    end
+    @test ei_inner_size(2.0) == [2.0, 2.0, 2.0]
+    @test @inferred(ei_captured_part([1.0, 2.0])) == [7.0, 8.0]
+    @test kept(ei_stored_part) == ([[0.0, 2.0], [2.0, 4.0]], true)
+    @test kept(ei_moved_part) == ([[0.0, 4.0], [2.0, 4.0]], true)
+    @test kept(ei_entry_part) == ([[0.0, 4.0], [2.0, 4.0]], true)
+    @test ei_nested_target([1.0 2.0; 3.0 4.0]) == [5.0 3.0; 6.0 8.0]
+    @test ei_let_captured([1.0, 2.0]) == [7.0, 8.0]
+    @test ei_pairs([1.0, 2.0, 3.0]) == [1.0, 4.0, 9.0]
+    @test ei_pairs_if([1.0, 2.0, 3.0]) == 13.0
+    @test ei_pair_loops([1.0, 2.0], 2) == 15.0
+    @test ei_pair_let([1.0, 2.0]) == 6.0
+    @test ei_pair_value([1.0, 2.0]) == (1.0, [2.0, 4.0])
+    # stanc refuses these as well: "The same variable cannot be both assigned to and
+    # read from on the left hand side of an assignment", or assigned "multiple times".
+    for assignment in (:((v[i], i) = (x[i], i + 1)), :(((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0))),
+            :((v[1], v) = (0.0, x)), :((s, s, v[1]) = (x[1], 5.0, 0.0)), :((s, s) = (1.0, 2.0)))
+        @test_throws ["Assign the parts one at a time", string(assignment.args[1])] macroexpand(@__MODULE__, :(
+            @deffun @juliacompat ei_ordered(x::vector[k])::vector[k] = begin
+                v = 2.0 * x
+                i = 1
+                $assignment
+                v
+            end
+        ))
+    end
+    # The first part of a tuple holds one vector several times.
+    @deffun @juliacompat begin
+        ei_pair(x::vector[k], n::int) = (rep_array(2.0 * x, n), 1.0)
+        ei_unpacked(x::vector[k], n::int)::vector[n, k] = begin
+            (out, s) = ei_pair(x, n)
+            out[1, 1] = s
+            out
+        end
+    end
+    @test kept(x -> ei_unpacked(x, 2)) == ([[1.0, 4.0], [2.0, 4.0]], true)
+    # Only a part that shares memory is copied, or one that holds arrays.
+    let P = [1.0 2.0; 3.0 4.0], v = [1.0, 2.0], held = fill([1.0, 2.0], 2)
+        own = StanBlocks._deffun_julia_own_entries
+        parts = own((P, (v, held), 1.0))
+        @test parts == (P, (v, held), 1.0)
+        @test parts[1] === P && parts[2][1] === v
+        @test parts[2][2][1] !== parts[2][2][2]
+        @test own((a=P, b=P)).a !== own((a=P, b=P)).b
+        @test own((P,), P)[1] !== P
+    end
+    # A part of a tuple that a closure reads is written like any other local, also
+    # when it is static.
+    @deffun @juliacompat begin
+        ei_captured_dot(x::vector[k])::vector[k] = begin
+            (a, s) = (rep_vector(0.0, 2), 1.0)
+            a .= 5.0
+            jmap(xi -> xi + a[1] + s, x)
+        end
+        ei_captured_range(x::vector[k])::vector[k] = begin
+            (a, s) = (rep_vector(0.0, 2), 1.0)
+            a[1:2] .= 5.0
+            jmap(xi -> xi + a[2] + s, x)
+        end
+        ei_captured_matrix(x::vector[k])::vector[k] = begin
+            (S, s) = (rep_matrix(0.0, 2, 2), 1.0)
+            S[1, 2] = 5.0
+            jmap(xi -> xi + S[1, 2] + s, x)
+        end
+    end
+    @test @inferred(ei_captured_dot([1.0])) == [7.0]
+    @test @inferred(ei_captured_range([1.0])) == [7.0]
+    @test @inferred(ei_captured_matrix([1.0])) == [7.0]
+    # A write whose result nothing keeps stops with a message.
+    @test_throws "cannot be written in place" StanBlocks._deffun_julia_in_place(
+        StanBlocks.StaticArrays.SVector(1.0, 2.0), StanBlocks.StaticArrays.SVector(3.0, 2.0))
+    # `end` counts the entries of a row, and the rows of a matrix. Julia only.
+    @deffun @juliacompat begin
+        ei_row_end(r::row_vector[k], n::int)::real = begin
+            out = rep_array(r, n)
+            out[1, end] = 5.0
+            out[1, end] + 10.0 * out[2, end] + 100.0 * sum(out[2, 2:end])
+        end
+        ei_matrix_row(A::matrix[m, k], n::int)::real = begin
+            out = rep_array(A, n)
+            out[2, 1] = out[1, 2]
+            sum(out[1, end]) + 10.0 * sum(out[2, 1]) + 100.0 * sum(out[2, 1:2])
+        end
+    end
+    @test ei_row_end([1.0, 2.0, 3.0], 2) == 535.0
+    A = [1.0 2.0; 3.0 4.0]
+    @test ei_matrix_row(A, 2) == 7.0 + 70.0 + 1400.0
+    @test A == [1.0 2.0; 3.0 4.0]
+    # Values that are no arrays keep their own `getindex`, and a typed literal is one.
+    @eval begin
+        struct EntryTable end
+        Base.getindex(::EntryTable, name::Symbol, i::Int) = name === :rate ? 2.0i : 0.0
+    end
+    @deffun @juliacompat begin
+        ei_lookup(tab, i::int)::real = tab[:rate, i]
+        ei_literal(x::vector[k])::real = begin
+            v = Vector{Float64}[x, 2.0 * x]
+            v[2, 1]
+        end
+    end
+    @test Base.invokelatest(ei_lookup, Base.invokelatest(EntryTable), 3) == 6.0
+    @test ei_literal([1.0, 2.0]) == 2.0
+end
+
+@testitem "slic: several indices into an array of vectors match the emitted Stan" tags=[:slic, :deffun, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup, JuliaCompatEntryIndices] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    model = @slic (; w=[1.0, 2.0, 4.0], v=[1.5, 2.5], A=[1.0 2.0; 3.0 4.0], C=[1.0 10.0; 100.0 1000.0],
+            idx=[2, 1], obs=0.2) begin
+        mu ~ normal(0.0, 1.0)
+        obs ~ normal(mu, 1.0)
+        first_entry = ei_read(exp(mu) * w, 2, 1)
+        scaled = sum(ei_scale(exp(mu) * w, 2))
+        sliced = sum(ei_slice(exp(mu) * w, 2))
+        column = ei_column(exp(mu) * w, 2)
+        written = ei_write(exp(mu) * w, 2)
+        updated = ei_update(exp(mu) * w, 2)
+        filled = ei_fill(exp(mu) * w, 2)
+        fixed = ei_static(exp(mu) * v, 2)
+        stored = ei_stored(exp(mu) * w, 2)
+        ranges = ei_ranges(exp(mu) * w, 4)
+        dotcopy = sum(ei_dotcopy(exp(mu) * w, 2))
+        shared = ei_shared(exp(mu) * w, 2)
+        refilled = ei_refilled(exp(mu) * w, 2)
+        row_updates = sum(ei_row_updates(exp(mu) * A, idx) .* C)
+        mixed_updates = sum(ei_mixed_updates(exp(mu) * A, idx) .* C)
+        dotted = ei_dotted(exp(mu) * w, 2)
+        matrices = ei_matrices(exp(mu) * A, 2)
+    end
+    @test stanc_compiles(model)
+    p = instantiate(stan_model(model))
+    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+    mu = -0.3
+    draw = BridgeStan.param_constrain(p.model, [mu]; include_tp=true, include_gq=true,
+        rng=BridgeStan.StanRNG(p.model, 1))
+    w, v, A = exp(mu) * [1.0, 2.0, 4.0], exp(mu) * [1.5, 2.5], exp(mu) * [1.0 2.0; 3.0 4.0]
+    for (name, value) in (("first_entry", ei_read(w, 2, 1)), ("scaled", sum(ei_scale(w, 2))),
+                          ("sliced", sum(ei_slice(w, 2))), ("dotcopy", sum(ei_dotcopy(w, 2))),
+                          ("column", ei_column(w, 2)), ("matrices", ei_matrices(A, 2)),
+                          ("row_updates", sum(ei_row_updates(A, [2, 1]) .* [1.0 10.0; 100.0 1000.0])),
+                          ("mixed_updates", sum(ei_mixed_updates(A, [2, 1]) .* [1.0 10.0; 100.0 1000.0])))
+        @test only(draw[names .== name]) ≈ value rtol=1e-13
+    end
+    for (name, value) in (("written", ei_write(w, 2)), ("updated", ei_update(w, 2)), ("filled", ei_fill(w, 2)),
+                          ("fixed", ei_static(v, 2)), ("stored", ei_stored(w, 2)),
+                          ("ranges", ei_ranges(w, 4)), ("dotted", ei_dotted(w, 2)),
+                          ("shared", ei_shared(w, 2)), ("refilled", ei_refilled(w, 2)))
+        for i in eachindex(value), j in eachindex(value[i])
+            @test only(draw[names .== "$name.$i.$j"]) ≈ value[i][j] rtol=1e-13
+        end
+    end
+end

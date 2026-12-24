@@ -4,6 +4,46 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.133
+
+- **`stan_execute(d, :predict; draws)` returns a matrix whenever `draws` is a matrix or a
+  list of draws**, and so does `:pointwise_loglik`. For a matrix with one column, or a list
+  with one draw, it returned a vector. One parameter vector still gives a vector. *Code that
+  passes one column and expects a vector needs `vec`.*
+- **`seed` can hold one seed per draw** in `stan_execute`. Each draw then has a random
+  generator of its own, as if it were predicted by itself.
+- **New: `stan_constrain_draws(target, draws; seed)`** returns the names and the values of
+  all parameters, transformed parameters and generated quantities, one row per draw.
+- **New: `stan_unc_names(model; order=:values)`** lists the unconstrained names in the order
+  of the values. BridgeStan's order, still the default, differs from it for arrays of
+  vectors or matrices and for arrays with several indices.
+- **New: `stan_data_json(data; prepared)`** writes a dictionary of data, infinite values
+  included. `prepared=true` is for data that `StanBlocks.prepare_for_stan` returned.
+- **Several indices reach into an array of vectors in `@juliacompat` functions**, as in
+  Stan: `out[i, j]` is `out[i][j]`, and `out[i, j, k]` of an array of matrices is
+  `out[i][j, k]`.
+  - The read `out[i, 1]` gave the whole vector `out[i]` without a message, because Julia
+    allows trailing ones. So `x .* out[i, 1]` multiplied by a vector instead of a number.
+  - The write `out[i, j] = v` stopped with a `MethodError`. It now works, also with ranges,
+    with `+=` and the other updates, and with `.=` into one entry.
+- **More assignments in `@juliacompat` functions copy, as in Stan.** Before, a later write
+  to one entry, `out[1][1] = 0.0`, also changed another entry or the array it came from:
+  - after `out .= w` for two arrays of vectors,
+  - after `out[1:2] = rep_array(2.0 * x, 2)`, and for a `rep_array(2.0 * x, n)` that
+    another function returns in a tuple,
+  - in `apply!!` with a result array to reuse, where `out = rep_array(x, n)` with a vector
+    changed the caller's `x`,
+  - after `(out[1], s) = (x, 1.0)`, which also changed the caller's `x`.
+- **A row of a declared matrix can be updated in `@juliacompat` functions.**
+  `M[1, :] += M[2, :]` stopped with a `DimensionMismatch`.
+- **A size assigned in a tuple inside a tuple counts in `@juliacompat` functions.** After
+  `n = 2; ((n, s), c) = ((3, 1.0), 2.0)`, `rep_vector(s, n)` still had 2 entries, not 3.
+- **Refused: a tuple assignment in a `@juliacompat` function that assigns a name twice, or
+  also reads it on the left**, such as `(v[i], i) = (x[i], i + 1)`. Assign the parts one at
+  a time. The Stan compiler refuses these too, so only the Julia version could run before.
+- **A closure can read a vector that `let` takes from a tuple and `.=` fills**, as in
+  `let (a, s) = (rep_vector(0.0, 2), 1.0)`. That stopped with an error.
+
 ## v0.2.132
 
 - **Loading StanBlocks no longer discards other packages' compiled code.** It defined

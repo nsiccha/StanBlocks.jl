@@ -35,7 +35,7 @@ _stan_code(x::StanModel) = begin
     end
 end
 stan_code(x::SlicModel) = stan_code(stan_model(x))
-prepare_for_stan(x::Dict) = Dict(key => prepare_for_stan(value) for (key, value) in x)
+prepare_for_stan(x::AbstractDict) = Dict(key => prepare_for_stan(value) for (key, value) in x)
 prepare_for_stan(x::Number) = x
 prepare_for_stan(x::Bool) = Int(x)
 # Bool data has Stan's integer type, but Stan's JSON reader rejects Boolean
@@ -67,8 +67,8 @@ prepare_for_stan(x::Tuple{Any}) = prepare_for_stan(only(x))
 # the bare tokens `Infinity`, `-Infinity` and `NaN`, as Python's `json` writes
 # them. Naming the tokens keeps the file fixed if JSON.jl's defaults change
 # (snag `stan-json-infini-725445b0`).
-bridgestan_data(x::Dict) = JSON.json(prepare_for_stan(x);
-    allownan=true, inf="Infinity", ninf="-Infinity", nan="NaN")
+bridgestan_data(x::AbstractDict) = _stan_json(prepare_for_stan(x))
+_stan_json(prepared) = JSON.json(prepared; allownan=true, inf="Infinity", ninf="-Infinity", nan="NaN")
 
 # Stan's samplers reject a proposal exactly when evaluating its density raises a
 # `std::domain_error` (`stan/mcmc/hmc/hamiltonians/base_hamiltonian.hpp`): a
