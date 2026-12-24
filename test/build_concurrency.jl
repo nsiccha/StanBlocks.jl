@@ -191,7 +191,7 @@ end
         program("b", "bash")
         program("c", "helper")
         program("guard", "rm")
-        foreach(name -> program("agent", name), ("apply_patch", "applypatch", "codex-linux-sandbox", ".lock"))
+        foreach(name -> program("agent", name), ("rg", "apply_patch", "applypatch", "codex-linux-sandbox", ".lock"))
         plain = key("a", "b")
         # A folder that is empty, missing or holds only such helpers, or an entry that is a file.
         @test all(==(plain), (key("empty", "a", "b"), key("guard", "agent", "a", "b"), key("a", "guard", "b"),

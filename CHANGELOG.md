@@ -13,6 +13,7 @@ breaking digit).
   some coding agents put there. *Every key changes with this version, so each program is
   compiled one more time.*
 - **The number of parallel jobs, `-j4` in `MAKEFLAGS` or `make_args`, no longer counts.**
+- **A setting too long to be a file name, such as a long `LDFLAGS`, no longer stops a build.**
 - **Further settings that can change a build are part of the key:** variables that start
   with `CXXFLAGS_`, `CPPFLAGS_`, `LDFLAGS_`, `LDLIBS_` or `OPENCL`, the library paths of Stan
   Math such as `EIGEN` and `BOOST`, the search lists of the compiler such as `CPATH`,

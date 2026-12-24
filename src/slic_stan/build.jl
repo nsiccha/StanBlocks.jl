@@ -391,7 +391,8 @@ end
 
 # Programs no build runs, which other tools put in a folder of their own at the front
 # of PATH for each account or session: guards against deletions, and agents' helpers.
-const _NOT_BUILD_PROGRAMS = ("rm", "apply_patch", "applypatch", "codex-linux-sandbox", ".lock")
+const _NOT_BUILD_PROGRAMS = ("rm", "rg", "apply_patch", "applypatch", "codex-linux-sandbox",
+    "codex-execve-wrapper", ".lock")
 
 # Whether an entry of PATH holds nothing that a build could run.
 _idle_folder(folder) = lock(_build_file_digests_lock) do
