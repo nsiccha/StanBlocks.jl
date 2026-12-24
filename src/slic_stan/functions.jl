@@ -2783,6 +2783,26 @@ begin
     _deffun_julia_targets(x::Expr) = x.head in (:tuple, :...) ?
         mapreduce(_deffun_julia_targets, vcat, x.args; init=Any[]) :
         x.head === :(::) ? _deffun_julia_targets(x.args[1]) : Any[x]
+    # A target as its variable followed by the fields and indices that lead to the place.
+    _deffun_julia_place(x) = Any[x]
+    _deffun_julia_place(x::Expr) = x.head in (:ref, :.) ?
+        Any[_deffun_julia_place(x.args[1]); x.args[2:end]] : Any[x]
+    # The variable for which the order of the assignments to `targets` can matter: an
+    # index reads it, or two places in it can be the same one. `nothing` if there is none.
+    _deffun_julia_ordered_target(targets) = begin
+        places = filter(p -> p[1] isa Symbol && p[1] !== :_, map(_deffun_julia_place, targets))
+        read = Set{Symbol}()
+        foreach(p -> foreach(i -> _deffun_julia_closure_names!(read, i, true), p[2:end]), places)
+        literal(i) = i isa Union{Integer,QuoteNode}
+        # A range keeps its dimension, so what follows it need not line up.
+        ranged(i) = i === :(:) || Meta.isexpr(i, :call) && i.args[1] === :(:)
+        leading(p) = Iterators.takewhile(!ranged, p[2:end])
+        apart(p, q) = any(((i, j),) -> literal(i) && literal(j) && i != j, zip(leading(p), leading(q)))
+        for (n, p) in enumerate(places)
+            (p[1] in read || any(q -> p[1] === q[1] && !apart(p, q), places[1:n-1])) && return p[1]
+        end
+        nothing
+    end
     # The tuple `target` of an assignment with a temporary for each part `splits`
     # selects, and the assignments of those temporaries to the parts.
     _deffun_julia_tuple_parts(target, splits) = begin
@@ -2942,13 +2962,13 @@ begin
             targets, value = _deffun_julia_targets(x.args[1]), recur(x.args[2])
             places = filter(a -> Meta.isexpr(a, :ref), targets)
             # In `(v[i], i) = …` the right side decides whether Julia stores at the old or
-            # the new `i`. So, as in Stan, the left side neither reads a name it assigns
-            # nor assigns one twice.
-            read = foldl((names, a) -> _deffun_julia_closure_names!(names, a, true), places; init=Set{Symbol}())
-            names = filter(a -> a isa Symbol && a !== :_, targets)
-            again = findfirst(a -> a in read || count(==(a), names) > 1, names)
+            # the new `i`. So, as in Stan, the left side neither reads a variable it
+            # assigns, nor assigns one twice. Stan refuses `(v[1], v[2]) = …` as well, but
+            # accepts it where `v` is a tuple, which only the types tell. Its order never
+            # matters, so entries with different literal indices pass.
+            again = _deffun_julia_ordered_target(targets)
             isnothing(again) || error(
-                "@deffun ($fname): `$(x.args[1]) = …` assigns `$(names[again])` twice, or also reads it on the left. Stan refuses that, because the order would decide the result. Assign the parts one at a time."
+                "@deffun ($fname): `$(x.args[1]) = …` assigns `$again` twice, or also reads it on the left. Stan refuses that, because the order would decide the result. Assign the parts one at a time."
             )
             isempty(places) && !any(in(static.captured), targets) && return Expr(:(=), recur(x.args[1]), value)
             target, stores = _deffun_julia_tuple_parts(x.args[1], a -> !(a isa Symbol) || a in static.captured)

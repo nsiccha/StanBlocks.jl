@@ -192,7 +192,11 @@ gradients at points Stan evaluates are BridgeStan's own.
   immutable artifact under `STANBLOCKS_BUILD_DIR`, or `tempdir()/stanblocks`
   when unset. It is keyed by source, ordered `make_args`, source basename,
   build root, BridgeStan version/location, CPU/compiler identities, build
-  configuration, and the state of every toolchain path the build names.
+  configuration, and the state of every toolchain path the build names. `PATH`
+  counts without the folders that hold nothing a build could run: those that
+  are missing or empty, or hold only an `rm` or the helpers some coding agents
+  put there. The number of parallel jobs (`-j`) does not count. Of the programs
+  found through `PATH`, only the C++ compilers count by content.
   Every call resolves this identity, including identical-source calls after an
   earlier program was loaded. Published libraries are never overwritten.
 - `nan_on_error::Bool = true` — answer `NaN` (with a `NaN`-filled gradient)
@@ -205,7 +209,9 @@ gradients at points Stan evaluates are BridgeStan's own.
   stamp of every entry beneath it, so a link moved to another tree, or a tree
   rebuilt in place, selects a fresh library. Build environment variables that
   name paths count the same way, except the `PATH` and `LD_LIBRARY_PATH`
-  search lists and `BRIDGESTAN`, which selects the home itself. The files a
+  search lists, `BRIDGESTAN`, which selects the home itself, and variables that
+  are only read, such as `CPATH`, `EIGEN` or `BS_ROOT`, which count as text. The
+  files a
   `USER_HEADER` reaches through quoted `#include` lines count too, as for
   [`stan_library`](@ref StanBlocks.stan_library).
 - `warn::Bool = false` — forwarded to BridgeStan.
@@ -403,18 +409,8 @@ text changes.
 stick_simplex_include(dir=joinpath(_default_build_dir(), "include")) = begin
     text = string("// Log-space stick-breaking simplex for x ~ dirichlet(a), written by ",
         "StanBlocks.stick_simplex_include()\n", stick_simplex_stan())
-    path = joinpath(mkpath(dir), "stick_simplex.stan")
-    isfile(path) && read(path, String) == text && return path
-    tmp, io = mktemp(dir)
-    try
-        write(io, text)
-        close(io)
-        mv(tmp, path; force=true)
-    catch
-        close(io)
-        rm(tmp; force=true)
-        rethrow()
-    end
+    path = joinpath(dir, "stick_simplex.stan")
+    isfile(path) && read(path, String) == text || _atomic_build_write(path, text)
     path
 end
 """

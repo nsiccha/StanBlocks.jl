@@ -97,9 +97,7 @@ end
     code = "parameters { real x; } model { x ~ normal(0, 1); }"
     key(home, args) = StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, args))
     # No build environment variable names a path here, so only make_args do.
-    quiet = [name => nothing for name in keys(ENV) if name in ("MATH", "USER_HEADER", "CXX",
-        "CC", "AR", "LD", "RANLIB", "MAKE") || startswith(name, "TBB") ||
-        startswith(name, "BRIDGESTAN") || (startswith(name, "STAN") && !startswith(name, "STANBLOCKS_"))]
+    quiet = [name => nothing for name in StanBlocks._build_variables() if name != "PATH"]
     mktempdir() do dir
         home = mkpath(joinpath(dir, "bridgestan"))
         tree(name, header) = begin
@@ -170,6 +168,72 @@ end
             ["MATH" => realpath(math)]
         @test isempty(StanBlocks._toolchain_paths(home, String[],
             ["PATH" => new, "LD_LIBRARY_PATH" => new, "BRIDGESTAN" => home, "O" => "3"]).paths)
+    end
+end
+
+@testitem "artifact identity: folders of PATH without a build program do not count" tags=[:slic, :regression] begin
+    # Every agent session has a PATH of its own, so a key with its plain text
+    # compiled an unchanged program again in each of them.
+    using StanBlocks
+    code = "parameters { real x; } model { x ~ normal(0, 1); }"
+    Sys.iswindows() || mktempdir() do dir
+        home = mkpath(joinpath(dir, "bridgestan"))
+        folder(name) = mkpath(joinpath(dir, name))
+        program(place, name, text="") = (path = joinpath(folder(place), name); write(path, text); chmod(path, 0o755); path)
+        # `withenv` must get each name once: it restores a repeated one to its first new value.
+        key(folders...; make_args=String[], env...) =
+            withenv(merge(Dict{String,Any}("CXX" => nothing, "MAKEFLAGS" => nothing, "GNUMAKEFLAGS" => nothing,
+                    "PATH" => join(map(folder, folders), ':')),
+                    Dict{String,Any}(string(name) => value for (name, value) in env))...) do
+                StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, make_args))
+            end
+        foreach(name -> program("a", name), ("make", "c++", "g++", "clang++"))
+        program("b", "bash")
+        program("c", "helper")
+        program("guard", "rm")
+        foreach(name -> program("agent", name), ("rg", "apply_patch", "applypatch", "codex-linux-sandbox", ".lock"))
+        plain = key("a", "b")
+        # A folder that is empty, missing or holds only such helpers, or an entry that is a file.
+        @test all(==(plain), (key("empty", "a", "b"), key("guard", "agent", "a", "b"), key("a", "guard", "b"),
+            key(; PATH="$dir/missing:$dir/a:$dir/a/make:$dir/b")))
+        # Any other entry counts, and so do order and repeats: a wrapper such as distcc
+        # cuts PATH after its own folder, so even two folders without a common name matter.
+        @test allunique([plain, key("a"), key("b"), key("b", "a"), key("a", "b", "c"), key("a", "c", "b"), key("a", "b", "a")])
+        for entry in ("$dir/$('x'^300)", "", "own", "~/bin")
+            @test key(; PATH="$dir/a:$entry:$dir/b") != plain
+        end
+        @test key(; PATH="") != key("empty")
+        # A folder counts as soon as it holds a program, whatever its name.
+        Sys.islinux() && program("empty", String([0x63, 0xe9]))
+        program("guard", "ld")
+        @test key("guard", "a", "b") != plain
+        Sys.islinux() && @test key("empty", "a", "b") != plain
+        # The number of parallel jobs builds the same library; other flags may not.
+        for flags in ("-j4", "-j 8", "j", "--jobs=2", " -j8 --jobserver-auth=3,4", "-l 2.5")
+            @test key("a", "b"; MAKEFLAGS=flags) == plain
+        end
+        @test key("a", "b"; make_args=["-j4"]) == plain
+        @test key("a", "b"; MAKEFLAGS="-j4 -- O=0") == key("a", "b"; MAKEFLAGS="-- O=0") != plain
+        # So does what the make files, the shell and the compilers read from the environment.
+        for name in (:CXXFLAGS_OPTIM, :CPPFLAGS_OPTIM, :LDFLAGS_FLTO, :LDLIBS_OS, :OPENCL_DEVICE_ID, :INC, :EIGEN, :CXX_TYPE,
+                :GNUMAKEFLAGS, :MAKEFILES, :BS_ROOT, :CPATH, :LIBRARY_PATH, :COMPILER_PATH, :LD_LIBRARY_PATH, :SDKROOT)
+            @test key("a", "b"; name => "first") != key("a", "b"; name => "second")
+        end
+        shell = program("shell", "env.sh", "x=1")
+        before = key("a", "b"; BASH_ENV=shell)
+        @test before == key("a", "b"; BASH_ENV=shell) != key("a", "b"; BASH_ENV=nothing)
+        program("shell", "env.sh", "PATH=/other")
+        @test key("a", "b"; BASH_ENV=shell) != before
+        # A value that names a file nobody may read, or none that can exist, stops nothing.
+        chmod(shell, 0o000)
+        @test key("a", "b"; BASH_ENV=shell) != before
+        @test key("a", "b"; LDFLAGS="-$('x'^300)") != plain
+        # Those the make files only read count as text, but a make argument by what it names.
+        tree(; settings...) = key("a", "b"; settings...)
+        named = (; env=tree(; BS_ROOT=folder("tree")), arg=tree(; make_args=["BS_ROOT=$dir/tree"]))
+        program("tree", "local")
+        @test tree(; BS_ROOT=folder("tree")) == named.env
+        @test tree(; make_args=["BS_ROOT=$dir/tree"]) != named.arg
     end
 end
 
@@ -819,9 +883,7 @@ end
     @test StanBlocks._compile_stanc_args(["--O1", "--allow-undefined"]) == ["--O1 --allow-undefined"]
     @test StanBlocks._compile_stanc_args(String[]) == String[]
     # No build environment variable names a path here, so only the arguments do.
-    quiet = [name => nothing for name in keys(ENV) if name in ("MATH", "USER_HEADER", "CXX",
-        "CC", "AR", "LD", "RANLIB", "MAKE") || startswith(name, "TBB") ||
-        startswith(name, "BRIDGESTAN") || (startswith(name, "STAN") && !startswith(name, "STANBLOCKS_"))]
+    quiet = [name => nothing for name in StanBlocks._build_variables() if name != "PATH"]
     mktempdir() do dir
         home = mkpath(joinpath(dir, "bridgestan"))
         withenv(quiet...) do

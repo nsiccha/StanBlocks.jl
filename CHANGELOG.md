@@ -4,6 +4,32 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.134
+
+- **A compiled Stan program is found again when `PATH` differs only in folders that hold
+  nothing a build could run.** The key of a compiled program held the whole text, so a
+  session with a folder of its own in `PATH` compiled every program once more. Folders that
+  are missing or empty no longer count, nor do those that hold only an `rm` or the helpers
+  some coding agents put there. *Every key changes with this version, so each program is
+  compiled one more time.*
+- **The number of parallel jobs, `-j4` in `MAKEFLAGS` or `make_args`, no longer counts.**
+- **A setting too long to be a file name, such as a long `LDFLAGS`, no longer stops a build.**
+- **Further settings that can change a build are part of the key:** variables that start
+  with `CXXFLAGS_`, `CPPFLAGS_`, `LDFLAGS_`, `LDLIBS_` or `OPENCL`, the library paths of Stan
+  Math such as `EIGEN` and `BOOST`, the search lists of the compiler such as `CPATH`,
+  `GNUMAKEFLAGS`, `MAKEFILES`, `BS_ROOT`, and the file that `BASH_ENV` names. A change in
+  one of them could reuse a program built without it.
+- **`stick_simplex_include` never leaves a moment without its file.** On Julia 1.10 and 1.11
+  it removed the old file before the new one was in place. A folder at that path was
+  deleted with its contents; now the call stops with an error.
+- **More tuple assignments whose order decides the result are refused in `@juliacompat`
+  functions**, as in Stan: `(v[i], v[j]) = …` and `(k[1], v[k[1]]) = …`. The entry for
+  0.2.133 said so already, but only names were checked, not indexed places.
+- **The PosteriorDB dashboard shows a failed check as FAIL.** It showed "-", as if the check
+  had not run, because each request forgot the failures of the one before. A recheck of the
+  failed ones now finds them, and goes on after one that fails again. *The results are
+  stored in another place, so every check shows as not run once after the update.*
+
 ## v0.2.133
 
 - **`stan_execute(d, :predict; draws)` returns a matrix whenever `draws` is a matrix or a

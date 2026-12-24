@@ -346,3 +346,22 @@ end
     end
     @test pcompared[] > 5
 end
+
+@testitem "slic: stick_simplex_include never removes the file it replaces first" tags=[:slic, :regression] begin
+    # `mv(…; force=true)` removes the destination before it renames on Julia 1.10
+    # and 1.11, so a compiler reading the include could find no file. The same
+    # removal shows with a folder in the way, which it deleted with its contents.
+    using StanBlocks
+    mktempdir() do dir
+        path = StanBlocks.stick_simplex_include(dir)
+        text = read(path, String)
+        write(path, "old")
+        @test read(StanBlocks.stick_simplex_include(dir), String) == text
+        rm(path)
+        kept = joinpath(mkdir(path), "kept")
+        write(kept, "mine")
+        @test_throws Base.IOError StanBlocks.stick_simplex_include(dir)
+        @test isfile(kept)
+        @test readdir(dir) == [basename(path)]
+    end
+end

@@ -211,8 +211,10 @@ function _installed_bridgestan_home()
 end
 
 # Keep the content digest, not the build context: environment variables, path
-# resolution and directory stamps must still be checked on every lookup.
+# resolution and directory stamps must still be checked on every lookup. Whether a
+# folder of PATH holds a program is kept the same way.
 const _build_file_digests = Dict{String,Tuple{Base.Filesystem.StatStruct,String}}()
+const _idle_folders = Dict{String,Tuple{Base.Filesystem.StatStruct,Bool}}()
 const _build_file_digests_lock = ReentrantLock()
 const _BUILD_FILE_DIGEST_LIMIT = 256
 _build_file_state(s) = (s.device, s.inode, s.mode, s.size, s.mtime, s.ctime)
@@ -225,21 +227,24 @@ function _build_file_digest(path)
             pop!(_build_file_digests, path, nothing)
             return nothing
         end
-        cached = get(_build_file_digests, path, nothing)
-        if cached !== nothing && _build_file_state(first(cached)) == _build_file_state(state)
-            return last(cached)
-        end
-        digest = bytes2hex(open(SHA.sha256, path))
-        # A concurrent build can replace or write this file while it is read.
-        # Never retain that read as the digest of a later file state.
-        if _build_file_state(stat(path)) == _build_file_state(state)
-            if !haskey(_build_file_digests, path) && length(_build_file_digests) >= _BUILD_FILE_DIGEST_LIMIT
-                empty!(_build_file_digests)
-            end
-            _build_file_digests[path] = (state, digest)
-        end
-        return digest
+        return _while_unchanged(() -> bytes2hex(open(SHA.sha256, path)), _build_file_digests, path, state)
     end
+end
+
+# What `read()` finds at `path`, kept in `cache` until the state of `path` changes.
+function _while_unchanged(read, cache, path, state)
+    cached = get(cache, path, nothing)
+    if cached !== nothing && _build_file_state(first(cached)) == _build_file_state(state)
+        return last(cached)
+    end
+    found = read()
+    # A concurrent build can replace or write this file while it is read.
+    # Never retain that read as the content of a later file state.
+    if _build_file_state(stat(path)) == _build_file_state(state)
+        !haskey(cache, path) && length(cache) >= _BUILD_FILE_DIGEST_LIMIT && empty!(cache)
+        cache[path] = (state, found)
+    end
+    found
 end
 
 # BridgeStan's model rules read files that every model build shares: `stanc`
@@ -375,6 +380,53 @@ function _build_compilers(make_args)
     [(; path, digest=_build_file_digest(path)) for path in sort!(unique(paths))]
 end
 
+# `f(path)`, or `instead` where the file system refuses to look `path` up: a folder
+# closed to this process, a name too long, a link to itself.
+_if_reachable(f, path, instead) = try
+    f(path)
+catch err
+    err isa Base.IOError || rethrow()
+    instead
+end
+
+# Programs no build runs, which other tools put in a folder of their own at the front
+# of PATH for each account or session: guards against deletions, and agents' helpers.
+const _NOT_BUILD_PROGRAMS = ("rm", "rg", "apply_patch", "applypatch", "codex-linux-sandbox",
+    "codex-execve-wrapper", ".lock")
+
+# Whether an entry of PATH holds nothing that a build could run.
+_idle_folder(folder) = lock(_build_file_digests_lock) do
+    state = stat(folder)
+    isdir(state) || return true
+    _while_unchanged(() -> all(in(_NOT_BUILD_PROGRAMS), readdir(folder; sort=false)), _idle_folders, folder, state)
+end
+
+# PATH without the entries that hold nothing a build could run. Sessions often differ
+# only in those, and with the plain text in the key each would compile every model
+# anew. The rest keeps its order and its repeats: nothing here knows which programs
+# make, the shell, the compiler or a script of the user looks up, or how.
+function _search_path(text)
+    separator = Sys.iswindows() ? ';' : ':'
+    # A relative entry depends on who reads it, and one out of reach can hold anything.
+    kept = filter(split(text, separator)) do folder
+        !isabspath(folder) || !_if_reachable(_idle_folder, String(folder), false)
+    end
+    isempty(kept) ? text : join(kept, separator)
+end
+
+# Make flags without those that only set how many jobs run at once.
+function _without_job_flags(flags)
+    kept, number_follows = String[], false
+    for flag in flags
+        number = number_follows && occursin(r"^[0-9.]+$", flag)
+        number_follows = flag in ("j", "-j", "-l", "--jobs", "--load-average", "--max-load")
+        number || number_follows || occursin(
+            r"^(-?j[0-9]+|-l[0-9.]+|--(jobs|load-average|max-load)=.*|--jobserver-[a-z]+(=.*)?)$", flag) ||
+            push!(kept, flag)
+    end
+    kept
+end
+
 # The state of a file or directory tree without reading file contents: every
 # entry's relative path, mode, size, modification and status-change times and
 # inode, in sorted order. Writing, replacing, rebuilding or re-linking any
@@ -410,7 +462,8 @@ _named_path(home, value) = isabspath(value) ? value : joinpath(home, value)
 function _toolchain_path(home, value)
     (value === nothing || isempty(value)) && return nothing
     path = _named_path(home, value)
-    ispath(path) ? realpath(path) : nothing
+    # The text counts in any case, so a path out of reach adds nothing.
+    _if_reachable(path -> ispath(path) ? realpath(path) : nothing, path, nothing)
 end
 
 const _QUOTED_INCLUDE = r"^[ \t]*#[ \t]*include[ \t]*\"([^\"\n]+)\""m
@@ -474,24 +527,45 @@ function _toolchain_paths(home, make_args, environment; dependencies=String[])
     (; paths, stamps=[root => _build_tree_stamp(root) for root in roots])
 end
 
+# The environment variables of a build whose value can name a toolchain tree or file:
+# those in this list, and documented and future Stan/BridgeStan/TBB Make switches,
+# notably BRIDGESTAN_AD_HESSIAN and STANC3_VERSION. Build-root configuration is
+# represented separately in _default_build_path.
+const _BUILD_VARIABLES = ("CXX", "CC", "AR", "LD", "RANLIB", "CXXFLAGS", "CPPFLAGS",
+    "LDFLAGS", "LDLIBS", "CXXSTDFLAGS", "O", "MATH", "USER_HEADER",
+    "MAKE", "MAKEFLAGS", "BASH_ENV", "PATH", "LD_LIBRARY_PATH")
+_names_build_path(name) = name in _BUILD_VARIABLES ||
+    startswith(name, r"STAN(?!BLOCKS_)|BRIDGESTAN|TBB")
+
+# Further ones that BridgeStan's and Stan Math's make files, make, the compilers and
+# ccache read. They count as text, whatever they name: some of these names are common,
+# and a folder behind them can be large or closed to this process.
+const _BUILD_TEXT_VARIABLES = ("CXX_TYPE", "TARGET_ARCH", "ARM64", "INC", "INC_FIRST",
+    "INC_SUNDIALS", "BS_ROOT", "SRC", "EIGEN", "BOOST", "SUNDIALS", "RAPIDJSON",
+    "INTEGRATED_OPENCL", "GNUMAKEFLAGS", "MAKEFILES", "LIBRARY_PATH", "COMPILER_PATH",
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX", "SDKROOT",
+    "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "CCACHE_COMPILER", "CCACHE_CONFIGPATH",
+    "CCACHE_PATH", "CCACHE_PREFIX")
+
+_build_variables() = sort!(unique!(String[_BUILD_VARIABLES...; _BUILD_TEXT_VARIABLES...;
+    filter(collect(keys(ENV))) do name
+        _names_build_path(name) ||
+            startswith(name, r"CXXFLAGS_|CPPFLAGS_|LDFLAGS_|LDLIBS_|OPENCL")
+    end]))
+
 function _native_build_context(home, make_args; stanc_args=String[], dependencies=String[])
     # Source distributions and build configuration are read-only while in use.
     # Include compiler binaries and the documented make/local override so an
     # ordinary compiler/configuration upgrade cannot reuse a loaded old library.
-    env_names = String["CXX", "CC", "AR", "LD", "RANLIB", "CXXFLAGS", "CPPFLAGS",
-        "LDFLAGS", "LDLIBS", "CXXSTDFLAGS", "O", "MATH", "USER_HEADER",
-        "MAKE", "MAKEFLAGS", "PATH", "LD_LIBRARY_PATH"]
-    # Include documented and future Stan/BridgeStan/TBB Make switches, notably
-    # BRIDGESTAN_AD_HESSIAN and STANC3_VERSION. Build-root configuration is
-    # represented separately in _default_build_path.
-    append!(env_names, filter(collect(keys(ENV))) do name
-        (startswith(name, "STAN") && !startswith(name, "STANBLOCKS_")) ||
-            startswith(name, "BRIDGESTAN") || startswith(name, "TBB")
-    end)
-    sort!(unique!(env_names))
-    environment = [name => get(ENV, name, nothing) for name in env_names]
+    environment = map(_build_variables()) do name
+        value = get(ENV, name, nothing)
+        name => name in ("MAKEFLAGS", "GNUMAKEFLAGS") ?
+            join(_without_job_flags(split(something(value, ""))), ' ') :
+            name == "PATH" && value !== nothing ? _search_path(value) : value
+    end
+    make_args = _without_job_flags(make_args)
     files = ("Makefile", joinpath("make", "local"), _STANC_TARGET)
-    context = (; format=1, bridgestan=string(pkgversion(BridgeStan)), home,
+    context = (; format=2, bridgestan=string(pkgversion(BridgeStan)), home,
        platform=string(Sys.MACHINE, '/', Sys.KERNEL), make_args,
        cpu=(; target=Sys.CPU_NAME, models=sort!(unique(info.model for info in Sys.cpu_info()))),
        environment,
@@ -500,7 +574,8 @@ function _native_build_context(home, make_args; stanc_args=String[], dependencie
     # The home's own trees are identified by its BridgeStan version and path.
     # Only builds that name other toolchain paths, or pass stanc arguments,
     # gain an entry, so the keys of builds that do neither are unchanged.
-    toolchain = _toolchain_paths(home, make_args, environment; dependencies)
+    toolchain = _toolchain_paths(home, make_args,
+        filter(_names_build_path ∘ first, environment); dependencies)
     isempty(toolchain.paths) || (context = (; context..., toolchain))
     isempty(stanc_args) ? context : (; context..., stanc_args)
 end
