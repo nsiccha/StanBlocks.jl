@@ -179,6 +179,7 @@ end
     using StanBlocks
     code = "parameters { real x; } model { x ~ normal(0, 1); }"
     unset = Dict{String,Any}(name => nothing for name in ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE", "MAKEFLAGS",
+        "GNUMAKEFLAGS", "MAKEFILES", "BS_ROOT", "BASH_ENV", "LDFLAGS", "CXXFLAGS", "CPPFLAGS", "LDLIBS", "MATH",
         "LD_LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH"))
     Sys.iswindows() || mktempdir() do dir
         home = mkpath(joinpath(dir, "bridgestan"))
@@ -239,20 +240,27 @@ end
         tool("bridgestan/own", "ld", "own")
         relative = key("tools"; PATH="own:$(folder("tools"))")
         @test relative == cd(() -> key("tools"; PATH="own:$(folder("tools"))"), folder("tools")) != plain
-        # The linker that `-fuse-ld=mold` names is found through PATH too.
-        tool("mold", "ld.mold", "mold")
-        @test key("tools", "mold") != plain
         # Where something else can name a tool, the text of PATH counts: the same
         # settings then find another program in another folder.
         tool("gcc-a", "g++-12", "a")
         tool("gcc-b", "g++-12", "b")
-        for settings in ((; CXX="g++-12"), (; make_args=["CXX=g++-12"]), (; make_args=["CXX:=g++-12"]),
-                (; MAKEFLAGS=" -- CXX=g++-12"))
-            @test key("gcc-a", "tools"; settings...) != key("gcc-b", "tools"; settings...)
+        same(; settings...) = key("gcc-a", "tools"; settings...) == key("gcc-b", "tools"; settings...)
+        for settings in ((; CXX="wrapper"), (; make_args=["CXX=wrapper"]), (; make_args=["CXX:=g++-12"]),
+                (; MAKEFLAGS=" -- CXX=g++-12"), (; GNUMAKEFLAGS="CXX=g++-12"), (; MAKEFILES="pre.mk"),
+                (; BS_ROOT="other"), (; make_args=["BS_ROOT=other"]), (; LDFLAGS="-fuse-ld=mold"),
+                (; make_args=["CXXFLAGS=-wrapper g++-12"]), (; make_args=["STAN_MPI=true"]), (; CCACHE_COMPILER="g++-12"))
+            @test !same(; settings...)
         end
-        @test key("gcc-a", "tools"; make_args=["STAN_THREADS=true"]) == key("gcc-b", "tools"; make_args=["STAN_THREADS=true"])
+        @test same(; make_args=["STAN_THREADS=true", "O=0"], STAN_NO_RANGE_CHECKS="true")
+        # A script can run any program, so it is not the tool its name says.
+        tool("wrapped", "g++", "#!/bin/sh\nexec g++-12 \"\$@\"")
+        @test key("wrapped", "gcc-a", "tools") != key("wrapped", "gcc-b", "tools")
+        # The shell of the build reads this file first, wherever it is.
+        shell(name, text) = tool(name, "shell.sh", text)
+        @test key("tools"; BASH_ENV=shell("env-a", "x=1")) == key("tools"; BASH_ENV=shell("env-b", "x=1")) !=
+            key("tools"; BASH_ENV=shell("env-c", "PATH=/other"))
         write(joinpath(mkpath(joinpath(home, "make")), "local"), "CXX=g++-12\n")
-        @test key("gcc-a", "tools") != key("gcc-b", "tools")
+        @test !same()
     end
 end
 

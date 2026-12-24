@@ -501,7 +501,8 @@ end
     # read from on the left hand side of an assignment", or assigned "multiple times".
     for assignment in (:((v[i], i) = (x[i], i + 1)), :(((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0))),
             :((v[1], v) = (0.0, x)), :((s, s, v[1]) = (x[1], 5.0, 0.0)), :((s, s) = (1.0, 2.0)),
-            :((v[1], v[2]) = (1.0, 2.0)), :((w[1], v[w[1]]) = (2, 0.0)), :((w[w[1]], s) = (2, 0.0)))
+            :((v[i], v[2]) = (1.0, 2.0)), :((v[1], v[1]) = (1.0, 2.0)), :((w[1], v[w[1]]) = (2, 0.0)),
+            :((w[w[1]], s) = (2, 0.0)))
         @test_throws ["Assign the parts one at a time", string(assignment.args[1])] macroexpand(@__MODULE__, :(
             @deffun @juliacompat ei_ordered(x::vector[k])::vector[k] = begin
                 v = 2.0 * x
@@ -511,6 +512,16 @@ end
             end
         ))
     end
+    # Here the order cannot matter: other variables, or entries that differ for sure.
+    @deffun @juliacompat ei_unordered(x::vector[k], i::int)::vector[k] = begin
+        v = 2.0 * x
+        w = 3.0 * x
+        n = [2, 1]
+        (v[i], w[i]) = (w[i], v[i])
+        (v[n[1]], s) = (10.0, 1.0)
+        v + s * w
+    end
+    @test ei_unordered([1.0, 2.0], 1) == [5.0, 16.0]
     # The first part of a tuple holds one vector several times.
     @deffun @juliacompat begin
         ei_pair(x::vector[k], n::int) = (rep_array(2.0 * x, n), 1.0)

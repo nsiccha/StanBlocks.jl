@@ -193,8 +193,10 @@ gradients at points Stan evaluates are BridgeStan's own.
   when unset. It is keyed by source, ordered `make_args`, source basename,
   build root, BridgeStan version/location, CPU identity, the compilers and
   other build tools found through `PATH`, build configuration, and the state of
-  every toolchain path the build names. Neither the text of `PATH` nor the
-  number of parallel jobs (`-j`) counts.
+  every toolchain path the build names. The number of parallel jobs (`-j`) does
+  not count. The text of `PATH` counts only where something can name another
+  program: a compiler that is a script, `make/local`, a make flag, or a make
+  argument or build variable such as `CXX` or `LDFLAGS`.
   Every call resolves this identity, including identical-source calls after an
   earlier program was loaded. Published libraries are never overwritten.
 - `nan_on_error::Bool = true` — answer `NaN` (with a `NaN`-filled gradient)
