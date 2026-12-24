@@ -308,8 +308,8 @@ end
 
 # --- reflection helpers ------------------------------------------------------
 
-# `Base.show(::Type{<:types.anything})` prints `T.name.name`; the descriptor
-# reports that same Symbol so `type` round-trips against the emitted Stan.
+# Emitted code spells a type by its name (`_stan_type_name`, functions.jl); the
+# descriptor reports that same Symbol so `type` round-trips against the emitted Stan.
 _descriptor_type(x::Union{StanExpr,StanType}) = _descriptor_type(center_type(x))
 _descriptor_type(T::Type) = T.name.name
 _descriptor_type(::Type{types.circular}) = :real

@@ -546,7 +546,7 @@ _value_pattern_str(at::Expr) = sprint(show, at)
 _value_actual_str(a) = begin
     a isa StanExpr || return string(typeof(a))
     ct = center_type(a)
-    base = ct <: types.tokenof ? string("tokenof(", ct.parameters[1], ")") : string(nameof(ct))
+    base = ct <: types.tokenof ? string("tokenof(", _printable(ct.parameters[1]), ")") : string(nameof(ct))
     string(base, "[", stan_ndim(a), "]")
 end
 

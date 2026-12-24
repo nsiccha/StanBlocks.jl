@@ -1668,9 +1668,9 @@ _check_redraw_resolves(lhs, rhs, draw) = begin
     name = _base_lhs_symbol(lhs)
     family = _ragged_base_family(expr(rhs))
     rng = try string(nameof(rng_expr(head(expr(rhs))))) catch; string(nameof(family), "_rng") end
-    ct = center_type(lhs)
+    ct = _stan_type_name(center_type(lhs))
     nd = stan_ndim(lhs)
-    shape = nd == 0 ? string(ct) : string(ct, "[", join(("n" for _ in 1:nd), ", "), "]")
+    shape = nd == 0 ? ct : string(ct, "[", join(("n" for _ in 1:nd), ", "), "]")
     signature = nd == 0 ? string(rng, "(<the family's args…>)::", shape) :
         string(rng, "(", shape, ", <the family's args…>)::", shape)
     # An untyped `name` is a scalar only because nothing gave it a shape
@@ -1709,8 +1709,8 @@ _check_twin_resolves(lhs, rhs, draw) = begin
     args = collect(call.args)
     token = isempty(args) ? nothing : first(args)
     sized = token isa StanExpr2{<:types.tokenof} && stan_ndim(token) > 0
-    shape = sized ? string(expr(token), "[", join(("n" for _ in 1:stan_ndim(token)), ", "), "]") :
-        string(center_type(lhs))
+    shape = sized ? string(_printable(expr(token)), "[", join(("n" for _ in 1:stan_ndim(token)), ", "), "]") :
+        _stan_type_name(center_type(lhs))
     rest = sized ? args[2:end] : (token isa StanExpr2{<:types.tokenof} ? args[2:end] : args)
     argtypes = join((a isa StanExpr ? string(sigtype(type(a))) : string(a) for a in rest), ", ")
     drawn = sized ? string(rng, "(", shape, isempty(rest) ? "" : ", ", argtypes, ")") :

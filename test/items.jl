@@ -7322,7 +7322,8 @@ Verify `slic: typed assignment compatibility` in an isolated test item.
     end
     @test center_err !== nothing
     @test occursin("Typed assignment", center_err)
-    @test occursin("RHS center", center_err)
+    # The message names the types as the model spells them, not as Julia prints them.
+    @test occursin(r"RHS center `\w+` is not assignable to declared center `\w+`", center_err)
 
     dim_bad = @slic (;x=[1.0, 2.0, 3.0]) begin
         rv = typed_assign_bad_dim(x)

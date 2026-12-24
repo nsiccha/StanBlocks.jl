@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.132
+## v0.2.133
 
 - **`stan_execute(d, :predict; draws)` returns a matrix whenever `draws` is a matrix or a
   list of draws**, and so does `:pointwise_loglik`. For a matrix with one column, or a list
@@ -35,6 +35,16 @@ breaking digit).
     changed the caller's `x`.
 - **A row of a declared matrix can be updated in `@juliacompat` functions.**
   `M[1, :] += M[2, :]` stopped with a `DimensionMismatch`.
+
+## v0.2.132
+
+- **Loading StanBlocks no longer discards other packages' compiled code.** It defined
+  `Base.show` for its Stan types and `==` for three function-like types. Both match calls
+  in every package, so Julia threw away the compiled code of any package loaded before
+  StanBlocks that prints a type or compares functions, and compiled it again on next use.
+  Generated Stan programs and StanBlocks' own error messages are unchanged. Text that Julia
+  writes itself (the REPL, stack traces, a `MethodError`) now names a Stan type like any
+  other Julia type: `StanBlocks.types.vector`, not `vector`.
 
 ## v0.2.131
 
