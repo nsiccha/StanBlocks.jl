@@ -10,8 +10,9 @@ breaking digit).
   `Base.show` for its Stan types and `==` for three function-like types. Both match calls
   in every package, so Julia threw away the compiled code of any package loaded before
   StanBlocks that prints a type or compares functions, and compiled it again on next use.
-  Generated Stan programs and messages are unchanged. In the REPL a Stan type now prints
-  like any Julia type (`StanBlocks.types.vector`, not `vector`).
+  Generated Stan programs and StanBlocks' own error messages are unchanged. Text that Julia
+  writes itself (the REPL, stack traces, a `MethodError`) now names a Stan type like any
+  other Julia type: `StanBlocks.types.vector`, not `vector`.
 
 ## v0.2.129
 
