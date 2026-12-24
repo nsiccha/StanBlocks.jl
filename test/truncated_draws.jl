@@ -51,14 +51,22 @@ and 1e-9, each checked to lie in range and against the exact truncated mean.
         @test all(>=(lo), above) && matches(above, nb2_mean(mu, phi, lo, typemax(Int)))
         @test all(x -> 0 <= x <= top, below) && matches(below, nb2_mean(mu, phi, 0, top))
     end
+    # A mass of e^-5.4e8 is computed on the log scale, so the draw is exact there too.
+    lo, hi = 1_000_000_000, 1_500_000_000
+    two, above = draws(counts(; lo, hi), :two, :above)
+    @test all(x -> lo <= x <= hi, two) && matches(two, nb2_mean(70.0, 50.0, lo, hi))
+    @test all(>=(lo), above) && matches(above, nb2_mean(70.0, 50.0, lo, typemax(Int)))
     # A range with no mass representable in floating point still rejects, saying so.
+    empty = StanBlocks.SlicModel(quote
+        z::vector[n] ~ truncated(gamma(2.0, 1.0); lower = 2000.0, upper = 3000.0)
+    end, Dict{Symbol,Any}(:n => 2), @__MODULE__, (:z,))
     failure = try
-        draws(counts(; mu = fill(70.0, N), phi = 50.0, lo = 1_000_000_000, hi = 1_500_000_000, top = 9), :two)
+        draws(empty, :z)
         nothing
     catch err
         sprint(showerror, err)
     end
-    @test occursin("no probability between the bounds is representable", failure)
+    @test failure !== nothing && occursin("no probability between the bounds is representable", failure)
 
     # Reals: normal tails on either side and between two bounds, and bounded
     # supports, where a one-sided bracket must stop at the support's edge.
