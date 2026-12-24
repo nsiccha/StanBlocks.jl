@@ -12,10 +12,14 @@ breaking digit).
   - The read `out[i, 1]` gave the whole vector `out[i]` without a message, because Julia
     allows trailing ones. So `x .* out[i, 1]` multiplied by a vector instead of a number.
   - The write `out[i, j] = v` stopped with a `MethodError`. It now works, also with ranges,
-    with `+=` and the other updates, and with `.=`.
-- **`apply!!` with a result array to reuse keeps the caller's data.** For a helper that
-  fills `out = rep_array(x, n)` with a vector and then writes `out[1][1] = 0.0`, it changed
-  the caller's `x` and every other entry of the result.
+    with `+=` and the other updates, and with `.=` into one entry.
+- **More assignments in `@juliacompat` functions copy, as in Stan.** Before, a later write
+  to one entry, `out[1][1] = 0.0`, also changed another entry or the array it came from:
+  - after `out .= w` for two arrays of vectors,
+  - after `out[1:2] = rep_array(x, 2)`, and for a `rep_array(x, n)` that another function
+    returns in a tuple,
+  - in `apply!!` with a result array to reuse, where `out = rep_array(x, n)` with a vector
+    changed the caller's `x`.
 
 ## v0.2.131
 
