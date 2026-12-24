@@ -211,8 +211,10 @@ function _installed_bridgestan_home()
 end
 
 # Keep the content digest, not the build context: environment variables, path
-# resolution and directory stamps must still be checked on every lookup.
+# resolution and directory stamps must still be checked on every lookup. The names
+# in a folder of PATH are kept the same way.
 const _build_file_digests = Dict{String,Tuple{Base.Filesystem.StatStruct,String}}()
+const _program_names = Dict{String,Tuple{Base.Filesystem.StatStruct,Set{String}}}()
 const _build_file_digests_lock = ReentrantLock()
 const _BUILD_FILE_DIGEST_LIMIT = 256
 _build_file_state(s) = (s.device, s.inode, s.mode, s.size, s.mtime, s.ctime)
@@ -225,21 +227,24 @@ function _build_file_digest(path)
             pop!(_build_file_digests, path, nothing)
             return nothing
         end
-        cached = get(_build_file_digests, path, nothing)
-        if cached !== nothing && _build_file_state(first(cached)) == _build_file_state(state)
-            return last(cached)
-        end
-        digest = bytes2hex(open(SHA.sha256, path))
-        # A concurrent build can replace or write this file while it is read.
-        # Never retain that read as the digest of a later file state.
-        if _build_file_state(stat(path)) == _build_file_state(state)
-            if !haskey(_build_file_digests, path) && length(_build_file_digests) >= _BUILD_FILE_DIGEST_LIMIT
-                empty!(_build_file_digests)
-            end
-            _build_file_digests[path] = (state, digest)
-        end
-        return digest
+        return _while_unchanged(() -> bytes2hex(open(SHA.sha256, path)), _build_file_digests, path, state)
     end
+end
+
+# What `read()` finds at `path`, kept in `cache` until the state of `path` changes.
+function _while_unchanged(read, cache, path, state)
+    cached = get(cache, path, nothing)
+    if cached !== nothing && _build_file_state(first(cached)) == _build_file_state(state)
+        return last(cached)
+    end
+    found = read()
+    # A concurrent build can replace or write this file while it is read.
+    # Never retain that read as the content of a later file state.
+    if _build_file_state(stat(path)) == _build_file_state(state)
+        !haskey(cache, path) && length(cache) >= _BUILD_FILE_DIGEST_LIMIT && empty!(cache)
+        cache[path] = (state, found)
+    end
+    found
 end
 
 # BridgeStan's model rules read files that every model build shares: `stanc`
@@ -360,73 +365,72 @@ end
 # BridgeStan's default untouched, as for every build before stanc arguments.
 _compile_stanc_args(stanc) = isempty(stanc) ? String[] : [join(stanc, ' ')]
 
-# The programs a build finds through PATH, which stand in the key for its text:
-# every session can have a PATH of its own that leads to the same tools. Each
-# name lists all programs of that name in search order, because a wrapper such
-# as ccache runs the next one.
-const _BUILD_TOOLS = ("c++", "g++", "clang++", "cc", "gcc", "clang", "ar", "ld", "as", "ranlib")
-const _BUILD_TOOL_VARIABLES = ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE")
-
-# The settings that never change which programs a build runs. Every other one may:
-# it can name a program, a file that names one, or flags that do.
-_plain_build_setting(name) = name in _BUILD_SEARCH_LISTS ||
-    name != "STAN_MPI" && occursin(r"^(STAN_\w+|STANC\w*|BRIDGESTAN\w*|USER_HEADER|O)$", name)
-
-# Whether a build runs only `_BUILD_TOOLS`. Otherwise PATH can lead it to a program
-# nothing here sees, so the text of PATH stays in the key.
-_default_build_tools(home, make_args, environment, makeflags, tools) =
-    !isfile(joinpath(home, "make", "local")) && isempty(makeflags) &&
-    all(((name, value),) -> value === nothing || _plain_build_setting(name), environment) &&
-    all(make_args) do arg
-        assigned = match(r"^(\w+)=", arg)
-        !isnothing(assigned) && _plain_build_setting(assigned[1])
-    end &&
-    # The shell reads `~` in PATH as a home folder; `_build_tools` does not.
-    !any(startswith('~'), split(get(ENV, "PATH", ""), ':')) &&
-    !any(((_, found),) -> any(tool -> _is_build_script(tool.path), found), tools)
-
-# `f()`, or `instead` for a file this process may not read or a link that leads nowhere.
-_if_readable(f, instead) = try
-    f()
+# `f(path)`, or `instead` where the file system refuses to look `path` up: a folder
+# closed to this process, a name too long, a link to itself.
+_if_reachable(f, path, instead) = try
+    f(path)
 catch err
-    (err isa SystemError && err.errnum == Libc.EACCES) ||
-        (err isa Base.IOError && err.code in (Base.UV_EACCES, Base.UV_ELOOP)) || rethrow()
+    err isa Base.IOError || rethrow()
     instead
 end
 
-# Whether the program at `path` is a script, which can run any other one, or may be.
-_is_build_script(path) = _if_readable(() -> open(io -> read(io, 2) == b"#!", path), true)
-
-# The program at `path`, resolved, or `nothing` if there is none that can run. One
-# that this process may not read counts by its file's state instead of its bytes.
-function _build_tool(path)
-    found = _if_readable(() -> Sys.which(path), nothing)
-    found === nothing && return nothing
-    path = realpath(found)
-    digest = _if_readable(() -> _build_file_digest(path), nothing)
-    (; path, digest=digest === nothing ? _build_tree_stamp(path) : digest)
+# The compilers by content, so that one replaced in place selects a fresh library.
+function _build_compilers(make_args)
+    commands = String["c++", "g++", "clang++", get(ENV, "CXX", "")]
+    for arg in make_args
+        startswith(arg, "CXX=") && push!(commands, arg[5:end])
+    end
+    paths = String[]
+    for command in commands
+        words = Base.shell_split(command)
+        isempty(words) && continue
+        path = _if_reachable(Sys.which, first(words), nothing)
+        path === nothing || push!(paths, realpath(path))
+    end
+    [(; path, digest=_build_file_digest(path)) for path in sort!(unique(paths))]
 end
 
-function _build_tools(home, make_args)
-    names = String[BridgeStan.get_make(), _BUILD_TOOLS...]
-    commands = String[get(ENV, name, "") for name in _BUILD_TOOL_VARIABLES]
-    for arg in make_args
-        name, value = [split(arg, '='; limit=2); ""]
-        name in _BUILD_TOOL_VARIABLES && push!(commands, value)
+# The names in a folder of PATH, or `nothing` if they can't be listed. `rm` does not
+# count: tools that guard deletions put a folder with one of their own first, and
+# what gets deleted never decides what gets built.
+_program_names_in(folder) = lock(_build_file_digests_lock) do
+    state = stat(folder)
+    isdir(state) || return Set{String}()
+    _while_unchanged(_program_names, folder, state) do
+        # Some file systems do not tell upper from lower case.
+        delete!(Set(lowercase.(readdir(folder; sort=false))), "rm")
     end
-    for command in commands, word in Base.shell_split(command)
-        startswith(word, '-') || push!(names, word)
+end
+
+# PATH in a normal form. Sessions often have different texts that find the same
+# programs, and with the plain text in the key each would compile every model anew.
+# Two texts share this form only if every program name leads to the same files in
+# the same order. So nothing here needs to know which programs make, the shell, the
+# compiler or a script of the user looks up: folders that hold none or are repeated
+# are left out, and two folders change places only if no name is in both.
+function _search_path(text)
+    Sys.iswindows() && return text
+    folders = String.(split(text, ':'))
+    # make looks up an empty or relative entry in its own folder, and a shell reads `~`.
+    all(isabspath, folders) || return text
+    kept, seen = Pair{String,Any}[], Set{String}()
+    for folder in folders
+        place, names = _if_reachable(folder, (folder, nothing)) do folder
+            ispath(folder) ? realpath(folder) : folder, _program_names_in(folder)
+        end
+        if !(place in seen) && (names === nothing || !isempty(names))
+            push!(seen, place)
+            push!(kept, folder => names)
+        end
     end
-    # make runs in `home`, so a relative folder or program is one there, and an empty
-    # entry of PATH is `home` itself.
-    folders = split(get(ENV, "PATH", ""), Sys.iswindows() ? ';' : ':')
-    tools = Pair{String,Any}[]
-    for name in unique!(names)
-        candidates = basename(name) == name ? joinpath.(home, folders, name) : [joinpath(home, name)]
-        found = unique!(filter!(!isnothing, map(_build_tool, candidates)))
-        isempty(found) || push!(tools, name => found)
+    # Folders that share a name, or may, keep their order.
+    ordered((_, a), (_, b)) = a === nothing || b === nothing || !isdisjoint(a, b)
+    sorted = String[]
+    while !isempty(kept)
+        free = filter(i -> !any(j -> ordered(kept[j], kept[i]), 1:i-1), eachindex(kept))
+        push!(sorted, first(popat!(kept, argmin(i -> first(kept[i]), free))))
     end
-    tools
+    join(sorted, ':')
 end
 
 # Make flags without those that only set how many jobs run at once.
@@ -463,13 +467,13 @@ function _stamp_build_entry!(ctx, path, rel, s)
     end
 end
 
-# The lists the compiler and the linker search. They count as text: a single
-# entry would stamp a whole system directory. For PATH see `_build_tools`.
-const _BUILD_SEARCH_LISTS = ("LD_LIBRARY_PATH", "LIBRARY_PATH", "COMPILER_PATH",
-    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")
-# Variables whose paths are not toolchain inputs. BRIDGESTAN selects the home
-# make runs and writes objects in; its version and location identify it.
-const _BUILD_UNSTAMPED_VARIABLES = ("BRIDGESTAN", "PATH", _BUILD_SEARCH_LISTS...)
+# Lists of folders that programs, the compiler or the linker search, and Apple's
+# SDKs. They count as text: a single entry would stamp a whole system directory.
+const _BUILD_SEARCH_LISTS = ("LD_LIBRARY_PATH", "LIBRARY_PATH", "COMPILER_PATH", "CPATH",
+    "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX", "CCACHE_PATH", "SDKROOT", "DEVELOPER_DIR")
+# Variables whose paths are not toolchain inputs. BRIDGESTAN and BS_ROOT select the
+# tree make runs or writes objects in; its version and location identify it.
+const _BUILD_UNSTAMPED_VARIABLES = ("BRIDGESTAN", "BS_ROOT", "PATH", _BUILD_SEARCH_LISTS...)
 
 # The path a Make variable's value names. BridgeStan runs make in its home, so
 # a relative value names a path there.
@@ -479,7 +483,8 @@ _named_path(home, value) = isabspath(value) ? value : joinpath(home, value)
 function _toolchain_path(home, value)
     (value === nothing || isempty(value)) && return nothing
     path = _named_path(home, value)
-    ispath(path) ? realpath(path) : nothing
+    # The text counts in any case, so a path out of reach adds nothing.
+    _if_reachable(path -> ispath(path) ? realpath(path) : nothing, path, nothing)
 end
 
 const _QUOTED_INCLUDE = r"^[ \t]*#[ \t]*include[ \t]*\"([^\"\n]+)\""m
@@ -543,37 +548,44 @@ function _toolchain_paths(home, make_args, environment; dependencies=String[])
     (; paths, stamps=[root => _build_tree_stamp(root) for root in roots])
 end
 
+# The environment variables a build depends on: what BridgeStan's and Stan Math's make
+# files take from the environment, and what make, its shell (BASH_ENV) and the
+# compilers read.
+function _build_variables()
+    names = String["CXX", "CC", "AR", "LD", "RANLIB", "CXX_TYPE", "CXXSTDFLAGS",
+        "TARGET_ARCH", "O", "INC", "INC_FIRST", "BS_ROOT", "SRC", "MATH", "EIGEN", "BOOST",
+        "SUNDIALS", "RAPIDJSON", "USER_HEADER", "MAKE", "MAKEFLAGS", "GNUMAKEFLAGS",
+        "MAKEFILES", "BASH_ENV", "PATH", "CCACHE_COMPILER", "CCACHE_CONFIGPATH",
+        "CCACHE_PREFIX", "MACOSX_DEPLOYMENT_TARGET", _BUILD_SEARCH_LISTS...]
+    # Include documented and future Stan/BridgeStan/TBB Make switches, notably
+    # BRIDGESTAN_AD_HESSIAN and STANC3_VERSION, and the flags for each library, such
+    # as CXXFLAGS_OPTIM. Build-root configuration is represented separately in
+    # _default_build_path.
+    append!(names, filter(collect(keys(ENV))) do name
+        !startswith(name, "STANBLOCKS_") && startswith(name,
+            r"STAN|BRIDGESTAN|TBB|OPENCL|CXXFLAGS|CPPFLAGS|LDFLAGS|LDLIBS")
+    end)
+    sort!(unique!(names))
+end
+
 function _native_build_context(home, make_args; stanc_args=String[], dependencies=String[])
     # Source distributions and build configuration are read-only while in use.
     # Include compiler binaries and the documented make/local override so an
     # ordinary compiler/configuration upgrade cannot reuse a loaded old library.
-    env_names = String["CXX", "CC", "AR", "LD", "RANLIB", "CXXFLAGS", "CPPFLAGS",
-        "LDFLAGS", "LDLIBS", "CXXSTDFLAGS", "O", "MATH", "USER_HEADER",
-        "MAKE", "GNUMAKEFLAGS", "MAKEFILES", "BS_ROOT", "CCACHE_COMPILER", "CCACHE_PATH",
-        "CCACHE_PREFIX", _BUILD_SEARCH_LISTS...]
-    # Include documented and future Stan/BridgeStan/TBB Make switches, notably
-    # BRIDGESTAN_AD_HESSIAN and STANC3_VERSION. Build-root configuration is
-    # represented separately in _default_build_path.
-    append!(env_names, filter(collect(keys(ENV))) do name
-        (startswith(name, "STAN") && !startswith(name, "STANBLOCKS_")) ||
-            startswith(name, "BRIDGESTAN") || startswith(name, "TBB")
-    end)
-    sort!(unique!(env_names))
-    environment = [name => get(ENV, name, nothing) for name in env_names]
-    makeflags = _without_job_flags(split(get(ENV, "MAKEFLAGS", "")))
+    environment = map(_build_variables()) do name
+        value = get(ENV, name, nothing)
+        name => name in ("MAKEFLAGS", "GNUMAKEFLAGS") ?
+            join(_without_job_flags(split(something(value, ""))), ' ') :
+            name == "PATH" && value !== nothing ? _search_path(value) : value
+    end
     make_args = _without_job_flags(make_args)
     files = ("Makefile", joinpath("make", "local"), _STANC_TARGET)
-    tools = _build_tools(home, make_args)
     context = (; format=2, bridgestan=string(pkgversion(BridgeStan)), home,
        platform=string(Sys.MACHINE, '/', Sys.KERNEL), make_args,
        cpu=(; target=Sys.CPU_NAME, models=sort!(unique(info.model for info in Sys.cpu_info()))),
-       environment, makeflags,
-       path=_default_build_tools(home, make_args, environment, makeflags, tools) ? nothing :
-            get(ENV, "PATH", nothing),
-       # bash, the shell of these builds, reads this file before each recipe.
-       shell=isempty(get(ENV, "BASH_ENV", "")) ? nothing : _build_file_digest(_named_path(home, ENV["BASH_ENV"])),
+       environment,
        files=[name => _build_file_digest(joinpath(home, name)) for name in files],
-       tools)
+       compilers=_build_compilers(make_args))
     # The home's own trees are identified by its BridgeStan version and path.
     # Only builds that name other toolchain paths, or pass stanc arguments,
     # gain an entry, so the keys of builds that do neither are unchanged.

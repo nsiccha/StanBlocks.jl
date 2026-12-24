@@ -191,12 +191,13 @@ gradients at points Stan evaluates are BridgeStan's own.
   and changed bytes produce a warning. The native library always comes from an
   immutable artifact under `STANBLOCKS_BUILD_DIR`, or `tempdir()/stanblocks`
   when unset. It is keyed by source, ordered `make_args`, source basename,
-  build root, BridgeStan version/location, CPU identity, the compilers and
-  other build tools found through `PATH`, build configuration, and the state of
-  every toolchain path the build names. The number of parallel jobs (`-j`) does
-  not count. The text of `PATH` counts only where something can name another
-  program: a compiler that is a script, `make/local`, a make flag, or a make
-  argument or build variable such as `CXX` or `LDFLAGS`.
+  build root, BridgeStan version/location, CPU/compiler identities, build
+  configuration, and the state of every toolchain path the build names. Two
+  texts of `PATH` count as the same when every program name leads to the same
+  files: a folder without programs, or a repeated one, does not count, nor does
+  the order of two folders that share no name. (A folder's own `rm` is ignored,
+  and on Windows the text counts.) The number of parallel jobs (`-j`) does not
+  count either.
   Every call resolves this identity, including identical-source calls after an
   earlier program was loaded. Published libraries are never overwritten.
 - `nan_on_error::Bool = true` — answer `NaN` (with a `NaN`-filled gradient)
@@ -208,9 +209,9 @@ gradients at points Stan evaluates are BridgeStan's own.
   BridgeStan home, where `make` runs) is identified by its resolved path and a
   stamp of every entry beneath it, so a link moved to another tree, or a tree
   rebuilt in place, selects a fresh library. Build environment variables that
-  name paths count the same way, except search lists such as `CPATH` and
-  `LD_LIBRARY_PATH`, which count as text, `PATH`, which counts by the tools it
-  finds, and `BRIDGESTAN`, which selects the home itself. The files a
+  name paths count the same way, except `PATH` and other search lists such as
+  `CPATH` and `LD_LIBRARY_PATH`, and `BRIDGESTAN` and `BS_ROOT`, which select
+  the home itself. The files a
   `USER_HEADER` reaches through quoted `#include` lines count too, as for
   [`stan_library`](@ref StanBlocks.stan_library).
 - `warn::Bool = false` — forwarded to BridgeStan.

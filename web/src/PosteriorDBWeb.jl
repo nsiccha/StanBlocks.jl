@@ -410,6 +410,7 @@ const APPDATA = SbAppData()
                     check_results.result(pn, kind)
                     "PASS"
                 catch err
+                    DynamicObjects.unwrap_error(err) isa InterruptException && rethrow()
                     record_error(err, catch_backtrace(), __req__)
                     "FAIL"
                 end

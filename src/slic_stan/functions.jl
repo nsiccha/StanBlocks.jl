@@ -2794,7 +2794,10 @@ begin
         read = Set{Symbol}()
         foreach(p -> foreach(i -> _deffun_julia_closure_names!(read, i, true), p[2:end]), places)
         literal(i) = i isa Union{Integer,QuoteNode}
-        apart(p, q) = any(((i, j),) -> literal(i) && literal(j) && i != j, zip(p[2:end], q[2:end]))
+        # A range keeps its dimension, so what follows it need not line up.
+        ranged(i) = i === :(:) || Meta.isexpr(i, :call) && i.args[1] === :(:)
+        leading(p) = Iterators.takewhile(!ranged, p[2:end])
+        apart(p, q) = any(((i, j),) -> literal(i) && literal(j) && i != j, zip(leading(p), leading(q)))
         for (n, p) in enumerate(places)
             (p[1] in read || any(q -> p[1] === q[1] && !apart(p, q), places[1:n-1])) && return p[1]
         end

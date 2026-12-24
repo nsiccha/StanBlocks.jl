@@ -8,16 +8,19 @@ breaking digit).
 
 - **A compiled Stan program is found again when only the text of `PATH` differs.** The key
   of a compiled program held that text, so a session with a `PATH` of its own compiled
-  every program once more. Now the build tools that `PATH` leads to count, with their
-  contents. *Every key changes with this version, so each program is compiled one more time.*
-  - The text still counts where something can name another program: a compiler that is a
-    script, `make/local`, a make flag, or a make argument or variable such as `CXX`,
-    `LDFLAGS` or `STAN_MPI`.
-  - The number of parallel jobs, `-j4` in `MAKEFLAGS` or `make_args`, no longer counts.
-- **Further settings that can change a build are part of the key:** the linker, assembler
-  and archiver, `LIBRARY_PATH`, `COMPILER_PATH`, `CPATH` and the other include lists,
-  `GNUMAKEFLAGS`, `MAKEFILES`, `BS_ROOT`, the file `BASH_ENV` names, and ccache's choice of
-  compiler. A change in one of them could reuse a program built without it.
+  every program once more. Now two texts count as the same when every program name leads
+  to the same files: folders without programs and repeated ones do not count, nor does the
+  order of folders that share no name. A folder's own `rm` is ignored. On Windows the text
+  still counts. *Every key changes with this version, so each program is compiled one more
+  time.*
+- **The number of parallel jobs, `-j4` in `MAKEFLAGS` or `make_args`, no longer counts.**
+- **Further settings that can change a build are part of the key:** every variable that
+  starts with `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, `LDLIBS` or `OPENCL`, the library paths of
+  Stan Math such as `EIGEN` and `BOOST`, the search lists of the compiler such as `CPATH`,
+  `GNUMAKEFLAGS`, `MAKEFILES`, `BS_ROOT`, and the file that `BASH_ENV` names. A change in
+  one of them could reuse a program built without it.
+- **An entry of `PATH` that can't be looked up no longer stops a build.** An example is a
+  folder closed to the process.
 - **`stick_simplex_include` never leaves a moment without its file.** On Julia 1.10 and 1.11
   it removed the old file before the new one was in place. A folder at that path was
   deleted with its contents; now the call stops with an error.
@@ -26,7 +29,8 @@ breaking digit).
   0.2.133 said so already, but only names were checked, not indexed places.
 - **The PosteriorDB dashboard shows a failed check as FAIL.** It showed "-", as if the check
   had not run, because each request forgot the failures of the one before. A recheck of the
-  failed ones now finds them, and goes on after one that fails again.
+  failed ones now finds them, and goes on after one that fails again. *The results are
+  stored in another place, so every check shows as not run once after the update.*
 
 ## v0.2.133
 

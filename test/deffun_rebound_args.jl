@@ -502,7 +502,7 @@ end
     for assignment in (:((v[i], i) = (x[i], i + 1)), :(((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0))),
             :((v[1], v) = (0.0, x)), :((s, s, v[1]) = (x[1], 5.0, 0.0)), :((s, s) = (1.0, 2.0)),
             :((v[i], v[2]) = (1.0, 2.0)), :((v[1], v[1]) = (1.0, 2.0)), :((w[1], v[w[1]]) = (2, 0.0)),
-            :((w[w[1]], s) = (2, 0.0)))
+            :((w[w[1]], s) = (2, 0.0)), :((A[1:2][2], A[2][1]) = (x, 0.0)))
         @test_throws ["Assign the parts one at a time", string(assignment.args[1])] macroexpand(@__MODULE__, :(
             @deffun @juliacompat ei_ordered(x::vector[k])::vector[k] = begin
                 v = 2.0 * x

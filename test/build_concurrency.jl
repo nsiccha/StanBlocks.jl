@@ -97,9 +97,7 @@ end
     code = "parameters { real x; } model { x ~ normal(0, 1); }"
     key(home, args) = StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, args))
     # No build environment variable names a path here, so only make_args do.
-    quiet = [name => nothing for name in keys(ENV) if name in ("MATH", "USER_HEADER", "CXX",
-        "CC", "AR", "LD", "RANLIB", "MAKE") || startswith(name, "TBB") ||
-        startswith(name, "BRIDGESTAN") || (startswith(name, "STAN") && !startswith(name, "STANBLOCKS_"))]
+    quiet = [name => nothing for name in StanBlocks._build_variables() if name != "PATH"]
     mktempdir() do dir
         home = mkpath(joinpath(dir, "bridgestan"))
         tree(name, header) = begin
@@ -173,94 +171,71 @@ end
     end
 end
 
-@testitem "artifact identity: the search path counts by the tools it finds" tags=[:slic, :regression] begin
-    # Every agent session has a PATH of its own, so a key with its text compiled
-    # an unchanged program again in each of them (todo 0j4v5fl).
+@testitem "artifact identity: search paths that find the same programs share a key" tags=[:slic, :regression] begin
+    # Every agent session has a PATH of its own, so a key with its plain text
+    # compiled an unchanged program again in each of them.
     using StanBlocks
     code = "parameters { real x; } model { x ~ normal(0, 1); }"
-    unset = Dict{String,Any}(name => nothing for name in ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE", "MAKEFLAGS",
-        "GNUMAKEFLAGS", "MAKEFILES", "BS_ROOT", "BASH_ENV", "LDFLAGS", "CXXFLAGS", "CPPFLAGS", "LDLIBS", "MATH",
-        "LD_LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH"))
     Sys.iswindows() || mktempdir() do dir
         home = mkpath(joinpath(dir, "bridgestan"))
-        tool(folder, name, text) = begin
-            path = joinpath(mkpath(joinpath(dir, folder)), name)
-            write(path, text)
-            chmod(path, 0o755)
-            path
-        end
         folder(name) = mkpath(joinpath(dir, name))
+        program(place, name, text="") = (path = joinpath(folder(place), name); write(path, text); chmod(path, 0o755); path)
         # `withenv` must get each name once: it restores a repeated one to its first new value.
         key(folders...; make_args=String[], env...) =
-            withenv(merge(unset, Dict("PATH" => join(map(folder, folders), ':')),
+            withenv(merge(Dict{String,Any}("MAKEFLAGS" => nothing, "GNUMAKEFLAGS" => nothing,
+                    "PATH" => join(map(folder, folders), ':')),
                     Dict{String,Any}(string(name) => value for (name, value) in env))...) do
                 StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, make_args))
             end
-        names = ("make", "c++", "cc", "ar", "ld", "as", "ranlib")
-        foreach(name -> tool("tools", name, "first $name"), names)
-        tool("session-1", "helper", "1")
-        tool("session-2", "helper", "2")
-        plain = key("tools")
-        # Folders that hold no build tool change nothing, nor does a link to the tools.
-        @test key("session-1", "tools") == key("session-2", "tools") == key("tools", "session-1") == plain
-        symlink(joinpath(dir, "tools"), joinpath(dir, "linked"))
-        @test key("linked") == plain
-        # Another tool of any kind does, also behind the first: a wrapper runs the next one.
-        for name in names
-            tool("other-$name", name, "other $name")
-            @test key("other-$name", "tools") != plain
-            @test key("tools", "other-$name") != plain
-            @test key("other-$name", "tools") != key("tools", "other-$name")
+        holds = Dict("a" => ["make", "c++"], "b" => ["c++", "bash"], "c" => ["bash", "helper"], "d" => ["Helper", "ld"], "e" => ["other"])
+        for (place, names) in holds, name in names
+            program(place, name)
         end
-        # So does a tool changed in place, and the tool a variable names.
-        before = key("other-ld")
-        tool("other-ld", "ld", "a newer ld")
-        @test key("other-ld") != before
-        cross = tool("cross", "cross-g++", "cross")
-        @test key("tools"; CXX=cross) != plain
-        named = key("tools", "cross"; make_args=["CXX=wrapper cross-g++"])
-        tool("cross", "cross-g++", "a newer cross")
-        @test key("tools", "cross"; make_args=["CXX=wrapper cross-g++"]) != named
+        # Two orders share a key exactly when each name finds the same files in the same order.
+        orders(items) = isempty(items) ? [String[]] :
+            [[first; rest] for first in items for rest in orders(filter(!=(first), items))]
+        found(order) = Dict(name => filter(place -> name in lowercase.(holds[place]), order)
+            for name in ("make", "c++", "bash", "helper", "ld", "other"))
+        all_orders = orders(sort!(collect(keys(holds))))
+        keys_of, finds = [key(order...) for order in all_orders], found.(all_orders)
+        @test length(unique(keys_of)) == length(unique(finds)) == length(unique(zip(keys_of, finds))) == 8
+        plain = key("a", "b")
+        # Another set of folders finds other programs, wherever the new ones are.
+        @test allunique([plain, key("a"), key("b"), key("a", "b", "c"), key("a", "b", "e"), key("c", "d")])
+        # A folder that is empty, missing, repeated or holds only an `rm` finds none.
+        program("guard", "rm")
+        symlink(folder("a"), joinpath(dir, "linked"))
+        @test all(==(plain), (key("empty", "a", "b"), key("a", "b", "a"), key("a", "linked", "b"), key("guard", "a", "b"),
+            key(; PATH="$dir/missing:$dir/a:$dir/a/make:$dir/b")))
+        # A name added to a folder can make the order count.
+        @test key("a", "e") == key("e", "a")
+        program("e", "make")
+        @test key("a", "e") != key("e", "a")
+        # Entries that can't be looked up, or that depend on who reads them, keep their place.
+        for entry in ("$dir/$('x'^300)", "", "own", "~/bin")
+            @test key(; PATH="$dir/a:$entry:$dir/c") != key(; PATH="$dir/c:$entry:$dir/a")
+        end
+        @test key("a", "c") == key("c", "a")
         # The number of parallel jobs builds the same library; other flags may not.
         for flags in ("-j4", "-j 8", "j", "--jobs=2", " -j8 --jobserver-auth=3,4", "-l 2.5")
-            @test key("tools"; MAKEFLAGS=flags) == plain
+            @test key("a", "b"; MAKEFLAGS=flags) == plain
         end
-        @test key("tools"; make_args=["-j4"]) == plain
-        @test key("tools"; MAKEFLAGS="-j4 -- O=0") == key("tools"; MAKEFLAGS="-- O=0") != plain
-        # Search lists that change what the compiler reads count as text.
-        for name in (:LD_LIBRARY_PATH, :CPATH, :C_INCLUDE_PATH, :CPLUS_INCLUDE_PATH, :LIBRARY_PATH, :COMPILER_PATH)
-            @test key("tools"; name => folder("session-1")) != plain
+        @test key("a", "b"; make_args=["-j4"]) == plain
+        @test key("a", "b"; MAKEFLAGS="-j4 -- O=0") == key("a", "b"; MAKEFLAGS="-- O=0") != plain
+        # So does what the make files, the shell and the compilers read from the environment.
+        for name in (:CXXFLAGS_OPTIM, :CPPFLAGS_OPTIM, :LDFLAGS_FLTO, :LDLIBS_OS, :OPENCL_DEVICE_ID, :INC, :EIGEN, :CXX_TYPE,
+                :GNUMAKEFLAGS, :MAKEFILES, :BS_ROOT, :CPATH, :LIBRARY_PATH, :COMPILER_PATH, :LD_LIBRARY_PATH, :SDKROOT)
+            @test key("a", "b"; name => "first") != key("a", "b"; name => "second")
         end
-        # A program this process may not read, or a link that leads nowhere, stops nothing.
-        chmod(tool("odd", "ld", "unreadable"), 0o111)
-        @test key("tools", "odd") == key("tools", "odd") != plain
-        symlink("cc", joinpath(folder("loop"), "cc"))
-        @test key("loop", "tools") == plain
-        # make runs in the BridgeStan tree, so it finds a relative folder there.
-        tool("bridgestan/own", "ld", "own")
-        relative = key("tools"; PATH="own:$(folder("tools"))")
-        @test relative == cd(() -> key("tools"; PATH="own:$(folder("tools"))"), folder("tools")) != plain
-        # Where something else can name a tool, the text of PATH counts: the same
-        # settings then find another program in another folder.
-        tool("gcc-a", "g++-12", "a")
-        tool("gcc-b", "g++-12", "b")
-        same(; settings...) = key("gcc-a", "tools"; settings...) == key("gcc-b", "tools"; settings...)
-        for settings in ((; CXX="wrapper"), (; make_args=["CXX=wrapper"]), (; make_args=["CXX:=g++-12"]),
-                (; MAKEFLAGS=" -- CXX=g++-12"), (; GNUMAKEFLAGS="CXX=g++-12"), (; MAKEFILES="pre.mk"),
-                (; BS_ROOT="other"), (; make_args=["BS_ROOT=other"]), (; LDFLAGS="-fuse-ld=mold"),
-                (; make_args=["CXXFLAGS=-wrapper g++-12"]), (; make_args=["STAN_MPI=true"]), (; CCACHE_COMPILER="g++-12"))
-            @test !same(; settings...)
-        end
-        @test same(; make_args=["STAN_THREADS=true", "O=0"], STAN_NO_RANGE_CHECKS="true")
-        # A script can run any program, so it is not the tool its name says.
-        tool("wrapped", "g++", "#!/bin/sh\nexec g++-12 \"\$@\"")
-        @test key("wrapped", "gcc-a", "tools") != key("wrapped", "gcc-b", "tools")
-        # The shell of the build reads this file first, wherever it is.
-        shell(name, text) = tool(name, "shell.sh", text)
-        @test key("tools"; BASH_ENV=shell("env-a", "x=1")) == key("tools"; BASH_ENV=shell("env-b", "x=1")) !=
-            key("tools"; BASH_ENV=shell("env-c", "PATH=/other"))
-        write(joinpath(mkpath(joinpath(home, "make")), "local"), "CXX=g++-12\n")
-        @test !same()
+        shell = program("shell", "env.sh", "x=1")
+        before = key("a", "b"; BASH_ENV=shell)
+        @test before == key("a", "b"; BASH_ENV=shell) != key("a", "b"; BASH_ENV=nothing)
+        program("shell", "env.sh", "PATH=/other")
+        @test key("a", "b"; BASH_ENV=shell) != before
+        # A value that names a file nobody may read, or none that can exist, stops nothing.
+        chmod(shell, 0o000)
+        @test key("a", "b"; BASH_ENV=shell) != before
+        @test key("a", "b"; LDFLAGS="-$('x'^300)") != plain
     end
 end
 
@@ -910,9 +885,7 @@ end
     @test StanBlocks._compile_stanc_args(["--O1", "--allow-undefined"]) == ["--O1 --allow-undefined"]
     @test StanBlocks._compile_stanc_args(String[]) == String[]
     # No build environment variable names a path here, so only the arguments do.
-    quiet = [name => nothing for name in keys(ENV) if name in ("MATH", "USER_HEADER", "CXX",
-        "CC", "AR", "LD", "RANLIB", "MAKE") || startswith(name, "TBB") ||
-        startswith(name, "BRIDGESTAN") || (startswith(name, "STAN") && !startswith(name, "STANBLOCKS_"))]
+    quiet = [name => nothing for name in StanBlocks._build_variables() if name != "PATH"]
     mktempdir() do dir
         home = mkpath(joinpath(dir, "bridgestan"))
         withenv(quiet...) do
