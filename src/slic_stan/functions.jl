@@ -2777,6 +2777,28 @@ begin
         recur(x)
     end
 
+    # What the left side of an assignment binds or writes: names and indexed
+    # places, those of a tuple at any depth.
+    _deffun_julia_targets(x) = Any[x]
+    _deffun_julia_targets(x::Expr) = x.head in (:tuple, :...) ?
+        mapreduce(_deffun_julia_targets, vcat, x.args; init=Any[]) :
+        x.head === :(::) ? _deffun_julia_targets(x.args[1]) : Any[x]
+    # The tuple `target` of an assignment with a temporary for each part `splits`
+    # selects, and the assignments of those temporaries to the parts.
+    _deffun_julia_tuple_parts(target, splits) = begin
+        stores = Expr[]
+        part(a) = if Meta.isexpr(a, :...)
+            Expr(:..., part(only(a.args)))
+        elseif splits(a)
+            temp = gensym(:part)
+            push!(stores, :($a = $temp))
+            temp
+        else
+            a
+        end
+        Expr(:tuple, map(part, target.args)...), stores
+    end
+
     # The ordinary (dense) lowering when `static` is `nothing`: the body the
     # source of the method records for ReactiveKernels, whose JAX translation
     # owns allocation and indexed updates itself. The Julia method itself takes
@@ -2896,13 +2918,35 @@ begin
             ))))
         elseif x.head === :(=) && x.args[1] isa Symbol
             return Expr(:(=), x.args[1], mutable_rhs(x.args[1], recur(x.args[2])))
+        elseif !isnothing(static) && x.head in (:for, :let, :generator, :filter)
+            # What a loop, a `let` or a comprehension binds stays an `=` of its own. A
+            # `let` can bind more names, so there a closure's local gets its own `=`.
+            splits(a) = x.head === :let && any(in(static.captured), _deffun_julia_targets(a))
+            bindings(s) = if Meta.isexpr(s, :block)
+                mapreduce(bindings, vcat, s.args; init=Any[])
+            elseif Meta.isexpr(s, :(=)) && Meta.isexpr(s.args[1], :tuple)
+                local target, stores = _deffun_julia_tuple_parts(s.args[1], splits)
+                Any[Expr(:(=), recur(target), recur(s.args[2])), mapreduce(bindings, vcat, stores; init=Any[])...]
+            else
+                Any[recur(s)]
+            end
+            if x.head in (:for, :let)
+                bound = bindings(x.args[1])
+                return Expr(x.head, length(bound) == 1 ? only(bound) : Expr(:block, bound...),
+                    map(recur, x.args[2:end])...)
+            end
+            return Expr(x.head, recur(x.args[1]), mapreduce(bindings, vcat, x.args[2:end])...)
         elseif !isnothing(static) && x.head === :(=) && Meta.isexpr(x.args[1], :tuple)
             # A part a closure reads, or one stored by index, is an assignment of its
             # own. So a closure's local is bound once: a second binding would box it.
-            own(a) = Meta.isexpr(a, :ref) || a isa Symbol && a in static.captured
-            parts = [own(a) ? gensym(:part) : a for a in x.args[1].args]
-            return Expr(:block, Expr(:(=), Expr(:tuple, parts...), recur(x.args[2])),
-                (recur(Expr(:(=), a, part)) for (a, part) in zip(x.args[1].args, parts) if own(a))...)
+            any(a -> Meta.isexpr(a, :ref) || a in static.captured, _deffun_julia_targets(x.args[1])) ||
+                return Expr(:(=), map(recur, x.args)...)
+            # Julia binds the names of a tuple first, so `(v[i], i) = …` stores at the
+            # new `i`. Then it takes the other parts, inner tuples too, in their order.
+            target, stores = _deffun_julia_tuple_parts(x.args[1], a -> !(a isa Symbol) || a in static.captured)
+            sort!(stores; by=s -> !(s.args[1] isa Symbol))
+            whole = gensym(:tuple)
+            return Expr(:block, :($whole = $(recur(x.args[2]))), :($target = $whole), map(recur, stores)..., whole)
         elseif x.head === :(::) && length(x.args) == 2 && x.args[1] isa Symbol
             name, t = x.args
             ct, dims = _deffun_julia_local_type(t)
@@ -2966,16 +3010,14 @@ begin
     _deffun_julia_bindings!(counts, written, x) = counts
     _deffun_julia_bindings!(counts, written, x::Expr) = begin
         bind(n) = n isa Symbol && (counts[n] = get(counts, n, 0) + 1)
-        target(lhs) = Meta.isexpr(lhs, :(::)) ? lhs.args[1] : lhs
         if x.head === :(=) || x.head === :.= || !isnothing(_deffun_julia_update_op(x.head))
-            lhs = target(x.args[1])
-            if Meta.isexpr(lhs, :ref)
-                root = _deffun_julia_write_root(lhs)
-                root isa Symbol && push!(written, root)
-            elseif x.head === :.=
-                lhs isa Symbol && push!(written, lhs)
-            else
-                foreach(bind ∘ target, Meta.isexpr(lhs, :tuple) ? lhs.args : (lhs,))
+            for lhs in _deffun_julia_targets(x.args[1])
+                if Meta.isexpr(lhs, :ref) || x.head === :.=
+                    root = _deffun_julia_write_root(lhs)
+                    root isa Symbol && push!(written, root)
+                else
+                    bind(lhs)
+                end
             end
         elseif x.head === :(::) && length(x.args) == 2
             bind(x.args[1])
@@ -2998,11 +3040,12 @@ begin
     _deffun_julia_entry_writes!(out, x, numeric) = out
     _deffun_julia_entry_writes!(out, x::Expr, numeric) = begin
         if x.head === :.= || x.head === :(=) || !isnothing(_deffun_julia_update_op(x.head))
-            lhs = x.args[1]
-            root = _deffun_julia_write_root(lhs)
-            Meta.isexpr(lhs, :ref) && root isa Symbol &&
-                (x.head === :.= || Meta.isexpr(lhs.args[1], :ref) || length(lhs.args) >= 3 && !(root in numeric)) &&
-                push!(out, root)
+            for lhs in _deffun_julia_targets(x.args[1])
+                root = _deffun_julia_write_root(lhs)
+                Meta.isexpr(lhs, :ref) && root isa Symbol &&
+                    (x.head === :.= || Meta.isexpr(lhs.args[1], :ref) || length(lhs.args) >= 3 && !(root in numeric)) &&
+                    push!(out, root)
+            end
         end
         foreach(a -> _deffun_julia_entry_writes!(out, a, numeric), x.args)
         out
@@ -3034,8 +3077,7 @@ begin
             root isa Symbol && (root in entries || any(in(written), names)) || return Expr(:(=), lhs, recur(rhs))
             return Expr(:(=), lhs, Expr(:__deffun_julia_own_entry__, root, recur(rhs), names...))
         end
-        target(a) = Meta.isexpr(a, :(::)) ? a.args[1] : a
-        targets = Meta.isexpr(lhs, :tuple) ? map(target, lhs.args) : Any[target(lhs)]
+        targets = map(_deffun_julia_write_root, _deffun_julia_targets(lhs))
         names = _deffun_julia_value_names!(Symbol[], rhs)
         # The array a local held before is no longer reached through its name.
         length(targets) == 1 && filter!(!=(only(targets)), names)
@@ -3095,8 +3137,7 @@ begin
         elseif !isnothing(op) && x.args[1] isa Symbol
             rebound(x.args[1]) ? Expr(:__deffun_julia_rebind__, x.args[1], x.args[2], QuoteNode(op)) : x
         elseif x.head === :(=) && Meta.isexpr(x.args[1], (:(::), :tuple))
-            lhs = x.args[1]
-            foreach(bind!, Meta.isexpr(lhs, :(::)) ? lhs.args[1:1] : lhs.args)
+            foreach(bind!, _deffun_julia_targets(x.args[1]))
             x
         elseif x.head === :(::) && length(x.args) == 2
             bind!(x.args[1])

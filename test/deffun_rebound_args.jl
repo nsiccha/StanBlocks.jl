@@ -427,6 +427,87 @@ end
     end
     @test ei_captured_row([1.0 2.0; 3.0 4.0], [1.0, 2.0]) == [9.0, 10.0]
     @test ei_tuple_target([1.0 2.0; 3.0 4.0], [5.0, 6.0]) == [10.0 5.0; 20.0 24.0]
+    # The names a comprehension, a loop or a `let` binds are no such targets, and an
+    # assignment has its tuple as value.
+    @deffun @juliacompat begin
+        ei_pairs(x::vector[n])::vector[n] = [i * xi for (i, xi) in enumerate(x)]
+        ei_pairs_if(x::vector[n])::real = sum([i * xi for (i, xi) in enumerate(x) if i > 1])
+        ei_pair_loops(x::vector[n], m::int)::real = begin
+            s = 0.0
+            for (i, xi) in enumerate(x), j in 1:m
+                s += i * xi * j
+            end
+            s
+        end
+        ei_pair_let(x::vector[n])::real = let (a, b) = ei_two(x), c = 1.0
+            a + b[2] + c
+        end
+        ei_pair_value(x::vector[k]) = begin
+            v = 2.0 * x
+            (v[1], w) = ei_two(x)
+        end
+        # Julia binds the names first, so the index is the new `i`.
+        ei_index_order(x::vector[k])::vector[k] = begin
+            v = 2.0 * x
+            i = 1
+            (v[i], i) = (0.0, 2)
+            v
+        end
+        ei_nested_target(B::matrix[m, n])::matrix[m, n] = begin
+            M = 2.0 * B
+            ((M[1, 1], b), c) = ((5.0, 2.0), 1.0)
+            M[1, 2] = b + c
+            M
+        end
+        # An inner tuple is taken whole, before the parts after it.
+        ei_inner_order(x::vector[k])::vector[k] = begin
+            v = 2.0 * x
+            i = 1
+            ((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0))
+            v
+        end
+        ei_inner_size(x::real) = begin
+            n = 2
+            ((n, s), c) = ((3, 1.0), 2.0)
+            rep_vector(s * x, n)
+        end
+        ei_captured_part(x::vector[k])::vector[k] = begin
+            v = 2.0 * x
+            (v[1], s) = (5.0, 1.0)
+            jmap(xi -> xi + v[1] + s, x)
+        end
+        # A vector stored through a tuple is a copy, and so are the entries.
+        ei_stored_part(x::vector[k]) = begin
+            out = rep_array(2.0 * x, 2)
+            (out[1], s) = (x, 1.0)
+            out[1][1] = 0.0
+            out
+        end
+        ei_entry_part(x::vector[k]) = begin
+            out = rep_array(2.0 * x, 2)
+            (out[1, 1], s) = (0.0, 1.0)
+            out
+        end
+        ei_let_captured(x::vector[n])::vector[n] = let (a, s) = (rep_vector(0.0, 2), 1.0)
+            a .= 5.0
+            jmap(xi -> xi + a[1] + s, x)
+        end
+    end
+    index_order(x) = (v = 2.0 * x; i = 1; (v[i], i) = (0.0, 2); v)
+    @test ei_index_order([1.0, 2.0]) == index_order([1.0, 2.0]) == [2.0, 0.0]
+    inner_order(x) = (v = 2.0 * x; i = 1; ((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0)); v)
+    @test ei_inner_order([1.0, 2.0]) == inner_order([1.0, 2.0]) == [0.0, 4.0]
+    @test ei_inner_size(2.0) == [2.0, 2.0, 2.0]
+    @test @inferred(ei_captured_part([1.0, 2.0])) == [7.0, 8.0]
+    @test kept(ei_stored_part) == ([[0.0, 2.0], [2.0, 4.0]], true)
+    @test kept(ei_entry_part) == ([[0.0, 4.0], [2.0, 4.0]], true)
+    @test ei_nested_target([1.0 2.0; 3.0 4.0]) == [5.0 3.0; 6.0 8.0]
+    @test ei_let_captured([1.0, 2.0]) == [7.0, 8.0]
+    @test ei_pairs([1.0, 2.0, 3.0]) == [1.0, 4.0, 9.0]
+    @test ei_pairs_if([1.0, 2.0, 3.0]) == 13.0
+    @test ei_pair_loops([1.0, 2.0], 2) == 15.0
+    @test ei_pair_let([1.0, 2.0]) == 6.0
+    @test ei_pair_value([1.0, 2.0]) == (1.0, [2.0, 4.0])
     # The first part of a tuple holds one vector several times.
     @deffun @juliacompat begin
         ei_pair(x::vector[k], n::int) = (rep_array(2.0 * x, n), 1.0)

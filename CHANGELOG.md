@@ -32,9 +32,14 @@ breaking digit).
   - after `out[1:2] = rep_array(2.0 * x, 2)`, and for a `rep_array(2.0 * x, n)` that
     another function returns in a tuple,
   - in `apply!!` with a result array to reuse, where `out = rep_array(x, n)` with a vector
-    changed the caller's `x`.
+    changed the caller's `x`,
+  - after `(out[1], s) = (x, 1.0)`, which also changed the caller's `x`.
 - **A row of a declared matrix can be updated in `@juliacompat` functions.**
   `M[1, :] += M[2, :]` stopped with a `DimensionMismatch`.
+- **Tuples inside tuples are assigned correctly in `@juliacompat` functions.** After
+  `n = 2; ((n, s), c) = ((3, 1.0), 2.0)`, `rep_vector(s, n)` still had 2 entries, not 3.
+- **A closure can read a vector that `let` takes from a tuple and `.=` fills**, as in
+  `let (a, s) = (rep_vector(0.0, 2), 1.0)`. That stopped with an error.
 
 ## v0.2.132
 
