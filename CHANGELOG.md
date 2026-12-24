@@ -4,6 +4,27 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.135
+
+- **The Julia method of a `@juliacompat` function reads and writes with fewer indices as
+  Stan does.** `M[2]` of a matrix is its row 2, and `out[1]` of `real[n, k]` is an array.
+  Julia took one index as a linear one and gave a single number, without a message. Stan
+  code can use `M[2]` of a matrix now as well.
+- **A typed local such as `out::vector[n, k]` holds `n` vectors in the Julia method**, as in
+  Stan. It was a matrix, so `out[i] = x` stopped with an error, `out[i]` read one number,
+  and the function returned a matrix. *Code that calls such a function from Julia now gets
+  a vector of vectors.*
+- **Nested writes such as `out[1][2] = v`, `out[1][1:2] .= w` and `out .= 0.0` work for
+  arrays of vectors**, also where the entries have a known size or are part of a nested
+  array. Some stopped with an error, and `out[1][2, 1] = v` changed another entry.
+- **`M[1, idx]` with an array of indices is a row, also where `M` is a local without a
+  declared type.** `append_row(M[1, idx], M[2, idx])` gave one long vector. A slice of
+  `rep_array(x, m, n)` stays an array.
+- **`(; a, b) = p` copies in the Julia method where the function writes into `a` or `b`**, as
+  `(a, b) = p` does. A write changed the caller's `p`.
+- **A function bound by a tuple or a loop, as in `(g, s) = (y -> 2y, 1.0)`, is the one that
+  `g(x)` calls.** The Julia method looked for a `g` in the module instead.
+
 ## v0.2.134
 
 - **A compiled Stan program is found again when `PATH` differs only in folders that hold
