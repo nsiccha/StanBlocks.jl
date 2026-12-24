@@ -11,12 +11,12 @@ Base.@nospecializeinfer _print_joined(io, @nospecialize(itr), delim) = begin
     for x in itr
         first || print(io, delim)
         first = false
-        print(io, x)
+        print(io, _printable(x))
     end
 end
 Base.@nospecializeinfer _print_each(io, @nospecialize(xs), range=1:length(xs)) =
     for i in range
-        print(io, xs[i])
+        print(io, _printable(xs[i]))
     end
 
 abstract type WrappedIO <: IO end
@@ -99,7 +99,7 @@ Base.show(io::StanIO, x::StanModel) = begin
 end
 Base.show(io::StanIO, x::StanExpr) = _show_stan_expr(io, type(x), x)
 _show_stan_expr(io, ::StringStanType, x) = print(io, expr(x), "::", type(x))
-_show_stan_expr(io, _t, x) = print(io, expr(x))
+_show_stan_expr(io, _t, x) = print(io, _printable(expr(x)))
 _show_stan_expr(io::StanIO, _t, x::StanExpr{Symbol}) = print(io, _stan_reference(expr(x)))
 _show_stan_expr(io::StanIO, ::StringStanType, x::StanExpr{Symbol}) = print(io, expr(x), "::", type(x))
 # A String-valued StanExpr is one of two things, discriminated by its center
@@ -175,12 +175,12 @@ constraints(x::StanType) = (;[
     key=>getindex(info(x), key)
     for key in CONSTRAINT_KEYS if key in keys(info(x))
 ]...)
-Base.show(io::IO, x::StanExpr) = print(io, expr(x), "::", type(x))
+Base.show(io::IO, x::StanExpr) = print(io, _printable(expr(x)), "::", type(x))
 Base.show(io::IO, x::StanType) = show(StanIO(io), x)
 Base.show(io::StanIO, x::StanType) = begin
     l, r = lr_size(x)
     length(l) > 0 && autoprint(io, "array[", Join(l, ", "), "] ")
-    print(io, center_type(x))
+    print(io, _printable(center_type(x)))
     cons = constraints(x)
     length(cons) > 0 && autoprint(io, "<", Join(map((k,v)->Join((k,v), "="), keys(cons), values(cons)), ", "), ">")
     length(r) > 0 && autoprint(io, "[", Join(r, ", "), "]")

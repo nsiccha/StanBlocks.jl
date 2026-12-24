@@ -1760,8 +1760,6 @@ struct ComprehensionLengths <: Function
     hi::Any
     len::Any
 end
-Base.:(==)(a::ComprehensionLengths, b::ComprehensionLengths) = a.key == b.key
-Base.hash(L::ComprehensionLengths, h::UInt) = hash(L.key, hash(ComprehensionLengths, h))
 # A template's identity: its expression tree without types. A traced value
 # renders with its type (`x1::array[n] int`), whose sizes differ between the
 # inference trace (placeholders) and the emit trace, so `show` cannot key it.
@@ -2176,7 +2174,8 @@ _check_typed_assignment(name, declared::StanType, inferred::StanType; info) = be
     inferred_ct = center_type(inferred)
     inferred_ct <: declared_ct || error(
         "Typed assignment `", name, "::", declared, " = ...` is incompatible with inferred RHS type `",
-        inferred, "`: RHS center `", inferred_ct, "` is not assignable to declared center `", declared_ct, "`."
+        inferred, "`: RHS center `", _stan_type_name(inferred_ct), "` is not assignable to declared center `",
+        _stan_type_name(declared_ct), "`."
     )
 
     declared_size = stan_size(declared)
