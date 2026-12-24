@@ -754,6 +754,74 @@ a nested array (todo 0zjt6sg).
             out[1] = x
             out
         end
+        # Filling an array leaves what was stored in it before as it is.
+        pi_dot_stored(x::vector[k], n::int)::real = begin
+            out::vector[n, k]
+            y = 2.0 * x
+            for i in 1:n
+                out[i] = y
+            end
+            out .= 0.0
+            kept = rep_array(rep_vector(1.0, k), n)
+            kept[1] = x
+            kept .= 3.0
+            sum(y) + 100.0 * sum(out[1]) + 1000.0 * sum(kept[2])
+        end
+        pi_dot_column(x::vector[k], n::int)::vector[n, k] = begin
+            out::vector[n, k]
+            for i in 1:n
+                out[i] = i * x
+            end
+            out[:, 1] .= 0.0
+            out
+        end
+        pi_counts(x::vector[k], n::int)::real = begin
+            out::vector[n, k]
+            for i in 1:n
+                out[i] = x
+            end
+            z = rep_vector(1.0, num_elements(out))
+            num_elements(out) + 10.0 * sum(z) + 100.0 * dims(out)[1] + 1000.0 * dims(out)[2]
+        end
+        # A transposed vector is a row, and so is what is computed from it.
+        pi_transposed(x::vector[k], M::matrix[k, k], a::real)::real = begin
+            eta = x' * M + a
+            y = exp(x' / 10.0)
+            z = fmax(x', eta)
+            v = inv_logit(x' * M / 100.0)'
+            s = 0.0
+            for j in 1:k
+                s += eta[j] + 10.0 * y[j] + 100.0 * z[j] + 1000.0 * v[j]
+            end
+            eta[2] = 0.5
+            s + eta[2] + eta * x
+        end
+        pi_table(x::vector[k])::real[2, k] = begin
+            A::real[2, k]
+            for j in 1:k
+                A[1, j] = x[j]
+                A[2, j] = 10.0 * x[j]
+            end
+            A
+        end
+        pi_outer(x::vector[k])::matrix[k, k] = x * x'
+        pi_table_rows(x::vector[k], idx::int[2])::real = begin
+            A = pi_table(x)
+            B::real[2, k] = pi_table(x)
+            C = B
+            c = append_array(A[1, idx], A[2, idx])
+            d = append_array(C[1, 1:2], C[2, idx])
+            M = pi_outer(x)
+            c[3] + 10.0 * num_elements(c) + 100.0 * d[3] + 1000.0 * (M[1] * x) + M[2, 1:2] * x
+        end
+        pi_matrix_rows(M::matrix[m, k], x::vector[k], n::int, idx::int[2])::real = begin
+            L = 2.0 * M
+            L[1] = x'
+            L[1] += x'
+            out = rep_array(M, n)
+            P = L[idx]
+            M[2] * x + 10.0 * (L[1] * x) + 100.0 * (out[1][2] * x) + 1000.0 * (P[1] * x)
+        end
         pi_dot_static(w::vector[2], n::int)::vector[n, 2] = begin
             out = rep_array(rep_vector(0.0, 2), n)
             out[1] .= w
@@ -780,6 +848,12 @@ end
         row_indices = pi_row_indices(exp(mu) * A, w, idx)
         slice_dot = pi_slice_dot(exp(mu) * v, w, 2)
         dot_entries = pi_dot_entries(exp(mu) * w, 2)
+        dot_stored = pi_dot_stored(exp(mu) * w, 3)
+        dot_column = pi_dot_column(exp(mu) * w, 3)
+        counts = pi_counts(exp(mu) * w, 3)
+        transposed = pi_transposed(exp(mu) * w, A, mu)
+        table_rows = pi_table_rows(exp(mu) * w, idx)
+        matrix_rows = pi_matrix_rows(exp(mu) * A, w, 2, idx)
         dot_static = pi_dot_static(exp(mu) * w, 2)
     end
     @test stanc_compiles(model)
@@ -793,6 +867,10 @@ end
     for (name, value) in (("typed_read", () -> pi_typed_read(w, 3)), ("typed_rows", () -> pi_typed_rows(w, 3)),
                           ("typed_matrices", () -> pi_typed_matrices(A, [5.0, 6.0], 2)),
                           ("nested_deep", () -> pi_nested_deep(w, 2)), ("array_slice", () -> pi_array_slice(w, 2)),
+                          ("dot_stored", () -> pi_dot_stored(w, 3)), ("counts", () -> pi_counts(w, 3)),
+                          ("transposed", () -> pi_transposed(w, [1.0 2.0; 3.0 4.0], mu)),
+                          ("table_rows", () -> pi_table_rows(w, [2, 1])),
+                          ("matrix_rows", () -> pi_matrix_rows(A, [5.0, 6.0], 2, [2, 1])),
                           ("chained", () -> pi_chained(A, [5.0, 6.0], 2)),
                           ("row_indices", () -> pi_row_indices(A, [5.0, 6.0], [2, 1])))
         @test only(draw[names .== name]) ≈ value() rtol=1e-13
@@ -800,7 +878,8 @@ end
     for (name, value) in (("typed", () -> pi_typed(w, 3)), ("typed_fill", () -> pi_typed_fill(w, 3)),
                           ("typed_static", () -> pi_typed_static(v, 3)), ("typed_value", () -> pi_typed_value(w, 3)),
                           ("nested", () -> pi_nested(w, 2)), ("slice_dot", () -> pi_slice_dot(v, [5.0, 6.0], 2)),
-                          ("dot_entries", () -> pi_dot_entries(w, 2)), ("dot_static", () -> pi_dot_static(w, 2)))
+                          ("dot_entries", () -> pi_dot_entries(w, 2)),
+                          ("dot_column", () -> pi_dot_column(w, 3)), ("dot_static", () -> pi_dot_static(w, 2)))
         @test [[only(draw[names .== "$name.$i.$j"]) for j in eachindex(entry)] for (i, entry) in enumerate(value())] ≈
             value() rtol=1e-13
     end
@@ -810,19 +889,53 @@ end
     @test @inferred(pi_typed_static(v, 3)) isa Vector{<:StanBlocks.StaticArrays.SVector{2}}
     @test @inferred(pi_nested(w, 2)) isa Vector{<:StanBlocks.StaticArrays.SVector{3}}
     @test @inferred(pi_row_indices(A, w, [2, 1])) isa Float64
+    @test @inferred(pi_transposed(w, A, mu)) isa Float64
+    @test @inferred(pi_matrix_rows(A, w, 2, [2, 1])) isa Float64
 end
 @testitem "slic: what a tuple or a record binds in @juliacompat is a local of its own" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     @deffun @juliacompat begin
-        # Emission has no row of a matrix by one index, so these are Julia only.
-        tb_row(M::matrix[m, k], x::vector[k])::real = M[2] * x
         tb_last_row(M::matrix[m, k], x::vector[k])::real = begin
             L = 2.0 * M
             L[1] = x'
             L[end] * x + 100.0 * (L[1] * x)
         end
-        tb_entry_row(M::matrix[m, k], x::vector[k], n::int)::real = begin
-            out = rep_array(M, n)
-            out[1][2] * x
+        tb_dot_columns(x::vector[k], w::vector[n], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1:n, 2] .= w
+            out
+        end
+        tb_wrong_size(x::vector[k], n::int)::vector[n, k] = begin
+            out::vector[n, k]
+            out[1] = rep_vector(1.0, k + 1)
+            out
+        end
+        tb_parts(x::vector[k])::real = begin
+            t = (2.0 * x, 3.0 * x)
+            t[1][2] = 0.0
+            sum(t[1])
+        end
+        tb_static_parts(x::real)::real = begin
+            t = (rep_vector(x, 2), rep_vector(x, 3))
+            t[2][3] = 0.0
+            sum(t[1]) + 10.0 * sum(t[2])
+        end
+        tb_struct_field(p) = begin
+            a = p.a
+            a[1] = 0.0
+            sum(a) + p.b
+        end
+        tb_local_record(p) = begin
+            local (; a, b) = p
+            a[1] = 0.0
+            sum(a) + b
+        end
+        tb_own_record(x::vector[k])::real = begin
+            p = (; a=x, m=rep_array(x, 2))
+            p.a[1] = 0.0
+            p.m .= 0.0
+            q = (; a=x)
+            q.a .= 0.0
+            sum(x) + 100.0 * sum(p.a) + sum(p.m[1])
         end
         tb_record(p) = begin
             (; a, b) = p
@@ -854,12 +967,22 @@ end
     # The module's own function of that name must not be the one that is called.
     scale(x) = error("called the module's `scale`")
     M, x = [1.0 2.0; 3.0 4.0], [5.0, 6.0]
-    @test @inferred(tb_row(M, x)) == 39.0
     @test @inferred(tb_last_row(M, x)) == 78.0 + 6100.0
-    @test tb_entry_row(M, x, 2) == 39.0
-    p = (; a=[1.0, 2.0], b=3.0)
-    @test tb_record(p) == 5.0
-    @test p.a == [1.0, 2.0]
+    @test tb_dot_columns(x, [7.0, 8.0, 9.0], 3) == [[5.0, 7.0], [5.0, 8.0], [5.0, 9.0]]
+    @test_throws DimensionMismatch tb_wrong_size(x, 2)
+    @test @inferred(tb_parts(x)) == 10.0
+    @test @inferred(tb_static_parts(2.0)) == 4.0 + 40.0
+    @eval struct FieldRecord
+        a::Vector{Float64}
+        b::Float64
+    end
+    for p in ((; a=[1.0, 2.0], b=3.0), Base.invokelatest(FieldRecord, [1.0, 2.0], 3.0))
+        for f in (tb_record, tb_struct_field, tb_local_record)
+            @test f(p) == 5.0
+            @test p.a == [1.0, 2.0]
+        end
+    end
+    @test tb_own_record(x) == 11.0 + 600.0 && x == [5.0, 6.0]
     @test tb_record_call(x) == [2.0, 6.0] && x == [5.0, 6.0]
     @test tb_function(x) == [11.0, 13.0]
     @test tb_loop_function(x) == 11.0 + 50.0

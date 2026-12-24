@@ -18,12 +18,21 @@ breaking digit).
   arrays of vectors**, also where the entries have a known size or are part of a nested
   array. Some stopped with an error, and `out[1][2, 1] = v` changed another entry.
 - **`M[1, idx]` with an array of indices is a row, also where `M` is a local without a
-  declared type.** `append_row(M[1, idx], M[2, idx])` gave one long vector. A slice of
-  `rep_array(x, m, n)` stays an array.
+  declared type** whose value is seen to be a matrix, such as `2.0 * A`.
+  `append_row(M[1, idx], M[2, idx])` gave one long vector. For `M = f(x)` it still does:
+  declare the type of `M` there.
+- **`x'` is a row in the Julia method, and so is what is computed from it**, such as
+  `exp(x')` or `x' * M + a`. These were matrices with one row.
+- **`num_elements` and `dims` of an array of vectors count the entries of its vectors**, as
+  in Stan. Stan code can use `num_elements` of such an array in a larger expression now.
+- **Assigning a vector of another length to an entry of an array of vectors stops with an
+  error**, as in Stan.
 - **`(; a, b) = p` copies in the Julia method where the function writes into `a` or `b`**, as
-  `(a, b) = p` does. A write changed the caller's `p`.
+  `(a, b) = p` does. A write changed the caller's `p`. The same holds for `a = p.a` of a
+  struct, and for writes such as `q.a[1] = 0.0` into a record made in the function.
 - **A function bound by a tuple or a loop, as in `(g, s) = (y -> 2y, 1.0)`, is the one that
-  `g(x)` calls.** The Julia method looked for a `g` in the module instead.
+  `g(x)` calls.** The Julia method looked for a `g` in the module instead. After
+  `(m, sd) = p`, `sd(x)` is therefore no longer the built-in function, as after `sd = 2.0`.
 
 ## v0.2.134
 
