@@ -360,19 +360,44 @@ end
 # BridgeStan's default untouched, as for every build before stanc arguments.
 _compile_stanc_args(stanc) = isempty(stanc) ? String[] : [join(stanc, ' ')]
 
-function _build_compilers(make_args)
-    commands = String["c++", "g++", "clang++", get(ENV, "CXX", "")]
+# The programs a build finds through PATH, which stand in the key for its text:
+# every session can have a PATH of its own that leads to the same tools. Each
+# name lists all programs of that name in search order, because a wrapper such
+# as ccache runs the next one.
+const _BUILD_TOOLS = ("c++", "g++", "clang++", "cc", "gcc", "clang", "ar", "ld", "as", "ranlib")
+const _BUILD_TOOL_VARIABLES = ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE")
+
+function _build_tools(make_args)
+    names = String[BridgeStan.get_make(), _BUILD_TOOLS...]
+    commands = String[get(ENV, name, "") for name in _BUILD_TOOL_VARIABLES]
     for arg in make_args
-        startswith(arg, "CXX=") && push!(commands, arg[5:end])
+        name, value = [split(arg, '='; limit=2); ""]
+        name in _BUILD_TOOL_VARIABLES && push!(commands, value)
     end
-    paths = String[]
-    for command in commands
-        words = Base.shell_split(command)
-        isempty(words) && continue
-        path = Sys.which(first(words))
-        path === nothing || push!(paths, realpath(path))
+    for command in commands, word in Base.shell_split(command)
+        startswith(word, '-') || push!(names, word)
     end
-    [(; path, digest=_build_file_digest(path)) for path in sort!(unique(paths))]
+    folders = split(get(ENV, "PATH", ""), Sys.iswindows() ? ';' : ':'; keepempty=false)
+    tools = Pair{String,Any}[]
+    for name in unique!(names)
+        candidates = basename(name) == name ? joinpath.(folders, name) : [name]
+        paths = unique!(String[realpath(path) for path in map(Sys.which, candidates) if path !== nothing])
+        isempty(paths) || push!(tools, name => [(; path, digest=_build_file_digest(path)) for path in paths])
+    end
+    tools
+end
+
+# Make flags without those that only set how many jobs run at once.
+function _without_job_flags(flags)
+    kept, number_follows = String[], false
+    for flag in flags
+        number = number_follows && occursin(r"^[0-9.]+$", flag)
+        number_follows = flag in ("j", "-j", "-l", "--jobs", "--load-average", "--max-load")
+        number || number_follows || occursin(
+            r"^(-?j[0-9]+|-l[0-9.]+|--(jobs|load-average|max-load)=.*|--jobserver-[a-z]+(=.*)?)$", flag) ||
+            push!(kept, flag)
+    end
+    kept
 end
 
 # The state of a file or directory tree without reading file contents: every
@@ -396,11 +421,13 @@ function _stamp_build_entry!(ctx, path, rel, s)
     end
 end
 
-# Variables whose paths are not toolchain inputs. PATH and LD_LIBRARY_PATH are
-# search lists: a single entry would stamp a whole system directory, and the
-# compilers found through PATH are digested instead. BRIDGESTAN selects the
-# home make runs and writes objects in; its version and location identify it.
-const _BUILD_UNSTAMPED_VARIABLES = ("BRIDGESTAN", "LD_LIBRARY_PATH", "PATH")
+# The lists the compiler and the linker search. They count as text: a single
+# entry would stamp a whole system directory. For PATH see `_build_tools`.
+const _BUILD_SEARCH_LISTS = ("LD_LIBRARY_PATH", "LIBRARY_PATH", "COMPILER_PATH",
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")
+# Variables whose paths are not toolchain inputs. BRIDGESTAN selects the home
+# make runs and writes objects in; its version and location identify it.
+const _BUILD_UNSTAMPED_VARIABLES = ("BRIDGESTAN", "PATH", _BUILD_SEARCH_LISTS...)
 
 # The path a Make variable's value names. BridgeStan runs make in its home, so
 # a relative value names a path there.
@@ -480,7 +507,7 @@ function _native_build_context(home, make_args; stanc_args=String[], dependencie
     # ordinary compiler/configuration upgrade cannot reuse a loaded old library.
     env_names = String["CXX", "CC", "AR", "LD", "RANLIB", "CXXFLAGS", "CPPFLAGS",
         "LDFLAGS", "LDLIBS", "CXXSTDFLAGS", "O", "MATH", "USER_HEADER",
-        "MAKE", "MAKEFLAGS", "PATH", "LD_LIBRARY_PATH"]
+        "MAKE", _BUILD_SEARCH_LISTS...]
     # Include documented and future Stan/BridgeStan/TBB Make switches, notably
     # BRIDGESTAN_AD_HESSIAN and STANC3_VERSION. Build-root configuration is
     # represented separately in _default_build_path.
@@ -490,13 +517,15 @@ function _native_build_context(home, make_args; stanc_args=String[], dependencie
     end)
     sort!(unique!(env_names))
     environment = [name => get(ENV, name, nothing) for name in env_names]
+    makeflags = _without_job_flags(split(get(ENV, "MAKEFLAGS", "")))
+    make_args = _without_job_flags(make_args)
     files = ("Makefile", joinpath("make", "local"), _STANC_TARGET)
-    context = (; format=1, bridgestan=string(pkgversion(BridgeStan)), home,
+    context = (; format=2, bridgestan=string(pkgversion(BridgeStan)), home,
        platform=string(Sys.MACHINE, '/', Sys.KERNEL), make_args,
        cpu=(; target=Sys.CPU_NAME, models=sort!(unique(info.model for info in Sys.cpu_info()))),
-       environment,
+       environment, makeflags,
        files=[name => _build_file_digest(joinpath(home, name)) for name in files],
-       compilers=_build_compilers(make_args))
+       tools=_build_tools(make_args))
     # The home's own trees are identified by its BridgeStan version and path.
     # Only builds that name other toolchain paths, or pass stanc arguments,
     # gain an entry, so the keys of builds that do neither are unchanged.

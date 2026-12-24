@@ -173,6 +173,65 @@ end
     end
 end
 
+@testitem "artifact identity: the search path counts by the tools it finds" tags=[:slic, :regression] begin
+    # Every agent session has a PATH of its own, so a key with its text compiled
+    # an unchanged program again in each of them (todo 0j4v5fl).
+    using StanBlocks
+    code = "parameters { real x; } model { x ~ normal(0, 1); }"
+    unset = [name => nothing for name in ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE", "MAKEFLAGS",
+        "LD_LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH")]
+    Sys.iswindows() || mktempdir() do dir
+        home = mkpath(joinpath(dir, "bridgestan"))
+        tool(folder, name, text) = begin
+            path = joinpath(mkpath(joinpath(dir, folder)), name)
+            write(path, text)
+            chmod(path, 0o755)
+            path
+        end
+        folder(name) = mkpath(joinpath(dir, name))
+        key(folders...; make_args=String[], env...) =
+            withenv(unset..., "PATH" => join(map(folder, folders), ':'),
+                    (string(name) => value for (name, value) in env)...) do
+                StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, make_args))
+            end
+        names = ("make", "c++", "cc", "ar", "ld", "as", "ranlib")
+        foreach(name -> tool("tools", name, "first $name"), names)
+        tool("session-1", "helper", "1")
+        tool("session-2", "helper", "2")
+        plain = key("tools")
+        # Folders that hold no build tool change nothing, nor does a link to the tools.
+        @test key("session-1", "tools") == key("session-2", "tools") == key("tools", "session-1") == plain
+        symlink(joinpath(dir, "tools"), joinpath(dir, "linked"))
+        @test key("linked") == plain
+        # Another tool of any kind does, also behind the first: a wrapper runs the next one.
+        for name in names
+            tool("other-$name", name, "other $name")
+            @test key("other-$name", "tools") != plain
+            @test key("tools", "other-$name") != plain
+            @test key("other-$name", "tools") != key("tools", "other-$name")
+        end
+        # So does a tool changed in place, and the tool a variable names.
+        before = key("other-ld")
+        tool("other-ld", "ld", "a newer ld")
+        @test key("other-ld") != before
+        cross = tool("cross", "cross-g++", "cross")
+        @test key("tools"; CXX=cross) != plain
+        named = key("tools", "cross"; make_args=["CXX=wrapper cross-g++"])
+        tool("cross", "cross-g++", "a newer cross")
+        @test key("tools", "cross"; make_args=["CXX=wrapper cross-g++"]) != named
+        # The number of parallel jobs builds the same library; other flags may not.
+        for flags in ("-j4", "-j 8", "j", "--jobs=2", " -j8 --jobserver-auth=3,4", "-l 2.5")
+            @test key("tools"; MAKEFLAGS=flags) == plain
+        end
+        @test key("tools"; make_args=["-j4"]) == plain
+        @test key("tools"; MAKEFLAGS="-j4 -- O=0") == key("tools"; MAKEFLAGS="-- O=0") != plain
+        # Search lists that change what the compiler reads count as text.
+        for name in (:LD_LIBRARY_PATH, :CPATH, :C_INCLUDE_PATH, :CPLUS_INCLUDE_PATH, :LIBRARY_PATH, :COMPILER_PATH)
+            @test key("tools"; name => folder("session-1")) != plain
+        end
+    end
+end
+
 @testitem "build lock: a dead holder's lock is reclaimed, a live holder's never" tags=[:slic, :regression] begin
     using StanBlocks
     using Test: TestLogger
