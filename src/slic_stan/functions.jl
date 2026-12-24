@@ -30,7 +30,7 @@ module types
     # comparison tracetypes) — the ONLY specialisation is `getindex`, where a
     # `bool[n]` index means boolean-MASK selection (lowered to `v[findall(mask)]`)
     # rather than integer indexing. Produced by element-wise comparison broadcasts
-    # (`cmt .== 1`). Renders as `int` (see the `Base.show` override below).
+    # (`cmt .== 1`). Renders as `int` (see `_stan_type_name` below).
     abstract type bool <: int end
     abstract type func{T} <: anything end
     # Anonymous lambdas (`(x) -> body`) flow through tracing as values of
@@ -80,13 +80,21 @@ stan_type(expr, value::Type{T}; kwargs...) where {T<:types.anything} = StanType(
 _token_type(ct::Type, size::Tuple=()) = StanType(types.tokenof{ct}, size; value=ct, qual=:data)
 _type_token(ct::Type, size::Tuple=()) = StanExpr(ct, _token_type(ct, size))
 _shape_token(x) = _type_token(center_type(x), stan_size(x))
-Base.show(io::IO, ::Type{T}) where {T<:types.anything} = print(io, T.name.name)
+# How emitted Stan code and messages spell a type. Print a type through this name,
+# never through a `Base.show(io, ::Type{<:types.anything})`: a `show` method on a
+# `Type` matches every call, in any package, that prints a type not known at
+# compile time. Defining one made Julia discard and recompile all such code when
+# StanBlocks loaded (snag `loading-stanbloc-ad0a6d69`, test/load_invalidations.jl).
+_stan_type_name(::Type{T}) where {T<:types.anything} = string(nameof(T))
 # A `bool` has no Stan spelling — it IS an `int` on the Stan side.
-Base.show(io::IO, ::Type{<:types.bool}) = print(io, "int")
-Base.show(io::IO, ::Type{types.circular}) = print(io, "real")
-Base.show(io::IO, ::Type{T}) where {T<:types.func} = print(io, "func")#.parameters[1].name.name)
-Base.show(io::IO, ::Type{<:types.closure}) = print(io, "closure")
-Base.show(io::IO, ::Type{<:types.tup}) = print(io, "tuple(...)")
+_stan_type_name(::Type{<:types.bool}) = "int"
+_stan_type_name(::Type{types.circular}) = "real"
+_stan_type_name(::Type{<:types.func}) = "func"
+_stan_type_name(::Type{<:types.closure}) = "closure"
+_stan_type_name(::Type{<:types.tup}) = "tuple(...)"
+# What to print for an item of emitted code or of a message.
+_printable(x) = x
+_printable(x::Type{<:types.anything}) = _stan_type_name(x)
 r_ndim(::Type{types.anything}) = 0
 r_ndim(::Type{types.matrix}) = 2
 r_ndim(::Type{<:types.square_matrix}) = 1
@@ -1953,7 +1961,7 @@ begin
         l = length(size) - r_ndim(ct)
         io = IOBuffer()
         l > 0 && print(io, "array[", join(fill("", l), ", "), "] ")
-        print(io, sigtype(ct))
+        print(io, _stan_type_name(sigtype(ct)))
         String(take!(io))
     end
     sigtype(x::Type) = x
@@ -1982,7 +1990,7 @@ begin
         l = stan_ndim(x) - r_ndim(ct)
         io = IOBuffer()
         l > 0 && print(io, "array[", join(fill("", l), ", "), "] ")
-        print(io, sigtype(ct))
+        print(io, _stan_type_name(sigtype(ct)))
         String(take!(io))
     end
     # Stan has no one-component tuple. A `Tuple`, `NamedTuple` or `@usertype` with

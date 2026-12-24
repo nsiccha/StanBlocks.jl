@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.130
+
+- **Loading StanBlocks no longer discards other packages' compiled code.** It defined
+  `Base.show` for its Stan types and `==` for three function-like types. Both match calls
+  in every package, so Julia threw away the compiled code of any package loaded before
+  StanBlocks that prints a type or compares functions, and compiled it again on next use.
+  Generated Stan programs and messages are unchanged. In the REPL a Stan type now prints
+  like any Julia type (`StanBlocks.types.vector`, not `vector`).
+
 ## v0.2.129
 
 - **Dotted calls, `jmap` and `simple_reduce_sum` use a module's own function where the

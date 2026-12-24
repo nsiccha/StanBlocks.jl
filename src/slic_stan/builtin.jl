@@ -3606,7 +3606,7 @@ _assert_ragged_family_carrier(rhs::CanonicalExpr, ct) = begin
     kind === _ragged_carrier_kind(ct) || error(
         kind === :lpmf ?
         string("Ragged observation: family `", nameof(family), "` is discrete (resolves to ",
-            nameof(lpxf_expr(family)), "), but the ragged observation is real-valued (`", ct,
+            nameof(lpxf_expr(family)), "), but the ragged observation is real-valued (`", _stan_type_name(ct),
             "`). A discrete family needs an INTEGER-valued ragged observation — pass ",
             "`Vector{Vector{Int}}` data (its groups then back an `array[] int`).") :
         string("Ragged observation: family `", nameof(family), "` is continuous (resolves to ",
@@ -3637,11 +3637,12 @@ _ragged_missing_sized_rng(rhs::CanonicalExpr, ct, detail) = begin
         "(parameters[k], totals[k])`. ", detail,
     )
     rng = try string(nameof(rng_expr(head(rhs)))) catch; string(nameof(family), "_rng") end
+    shape = _stan_type_name(ct)
     error(
         "Ragged observation: family `", nameof(family), "` has no SIZED predictive ",
         "companion, so its per-group draw cannot be built. A ragged group is a Stan ",
-        "`", ct, "`, not a scalar, so `", rng, "` needs the sized-token overload\n",
-        "    @deffun ", rng, "(", ct, "[n], <the family's args…>)::", ct, "[n] = …\n",
+        "`", shape, "`, not a scalar, so `", rng, "` needs the sized-token overload\n",
+        "    @deffun ", rng, "(", shape, "[n], <the family's args…>)::", shape, "[n] = …\n",
         "alongside its scalar form — the same protocol every other vector-shaped ",
         "predictive draw uses (see `normal_rng(vector[n], …)` in `builtin.jl`). ", detail,
     )
@@ -6052,6 +6053,7 @@ end
 func_name(L::ComprehensionLengths) =
     string("comprehension_lengths_", string(hash(L.key) % UInt32; base=36))
 _collect_name_callables!(acc, ::ComprehensionLengths) = nothing
+_template_key(x::Type{<:types.anything}) = _stan_type_name(x)
 # The functions registry keys a call by `sig_expr`, which compares the head by
 # `===`. The template's traced values carry trace-specific types, so key the head
 # by its `key` alone: one definition per template, whichever trace met it first.
@@ -6114,8 +6116,6 @@ struct ODEJacobian <: Function
     sizes
 end
 ODEJacobian(f) = ODEJacobian(f, nothing)
-Base.:(==)(a::ODEJacobian, b::ODEJacobian) = a.f == b.f && a.sizes == b.sizes
-Base.hash(J::ODEJacobian, h::UInt) = hash(J.sizes, hash(J.f, hash(ODEJacobian, h)))
 _function_token(J::ODEJacobian) = StanExpr(J, StanType(types.func{ODEJacobian}; value=J, qual=:data))
 
 _ode_jacobian_rhs(f::StanExpr2{<:types.func}) = getvalue(f)
@@ -6208,8 +6208,6 @@ end
 struct ReduceSumReconstruct <: Function
     records::Tuple
 end
-Base.:(==)(a::ReduceSumReconstruct, b::ReduceSumReconstruct) = a.records == b.records
-Base.hash(r::ReduceSumReconstruct, h::UInt) = hash(r.records, hash(ReduceSumReconstruct, h))
 func_name(::ReduceSumReconstruct) = "reduce_sum_reconstruct"
 _call_record_shape(r::ReduceSumReconstruct, args) = r.records
 _reduce_sum_reconstruct(x) = ReduceSumReconstruct(_record_shape(x.args[4:end]))

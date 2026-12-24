@@ -1760,8 +1760,6 @@ struct ComprehensionLengths <: Function
     hi::Any
     len::Any
 end
-Base.:(==)(a::ComprehensionLengths, b::ComprehensionLengths) = a.key == b.key
-Base.hash(L::ComprehensionLengths, h::UInt) = hash(L.key, hash(ComprehensionLengths, h))
 # A template's identity: its expression tree without types. A traced value
 # renders with its type (`x1::array[n] int`), whose sizes differ between the
 # inference trace (placeholders) and the emit trace, so `show` cannot key it.
