@@ -7,12 +7,12 @@ breaking digit).
 ## v0.2.132
 
 - **Several indices reach into an array of vectors in `@juliacompat` functions**, as in
-  Stan: `out[i, j]` is `out[i][j]`, for arrays of vectors, rows and matrices.
+  Stan: `out[i, j]` is `out[i][j]`, and `out[i, j, k]` of an array of matrices is
+  `out[i][j, k]`.
   - The read `out[i, 1]` gave the whole vector `out[i]` without a message, because Julia
-    allows trailing ones. So `x .* out[i, 1]` multiplied by a vector instead of a number,
-    also for the solution of an ODE. `out[i, end]` gave the whole vector as well.
-  - The write `out[i, j] = v` stopped with a `MethodError`. It now works, with `+=` and
-    the other updates too.
+    allows trailing ones. So `x .* out[i, 1]` multiplied by a vector instead of a number.
+  - The write `out[i, j] = v` stopped with a `MethodError`. It now works, also with ranges,
+    with `+=` and the other updates, and with `.=`.
 - **`apply!!` with a result array to reuse keeps the caller's data.** For a helper that
   fills `out = rep_array(x, n)` with a vector and then writes `out[1][1] = 0.0`, it changed
   the caller's `x` and every other entry of the result.

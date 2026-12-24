@@ -275,6 +275,19 @@ the read `out[i, 1]` gave the whole entry `out[i]`, because Julia allows trailin
             out[1, 1] = 0.0
             out
         end
+        # Ranges: one number for each of two entries, a part of each, a part of one.
+        ei_ranges(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1:2, 1] = rep_array(3.0, 2)
+            out[2:3, 1:2] = rep_array(2.0 * x[1:2], 2)
+            out[3, 1:2] = x[1:2] + 1.0
+            out
+        end
+        ei_dotted(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1, 1:2] .= 0.0
+            out
+        end
         ei_matrices(A::matrix[m, k], n::int)::real = begin
             out = rep_array(A, n)
             out[1, 2, 1] = 10.0
@@ -304,6 +317,9 @@ end
     @test @inferred(ei_static(x, 2)) == [[1.0, 0.0], [0.0, 2.0]]
     @test ei_two(x) == [[0.0, 2.0], [1.0, 2.0]]
     @test @inferred(ei_stored(x, 2)) == [[0.0, 2.0], [0.0, 0.0]]
+    @test ei_ranges(x, 4) == [[3.0, 2.0], [2.0, 4.0], [2.0, 3.0], [1.0, 2.0]]
+    @test_throws DimensionMismatch StanBlocks._deffun_julia_setindex!!([[1.0], [2.0]], [1.0, 2.0, 3.0], 1:2, 1)
+    @test ei_dotted(x, 2) == [[0.0, 0.0], [1.0, 2.0]]
     @test @inferred(ei_matrices(A, 2)) == 16.0
     @test @inferred(ei_matrix(A)) == [1.0 3.0; 3.0 4.0]
     @test_throws BoundsError ei_read(x, 3, 3)
@@ -344,6 +360,8 @@ end
         filled = ei_fill(exp(mu) * w, 2)
         fixed = ei_static(exp(mu) * v, 2)
         stored = ei_stored(exp(mu) * w, 2)
+        ranges = ei_ranges(exp(mu) * w, 4)
+        dotted = ei_dotted(exp(mu) * w, 2)
         matrices = ei_matrices(exp(mu) * A, 2)
     end
     @test stanc_compiles(model)
@@ -359,7 +377,8 @@ end
         @test only(draw[names .== name]) ≈ value rtol=1e-13
     end
     for (name, value) in (("written", ei_write(w, 2)), ("updated", ei_update(w, 2)), ("filled", ei_fill(w, 2)),
-                          ("fixed", ei_static(v, 2)), ("stored", ei_stored(w, 2)))
+                          ("fixed", ei_static(v, 2)), ("stored", ei_stored(w, 2)),
+                          ("ranges", ei_ranges(w, 4)), ("dotted", ei_dotted(w, 2)))
         for i in eachindex(value), j in eachindex(value[i])
             @test only(draw[names .== "$name.$i.$j"]) ≈ value[i][j] rtol=1e-13
         end
