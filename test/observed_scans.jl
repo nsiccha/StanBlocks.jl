@@ -1194,3 +1194,49 @@ past would not be.
         end
     end
 end
+
+"""
+`y_gen` replays an observed `@scan` on its own draws, so every read of the observed
+series is redirected. The arguments of a dotted call were copied unchanged:
+`tanh.(y[t-1])` kept reading the observed past, and a local that reads the series
+only through a dotted call was not replayed at all. With missing entries the same
+gap left a read of the position codes, which was refused.
+"""
+@testitem "slic: an observed @scan replays the arguments of dotted calls" tags=[:slic, :scan, :missing, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+    laws = (
+        inline = (:(y[t] ~ normal(phi * tanh.(y[t-1]), s)), :(y[t] ~ normal(phi * tanh(y[t-1]), s))),
+        nested = (:(y[t] ~ normal(phi * exp.(tanh.(y[t-1]) .* 2.0), s)), :(y[t] ~ normal(phi * exp(tanh(y[t-1]) * 2.0), s))),
+        binary = (:(y[t] ~ normal(fmax.(phi, y[t-1]), s)), :(y[t] ~ normal(fmax(phi, y[t-1]), s))),
+        loc = (:(begin; m = phi * tanh.(y[t-1]); y[t] ~ normal(m, s); end),
+               :(begin; m = phi * tanh(y[t-1]); y[t] ~ normal(m, s); end)),
+    )
+    for y in ([0.1, 0.4, 0.3, 0.2, 0.5], [0.1, missing, 0.3, 0.2, 0.5]), (dotted, undotted) in laws
+        code = map((dotted, undotted)) do step
+            m = StanBlocks.SlicModel(quote
+                phi ~ normal(0, 1)
+                @scan begin
+                    y[1] ~ normal(0, s)
+                    for t in 2:T
+                        $((Meta.isexpr(step, :block) ? step.args : [step])...)
+                    end
+                end
+            end, Dict{Symbol,Any}(:y => y, :T => 5, :s => 1.0), @__MODULE__)
+            @test stanc_compiles(m)
+            stan_code(m)
+        end
+        # A dotted call of a scalar is the call.
+        @test replace(code[1], r"\s*(\.\*)\s*" => " * ") == replace(code[2], r"\s*(\.\*)\s*" => " * ")
+    end
+    # The draw itself reads the draws before it.
+    full = @slic (; y = randn(5), T = 5, s = 1.0) begin
+        phi ~ normal(0, 1)
+        @scan begin
+            y[1] ~ normal(0, s)
+            for t in 2:T
+                y[t] ~ normal(phi * tanh.(y[t-1]), s)
+            end
+        end
+    end
+    @test occursin("y_gen[t] = normal_rng((phi * tanh(y_gen[(t - 1)])), s);", stan_block(stan_code(full), "generated quantities"))
+end

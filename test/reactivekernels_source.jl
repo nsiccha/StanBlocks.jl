@@ -1,5 +1,5 @@
 @testitem "ReactiveKernels receives dispatched juliacompat source" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
 
     @deffun @juliacompat source_loop(x::real, n::int)::real = begin
         total = 0.0
@@ -57,7 +57,7 @@
 end
 
 @testitem "ReactiveKernels scalar extrema preserve NaN semantics" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_extrema(x::real, y::real, maximum::int)::real = begin
         if maximum == 0
             fmin(x, y)
@@ -111,7 +111,7 @@ end
 end
 
 @testitem "ReactiveKernels matrix exponential compatibility" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_matrix_exp(x) = matrix_exp(x)
     @kernel matrix_kernel(x::Matrix{Float64}) = begin
         result = sum(source_matrix_exp(x))
@@ -145,7 +145,7 @@ end
 end
 
 @testitem "ReactiveKernels uses generated source in host data preparation" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_host_loop(x::real, n::int)::real = begin
         total = 0.0
         for i in 1:n
@@ -190,7 +190,7 @@ end
 end
 
 @testitem "ReactiveKernels source preserves shared dimension diagnostics" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_guarded_sum(x::vector[n], y::vector[n])::real = sum(x + y)
     @kernel guarded_kernel(x::Vector{Float64}, y::Vector{Float64}, scale::Float64) = begin
         offset = source_guarded_sum(x, y)
@@ -237,7 +237,7 @@ end
 end
 
 @testitem "ReactiveKernels source supports typed indexed buffers" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_recurrence(x::vector[n], rate::real)::vector[n] = begin
         y::vector[n]
         y[1] = x[1]
@@ -298,7 +298,7 @@ end
 end
 
 @testitem "ReactiveKernels matrix mapping preserves host inputs and rejects padding" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_exponential(x) = matrix_exp(x)
     @kernel matrix_product(A::Matrix{Float64}, v::Vector{Float64}, scale::Float64) = begin
         E = source_exponential(A)
@@ -359,7 +359,7 @@ end
 @testitem "ReactiveKernels translates Stan's log_sum_exp" tags=[:reactivekernels] begin
     # Snag `jax-source-has-n-a3964196`: the Julia twin's special cases are
     # branches, so `jax_source` refused any helper calling `log_sum_exp`.
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat begin
         source_log_sum_exp(x::real, y::real)::real = log_sum_exp(x, y)
         source_log_sum_exp(v::vector[n])::real = log_sum_exp(v)
@@ -475,7 +475,7 @@ end
     # of these builtins branch, so `jax_source` refused any helper calling
     # them. Values are the twins', poles and non-finite arguments included,
     # and a domain error of a twin is a runtime check of the module.
-    using ReactiveKernels, SpecialFunctions
+    using ReactiveKernels, ReactiveKernelsJAX, SpecialFunctions
     @deffun @juliacompat begin
         source_lgamma(x::real)::real = lgamma(x)
         source_digamma(x::real)::real = digamma(x)

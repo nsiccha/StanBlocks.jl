@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.130
+## v0.2.132
 
 - **Loading StanBlocks no longer discards other packages' compiled code.** It defined
   `Base.show` for its Stan types and `==` for three function-like types. Both match calls
@@ -13,6 +13,55 @@ breaking digit).
   Generated Stan programs and StanBlocks' own error messages are unchanged. Text that Julia
   writes itself (the REPL, stack traces, a `MethodError`) now names a Stan type like any
   other Julia type: `StanBlocks.types.vector`, not `vector`.
+
+## v0.2.131
+
+Eight faults that gave a wrong density, simulation or size without a message.
+
+- **`truncated` far out in the upper tail.** The mass between the bounds was the
+  difference of two CDFs that both round to one, so the log density was `+Inf`: for
+  `gamma(2, 1)` between 45 and 60, and for a lower bound alone with `neg_binomial`,
+  `neg_binomial_2` and `binomial`. It is now computed from survival probabilities there.
+  Where floating point holds no mass at all, the density is rejected, as the draw already
+  was.
+- **Log CDFs of nine families for `truncated` and censoring.** Those of `neg_binomial`,
+  `neg_binomial_2`, `binomial`, `beta`, `beta_proportion`, `cauchy`, `logistic`, `gumbel`
+  and `frechet` are computed for each tail by itself. For the first five, Stan's
+  gradients were NaN or wrong for large shapes, also where most of the probability is, as
+  with `truncated(neg_binomial_2, 300, 1e5; lower=300)`.
+- **`truncated_normal` beyond its limits** uses the accurate normal tails. Its gradient was
+  off by 2 in 100,000 at ten standard deviations.
+- **An observed `@scan` replays a dotted read of the series.** With `tanh.(y[t-1])`,
+  `y_gen` was drawn from the observed past instead of the simulated one.
+- **A dotted random draw is a draw.** `normal_rng.(mu, s)` could be fixed once per run,
+  shared by all cells of a plate, or read by a likelihood. It now follows the rules of
+  `normal_rng(mu, s)`.
+- **`stan_descriptor` follows a size that an inlined helper accumulates**, with an updating
+  operator (`n += k[i]`) or by rebinding (`n = n + k[i]`) in a loop. It reported the size
+  that the starting value gives.
+- **A `@juliacompat` local is a copy.** After `out = x`, writing `out[1] = 0.0` changed the
+  caller's array in Julia, where Stan copies. The same holds for `out[t] = state` in an
+  array of vectors, for the parts of a tuple or a record, and for a write to one entry,
+  `out[1][1] = 0.0`. The copy is made only if the two share memory and one of them is
+  written.
+- **`Base.merge` sees documented statements.** Fixing `"doc" theta ~ normal(mu, tau)` to a
+  value kept its prior as a likelihood term, and a documented assignment stopped with an
+  internal error. A replacement without a docstring keeps the original one.
+- **A partly missing outcome needs independent entries.** It is split into its observed and
+  its missing entries, which was refused for a fixed list of families only. Now every
+  built-in family that couples its entries is refused, `dirichlet` included, and so is a
+  user's family without a density of one entry. Define `fam_lpdf(y::real, …)` if the
+  entries are independent.
+
+## v0.2.130
+
+- **The JAX translations of Stan's builtins load with ReactiveKernelsJAX**, the package
+  ReactiveKernels has had for JAX since 0.2.286. To translate a helper that calls
+  `log_sum_exp`, `lgamma`, `digamma`, `trigamma`, `lchoose`, `modified_bessel_first_kind`
+  or `matrix_exp`, add the package to the environment and load it with
+  `using ReactiveKernelsJAX` before `jax_source`. The source of `@juliacompat` functions
+  still loads with ReactiveKernels alone, from the same versions as before, so C++ and
+  FlatPPL need nothing new.
 
 ## v0.2.129
 

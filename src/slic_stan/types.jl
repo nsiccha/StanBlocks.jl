@@ -551,6 +551,8 @@ StanModel(name=gensym("stan_model")) = StanModel(
 replace_name(x::Expr) = replace_name(canonical(x))
 replace_name(x::Union{SamplingExpr,AssignmentExpr}) = _replace_key(x.args[1])
 replace_name(x::DeclExpr) = _replace_key(x)
+# A docstring in front of a statement does not change what it defines.
+replace_name(x::DocumentExpr) = replace_name(x.args[2])
 replace_name(::ReturnExpr) = RV_NAME
 replace_name(::Any) = missing
 # A statement's replacement KEY is what its LHS *names*, so a typed LHS keys on
@@ -586,6 +588,15 @@ _lhs_position(x) = 0
 # An override that WANTS a different declaration still writes its own
 # (`rho :: real ~ …`), so nothing becomes inexpressible.
 # Snag `merge-plain-over-f228c5b2`, reported by BayesianRegressionModels.
+#
+# The same holds for a docstring: an override without one keeps the base's.
+_replace_statement(base, override) = begin
+    statement = _inherit_lhs_decl(_undocumented(base), _undocumented(override))
+    documented = _is_doc_macrocall(override) ? override : _is_doc_macrocall(base) ? base : nothing
+    documented === nothing ? statement : _document_as(documented, statement)
+end
+_document_as(documented::Expr, statement) = Expr(:macrocall, documented.args[1:end-1]...,
+    _is_doc_macrocall(documented.args[end]) ? _document_as(documented.args[end], statement) : statement)
 _inherit_lhs_decl(base::Expr, override::Expr) = begin
     bi, oi = _lhs_position(base), _lhs_position(override)
     oi == 0 && return override
@@ -616,7 +627,7 @@ top_replace_components(x::Expr; rep::OrderedDict) = begin
     args = []
     for arg in x.args
         override = pop!(rep, replace_name(arg), nothing)
-        push!(args, isnothing(override) ? arg : _inherit_lhs_decl(arg, override))
+        push!(args, isnothing(override) ? arg : _replace_statement(arg, override))
     end
     for (key, raw) in rep
         _check_splice_insertion(key, raw)
@@ -675,6 +686,7 @@ unblock(x) = [x]
 # canonicalises the whole body anyway, so nothing downstream loses information.
 # Snag `slicmodel-value-8e7afcdb`, reported by BayesianRegressionModels.
 _check_splice_stmt(raw, ::Union{SamplingExpr,AssignmentExpr,ReturnExpr}) = raw
+_check_splice_stmt(raw, x::DocumentExpr) = _check_splice_stmt(raw, x.args[2])
 _check_splice_stmt(raw, _canonical) = error(
     "Base.merge(submodel, …): every spliced statement must be a sampling (`x ~ …`), ",
     "an assignment (`x = …`) or a `return …`; got `", raw, "`."

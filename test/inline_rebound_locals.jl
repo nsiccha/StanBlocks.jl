@@ -557,3 +557,56 @@ end
         end
     end
 end
+
+"""
+`stan_descriptor` evaluates a size by running the transformed-data statements that
+write it. It knew declarations and `=` only, so an inlined helper's `acc += k[i]`
+and `acc = acc + k[i]` counted as writing nothing: the local kept its first value
+and the size came out wrong, without an error. A read between two writes takes the
+value of that moment.
+"""
+@testitem "slic: stan_descriptor runs an inlined helper's updates" tags=[:slic, :deffun, :descriptor, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    import StanBlocks.stan: stan_descriptor
+    @deffun begin
+        @inline ds_plus(k::int[n])::int = begin
+            acc = 0
+            for i in 1:n
+                acc += k[i]
+            end
+            acc
+        end
+        @inline ds_rebind(k::int[n])::int = begin
+            acc = 0
+            for i in 1:n
+                acc = acc + k[i]
+            end
+            acc
+        end
+        @inline ds_minus_times(k::int[n])::int = begin
+            acc = 2
+            for i in 1:n
+                acc *= 2
+                acc -= k[i]
+            end
+            acc
+        end
+        @inline ds_between(k::int[n])::int = begin
+            acc = k[1]
+            early = acc
+            acc += 10
+            early + 1
+        end
+    end
+    k = [1, 0, 2]
+    dims(m) = Dict(o.name => o.dims for o in stan_descriptor(m).outputs)[:z]
+    for (helper, size) in ((:ds_plus, 3), (:ds_rebind, 3), (:ds_minus_times, 10), (:ds_between, 2))
+        m = StanBlocks.SlicModel(quote
+            m = $helper(k)
+            z::vector[m] ~ std_normal()
+            y ~ normal(sum(z), 1)
+        end, Dict{Symbol,Any}(:k => k, :y => 0.3), @__MODULE__)
+        @test stanc_compiles(m)
+        @test dims(m) == (size,)
+    end
+end

@@ -112,7 +112,12 @@ Base.@nospecializeinfer _tracetype(@nospecialize(x), _context) = tracetype(x)
 # for a draw from data alone too: in transformed data it would be one fixed draw
 # per run that no output carries, whereas the `~` spelling of the same draw (a
 # prior no likelihood reaches) is already re-drawn in generated quantities.
-Base.@nospecializeinfer _rng_qual(@nospecialize(x::CanonicalExpr), q) = q in (:data, :parameter) && _is_rng_callee(head(x)) ? :quantities : q
+#
+# An element loop draws when the function it applies does: `normal_rng.(mu, s)` is
+# `jbroadcasted(normal_rng, mu, s)`, whose emitted loop is itself named `…_rng`.
+Base.@nospecializeinfer _rng_qual(@nospecialize(x::CanonicalExpr), q) = q in (:data, :parameter) && _is_draw(x) ? :quantities : q
+Base.@nospecializeinfer _is_draw(@nospecialize(x::CanonicalExpr)) = _is_rng_callee(head(x)) || _loops_over_rng(x)
+_loops_over_rng(_) = false
 # Whether a value — or a size it is declared with — reads a random draw. The
 # fresh-parameter sites (forward.jl) treat this like `cv` taint, which likewise
 # checks the declared size: such a parameter is re-drawn in generated quantities,
@@ -969,7 +974,7 @@ end
 _draw_reads(x::StanExpr) = qual(x) == :quantities ? _draw_reads(expr(x), x) : String[]
 _draw_reads(::Symbol, x::StanExpr) = [_stan_snippet(x)]
 _draw_reads(e::CanonicalExpr, x::StanExpr) =
-    _is_rng_callee(head(e)) ? [_stan_snippet(x)] : _draw_reads(e.args)
+    _is_draw(e) ? [_stan_snippet(x)] : _draw_reads(e.args)
 _draw_reads(_, x::StanExpr) = String[]
 _stan_snippet(x) = sprint(io -> show(nobreak(StanIO(io)), x))
 distribution_blocks(x::AssignmentExpr; info) = if _assignment_qual(x; info) == :data

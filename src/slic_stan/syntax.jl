@@ -27,6 +27,10 @@ _annotated_loop(s) =
 
 # `lhs ~ rhs` parses to `Expr(:call, :~, lhs, rhs)`.
 _is_tilde_stmt(s) = Meta.isexpr(s, :call, 3) && s.args[1] === :~
+# `f.(args...)` parses to `Expr(:., f, Expr(:tuple, args...))`; a field access
+# `x.name` has a `QuoteNode` there. A walk that renames reads visits the arguments
+# of the first and only the object of the second.
+_is_dotted_call(x) = Meta.isexpr(x, :., 2) && Meta.isexpr(x.args[2], :tuple)
 # The two sides of a `lhs ~ rhs` or `lhs = rhs` statement. Any other statement has
 # no left-hand side and is its own right-hand side.
 _stmt_lhs(s) = _is_tilde_stmt(s) ? s.args[2] : Meta.isexpr(s, :(=)) ? s.args[1] : nothing
