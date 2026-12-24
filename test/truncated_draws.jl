@@ -56,17 +56,6 @@ and 1e-9, each checked to lie in range and against the exact truncated mean.
     two, above = draws(counts(; lo, hi), :two, :above)
     @test all(x -> lo <= x <= hi, two) && matches(two, nb2_mean(70.0, 50.0, lo, hi))
     @test all(>=(lo), above) && matches(above, nb2_mean(70.0, 50.0, lo, typemax(Int)))
-    # A range with no mass representable in floating point still rejects, saying so.
-    empty = StanBlocks.SlicModel(quote
-        z::vector[n] ~ truncated(gamma(2.0, 1.0); lower = 2000.0, upper = 3000.0)
-    end, Dict{Symbol,Any}(:n => 2), @__MODULE__, (:z,))
-    failure = try
-        draws(empty, :z)
-        nothing
-    catch err
-        sprint(showerror, err)
-    end
-    @test failure !== nothing && occursin("no probability between the bounds is representable", failure)
 
     # Reals: normal tails on either side and between two bounds, and bounded
     # supports, where a one-sided bracket must stop at the support's edge.
@@ -97,12 +86,21 @@ and 1e-9, each checked to lie in range and against the exact truncated mean.
     rngs = :(lcdf_only_rng(mu::real, sigma::real)::real = normal_rng(mu, sigma))
     cdf = :(lcdf_only_lcdf(y::real, mu::real, sigma::real)::real = normal_lcdf(y, mu, sigma))
     family = StanBlocks.ValueFamily(:lcdf_only, :lpdf, dens, ptws, rngs, @__MODULE__; lcdf = cdf)
-    rhs = Expr(:call, :truncated, Expr(:parameters, Expr(:kw, :lower, 4.0), Expr(:kw, :upper, 5.0)),
+    rhs = Expr(:call, :truncated, Expr(:parameters, Expr(:kw, :lower, :a), Expr(:kw, :upper, :b)),
         Expr(:call, family, 0.0, 1.0))
     custom = StanBlocks.SlicModel(Expr(:block, Expr(:call, :~, :(z::vector[n]), rhs)),
-        Dict{Symbol,Any}(:n => N), @__MODULE__, (:z,))
+        Dict{Symbol,Any}(:n => N, :a => 4.0, :b => 5.0), @__MODULE__, (:z,))
     @test occursin("log1m_exp(lcdf_only_lcdf(", stan_block(stan_code(custom), "functions"))
     @test stanc_compiles(custom)
     z, = draws(custom, :z)
     @test all(x -> 4.0 <= x <= 5.0, z) && matches(z, (ϕ(4) - ϕ(5)) / (Q(4) - Q(5)))
+    # So its CDF rounds to one far out, no mass is representable there, and the draw
+    # rejects, saying so.
+    failure = try
+        draws(custom(; a = 40.0, b = 41.0), :z)
+        nothing
+    catch err
+        sprint(showerror, err)
+    end
+    @test failure !== nothing && occursin("no probability between the bounds is representable", failure)
 end
