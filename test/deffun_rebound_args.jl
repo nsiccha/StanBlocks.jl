@@ -60,3 +60,86 @@ loop variable are refused at definition time, naming the fix.
     w = [1.0, 2.0]
     @test rb_write(w) == [0.0, 2.0] && w == [0.0, 2.0]
 end
+
+"""
+Stan assigns arrays by value. The Julia version of a `@juliacompat` function bound
+`out = x` to the same array, so `out[1] = 0.0` changed the caller's data, although
+`out = x` is the copy that the refusal of a write into an argument recommends. A
+local that shares memory with another value is now a copy if either is written.
+"""
+@testitem "slic: a @juliacompat local bound to another array is a copy" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using StanBlocks.StaticArrays: SVector
+    @deffun begin
+        @juliacompat lc_plain(x::vector[n])::vector[n] = begin
+            out = x
+            out[1] = 0.0
+            out
+        end
+        @juliacompat lc_typed(x::vector[n])::vector[n] = begin
+            out::vector[n] = x
+            out[1] = 0.0
+            out
+        end
+        @juliacompat lc_called(x::vector[n])::vector[n] = begin
+            out = to_vector(x)
+            out[1] = 0.0
+            out
+        end
+        @juliacompat lc_dotted(x::vector[n])::vector[n] = begin
+            out = x
+            out .= out .* 0.0
+            out
+        end
+        @juliacompat lc_branch(x::vector[n])::vector[n] = begin
+            out = x[1] > 0 ? x : rep_vector(0.0, n)
+            out[1] = 0.0
+            out
+        end
+        @juliacompat lc_nested(x::vector[n])::vector[n] = begin
+            out = rep_vector(0.0, n)
+            for i in 1:n
+                out = x
+                out[i] = 0.0
+            end
+            out
+        end
+        @juliacompat lc_matrix(x::matrix[m, n])::matrix[m, n] = begin
+            out = x
+            out[1, 1] = 0.0
+            out
+        end
+        # Two locals: the one that is written is not the one that is returned.
+        @juliacompat lc_source(x::vector[n])::vector[n] = begin
+            a = x .* 1.0
+            b = a
+            a[1] = 0.0
+            b
+        end
+        # The previous state of a recursion.
+        @juliacompat lc_steps(x::vector[n])::vector[n] = begin
+            new = x
+            for k in 1:2
+                old = new
+                for i in 2:n
+                    new[i] = old[i-1]
+                end
+            end
+            new
+        end
+    end
+    for (f, expected) in ((lc_plain, [0.0, 2.0, 3.0]), (lc_typed, [0.0, 2.0, 3.0]), (lc_called, [0.0, 2.0, 3.0]),
+                          (lc_dotted, zeros(3)), (lc_branch, [0.0, 2.0, 3.0]), (lc_nested, [1.0, 2.0, 0.0]),
+                          (lc_source, [1.0, 2.0, 3.0]), (lc_steps, [1.0, 1.0, 1.0]))
+        x = [1.0, 2.0, 3.0]
+        @test f(x) == expected
+        @test x == [1.0, 2.0, 3.0]
+        @test @inferred(f(x)) isa Vector{Float64}
+        v = view([1.0, 2.0, 3.0, 4.0], 1:3)
+        @test f(v) == expected
+        @test v == [1.0, 2.0, 3.0]
+        @test f(SVector(1.0, 2.0, 3.0)) == expected
+    end
+    x = [1.0 2.0; 3.0 4.0]
+    @test lc_matrix(x) == [0.0 2.0; 3.0 4.0]
+    @test x == [1.0 2.0; 3.0 4.0]
+end

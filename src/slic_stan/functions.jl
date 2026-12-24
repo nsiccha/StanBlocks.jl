@@ -1637,6 +1637,21 @@ _deffun_julia_rebind(old::_JuliaRow, new::Union{AbstractVector,LinearAlgebra.Adj
     "@deffun $fname: local `$name` holds a $(join(Base.size(old), '×')) value and is rebound to a " *
     "$(join(Base.size(new), '×')) value; a local keeps its size, as Stan's declared local does."
 ))
+# Stan assigns by value; a Julia assignment names the same array again. A local
+# bound to a value of which either side is written later therefore holds a copy
+# where the value shares memory with a name it was computed from
+# (`_deffun_julia_mark_owned`). A new array is kept as it is.
+_deffun_julia_own(value, others::Vararg{Any,N}) where {N} = value
+_deffun_julia_own(value::AbstractArray, others::Vararg{Any,N}) where {N} =
+    any(o -> _deffun_julia_shares(value, o), others) ? _deffun_julia_owned_copy(value) : value
+_deffun_julia_own(value::Tuple, others::Vararg{Any,N}) where {N} = map(v -> _deffun_julia_own(v, others...), value)
+_deffun_julia_shares(a, b) = false
+_deffun_julia_shares(a, b::Tuple) = any(y -> _deffun_julia_shares(a, y), b)
+_deffun_julia_shares(a::AbstractArray, b::AbstractArray) =
+    eltype(a) <: AbstractArray ? any(x -> _deffun_julia_shares(x, b), a) || Base.mightalias(a, b) :
+    eltype(b) <: AbstractArray ? any(y -> _deffun_julia_shares(a, y), b) : Base.mightalias(a, b)
+_deffun_julia_owned_copy(x::AbstractArray) = Base.unaliascopy(x)
+_deffun_julia_owned_copy(x::AbstractArray{<:AbstractArray}) = map(_deffun_julia_owned_copy, x)
 # A vector literal of numbers is a static vector.
 _deffun_julia_vect(xs::Vararg{Number,N}) where {N} =
     N <= _JULIA_STATIC_LENGTH ? StaticArrays.SVector{N}(xs...) : Base.vect(xs...)
@@ -2635,6 +2650,7 @@ begin
         x isa Symbol && return get(static.sizes, x, x)
         Meta.isexpr(x, :__deffun_julia_size__) && return size(x.args[1])
         Meta.isexpr(x, :__deffun_julia_bound__) && return _deffun_julia_bound(x)
+        Meta.isexpr(x, :__deffun_julia_own__) && return size(x.args[1])
         if Meta.isexpr(x, :call) && x.args[1] isa Symbol && !(x.args[1] in locals) &&
                 _deffun_julia_plain_args(x.args[2:end])
             f, args = x.args[1], x.args[2:end]
@@ -2689,6 +2705,10 @@ begin
                 Meta.isexpr(x.args[2], :tuple) && _deffun_julia_plain_args(x.args[2].args)
             # `f.(x...)`: a broadcast over rows is a row (`_julia_broadcast`).
             return :($stan._julia_broadcast($(recur(x.args[1])), $(map(recur, x.args[2].args)...)))
+        elseif x.head === :__deffun_julia_own__
+            # `_deffun_julia_mark_owned`; a name no path has bound yet is skipped.
+            others = map(n -> Expr(:if, Expr(:isdefined, n), n, nothing), x.args[2:end])
+            return :($stan._deffun_julia_own($(recur(x.args[1])), $(others...)))
         elseif x.head === :__deffun_julia_rebind__
             # `_deffun_julia_mark_rebinds`; an update `x op= v` is Julia's
             # `x = op(x, v)`, with `op` as the definition module binds it.
@@ -2840,6 +2860,41 @@ begin
         end
         foreach(a -> _deffun_julia_bindings!(counts, written, a), x.args)
         counts
+    end
+    # Marks the assignments whose value must not share memory with a name it reads
+    # (`_deffun_julia_own`): those where the assigned local, or such a name, is
+    # written by index or `.=` somewhere in the body. The fill of a destination
+    # method is its own memory already (`_julia_into_owned`).
+    _deffun_julia_mark_owned(x, written) = x
+    _deffun_julia_mark_owned(x::Expr, written) = begin
+        recur(a) = _deffun_julia_mark_owned(a, written)
+        x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
+        x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
+        x.head === :(=) && !Meta.isexpr(x.args[1], (:ref, :call, :where)) &&
+            !Meta.isexpr(x.args[2], :__deffun_julia_into__) || return Expr(x.head, map(recur, x.args)...)
+        lhs, rhs = x.args
+        target(a) = Meta.isexpr(a, :(::)) ? a.args[1] : a
+        targets = Meta.isexpr(lhs, :tuple) ? map(target, lhs.args) : Any[target(lhs)]
+        names = _deffun_julia_value_names!(Symbol[], rhs)
+        # The array a local held before is no longer reached through its name.
+        length(targets) == 1 && filter!(!=(only(targets)), names)
+        shared = !isempty(names) && any(in(written), Iterators.flatten((targets, names)))
+        Expr(:(=), lhs, shared ? Expr(:__deffun_julia_own__, recur(rhs), names...) : recur(rhs))
+    end
+    # The names whose memory the value of an expression can share. An index and a
+    # callee are none, and a broadcast makes a new array.
+    _deffun_julia_value_names!(out, x) = out
+    _deffun_julia_value_names!(out, x::Symbol) =
+        (x in out || x in (:end, :begin, :(:), :_) || push!(out, x); out)
+    _deffun_julia_value_names!(out, x::Expr) = begin
+        dotted = x.head === :call && x.args[1] isa Symbol && startswith(string(x.args[1]), ".") ||
+            x.head === :. && Meta.isexpr(x.args[2], :tuple)
+        read = dotted ? () :
+            x.head in (:call, :kw) ? x.args[2:end] :
+            x.head in (:ref, :., :(::)) ? x.args[1:1] :
+            x.head === :macrocall ? x.args[3:end] : x.args
+        foreach(a -> _deffun_julia_value_names!(out, a), read)
+        out
     end
     # Marks the rebindings of the static lowering that `_deffun_julia_rebind`
     # converts (todo 1i3c11o): an assignment or update of a local inside an
@@ -3211,7 +3266,7 @@ begin
         size_preamble = Any[:($(sizes[dim]) = $stan._julia_static_dim($name, $Val{$i}()))
             for (dim, (name, i)) in dim_origin if haskey(sizes, dim)]
         # The arguments are bound on entry, at the body's own level.
-        marked(b) = _deffun_julia_mark_rebinds(b, Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
+        marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(b, written), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
         static_body(b) = Expr(:block, source, row_entries..., dim_preamble..., size_preamble...,
                 _deffun_julia_holding(row_holds, map(marked(b).args) do st
             name = top_name(st)

@@ -57,6 +57,8 @@ end
     conditioning_edge conditioning_ccdf_tail conditioning_cdf_tail conditioning_midpoint
     conditioning_bisect conditioning_bracket_up conditioning_bracket_down
     neg_binomial_2_lccdf_precise neg_binomial_lccdf_precise binomial_lccdf_precise
+    beta_lccdf_precise beta_proportion_lccdf_precise cauchy_lccdf_precise
+    logistic_lccdf_precise gumbel_lccdf_precise frechet_lccdf_precise
     ordered_rejection_rng ordered_rejection_unsorted
     # Circular declarations (circular.jl): the exposed angle, the auxiliary
     # radius law, and the wrap of a generated draw onto the principal interval.
@@ -215,6 +217,8 @@ end
     # The truncated draws' inverse-CDF fallback (lpxf_builtin.jl): the most
     # precise upper-tail log CCDF a family has, and its implied support.
     conditioning_logccdf conditioning_support_lower conditioning_support_upper
+    conditioning_log_mass conditioning_log_mass_scaled conditioning_log_upper_mass conditioning_checked
+    conditioning_log_cdf conditioning_range_end
     # The `interval_censored` log mass (lpxf_builtin.jl): a family's own
     # interval builtin, else `interval_logmass_cdf`.
     interval_logmass interval_logmass_cdf interval_logmass_cdf_finite
@@ -655,7 +659,7 @@ import Statistics
         rv::real[1]
         rv[1] = negative_infinity()
         if y >= lo
-            rv[1] = density(family, y, args...) - logccdf(family, lo, args...)
+            rv[1] = density(family, y, args...) - conditioning_checked(logccdf(family, lo, args...))
         end
         rv[1]
     end
@@ -664,7 +668,7 @@ import Statistics
         rv::real[1]
         rv[1] = negative_infinity()
         if y >= lo
-            rv[1] = density(family, y, args...) - logccdf(family, lo - 1, args...)
+            rv[1] = density(family, y, args...) - conditioning_checked(logccdf(family, lo - 1, args...))
         end
         rv[1]
     end
@@ -693,7 +697,7 @@ import Statistics
         rv::real[1]
         rv[1] = negative_infinity()
         if y <= hi
-            rv[1] = density(family, y, args...) - logcdf(family, hi, args...)
+            rv[1] = density(family, y, args...) - conditioning_checked(conditioning_log_cdf(family, hi, args...))
         end
         rv[1]
     end
@@ -702,7 +706,7 @@ import Statistics
         rv::real[1]
         rv[1] = negative_infinity()
         if y <= hi
-            rv[1] = density(family, y, args...) - logcdf(family, hi, args...)
+            rv[1] = density(family, y, args...) - conditioning_checked(conditioning_log_cdf(family, hi, args...))
         end
         rv[1]
     end
@@ -722,6 +726,62 @@ import Statistics
         draw[1]
     end
 
+    # The log mass a truncated density divides by. Where it is -Inf the density
+    # would be +Inf, so the evaluation is rejected, as the draw is.
+    "Return the log probability of the allowed interval; reject when floating point cannot represent it."
+    conditioning_checked(log_mass::real)::real = begin
+        if is_nan(log_mass) == 1 || log_mass == negative_infinity()
+            reject("truncated: no probability within the bounds is representable in floating point")
+        end
+        log_mass
+    end
+    "Return log P(Y <= hi); zero at and past the end of the support, where Stan's CDF has no finite gradient."
+    conditioning_log_cdf(family, hi, args...)::real =
+        hi >= conditioning_range_end(family, args...) ? 0. : logcdf(family, hi, args...)
+    # `conditioning_log_mass(family, lp, edge, hi, args...)` is log P(edge < Y <= hi)
+    # for an observation with log density `lp` inside the range. It is traced as
+    # `conditioning_log_mass_scaled` (lpxf_builtin.jl), which subtracts CDFs, except
+    # where P(Y <= edge) is so near 1 that they lose digits: there it subtracts
+    # survival probabilities. `tails` is 1 for a family whose log CCDF is accurate
+    # and whose density falls away from one mode. Any other family is asked for its
+    # CCDF only where the two CDFs round to the same number. The draw below changes
+    # scale at the median; a density also needs gradients, which some CCDFs of Stan
+    # do not give far out, so it stays on the CDF scale for longer.
+    "Compute log P(edge < Y <= hi), from CDFs, or from survival probabilities where the CDFs are too near one."
+    conditioning_log_mass_scaled(family, tails::int, lp::real, edge, hi, args...)::real = begin
+        rv::real[1]
+        log_cdf_edge = logcdf(family, edge, args...)
+        rv[1] = negative_infinity()
+        if log_cdf_edge < (tails == 1 ? log(0.999) : 0.)
+            log_cdf_hi = conditioning_log_cdf(family, hi, args...)
+            if log_cdf_hi >= 0
+                rv[1] = log1m_exp(log_cdf_edge)
+            elseif log_cdf_hi > log_cdf_edge
+                rv[1] = log_diff_exp(log_cdf_hi, log_cdf_edge)
+            end
+        end
+        if rv[1] == negative_infinity()
+            rv[1] = conditioning_log_upper_mass(family, tails, lp, edge, hi, args...)
+        end
+        rv[1]
+    end
+    # A survival probability that underflows has a NaN derivative, and Stan's
+    # reverse pass multiplies it by a zero adjoint. An upper end that takes nothing
+    # from the mass is therefore not evaluated: at or past the end of the support,
+    # or, for a family with one mode, where the density is below e^-200 of the
+    # density at the observation. (A U-shaped beta never falls that far.)
+    "Compute log P(edge < Y <= hi) from survival probabilities, skipping an upper end beyond which no probability is left."
+    conditioning_log_upper_mass(family, tails::int, lp::real, edge, hi, args...)::real = begin
+        rv::real[1]
+        rv[1] = conditioning_logccdf(family, edge, args...)
+        if hi < conditioning_range_end(family, args...)
+            if tails == 0 || density(family, hi, args...) >= lp - 200
+                rv[1] = log_diff_exp(rv[1], conditioning_logccdf(family, hi, args...))
+            end
+        end
+        rv[1]
+    end
+
     # Two-sided inclusive truncation.
     "Return the base log probability minus log P(lo <= Y <= hi), with -infinity outside the allowed interval."
     conditioning_lpdf(y::real, family, lo, hi, args...)::real = begin
@@ -732,8 +792,8 @@ import Statistics
         else
             if y >= lo
                 if y <= hi
-                    rv[1] = density(family, y, args...) -
-                        log_diff_exp(logcdf(family, hi, args...), logcdf(family, lo, args...))
+                    rv[1] = density(family, y, args...)
+                    rv[1] = rv[1] - conditioning_checked(conditioning_log_mass(family, rv[1], lo, hi, args...))
                 end
             end
         end
@@ -748,8 +808,8 @@ import Statistics
         else
             if y >= lo
                 if y <= hi
-                    rv[1] = density(family, y, args...) -
-                        log_diff_exp(logcdf(family, hi, args...), logcdf(family, lo - 1, args...))
+                    rv[1] = density(family, y, args...)
+                    rv[1] = rv[1] - conditioning_checked(conditioning_log_mass(family, rv[1], lo - 1, hi, args...))
                 end
             end
         end
@@ -2382,13 +2442,13 @@ import Statistics
     "Return the variance of a lognormal conditional on Y >= lb; a nonpositive bound leaves the original distribution."
     lognormal_truncated_variance(mu::real, sigma::real, lb::real)::real =
         lognormal_truncated_moments(mu, sigma, lb)[2]
-    # Stan Math computes these three CCDFs as `log(1 - inc_beta(…))`, which is
+    # Stan Math computes the CCDFs of these families as `log(1 - F(y))`, which is
     # -Inf once the upper-tail mass falls below ~1e-16
-    # (`neg_binomial_2_lccdf(249 | 70, 50)` is -Inf; the mass is 5.1e-21). The
-    # incomplete-beta symmetry 1 - I_p(a, b) = I_{1-p}(b, a) evaluates the same
-    # tail directly, to full relative precision. Selected only by the truncated
-    # draws' inversion (`conditioning_logccdf`, lpxf_builtin.jl); the densities
-    # keep Stan's companions. snag truncated-rng-re-bd555cae.
+    # (`neg_binomial_2_lccdf(249 | 70, 50)` is -Inf; the mass is 5.1e-21), so a
+    # truncated density there was +Inf. Each is written so that it evaluates the
+    # tail itself: the incomplete-beta families by the symmetry
+    # 1 - I_p(a, b) = I_{1-p}(b, a), the others in closed form. Selected by
+    # `logccdf_expr` (lpxf_builtin.jl). snag truncated-rng-re-bd555cae.
     "Compute log P(Y > n) for a negative binomial with mean mu and precision phi using the complementary incomplete-beta identity."
     neg_binomial_2_lccdf_precise(n::int, mu::real, phi::real)::real =
         n < 0 ? 0.0 : log(inc_beta(n + 1.0, phi, mu / (mu + phi)))
@@ -2398,6 +2458,24 @@ import Statistics
     "Compute log P(Y > n) for Binomial(N, theta) directly from the appropriate incomplete-beta tail."
     binomial_lccdf_precise(n::int, N::int, theta::real)::real =
         n < 0 ? 0.0 : (n >= N ? negative_infinity() : log(inc_beta(n + 1.0, N - n, theta)))
+    "Compute log P(Y > y) for a beta distribution using the complementary incomplete-beta identity."
+    beta_lccdf_precise(y::real, alpha::real, beta::real)::real =
+        y <= 0 ? 0.0 : (y >= 1 ? negative_infinity() : log(inc_beta(beta, alpha, 1 - y)))
+    "Compute log P(Y > y) for a beta distribution with mean mu and precision kappa."
+    beta_proportion_lccdf_precise(y::real, mu::real, kappa::real)::real =
+        beta_lccdf_precise(y, mu * kappa, (1 - mu) * kappa)
+    "Compute log P(Y > y) for a Cauchy distribution from the angle of its upper tail."
+    cauchy_lccdf_precise(y::real, mu::real, sigma::real)::real =
+        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : log(atan2(sigma, y - mu)) - log(pi)
+    "Compute log P(Y > y) for a logistic distribution."
+    logistic_lccdf_precise(y::real, mu::real, sigma::real)::real =
+        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : -log1p_exp((y - mu) / sigma)
+    "Compute log P(Y > y) for a Gumbel distribution."
+    gumbel_lccdf_precise(y::real, mu::real, beta::real)::real =
+        is_inf(y) ? (y > 0 ? negative_infinity() : 0.0) : log1m_exp(-exp(-(y - mu) / beta))
+    "Compute log P(Y > y) for a Frechet distribution."
+    frechet_lccdf_precise(y::real, alpha::real, sigma::real)::real =
+        y <= 0 ? 0.0 : (is_inf(y) ? negative_infinity() : log1m_exp(-(y / sigma)^(-alpha)))
     end
     student_t_lcdf(args...)
     student_t_lccdf(args...)
@@ -4728,18 +4806,20 @@ end
     # --- censored-normal observation model (limits of quantification) --------
     @stanonly begin
     # Scalar form: obs at/below the lower LOQ contributes the left-tail mass
-    # (`normal_lcdf`), at/above the upper LOQ the right-tail mass
-    # (`normal_lccdf`), otherwise the usual density. Indexed-accumulator idiom
-    # (real[1]) keeps a single trailing return without early-return-in-branch.
+    # (`normal_lcdf_stable`), at/above the upper LOQ the right-tail mass
+    # (`normal_lccdf_stable`), otherwise the usual density. The gradients of
+    # Stan's own pair are off by 2e-5 (relative) at ten standard deviations.
+    # Indexed-accumulator idiom (real[1]) keeps a single trailing return without
+    # early-return-in-branch.
     "Return the censored normal log likelihood: use the lower or upper tail at the observation outside the limits, and the density inside."
     truncated_normal_lpdf(obs::real, loc::real, scale::real, lloq::real, uloq::real)::real = begin
         rv::real[1]
         rv[1] = normal_lpdf(obs, loc, scale)
         if obs <= lloq
-            rv[1] = normal_lcdf(obs, loc, scale)
+            rv[1] = normal_lcdf_stable(obs, loc, scale)
         else
             if obs >= uloq
-                rv[1] = normal_lccdf(obs, loc, scale)
+                rv[1] = normal_lccdf_stable(obs, loc, scale)
             end
         end
         rv[1]
@@ -5976,6 +6056,7 @@ _jb_semantic_rng(f::StanExpr2{<:types.func}) =
     endswith(string(nameof(type(f).info.value)), "_rng")
 _jb_semantic_rng(_) = false
 _jb_parent(f) = _jb_semantic_rng(f) ? jbroadcasted_rng : jbroadcasted
+_loops_over_rng(x::CanonicalExpr{<:Union{typeof(jbroadcasted),typeof(jmap)}}) = _jb_semantic_rng(first(x.args))
 # Stan permits RNG calls only from generated quantities or from a user-defined
 # function whose own name ends `_rng`. A broadcasted RNG cell therefore uses a
 # semantic-suffix receiver for BOTH the call site and its generated definition;
