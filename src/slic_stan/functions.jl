@@ -2939,14 +2939,21 @@ begin
         elseif !isnothing(static) && x.head === :(=) && Meta.isexpr(x.args[1], :tuple)
             # A part a closure reads, or one stored by index, is an assignment of its
             # own. So a closure's local is bound once: a second binding would box it.
-            any(a -> Meta.isexpr(a, :ref) || a in static.captured, _deffun_julia_targets(x.args[1])) ||
-                return Expr(:(=), map(recur, x.args)...)
-            # Julia binds the names of a tuple first, so `(v[i], i) = …` stores at the
-            # new `i`. Then it takes the other parts, inner tuples too, in their order.
+            targets, value = _deffun_julia_targets(x.args[1]), recur(x.args[2])
+            places = filter(a -> Meta.isexpr(a, :ref), targets)
+            # In `(v[i], i) = …` the right side decides whether Julia stores at the old or
+            # the new `i`. So, as in Stan, the left side neither reads a name it assigns
+            # nor assigns one twice.
+            read = foldl((names, a) -> _deffun_julia_closure_names!(names, a, true), places; init=Set{Symbol}())
+            names = filter(a -> a isa Symbol && a !== :_, targets)
+            again = findfirst(a -> a in read || count(==(a), names) > 1, names)
+            isnothing(again) || error(
+                "@deffun ($fname): `$(x.args[1]) = …` assigns `$(names[again])` twice, or also reads it on the left. Stan refuses that, because the order would decide the result. Assign the parts one at a time."
+            )
+            isempty(places) && !any(in(static.captured), targets) && return Expr(:(=), recur(x.args[1]), value)
             target, stores = _deffun_julia_tuple_parts(x.args[1], a -> !(a isa Symbol) || a in static.captured)
-            sort!(stores; by=s -> !(s.args[1] isa Symbol))
             whole = gensym(:tuple)
-            return Expr(:block, :($whole = $(recur(x.args[2]))), :($target = $whole), map(recur, stores)..., whole)
+            return Expr(:block, :($whole = $value), :($target = $whole), map(recur, stores)..., whole)
         elseif x.head === :(::) && length(x.args) == 2 && x.args[1] isa Symbol
             name, t = x.args
             ct, dims = _deffun_julia_local_type(t)
@@ -3077,10 +3084,11 @@ begin
             root isa Symbol && (root in entries || any(in(written), names)) || return Expr(:(=), lhs, recur(rhs))
             return Expr(:(=), lhs, Expr(:__deffun_julia_own_entry__, root, recur(rhs), names...))
         end
-        targets = map(_deffun_julia_write_root, _deffun_julia_targets(lhs))
+        targets = _deffun_julia_targets(lhs)
         names = _deffun_julia_value_names!(Symbol[], rhs)
         # The array a local held before is no longer reached through its name.
         length(targets) == 1 && filter!(!=(only(targets)), names)
+        targets = map(_deffun_julia_write_root, targets)
         any(in(entries), targets) &&
             return Expr(:(=), lhs, Expr(:__deffun_julia_own__, recur(rhs), :_deffun_julia_own_entries, names...))
         shared = (!isempty(names) || length(targets) > 1) && any(in(written), Iterators.flatten((targets, names)))

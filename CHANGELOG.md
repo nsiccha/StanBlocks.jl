@@ -36,8 +36,11 @@ breaking digit).
   - after `(out[1], s) = (x, 1.0)`, which also changed the caller's `x`.
 - **A row of a declared matrix can be updated in `@juliacompat` functions.**
   `M[1, :] += M[2, :]` stopped with a `DimensionMismatch`.
-- **Tuples inside tuples are assigned correctly in `@juliacompat` functions.** After
+- **A size assigned in a tuple inside a tuple counts in `@juliacompat` functions.** After
   `n = 2; ((n, s), c) = ((3, 1.0), 2.0)`, `rep_vector(s, n)` still had 2 entries, not 3.
+- **Refused: a tuple assignment in a `@juliacompat` function that assigns a name twice, or
+  also reads it on the left**, such as `(v[i], i) = (x[i], i + 1)`. Assign the parts one at
+  a time. The Stan compiler refuses these too, so only the Julia version could run before.
 - **A closure can read a vector that `let` takes from a tuple and `.=` fills**, as in
   `let (a, s) = (rep_vector(0.0, 2), 1.0)`. That stopped with an error.
 

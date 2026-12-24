@@ -446,25 +446,11 @@ end
             v = 2.0 * x
             (v[1], w) = ei_two(x)
         end
-        # Julia binds the names first, so the index is the new `i`.
-        ei_index_order(x::vector[k])::vector[k] = begin
-            v = 2.0 * x
-            i = 1
-            (v[i], i) = (0.0, 2)
-            v
-        end
         ei_nested_target(B::matrix[m, n])::matrix[m, n] = begin
             M = 2.0 * B
             ((M[1, 1], b), c) = ((5.0, 2.0), 1.0)
             M[1, 2] = b + c
             M
-        end
-        # An inner tuple is taken whole, before the parts after it.
-        ei_inner_order(x::vector[k])::vector[k] = begin
-            v = 2.0 * x
-            i = 1
-            ((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0))
-            v
         end
         ei_inner_size(x::real) = begin
             n = 2
@@ -483,6 +469,12 @@ end
             out[1][1] = 0.0
             out
         end
+        ei_moved_part(x::vector[k]) = begin
+            out = rep_array(2.0 * x, 2)
+            (out[1],) = (out[2],)
+            out[1][1] = 0.0
+            out
+        end
         ei_entry_part(x::vector[k]) = begin
             out = rep_array(2.0 * x, 2)
             (out[1, 1], s) = (0.0, 1.0)
@@ -493,13 +485,10 @@ end
             jmap(xi -> xi + a[1] + s, x)
         end
     end
-    index_order(x) = (v = 2.0 * x; i = 1; (v[i], i) = (0.0, 2); v)
-    @test ei_index_order([1.0, 2.0]) == index_order([1.0, 2.0]) == [2.0, 0.0]
-    inner_order(x) = (v = 2.0 * x; i = 1; ((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0)); v)
-    @test ei_inner_order([1.0, 2.0]) == inner_order([1.0, 2.0]) == [0.0, 4.0]
     @test ei_inner_size(2.0) == [2.0, 2.0, 2.0]
     @test @inferred(ei_captured_part([1.0, 2.0])) == [7.0, 8.0]
     @test kept(ei_stored_part) == ([[0.0, 2.0], [2.0, 4.0]], true)
+    @test kept(ei_moved_part) == ([[0.0, 4.0], [2.0, 4.0]], true)
     @test kept(ei_entry_part) == ([[0.0, 4.0], [2.0, 4.0]], true)
     @test ei_nested_target([1.0 2.0; 3.0 4.0]) == [5.0 3.0; 6.0 8.0]
     @test ei_let_captured([1.0, 2.0]) == [7.0, 8.0]
@@ -508,6 +497,19 @@ end
     @test ei_pair_loops([1.0, 2.0], 2) == 15.0
     @test ei_pair_let([1.0, 2.0]) == 6.0
     @test ei_pair_value([1.0, 2.0]) == (1.0, [2.0, 4.0])
+    # stanc refuses these as well: "The same variable cannot be both assigned to and
+    # read from on the left hand side of an assignment", or assigned "multiple times".
+    for assignment in (:((v[i], i) = (x[i], i + 1)), :(((v[i], s), (i, w)) = ((0.0, 1.0), (2, 3.0))),
+            :((v[1], v) = (0.0, x)), :((s, s, v[1]) = (x[1], 5.0, 0.0)), :((s, s) = (1.0, 2.0)))
+        @test_throws ["Assign the parts one at a time", string(assignment.args[1])] macroexpand(@__MODULE__, :(
+            @deffun @juliacompat ei_ordered(x::vector[k])::vector[k] = begin
+                v = 2.0 * x
+                i = 1
+                $assignment
+                v
+            end
+        ))
+    end
     # The first part of a tuple holds one vector several times.
     @deffun @juliacompat begin
         ei_pair(x::vector[k], n::int) = (rep_array(2.0 * x, n), 1.0)
