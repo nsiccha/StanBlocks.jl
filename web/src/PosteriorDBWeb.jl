@@ -85,6 +85,39 @@ end
 # Repo root (web/src/ → web/ → repo root). Used for sandbox, cache, docs paths.
 _REPO_ROOT = dirname(dirname(@__DIR__))
 
+# --- Posterior checks --------------------------------------------------------
+
+# What the dashboard checks of a PosteriorDB posterior. `run` throws on a failure.
+const POSTERIOR_CHECKS = (;
+    transpile=(; label="Transpiles", run=post -> transpile_check(slic_implementation(post))),
+    compile=(; label="Compiles", run=post -> compile_check(slic_implementation(post))),
+    correct=(; label="Correct", run=correct_check),
+)
+
+# The results of the checks, in one object for as long as the app runs. A failed
+# check leaves no file, and every request builds an `AppContext` of its own, so
+# only an object that outlives the request still knows of the failure. After a
+# restart a failed check is unchecked again; one that passed is read from disk.
+@dynamicstruct struct CheckResults
+    __cache_path__ = joinpath(_REPO_ROOT, "web", "cache")
+    # Computed again on each read as long as it fails.
+    @cached result(name::String, kind::Symbol) =
+        POSTERIOR_CHECKS[kind].run(PosteriorDB.posterior(pdb(), name))
+end
+
+"""
+    check_status(results, name, kind) -> :ready, :failed or :unstarted
+
+How the check `kind` of the posterior `name` stands: passed, failed at its last
+run, or not run, a run in progress included. Runs nothing.
+"""
+function check_status(results, name, kind)
+    haskey(POSTERIOR_CHECKS, kind) || error("There is no check `$kind`, only ", join(keys(POSTERIOR_CHECKS), ", "))
+    state = DynamicObjects.materialization_state(results, :result, String(name), kind)
+    # `:stored_partial` is an empty file, left by a run that was cut off.
+    state in (:ready, :stored) ? :ready : state in (:failed, :stored_partial) ? :failed : :unstarted
+end
+
 # --- Sandbox gallery (read-only view of `web/sandbox/`) ----------------------
 #
 # Reuses the existing on-disk sandbox dir as a read-only `HTMXObjects.Gallery`.
@@ -138,17 +171,17 @@ const APPDATA = SbAppData()
 
     __cache_path__ = joinpath(_REPO_ROOT, "web", "cache")
 
+    # `__init__` hands `route!` one object, which every request then shares.
+    check_results = CheckResults()
+
     @cached posterior_names = sort([
         pn for pn in PosteriorDB.posterior_names(pdb())
         if !isnothing(slic_implementation(PosteriorDB.posterior(pdb(), pn)))
     ])
 
     # All per-posterior data, rendering, and routes. Mounted at
-    # `/posterior/<name>/...`. Three sibling sub-DOs (transpile, compile,
-    # correct) share shape (label, check_url, @cached result, status) but
-    # have distinct check bodies. `check_action(kind)` dispatches via
-    # `__self__` for shared cell/section/force rendering — keeps the render
-    # logic in one place without losing per-check identity on the data side.
+    # `/posterior/<name>/...`. `check_action(kind)` renders one check from its
+    # state in `check_results`.
     @include posterior(name::String) = begin
         # `_convert_param(::AbstractString, ::Type{<:AbstractString})` is a
         # no-op in HTMXObjects, so `name::String` only affects
@@ -163,89 +196,61 @@ const APPDATA = SbAppData()
             length(parts) == 2 ? (parts[1], parts[2]) : (name, "")
         end
 
-        @include transpile = begin
-            label     = "Transpiles"
-            check_url = "/posterior/$name/check/transpile"
-            @cached result = transpile_check(slic_implementation(pdb_posterior))
-            status = @cache_status result
-        end
-
-        @include compile = begin
-            label     = "Compiles"
-            check_url = "/posterior/$name/check/compile"
-            @cached result = compile_check(slic_implementation(pdb_posterior))
-            status = @cache_status result
-        end
-
-        @include correct = begin
-            label     = "Correct"
-            check_url = "/posterior/$name/check/correct"
-            @cached result = correct_check(pdb_posterior)
-            status = @cache_status result
-        end
-
-        # Per-kind derivations: cell + section rendering, plus the
-        # side-effecting `force` (clears stale `:started` cache, returns
-        # result). All three share `(kind)` so they live in one bundle
-        # instead of as flat siblings on the posterior.
         @include check_action(kind::Symbol) = begin
-            c        = getproperty(__parent__, kind)
-            target   = "#$(__parent__.detail_id)"
-            on_load  = "on htmx:afterOnLoad if not me.hasAttribute('data-batch') then remove @hidden from $target end remove @data-batch from me"
+            label     = POSTERIOR_CHECKS[kind].label
+            check_url = "/posterior/$name/check/$kind"
+            status    = check_status(check_results, name, kind)
+            target    = "#$(__parent__.detail_id)"
+            on_load   = "on htmx:afterOnLoad if not me.hasAttribute('data-batch') then remove @hidden from $target end remove @data-batch from me"
 
-            cell = if c.status == :unstarted
+            cell = if status == :unstarted
                 h.td("-"; data_status="muted",
-                    hx_get=c.check_url, hx_target=target, hx_swap="innerHTML", _=on_load)
-            elseif c.status == :started
+                    hx_get=check_url, hx_target=target, hx_swap="innerHTML", _=on_load)
+            elseif status == :failed
                 h.td("FAIL"; data_status="error",
-                    hx_get=c.check_url, hx_target=target, hx_swap="innerHTML", _=on_load)
+                    hx_get=check_url, hx_target=target, hx_swap="innerHTML", _=on_load)
             else
                 h.td("PASS"; data_status="success",
                     _="on click toggle @hidden on $target")
             end
 
-            section = if c.status == :unstarted
+            # Reads `result` only when it is there: a failed one would run again.
+            section = if status == :unstarted
                 ""
-            elseif c.status == :started
+            elseif status == :failed
                 h.section(
-                    h.p(h.strong(c.label, ": "), status_badge(:failed; label="FAIL"), " ",
-                        h.a("Re-run to view error"; hx_get=c.check_url, hx_target="closest tr", hx_swap="outerHTML")),
+                    h.p(h.strong(label, ": "), status_badge(:failed; label="FAIL"), " ",
+                        h.a("Re-run to view error"; hx_get=check_url, hx_target="closest tr", hx_swap="outerHTML")),
                 )
             else
+                result = check_results.result(String(name), kind)
                 h.section(
-                    h.p(h.strong(c.label, ": "), status_badge(:done; label="PASS")),
-                    hasproperty(c.result, :code) ? h.details(
+                    h.p(h.strong(label, ": "), status_badge(:done; label="PASS")),
+                    hasproperty(result, :code) ? h.details(
                         h.summary("Generated Stan code"),
-                        h.pre(c.result.code; class="pdb-stan-output");
+                        h.pre(result.code; class="pdb-stan-output");
                         open=""
                     ) : "",
-                    hasproperty(c.result, :stats) ? h.p(
+                    hasproperty(result, :stats) ? h.p(
                         h.strong("Stats: "),
-                        "abs diff = $(c.result.stats.absolute_constant_difference), rel diff = $(c.result.stats.relative_remaining_difference)"
+                        "abs diff = $(result.stats.absolute_constant_difference), rel diff = $(result.stats.relative_remaining_difference)"
                     ) : "",
                 )
             end
-
-            force = begin
-                c.status == :started && @clear_cache! c.result
-                c.result
-            end
         end
+        check_actions = [check_action(kind) for kind in keys(POSTERIOR_CHECKS)]
 
-        # Dashboard banner color: red if any check has actually failed; green
-        # only when ALL three are ready; otherwise neutral (some unstarted).
-        banner_status =
-            any(s == :started for s in (transpile.status, compile.status, correct.status)) ? "error" :
-            all(s == :ready   for s in (transpile.status, compile.status, correct.status)) ? "success" :
-            "accent"
+        # Dashboard banner color: red if any check has failed; green only when all
+        # have passed; otherwise neutral (some not run).
+        banner_status = let statuses = [action.status for action in check_actions]
+            any(==(:failed), statuses) ? "error" : all(==(:ready), statuses) ? "success" : "accent"
+        end
 
         summary_cells = [
             h.td(name; _=toggle),
             h.td(dataset_name; _=toggle),
             h.td(model_name; _=toggle),
-            check_action(:transpile).cell,
-            check_action(:compile).cell,
-            check_action(:correct).cell,
+            [action.cell for action in check_actions]...,
         ]
 
         row = [
@@ -259,18 +264,16 @@ const APPDATA = SbAppData()
         detail = h.td(; colspan="6")(
             h.div(; class="htmxo-status-banner", data_status=banner_status)(
                 h.h4(name),
-                check_action(:transpile).section,
-                check_action(:compile).section,
-                check_action(:correct).section,
+                [action.section for action in check_actions]...,
             )
         )
 
-        # Per-check route bundle: /posterior/<name>/check/<kind>. The IP
-        # cache makes repeated requests idempotent (the underlying
-        # `@cached result` re-runs only when the on-disk cache is cleared).
+        # Per-check route bundle: /posterior/<name>/check/<kind>. A check that
+        # passed is not run again until it is cleared.
         @include check = begin
             do_check(kind::Symbol) = begin
-                __parent__.check_action(kind).force
+                # First the check, then what renders its new state.
+                check_results.result(String(name), kind)
                 [__parent__.detail, h.template(__parent__.updated_summary)]
             end
             @get transpile() = do_check(:transpile)
@@ -279,9 +282,9 @@ const APPDATA = SbAppData()
         end
 
         @get clear_cache() = begin
-            @clear_cache! transpile.result
-            @clear_cache! compile.result
-            @clear_cache! correct.result
+            for kind in keys(POSTERIOR_CHECKS)
+                @clear_cache! check_results.result(String(name), kind)
+            end
             h.p("Cache cleared for $name")
         end
 
@@ -365,6 +368,7 @@ const APPDATA = SbAppData()
     @include tests = TestRoutes(project=pkgdir(StanBlocks))
 
     @get clear_cache() = begin
+        DynamicObjects.clear_cache!(check_results, :result)
         foreach(rm, Base.filter(f -> endswith(f, ".sjl"), readdir(__cache_path__; join=true)))
         h.p("Cache cleared")
     end
@@ -386,9 +390,9 @@ const APPDATA = SbAppData()
         names_with(status::String) = begin
             out = String[]
             for pn in __parent__.posterior_names
-                s = getproperty(__parent__.posterior(pn), kind).status
+                s = check_status(check_results, pn, kind)
                 show = status == "pass"      ? s == :ready    :
-                       status == "fail"      ? s == :started  :
+                       status == "fail"      ? s == :failed   :
                        status == "unchecked" ? s == :unstarted : true
                 show && push!(out, pn)
             end
@@ -397,15 +401,21 @@ const APPDATA = SbAppData()
 
         @get filter(status::String="all") = join(names_with(status), "\n")
 
-        # Batch recheck. Errors bubble through the route safety wrapper;
-        # PASSes are reported in the response body.
+        # Batch recheck, one line per posterior. One that fails again does not stop
+        # the others; its error goes to the error log.
         @get recheck(status::String="fail") = begin
-            results = String[]
+            lines = String[]
             for pn in names_with(status)
-                __parent__.posterior(pn).check_action(kind).force
-                push!(results, "PASS $pn")
+                outcome = try
+                    check_results.result(pn, kind)
+                    "PASS"
+                catch err
+                    record_error(err, catch_backtrace(), __req__)
+                    "FAIL"
+                end
+                push!(lines, "$outcome $pn")
             end
-            join(results, "\n")
+            join(lines, "\n")
         end
     end
 
@@ -914,7 +924,7 @@ function __init__()
     # polls without blocking — so this is the explicit, self-documenting form:
     # slow sandbox operations (transpile + stanc + BridgeStan) poll for progress
     # rather than blocking the request past the grace window.
-    route!(AppContext();
+    route!(AppContext(; check_results=CheckResults());
         operation_policy=OperationPolicy(:auto; poll_interval="200ms", keep_progress=true))
 end
 

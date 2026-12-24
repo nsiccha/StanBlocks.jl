@@ -24,6 +24,9 @@ breaking digit).
 - **More tuple assignments whose order decides the result are refused in `@juliacompat`
   functions**, as in Stan: `(v[i], v[j]) = …` and `(k[1], v[k[1]]) = …`. The entry for
   0.2.133 said so already, but only names were checked, not indexed places.
+- **The PosteriorDB dashboard shows a failed check as FAIL.** It showed "-", as if the check
+  had not run, because each request forgot the failures of the one before. A recheck of the
+  failed ones now finds them, and goes on after one that fails again.
 
 ## v0.2.133
 
