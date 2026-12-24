@@ -74,3 +74,29 @@ a large finite stand-in.
     end
     @test isequal(data, saved)
 end
+
+"""
+Data that `prepare_for_stan` laid out already are written as they are. Laying them out
+again would turn every matrix back, without a message for a square one, so the caller
+has to say which kind the data are.
+"""
+@testitem "slic: stan_data_json writes a dictionary of data, prepared or not" tags=[:slic, :regression] setup=[StanBlocksImports] begin
+    model = @slic (; A=[1.0 2.0; 3.0 4.0], B=[1.0 -Inf 3.0; 4.0 5.0 6.0], cap=Inf, n=3, y=0.5) begin
+        mu ~ normal(0.0, 1.0)
+        y ~ normal(mu + sum(A) + B[1, 1] + is_inf(cap) + n, 1.0)
+    end
+    data = StanBlocks.stan_data(model)
+    prepared = StanBlocks.prepare_for_stan(data)
+    json = stan_data_json(model)
+    @test stan_data_json(data; prepared=false) == json
+    @test stan_data_json(prepared; prepared=true) == json
+    read_back = StanBlocks.JSON.parse(json; allownan=true)
+    @test read_back["A"] == [[1.0, 2.0], [3.0, 4.0]]
+    @test read_back["B"] == [[1.0, -Inf, 3.0], [4.0, 5.0, 6.0]]
+    @test read_back["cap"] == Inf
+    @test_throws UndefKeywordError stan_data_json(data)
+
+    # The text of finite data is what plain JSON writes.
+    finite = Dict{Symbol,Any}(:A => [1.0 2.0; 3.0 4.0]', :k => [1, 2], :s => 0.1)
+    @test stan_data_json(finite; prepared=true) == StanBlocks.JSON.json(finite)
+end

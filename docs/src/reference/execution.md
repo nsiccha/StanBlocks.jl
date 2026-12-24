@@ -25,6 +25,7 @@ stan_definition
 stan_definition_closure
 stan_operation
 stan_execute
+stan_constrain_draws
 stan_interface
 stan_data_json
 stan_unc_names

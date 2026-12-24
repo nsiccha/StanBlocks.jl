@@ -65,6 +65,20 @@ end
     @test stan_unc_names(m) == expected
     @test stan_unc_names(d) == expected
     @test stan_interface(m)["unconstrained"] == expected
+    # The same names, each at the position of its value: one array element after
+    # another, the last array index fastest.
+    values = stan_unc_names(m; order=:values)
+    @test values == stan_unc_names(d; order=:values)
+    @test sort(values) == sort(expected)
+    of(stem) = filter(n -> startswith(n, stem * "."), values)
+    @test of("b2") == ["b2.1.1", "b2.1.2", "b2.1.3", "b2.2.1", "b2.2.2", "b2.2.3"]
+    @test of("av") == ["av.1.1", "av.1.2", "av.1.3", "av.2.1", "av.2.2", "av.2.3"]
+    @test of("mt") == ["mt.1.1", "mt.2.1", "mt.1.2", "mt.2.2", "mt.1.3", "mt.2.3"]
+    @test of("as") == ["as.1.1", "as.1.2", "as.2.1", "as.2.2"]
+    @test of("aav")[1:5] == ["aav.1.1.1", "aav.1.1.2", "aav.1.1.3", "aav.1.2.1", "aav.1.2.2"]
+    @test of("am")[1:5] == ["am.1.1.1", "am.1.2.1", "am.1.3.1", "am.1.1.2", "am.1.2.2"]
+    @test stan_unc_names(m; order=:bridgestan) == expected
+    @test_throws "order" stan_unc_names(m; order=:julia)
     # `simplex[1]` and `vector[0]` have no unconstrained coordinate.
     @test !any(n -> startswith(n, "s1") || startswith(n, "z0"), expected)
 
@@ -91,6 +105,29 @@ end
     @test stan_unc_names(m) == bridgestan_names(m)
     rebound = StanBlocks.stan_model(m)(; N = 1, K = 2, alpha = [1.0, 1.0])
     @test stan_unc_names(rebound) == bridgestan_names(rebound)
+
+    # `order=:values` against the compiled program: moving value `i` moves the
+    # constrained entries that name `i` stands for, and no other parameter's.
+    sm = BridgeStan.StanModel(stan_library(stan_code(m)), stan_data_json(m))
+    constrained = BridgeStan.param_names(sm)
+    theta = [0.1 + 0.01i for i in 1:BridgeStan.param_unc_num(sm)]
+    base = BridgeStan.param_constrain(sm, theta)
+    free = ("a", "b", "b2", "v", "rv", "mt", "av", "aav", "am")
+    arrays = Dict("as" => 1, "ao" => 1, "La" => 1)
+    names = stan_unc_names(m; order=:values)
+    @test length(names) == length(theta)
+    for (i, name) in enumerate(names)
+        moved = constrained[BridgeStan.param_constrain(sm, theta .+ 0.5 .* (eachindex(theta) .== i)) .!= base]
+        parts = split(name, '.')
+        if parts[1] in free
+            @test moved == [name]
+        else
+            # The parameter, and its array element where it is an array.
+            key = findfirst(k -> startswith(parts[1], k), collect(keys(arrays)))
+            prefix = isnothing(key) ? parts[1] * "." : join(parts[1:2], '.') * "."
+            @test !isempty(moved) && all(startswith(prefix), moved)
+        end
+    end
 
     # Parameters the compiler declares: a ragged simplex's free coordinates, a
     # stick-frame simplex under a sampled concentration, and a plate cell's

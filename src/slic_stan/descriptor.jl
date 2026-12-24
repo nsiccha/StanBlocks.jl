@@ -1521,12 +1521,16 @@ Run operation `name` of descriptor `d`. Errors loudly if `d` does not offer it
   operation's `outputs` to its drawn values. Required keyword arguments:
   - `draws` — one unconstrained parameter vector (`Vector{Float64}`), or a
     `Matrix` whose COLUMNS are such vectors, or a vector of them.
-  - `seed::Int` — seeds BridgeStan's RNG for the generated-quantities draw.
+  - `seed` — an `Int` seeds the one BridgeStan generator that draws the generated
+    quantities of all draws in turn; a vector of them, one per draw, gives each draw a
+    generator of its own, so that its values do not depend on the other draws.
   Optional: `problem` — the target from a previous `:fit` / `:instantiate`,
   to skip recompilation. Any other keyword argument is forwarded to the
   compilation step exactly as for `:fit`.
-  For a single draw each entry is a `Vector{Float64}` (length 1 for a scalar
-  output); for several, a `Matrix` with one column per draw.
+  For one parameter vector each entry is a `Vector{Float64}` (length 1 for a scalar
+  output); for a matrix or a vector of vectors, a `Matrix` with one column per draw,
+  also when there is only one. [`stan_constrain_draws`](@ref
+  StanBlocks.stan_constrain_draws) returns every value of the program instead.
 """
 stan_execute(d::ModelDescriptor, name::Symbol; kwargs...) =
     stan_operation(d, name).run(d; kwargs...)
@@ -1562,13 +1566,14 @@ _run_generated(role::Symbol) = (d::ModelDescriptor; draws=nothing, seed=nothing,
     )
     seed === nothing && error(
         "`stan_execute(d, :", role === :draw ? "predict" : "pointwise_loglik",
-        "; draws=…, seed=…)` requires `seed::Int` — generated quantities are RNG ",
+        "; draws=…, seed=…)` requires `seed`, an `Int` or one per draw — generated quantities are RNG ",
         "draws, and an unseeded draw would not be reproducible."
     )
     prob = problem === nothing ? _run_instantiate(d; kwargs...) : problem
     wanted = role === :draw ? (_outputs_with(d, :draw)..., _outputs_with(d, :completed)...) :
         _outputs_with(d, role)
-    _draw_generated(prob, wanted, _draw_columns(draws), seed)
+    drawn = _draw_generated(prob, wanted, _draw_columns(draws), seed)
+    draws isa AbstractVector{<:Real} ? map(Base.vec, drawn) : drawn
 end
 
 _draw_columns(x::AbstractVector{<:Real}) = [collect(Float64, x)]
@@ -1583,7 +1588,46 @@ _draw_columns(x) = error(
 # so the descriptor's names address whole quantities.
 _bridgestan_stem(s::AbstractString) = Symbol(first(split(s, '.')))
 
-_draw_generated(prob, wanted, columns, seed::Integer) = begin
+# `f(j, values)` for each draw: all its constrained values, transformed parameters and
+# generated quantities included, in a buffer the next draw overwrites.
+_each_constrained(f, sm, columns, seed) = begin
+    generator = _draw_generator(sm, seed, length(columns))
+    values = Vector{Float64}(undef, BridgeStan.param_num(sm; include_tp=true, include_gq=true))
+    for (j, θ) in enumerate(columns)
+        f(j, BridgeStan.param_constrain!(sm, θ, values; include_tp=true, include_gq=true, rng=generator(j)))
+    end
+end
+_draw_generator(sm, seed::Integer, n) = (rng = BridgeStan.StanRNG(sm, seed); _ -> rng)
+_draw_generator(sm, seeds::AbstractVector{<:Integer}, n) = begin
+    length(seeds) == n || throw(DimensionMismatch(
+        "`seed` holds $(length(seeds)) seeds for $n draws; pass one seed, or one per draw."))
+    j -> BridgeStan.StanRNG(sm, seeds[Base.firstindex(seeds) + j - 1])
+end
+
+"""
+    stan_constrain_draws(target, draws; seed) -> (; names, values)
+
+Every value of the program at the given unconstrained draws: parameters, transformed
+parameters and generated quantities. `names` are BridgeStan's `param_names`, and
+`values` is a `Matrix{Float64}` with one row per draw and one column per name.
+
+`target` is what [`stan_instantiate`](@ref StanBlocks.stan_instantiate) or the `:fit`
+operation returns, or its `BridgeStan.StanModel`. `draws` and `seed` are as for the
+`:predict` operation of [`stan_execute`](@ref StanBlocks.stan_execute): a matrix with one
+column per draw, one vector, or a vector of them, and one seed for all draws or one for
+each. For several chains with a seed each, call it once per chain.
+"""
+function stan_constrain_draws end
+stan_constrain_draws(target::StanTarget, draws; seed) = stan_constrain_draws(target.model, draws; seed)
+stan_constrain_draws(sm::BridgeStan.StanModel, draws; seed) = begin
+    columns = _draw_columns(draws)
+    names = BridgeStan.param_names(sm; include_tp=true, include_gq=true)
+    values = Matrix{Float64}(undef, length(columns), length(names))
+    _each_constrained((j, drawn) -> values[j, :] = drawn, sm, columns, seed)
+    (; names, values)
+end
+
+_draw_generated(prob, wanted, columns, seed) = begin
     sm = prob.model
     names = BridgeStan.param_names(sm; include_tp=true, include_gq=true)
     idx = OrderedDict{Symbol,Vector{Int}}()
@@ -1599,16 +1643,15 @@ _draw_generated(prob, wanted, columns, seed::Integer) = begin
             "re-reflect the model that was actually compiled."
         )
     end
-    rng = BridgeStan.StanRNG(sm, seed)
-    cols = [BridgeStan.param_constrain(sm, θ; include_tp=true, include_gq=true, rng=rng)
-            for θ in columns]
-    (; [w => _stack_draws([c[idx[_stan_identifier(w)]] for c in cols]) for w in wanted]...)
+    rows = [idx[_stan_identifier(w)] for w in wanted]
+    values = [Matrix{Float64}(undef, length(r), length(columns)) for r in rows]
+    _each_constrained(sm, columns, seed) do j, drawn
+        for (value, r) in zip(values, rows)
+            value[:, j] = view(drawn, r)
+        end
+    end
+    (; zip(wanted, values)...)
 end
-# NB `hcat` inside this module resolves to the SLIC builtin, not `Base.hcat`
-# (builtin.jl shadows a long list of Base names) — build the matrix explicitly
-# rather than reaching for a name the module has redefined.
-_stack_draws(vs) = length(vs) == 1 ? only(vs) :
-    [vs[j][i] for i in eachindex(first(vs)), j in eachindex(vs)]
 
 # --- display -----------------------------------------------------------------
 

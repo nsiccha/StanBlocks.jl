@@ -76,6 +76,17 @@ likelihood = stan_execute(d, :pointwise_loglik; problem, draws=theta, seed=23)
 show(stdout, MIME"text/plain"(), (prediction=prediction, log_likelihood=likelihood)); println()
 ```
 
+`draws` can also be a matrix with one column per posterior draw. Each result then has
+one column per draw, and `seed` is one number for all of them or a list with one per
+draw. `stan_constrain_draws` returns every parameter, transformed parameter and
+generated quantity by name instead, with one row per draw.
+
+```@example execution
+constrained = stan_constrain_draws(problem, theta; seed=23)
+show(stdout, MIME"text/plain"(), constrained.names); println()
+show(stdout, MIME"text/plain"(), constrained.values); println()
+```
+
 A posterior predictive calculation repeats this operation across a posterior
 representation. The [golf example](../examples/golf.md) instead integrates a
 one-dimensional posterior deterministically and stores its checked summary.
@@ -89,8 +100,10 @@ name `y_n` itself. `stan_interface` describes the encoding and output layout for
 outside Julia. Generate both alongside the Stan source so their identities
 remain consistent. `stan_unc_names` lists the program's unconstrained
 coordinate names exactly as BridgeStan's `param_unc_names` does, without
-building the program, for a Julia consumer of a fit's unconstrained draws; the
-interface carries the same list as `"unconstrained"`.
+building the program; the interface carries the same list as `"unconstrained"`.
+To label the entries of an unconstrained draw, use
+`stan_unc_names(model; order=:values)`: for an array of vectors or matrices
+BridgeStan lists the names in another order than the values.
 
 ```@example execution
 println(stan_data_json(model))
