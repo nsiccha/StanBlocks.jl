@@ -203,3 +203,157 @@ end
     @test @inferred(sc_record(x)) == [1.0, 2.0]
     @test x == [1.0, 2.0]
 end
+
+"""
+Stan indexes through an array into its entries: `out[i, j]` of an array of vectors is
+`out[i][j]`. In the Julia version `out[1, 1] = 0.0` stopped with a `MethodError`, and
+the read `out[i, 1]` gave the whole entry `out[i]`, because Julia allows trailing ones.
+"""
+@testsnippet JuliaCompatEntryIndices begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun
+    @deffun @juliacompat begin
+        ei_read(x::vector[k], n::int, j::int)::real = begin
+            out = rep_array(x, n)
+            out[n, j]
+        end
+        # The first index is the one that Julia read as a trailing one.
+        ei_scale(x::vector[k], n::int)::vector[k] = begin
+            out = rep_array(x, n)
+            x .* out[n, 1]
+        end
+        ei_last(x::vector[k], n::int)::real = begin
+            out = rep_array(x, n)
+            out[1, end]
+        end
+        ei_slice(x::vector[k], n::int)::vector[2] = begin
+            out = rep_array(x, n)
+            out[n, 1:2]
+        end
+        ei_column(x::vector[k], n::int)::real = begin
+            out = rep_array(x, n)
+            out[2] = 2.0 * x
+            sum(out[1:2, 1])
+        end
+        ei_write(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1, 1] = 0.0
+            out
+        end
+        ei_update(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(x, n)
+            out[1, 2] += 1.0
+            out[2, end] *= 3.0
+            out
+        end
+        ei_fill(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(rep_vector(0.0, k), n)
+            for i in 1:n
+                for j in 1:k
+                    out[i, j] = i * x[j]
+                end
+            end
+            out
+        end
+        # Entries whose size the compiler knows are static vectors.
+        ei_static(x::vector[k], n::int)::vector[n, 2] = begin
+            out = rep_array(rep_vector(0.0, 2), n)
+            out[1, 1] = x[1]
+            out[2, 2] += x[2]
+            out
+        end
+        # The number of entries is known, so the array itself is static.
+        ei_two(x::vector[k])::vector[2, k] = begin
+            out = rep_array(x, 2)
+            out[1, 1] = 0.0
+            out
+        end
+        ei_stored(x::vector[k], n::int)::vector[n, k] = begin
+            out = rep_array(rep_vector(0.0, k), n)
+            out[1] = x
+            out[1, 1] = 0.0
+            out
+        end
+        ei_matrices(A::matrix[m, k], n::int)::real = begin
+            out = rep_array(A, n)
+            out[1, 2, 1] = 10.0
+            out[1, 2, 1] + out[2, 2, 1] + sum(out[1, 1, 1:2])
+        end
+        # A matrix has two indices of its own.
+        ei_matrix(A::matrix[m, k])::matrix[m, k] = begin
+            out = A
+            out[1, 2] += 1.0
+            out[2, 1] = out[1, 2]
+            out
+        end
+    end
+end
+
+@testitem "slic: several indices reach into an array of vectors in @juliacompat" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup, JuliaCompatEntryIndices] begin
+    x, A = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
+    @test @inferred(ei_read(x, 3, 1)) == 1.0
+    @test @inferred(ei_read(x, 3, 2)) == 2.0
+    @test @inferred(ei_scale([3.0, 4.0], 2)) == [9.0, 12.0]
+    @test @inferred(ei_last([1.0, 2.0, 3.0], 2)) == 3.0
+    @test ei_slice([1.0, 2.0, 3.0], 2) == [1.0, 2.0]
+    @test @inferred(ei_column(x, 2)) == 3.0
+    @test @inferred(ei_write(x, 2)) == [[0.0, 2.0], [1.0, 2.0]]
+    @test @inferred(ei_update(x, 2)) == [[1.0, 3.0], [1.0, 6.0]]
+    @test @inferred(ei_fill(x, 2)) == [[1.0, 2.0], [2.0, 4.0]]
+    @test @inferred(ei_static(x, 2)) == [[1.0, 0.0], [0.0, 2.0]]
+    @test ei_two(x) == [[0.0, 2.0], [1.0, 2.0]]
+    @test @inferred(ei_stored(x, 2)) == [[0.0, 2.0], [0.0, 0.0]]
+    @test @inferred(ei_matrices(A, 2)) == 16.0
+    @test @inferred(ei_matrix(A)) == [1.0 3.0; 3.0 4.0]
+    @test_throws BoundsError ei_read(x, 3, 3)
+    # A local that a closure reads is written in place.
+    @deffun @juliacompat ei_captured(x::vector[k], n::int)::vector[k] = begin
+        out = rep_array(x, n)
+        out[1, 2] += 1.0
+        out[2, 1] = 5.0
+        jmap(xi -> xi + out[1, 2] + out[2, 1], x)
+    end
+    @test ei_captured(x, 2) == [9.0, 10.0]
+    # Neither the caller's array nor another entry changes, also in the method that
+    # reuses a result array.
+    @test x == [1.0, 2.0] && A == [1.0 2.0; 3.0 4.0]
+    @test StanBlocks.MutatingFunctions.apply!!(nothing, ei_write, x, 2) == [[0.0, 2.0], [1.0, 2.0]]
+    @test x == [1.0, 2.0]
+end
+
+@testitem "slic: several indices into an array of vectors match the emitted Stan" tags=[:slic, :deffun, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup, JuliaCompatEntryIndices] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    model = @slic (; w=[1.0, 2.0, 4.0], v=[1.5, 2.5], A=[1.0 2.0; 3.0 4.0], obs=0.2) begin
+        mu ~ normal(0.0, 1.0)
+        obs ~ normal(mu, 1.0)
+        first_entry = ei_read(exp(mu) * w, 2, 1)
+        scaled = sum(ei_scale(exp(mu) * w, 2))
+        last_entry = ei_last(exp(mu) * w, 2)
+        sliced = sum(ei_slice(exp(mu) * w, 2))
+        column = ei_column(exp(mu) * w, 2)
+        written = ei_write(exp(mu) * w, 2)
+        updated = ei_update(exp(mu) * w, 2)
+        filled = ei_fill(exp(mu) * w, 2)
+        static = ei_static(exp(mu) * v, 2)
+        stored = ei_stored(exp(mu) * w, 2)
+        matrices = ei_matrices(exp(mu) * A, 2)
+    end
+    @test stanc_compiles(model)
+    p = instantiate(stan_model(model))
+    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+    mu = -0.3
+    draw = BridgeStan.param_constrain(p.model, [mu]; include_tp=true, include_gq=true,
+        rng=BridgeStan.StanRNG(p.model, 1))
+    w, v, A = exp(mu) * [1.0, 2.0, 4.0], exp(mu) * [1.5, 2.5], exp(mu) * [1.0 2.0; 3.0 4.0]
+    for (name, value) in (("first_entry", ei_read(w, 2, 1)), ("scaled", sum(ei_scale(w, 2))),
+                          ("last_entry", ei_last(w, 2)), ("sliced", sum(ei_slice(w, 2))),
+                          ("column", ei_column(w, 2)), ("matrices", ei_matrices(A, 2)))
+        @test only(draw[names .== name]) ≈ value rtol=1e-13
+    end
+    for (name, value) in (("written", ei_write(w, 2)), ("updated", ei_update(w, 2)), ("filled", ei_fill(w, 2)),
+                          ("static", ei_static(v, 2)), ("stored", ei_stored(w, 2)))
+        for i in eachindex(value), j in eachindex(value[i])
+            @test only(draw[names .== "$name.$i.$j"]) ≈ value[i][j] rtol=1e-13
+        end
+    end
+end

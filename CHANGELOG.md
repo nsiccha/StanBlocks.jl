@@ -4,6 +4,19 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.132
+
+- **Several indices reach into an array of vectors in `@juliacompat` functions**, as in
+  Stan: `out[i, j]` is `out[i][j]`, for arrays of vectors, rows and matrices.
+  - The read `out[i, 1]` gave the whole vector `out[i]` without a message, because Julia
+    allows trailing ones. So `x .* out[i, 1]` multiplied by a vector instead of a number,
+    also for the solution of an ODE. `out[i, end]` read the wrong entry.
+  - The write `out[i, j] = v` stopped with a `MethodError`. It now works, with `+=` and
+    the other updates too.
+- **`apply!!` copies the entries of an array of vectors.** For a helper that fills
+  `out = rep_array(x, n)` and then writes `out[1][1] = 0.0`, the method that reuses a
+  result array still changed the caller's `x` and every other entry.
+
 ## v0.2.131
 
 Eight faults that gave a wrong density, simulation or size without a message.

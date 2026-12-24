@@ -1108,7 +1108,8 @@ _julia_row_result(::_JuliaRowScope, x) = _julia_row(x)
 # two-dimensional array (`:array`, whose such slice is an array), or another
 # value (`:value`), where an integer matrix is an `int` array, as Stan has no
 # integer matrices.
-_julia_index(::Val, x, I::Vararg{Any,N}) where {N} = _julia_getindex(x, I...)
+_julia_index(::Val, x, I::Vararg{Any,N}) where {N} =
+    _julia_through_entries(x, Val(N)) ? _julia_index_entries(x, I) : _julia_getindex(x, I...)
 _julia_index(::Val, x::LinearAlgebra.AdjOrTransAbsVec, i) = _julia_index_row(x, i, _julia_getindex(parent(x), i))
 _julia_index_row(x, ::Integer, value) = value
 _julia_index_row(x, i, value) = _julia_rewrap(x, value)
@@ -1119,6 +1120,22 @@ _julia_index(::Val{:value}, x::AbstractMatrix{<:Real}, i::Integer, J) =
 _julia_index(::Val{:value}, x::AbstractMatrix{<:Integer}, i::Integer, J) = _julia_getindex(x, i, J)
 _julia_index_matrix_row(::Integer, value) = value
 _julia_index_matrix_row(J, value) = _julia_row(value)
+# Stan indexes through an array into its entries: with an array of vectors,
+# `x[i, j]` is `x[i][j]`, and `x[a:b, j]` holds entry `j` of each. Julia reads
+# `x[i, 1]` as `x[i]`, because it allows trailing ones.
+_julia_through_entries(x, ::Val) = false
+_julia_through_entries(::AbstractArray{<:AbstractArray,D}, ::Val{N}) where {D,N} = N > D
+_julia_split_indices(::AbstractArray{<:Any,D}, I::Tuple) where {D} = Base.IteratorsMD.split(I, Val(D))
+function _julia_index_entries(x, I::Tuple)
+    outer, inner = _julia_split_indices(x, I)
+    entries = _julia_getindex(x, outer...)
+    entry(e) = _julia_index(Val(:value), e, inner...)
+    outer isa Tuple{Vararg{Integer}} ? entry(entries) : map(entry, entries)
+end
+# The axis index `d` of `n` runs along: one of `x`, or one of its entries.
+_julia_index_axis(x, ::Val{d}, ::Val) where {d} = axes(x, d)
+_julia_index_axis(x::AbstractArray{<:AbstractArray,D}, ::Val{d}, ::Val{n}) where {D,d,n} =
+    d > D ? _julia_index_axis(first(x), Val(d - D), Val(n - D)) : axes(x, d)
 const _JuliaStaticValue = Union{StaticArrays.StaticArray,
     LinearAlgebra.AdjOrTrans{<:Any,<:StaticArrays.StaticVector}}
 _julia_repeat_static(x::_JuliaStaticValue, sizes::_JuliaStaticSizes, ::_JuliaStaticSize{k}, stack) where {k} =
@@ -1146,16 +1163,17 @@ _julia_slice_fits(x, I::Tuple) =
     prod(map(_julia_slice_count, _julia_slice_axes(x, I), I)) <= _JULIA_STATIC_LENGTH
 _julia_getindex(x, I::Vararg{Any,N}) where {N} =
     _julia_slice_fits(x, I) ? x[I...] : x[map(_julia_dense_index, I)...]
+_julia_getindex(x, I::Vararg{Integer,N}) where {N} = x[I...]
 # `end` and `begin` in such an index, for its `n` indices: a static size along
 # a static axis, so that `x[2:end]` of a static `x` is static too.
 _julia_static_lastindex(x::StaticArrays.StaticArray, ::Val, ::Val{1}) = _julia_static_length(x)
 _julia_static_lastindex(x, ::Val, ::Val{1}) = lastindex(x)
-_julia_static_lastindex(x, ::Val{d}, ::Val) where {d} = _julia_axis_last(axes(x, d))
+_julia_static_lastindex(x, d::Val, n::Val) = _julia_axis_last(_julia_index_axis(x, d, n))
 _julia_axis_last(axis::_JuliaStaticSize) = axis
 _julia_axis_last(axis) = last(axis)
 _julia_static_firstindex(::StaticArrays.StaticArray, ::Val, ::Val{1}) = _JuliaStaticSize{1}()
 _julia_static_firstindex(x, ::Val, ::Val{1}) = firstindex(x)
-_julia_static_firstindex(x, ::Val{d}, ::Val) where {d} = _julia_axis_first(axes(x, d))
+_julia_static_firstindex(x, d::Val, n::Val) = _julia_axis_first(_julia_index_axis(x, d, n))
 _julia_axis_first(::_JuliaStaticSize) = _JuliaStaticSize{1}()
 _julia_axis_first(axis) = first(axis)
 
@@ -1586,25 +1604,49 @@ _deffun_julia_alloc_type(::Type{T}, dims::Tuple) where {T} = Array{T}(undef, map
 # Writes in a `@juliacompat` body. The lowering rebinds the written local to
 # the result (`P = _deffun_julia_setindex!!(P, v, i, j)` for `P[i, j] = v`): a
 # static array is rebuilt with the new entries, without allocating, and any
-# other array is written in place and returned, as before.
-_deffun_julia_setindex!!(A, v, I::Vararg{Any,N}) where {N} = (setindex!(A, v, I...); A)
-_deffun_julia_setindex!!(A::StaticArrays.SArray, v, I::Vararg{Integer,N}) where {N} = Base.setindex(A, v, I...)
-_deffun_julia_setindex!!(A::StaticArrays.SArray, v, I::Vararg{Any,N}) where {N} =
+# other array is written in place and returned, as before. More indices than
+# `A` has dimensions reach into its entries, as in a read (`_julia_index`): the
+# entry is written the same way, and stored again.
+_deffun_julia_setindex!!(A, v, I::Vararg{Any,N}) where {N} =
+    _julia_through_entries(A, Val(N)) ? _deffun_julia_set_entries!!(A, v, I) : _deffun_julia_store!!(A, v, I...)
+_deffun_julia_store!!(A, v, I::Vararg{Any,N}) where {N} = (setindex!(A, v, I...); A)
+_deffun_julia_store!!(A::StaticArrays.SArray, v, I::Vararg{Integer,N}) where {N} = Base.setindex(A, v, I...)
+_deffun_julia_store!!(A::StaticArrays.SArray, v, I::Vararg{Any,N}) where {N} =
     _julia_static_update(M -> setindex!(M, v, I...), A)
+function _deffun_julia_set_entries!!(A, v, I::Tuple)
+    outer, inner = _julia_split_indices(A, I)
+    outer isa Tuple{Vararg{Integer}} &&
+        return _deffun_julia_store!!(A, _deffun_julia_setindex!!(A[outer...], v, inner...), outer...)
+    places = CartesianIndices(A)[outer...]
+    size(v) == size(places) || throw(DimensionMismatch(
+        "a value of size $(size(v)) is assigned to $(size(places)) entries of an array"))
+    for (place, value) in zip(places, v)
+        A = _deffun_julia_store!!(A, _deffun_julia_setindex!!(A[place], value, inner...), Tuple(place)...)
+    end
+    A
+end
 _deffun_julia_dotassign!!(A, src) = (A .= src; A)
 _deffun_julia_dotassign!!(A::StaticArrays.SArray, src) = convert(typeof(A), Base.broadcast(_julia_second, A, src))
-_deffun_julia_dotsetindex!!(A, src, I::Vararg{Any,N}) where {N} = (Base.dotview(A, I...) .= src; A)
-_deffun_julia_dotsetindex!!(A::StaticArrays.SArray, src, I::Vararg{Any,N}) where {N} =
+_deffun_julia_dotsetindex!!(A, src, I::Vararg{Any,N}) where {N} =
+    _julia_through_entries(A, Val(N)) ? _deffun_julia_dotset_entry!!(A, src, I) : _deffun_julia_dotstore!!(A, src, I...)
+_deffun_julia_dotstore!!(A, src, I::Vararg{Any,N}) where {N} = (Base.dotview(A, I...) .= src; A)
+_deffun_julia_dotstore!!(A::StaticArrays.SArray, src, I::Vararg{Any,N}) where {N} =
     _julia_static_update(M -> (Base.dotview(M, I...) .= src), A)
+function _deffun_julia_dotset_entry!!(A, src, I::Tuple)
+    outer, inner = _julia_split_indices(A, I)
+    outer isa Tuple{Vararg{Integer}} || throw(ArgumentError(
+        "`.=` into several entries of an array of vectors is not supported; write each entry in a loop"))
+    _deffun_julia_store!!(A, _deffun_julia_dotsetindex!!(A[outer...], src, inner...), outer...)
+end
 _julia_second(_, x) = x
 # A row of a static vector is written through its entries (linear indices), and
 # stays a row.
-_deffun_julia_setindex!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, v, i) =
-    transpose(_deffun_julia_setindex!!(parent(A), v, i))
+_deffun_julia_store!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, v, i) =
+    transpose(_deffun_julia_store!!(parent(A), v, i))
 _deffun_julia_dotassign!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, src) =
     transpose(_deffun_julia_dotassign!!(parent(A), _julia_row_entries(src)))
-_deffun_julia_dotsetindex!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, src, i) =
-    transpose(_deffun_julia_dotsetindex!!(parent(A), _julia_row_entries(src), i))
+_deffun_julia_dotstore!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, src, i) =
+    transpose(_deffun_julia_dotstore!!(parent(A), _julia_row_entries(src), i))
 function _julia_static_update(write!, A::StaticArrays.SArray)
     M = StaticArrays.MArray(A)
     write!(M)
@@ -2609,18 +2651,15 @@ begin
     # An index of `base` that a rewritten write no longer reads inside its
     # brackets: a bare `:` is `Colon()`, and `begin`/`end` are the bounds of
     # `base` (an inner index keeps its own), as Julia lowers them.
-    _deffun_julia_index(x, base, d, n) = x === :(:) ? :($(Base.Colon)()) : _deffun_julia_index_bounds(x, base, d, n)
-    _deffun_julia_index_bounds(x, base, d, n) =
-        x === :end ? (n == 1 ? :($Base.lastindex($base)) : :($Base.lastindex($base, $d))) :
-        x === :begin ? (n == 1 ? :($Base.firstindex($base)) : :($Base.firstindex($base, $d))) : x
-    _deffun_julia_index_bounds(x::Expr, base, d, n) = x.head === :ref ? x :
-        Expr(x.head, map(a -> _deffun_julia_index_bounds(a, base, d, n), x.args)...)
+    _deffun_julia_index(x, base, d, n) = x === :(:) ? :($(Base.Colon)()) : _deffun_julia_slice_bounds(x, base, d, n)
     # A static slice (`_julia_getindex`): a read `x[i...]` with a range index
-    # `a:b`, of a local, an argument or a computed value, with plain indices.
+    # `a:b`, of a local, an argument or a computed value, with plain indices. So is
+    # a read with several indices, which may reach into the entries of an array
+    # (`_julia_index_entries`), unless its base is known to hold numbers.
     _deffun_julia_range(x) = Meta.isexpr(x, :call) && length(x.args) == 3 && x.args[1] === :(:)
     _deffun_julia_static_slice(x::Expr, static) = !isnothing(static) && x.head === :ref &&
         length(x.args) >= 2 && (any(i -> _deffun_julia_range(i) || i === :(:), x.args[2:end]) ||
-            x.args[1] in static.oriented) &&
+            x.args[1] in static.oriented || length(x.args) >= 3 && !(x.args[1] in static.numeric)) &&
         _deffun_julia_plain_args(x.args[2:end]) &&
         (!(x.args[1] isa Symbol) || x.args[1] in static.locals)
     # `end` and `begin` in its indices, which no longer sit in brackets: the
@@ -2703,6 +2742,9 @@ begin
         size(a) = isnothing(static) ? recur(a) : _deffun_julia_size(a, locals, def_mod, fname, promote_args, static)
         # A written local in the static lowering (`_deffun_julia_setindex!!`).
         rebinds(base) = !isnothing(static) && base isa Symbol && base in static.locals && !(base in static.captured)
+        # A write with several indices, which may reach into an entry.
+        reaches(lhs) = !isnothing(static) && lhs.args[1] isa Symbol && lhs.args[1] in static.locals &&
+            length(lhs.args) >= 3 && !(lhs.args[1] in static.numeric)
         # A local a closure reads holds a mutable copy of a static value.
         mutable_rhs(name, rhs) = !isnothing(static) && name in static.captured ?
             :($stan._deffun_julia_mutable($rhs)) : rhs
@@ -2738,7 +2780,8 @@ begin
             length(x.args) == 3 && (value = Expr(:call, x.args[3].value, name, value))
             return :($name = $stan._deffun_julia_rebind($name, $value, $(QuoteNode(name)), $(QuoteNode(fname))))
         elseif (x.head === :(=) || !isnothing(update_op)) && Meta.isexpr(x.args[1], :ref) &&
-                rebinds(x.args[1].args[1]) && _deffun_julia_plain_args(x.args[1].args[2:end])
+                (rebinds(x.args[1].args[1]) || reaches(x.args[1])) &&
+                _deffun_julia_plain_args(x.args[1].args[2:end])
             base, indices = x.args[1].args[1], x.args[1].args[2:end]
             n = length(indices)
             temps = [gensym(:index) for _ in indices]
@@ -2748,19 +2791,21 @@ begin
                         for (d, (t, i)) in enumerate(zip(temps, indices))]
             # Julia's own lowering of `a[i] op= v`: `op` as the definition
             # module binds it.
-            push!(stmts, :($value = $(isnothing(update_op) ? rhs :
-                Expr(:call, update_op, :($base[$(temps...)]), rhs))))
-            push!(stmts, :($base = $stan._deffun_julia_setindex!!($base, $value, $(temps...))))
+            old = reaches(x.args[1]) ? :($stan._julia_index($Val{:value}(), $base, $(temps...))) : :($base[$(temps...)])
+            push!(stmts, :($value = $(isnothing(update_op) ? rhs : Expr(:call, update_op, old, rhs))))
+            write = :($stan._deffun_julia_setindex!!($base, $value, $(temps...)))
+            push!(stmts, rebinds(base) ? :($base = $write) : write)
             push!(stmts, value)
             return Expr(:block, stmts...)
         elseif x.head === :.= && rebinds(x.args[1])
             return :($(x.args[1]) = $stan._deffun_julia_dotassign!!($(x.args[1]), $(recur(x.args[2]))))
-        elseif x.head === :.= && Meta.isexpr(x.args[1], :ref) && rebinds(x.args[1].args[1]) &&
+        elseif x.head === :.= && Meta.isexpr(x.args[1], :ref) && (rebinds(x.args[1].args[1]) || reaches(x.args[1])) &&
                 _deffun_julia_plain_args(x.args[1].args[2:end])
             base, indices = x.args[1].args[1], x.args[1].args[2:end]
             n = length(indices)
             indices = [recur(_deffun_julia_index(i, base, d, n)) for (d, i) in enumerate(indices)]
-            return :($base = $stan._deffun_julia_dotsetindex!!($base, $(recur(x.args[2])), $(indices...)))
+            write = :($stan._deffun_julia_dotsetindex!!($base, $(recur(x.args[2])), $(indices...)))
+            return rebinds(base) ? :($base = $write) : write
         elseif x.head === :vect && !isnothing(static) && !isempty(x.args) && _deffun_julia_plain_args(x.args)
             return :($stan._deffun_julia_vect($(map(recur, x.args)...)))
         elseif !isnothing(static) && x.head === :__deffun_julia_bound__
@@ -2885,17 +2930,19 @@ begin
         counts
     end
     # The local that `out[i] = v` or `out[i][j] = v` writes into, and all locals of
-    # which an entry is itself written in place (`out[i][j] = v`, `out[i] .= v`).
+    # which an entry is itself written in place (`out[i][j] = v`, `out[i, j] = v`,
+    # `out[i] .= v`). `numeric` holds the names known to hold numbers.
     _deffun_julia_write_root(x) = Meta.isexpr(x, :ref) ? _deffun_julia_write_root(x.args[1]) : x
-    _deffun_julia_entry_writes!(out, x) = out
-    _deffun_julia_entry_writes!(out, x::Expr) = begin
+    _deffun_julia_entry_writes!(out, x, numeric) = out
+    _deffun_julia_entry_writes!(out, x::Expr, numeric) = begin
         if x.head === :.= || x.head === :(=) || !isnothing(_deffun_julia_update_op(x.head))
             lhs = x.args[1]
             root = _deffun_julia_write_root(lhs)
             Meta.isexpr(lhs, :ref) && root isa Symbol &&
-                (x.head === :.= || Meta.isexpr(lhs.args[1], :ref)) && push!(out, root)
+                (x.head === :.= || Meta.isexpr(lhs.args[1], :ref) || length(lhs.args) >= 3 && !(root in numeric)) &&
+                push!(out, root)
         end
-        foreach(a -> _deffun_julia_entry_writes!(out, a), x.args)
+        foreach(a -> _deffun_julia_entry_writes!(out, a, numeric), x.args)
         out
     end
     # Marks the assignments whose value must not share memory with a name it reads
@@ -2905,15 +2952,18 @@ begin
     # one is written. A local in `entries` has its entries written in place, so
     # they share no memory with each other either (`_deffun_julia_own_entries`).
     # The fill of a destination method is its own memory already
-    # (`_julia_into_owned`).
+    # (`_julia_into_owned`), but `rep_array(x, n)` of a vector holds `x` there too.
     _deffun_julia_mark_owned(x, written, entries) = x
     _deffun_julia_mark_owned(x::Expr, written, entries) = begin
         recur(a) = _deffun_julia_mark_owned(a, written, entries)
         x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
         x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
-        x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where)) &&
-            !Meta.isexpr(x.args[2], :__deffun_julia_into__) || return Expr(x.head, map(recur, x.args)...)
+        x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where)) || return Expr(x.head, map(recur, x.args)...)
         lhs, rhs = x.args
+        if Meta.isexpr(rhs, :__deffun_julia_into__)
+            (Meta.isexpr(lhs, :(::)) ? lhs.args[1] : lhs) in entries || return x
+            return Expr(:(=), lhs, Expr(:__deffun_julia_own__, rhs, :_deffun_julia_own_entries))
+        end
         if Meta.isexpr(lhs, :ref)
             names = _deffun_julia_value_names!(Symbol[], rhs)
             lhs.args[1] isa Symbol && !isempty(names) &&
@@ -3112,7 +3162,9 @@ begin
     end
     # Names the signature or the body declares (`x::T`) by the kind of their
     # type: rows and matrices, whose reads `_julia_index` orients, and
-    # two-dimensional arrays, whose row slices are arrays.
+    # two-dimensional arrays, whose row slices are arrays. `numeric` names are
+    # arrays of numbers for certain, also as `rep_matrix` fills them, so that
+    # several indices never reach into an entry.
     _deffun_julia_declared!(out, x) = out
     _deffun_julia_declared!(out, x::Expr) = begin
         if x.head === :(::) && length(x.args) == 2 && x.args[1] isa Symbol
@@ -3122,6 +3174,9 @@ begin
             elseif ct in (:real, :int, :anything) && length(dims) >= 2
                 push!(out.arrays, x.args[1])
             end
+            (ct in (:real, :int) || ct isa Symbol && _julia_matrix_type(ct)) && push!(out.numeric, x.args[1])
+        elseif x.head === :(=) && x.args[1] isa Symbol && Meta.isexpr(x.args[2], :call) && x.args[2].args[1] === :rep_matrix
+            push!(out.numeric, x.args[1])
         end
         x.head in (:->, :function, :do) || foreach(a -> _deffun_julia_declared!(out, a), x.args)
         out
@@ -3272,7 +3327,10 @@ begin
         # twin, so `n_states(x)::int = 3` sizes `rep_vector(0., n_states(x))`.
         counts, written = Dict{Symbol,Int}(), Set{Symbol}()
         _deffun_julia_bindings!(counts, written, julia_source_body)
-        entries = _deffun_julia_entry_writes!(Set{Symbol}(), julia_source_body)
+        declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}(), numeric=Set{Symbol}())
+        foreach(a -> _deffun_julia_declared!(declared, a), flat_args)
+        _deffun_julia_declared!(declared, julia_source_body)
+        entries = _deffun_julia_entry_writes!(Set{Symbol}(), julia_source_body, declared.numeric)
         # A size twin needs plain positional arguments; an anonymous one, as
         # in `n_states(::typeof(system))::int = 3`, is fine.
         twin_body = isnothing(params) && rv === :int &&
@@ -3296,9 +3354,6 @@ begin
         end
         sizes = Dict{Symbol,Symbol}(name => Symbol("##size#", name) for name in uses
             if haskey(top, name) || (haskey(dim_origin, name) && !haskey(counts, name)))
-        declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}())
-        foreach(a -> _deffun_julia_declared!(declared, a), flat_args)
-        _deffun_julia_declared!(declared, julia_source_body)
         static = (; sizes, locals=union(locals, keys(counts)),
             captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), julia_source_body)),
             declared...)
