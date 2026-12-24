@@ -405,16 +405,50 @@ end
 _is_partly_missing_vec(v) = false
 _is_partly_missing_vec(v::AbstractVector{T}) where {T>:Missing} = any(ismissing, v)
 
-# Distributions that couple all elements of their outcome vector (off-diagonal
-# covariance means obs and mis entries cannot be independently conditioned).
-# A partly-missing LHS with any of these is an error.
-_joint_dist_names() = Set{Symbol}([
-    :multi_normal, :multi_normal_prec, :multi_normal_cholesky,
-    :multi_gp, :multi_gp_cholesky,
-    :multi_student_t, :multi_student_t_cholesky,
-    :wishart, :inv_wishart, :wishart_cholesky, :inv_wishart_cholesky,
-    :lkj_corr, :lkj_corr_cholesky, :gaussian_dlm_obs,
-])
+# The observed and the missing entries of a partly missing outcome each get the
+# family's density of their own, which is the model only if the family treats the
+# entries as independent given its arguments. A built-in family does if its
+# pointwise companion applies the density of one entry (`_elementwise_pointwise`),
+# and so do the ones named here, which have no such companion; a user's family does
+# if it defines that density (`_check_split_outcome`).
+_independent_entries(family) =
+    family in (builtin.truncated_normal, builtin.truncated_student_t, builtin.beta_proportion,
+        builtin.wiener, builtin.flat, builtin.dummy) ||
+    _elementwise_pointwise(likelihood_expr(family))
+_joint_outcome_error(name, family) = error(
+    "Partly-missing vector `$(name) ~ $(family)(...)`: inherently-joint distributions " *
+    "cannot be element-wise imputed, because the observed and the missing entries depend " *
+    "on each other. Use a conditional-normal formula or an explicit obs/mis split instead."
+)
+# The split outcome `y_obs` carries `split_outcome`, the author's name and family.
+# By the time it is sampled its arguments have types, so a user's family can be asked
+# for the density of one entry. A combinator is as independent as its base family.
+_split_base_call(rhs::CanonicalExpr) = begin
+    spec = _distribution_hof(head(rhs))
+    isnothing(spec) ? rhs : _split_base_call(CanonicalExpr(
+        _family_function(rhs.args[spec.family_arg]), rhs.args[_hof_trailing_arg(spec):end]...))
+end
+_check_split_outcome(lhs, rhs::CanonicalExpr; info) = begin
+    outcome = get(type(lhs).info, :split_outcome, nothing)
+    outcome === nothing && return
+    call = _split_base_call(rhs)
+    family = head(call)
+    if _builtin_family(family)
+        _independent_entries(family) || _joint_outcome_error(outcome.name, outcome.family)
+        return
+    end
+    entry(a) = stan_ndim(a) == 0 ? a : forward!(CanonicalExpr(:getindex, a, 1); info)
+    density = lpxf_expr(family)
+    _defines(density, map(entry, (lhs, call.args...)), false; info) && return
+    label = density isa Function ? nameof(density) : "its density"
+    error(
+        "Partly-missing vector `$(outcome.name) ~ $(outcome.family)(...)`: the observed and the " *
+        "missing entries would each get this density of their own, which is this model only if " *
+        "the entries are independent given the arguments, and the family has no density of one " *
+        "entry. If they are independent, define `$(label)(y::real, …)`. If they depend on each " *
+        "other, write a series as an observed `@scan`, or split the outcome explicitly."
+    )
+end
 
 # Scan `data` for partly-missing vectors.  For each one found:
 #   - validate continuous element type
@@ -470,12 +504,12 @@ end
 # `y ~ dist(args...)` where `y` is in `missing_vars` with a 3-statement
 # expansion: typed-LHS parameter ~, data ~ for obs likelihood, assembly.
 # Hoists compound dist args into temporaries to avoid double-eval.
-_expand_missing_stmts(body::Expr, missing_vars) = begin
+_expand_missing_stmts(body::Expr, missing_vars; info) = begin
     @assert body.head == :block
     new_args = Any[]
     seen = Set{Symbol}()
     for arg in body.args
-        replacement = _try_expand_missing_stmt(arg, missing_vars, seen)
+        replacement = _try_expand_missing_stmt(arg, missing_vars, seen; info)
         if replacement !== nothing
             append!(new_args, replacement)
         else
@@ -493,7 +527,7 @@ _expand_missing_stmts(body::Expr, missing_vars) = begin
     Expr(:block, new_args...)
 end
 
-_try_expand_missing_stmt(arg, missing_vars, seen) = begin
+_try_expand_missing_stmt(arg, missing_vars, seen; info) = begin
     # Match: Expr(:call, :~, name::Symbol, Expr(:call, dist_fn, dist_args...))
     _is_tilde_stmt(arg) || return nothing
     name = arg.args[2]
@@ -501,12 +535,12 @@ _try_expand_missing_stmt(arg, missing_vars, seen) = begin
     dist_call = arg.args[3]
     Meta.isexpr(dist_call, :call) || return nothing
     dist_fn = dist_call.args[1]
-    dist_fn in _joint_dist_names() && error(
-        "Partly-missing vector `$(name) ~ $(dist_fn)(...)`: inherently-joint " *
-        "distributions cannot be element-wise imputed — obs and mis entries are " *
-        "coupled through the off-diagonal covariance. Use a conditional-normal " *
-        "formula or an explicit obs/mis split instead."
-    )
+    # A built-in joint family is refused here, before its arguments are split.
+    family = _syntax_name(dist_fn)
+    if family isa Symbol && _is_builtin_name(family)
+        f = getproperty(builtin, family)
+        _sampling_family(f) && !_independent_entries(f) && _joint_outcome_error(name, dist_fn)
+    end
     name in seen && error(
         "Partly-missing vector `$(name)` appears as the LHS of more than one `~` " *
         "statement. Auto-imputation requires exactly one sampling statement per " *
@@ -519,6 +553,7 @@ _try_expand_missing_stmt(arg, missing_vars, seen) = begin
     ii_obs    = Symbol(name, :_ii_obs)
     ii_mis    = Symbol(name, :_ii_mis)
     mis_n     = Symbol(name, :_ii_mis_n)
+    info[obs_sym] = remake(info[obs_sym]; split_outcome=(; name, family=string(dist_fn)))
     # Hoist compound args (non-Symbol) so each is evaluated once, not twice.
     hoisted_stmts = Any[]
     final_args    = Any[]
@@ -668,7 +703,7 @@ _prepare_model_body(x::SlicModel, info) = begin
     _reject_observed_definitions(_block_statements(raw_body), "model";
         allow_computed=true)
     _check_declared_brackets(raw_body)
-    raw_body = isempty(missing_vars) ? raw_body : _expand_missing_stmts(raw_body, missing_vars)
+    raw_body = isempty(missing_vars) ? raw_body : _expand_missing_stmts(raw_body, missing_vars; info)
     raw_body = isempty(series) ? raw_body : _missing_series_prelude(raw_body, series; info)
     body = canonical(raw_body)
     _reject_model_control_flow(body)

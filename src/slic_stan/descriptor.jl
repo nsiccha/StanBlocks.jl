@@ -750,7 +750,7 @@ _td_writes!(acc, x::Union{BlockExpr,DocumentExpr,IfExpr,ElseIfExpr,WhileExpr}) =
 _td_writes!(acc, x::AbstractVector) = (foreach(a -> _td_writes!(acc, a), x); acc)
 # The iteration spec `i = lo:hi` binds the loop index, which is not a write.
 _td_writes!(acc, x::ForExpr) = _td_writes!(acc, x.args[2])
-_td_writes!(acc, x::Union{DeclExpr,CanonicalExprV{:(=)}}) = _td_written_base!(acc, x.args[1])
+_td_writes!(acc, x::Union{DeclExpr,CanonicalExprV{:(=)},UpdatingExpr}) = _td_written_base!(acc, x.args[1])
 _td_written_base!(acc, x) = acc
 _td_written_base!(acc, x::StanExpr) = _td_written_base!(acc, expr(x))
 _td_written_base!(acc, x::Symbol) = push!(acc, x)
@@ -808,17 +808,19 @@ end
 # program order, that write them: every statement that writes one of them, and
 # every name such a statement writes. A size loop that fills `p__pl_rows`,
 # `p__pl_cols` and `p__pl_len` runs once, with their three declarations, and
-# binds all three (snag `stan-descriptor-00d25ad7`).
+# binds all three (snag `stan-descriptor-00d25ad7`). A name that one of these
+# statements reads and a later statement writes runs with them too: the read takes
+# the value of that moment (`early = acc; acc += 1`), not the final one.
 _td_unit(scope, name::Symbol) = begin
     targets, indices, queue = Symbol[name], Set{Int}(), Symbol[name]
+    include!(w) = w in targets || (push!(targets, w); push!(queue, w))
     while !isempty(queue)
         for i in get(scope.writers, pop!(queue), ())
             i in indices && continue
             push!(indices, i)
-            for w in scope.statements[i].writes
-                w in targets && continue
-                push!(targets, w)
-                push!(queue, w)
+            foreach(include!, scope.statements[i].writes)
+            for r in _plate_layout_names!(Set{Symbol}(), scope.statements[i].statement)
+                any(>(i), get(scope.writers, r, ())) && include!(r)
             end
         end
     end
@@ -879,8 +881,14 @@ _td_run!(scope, env, job, x::DeclExpr) = begin
     env[name] = center_type(target) <: types.int ? fill(typemin(Int), dims) : fill(NaN, dims)
     nothing
 end
-_td_run!(scope, env, job, x::CanonicalExprV{:(=)}) =
+_td_run!(scope, env, job, x::Union{CanonicalExprV{:(=)},CanonicalExprV{:(.=)}}) =
     _td_assign!(scope, env, job, x.args[1], _td_value(scope, env, x.args[2]))
+# `x += v` is `x = x + v`, evaluated as the descriptor evaluates that call. An
+# inlined helper's locals are updated at the top of transformed data.
+for (f, op) in ((:+=, +), (:-=, -), (:*=, *), (:/=, /))
+    @eval _td_run!(scope, env, job, x::CanonicalExprV{$(QuoteNode(f))}) =
+        _td_assign!(scope, env, job, x.args[1], _td_value(scope, env, CanonicalExpr($op, x.args...)))
+end
 _td_run!(scope, env, job, x) = error(
     "stan_descriptor: cannot evaluate transformed-data `", job.name, "`: it is written by a `",
     x isa CanonicalExpr ? head(x) : typeof(x), "` statement, which the descriptor cannot run.",

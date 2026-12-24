@@ -220,6 +220,7 @@ _missing_scan_rewrite(label, partly, replayed, obs_ref, obs_lhs, refs!, flatten;
         end
         e.head === :call && return Expr(:call, e.args[1], Any[mapref(a, f, local_name) for a in e.args[2:end]]...)
         e.head === :kw && return Expr(:kw, e.args[1], mapref(e.args[2], f, local_name))
+        _is_dotted_call(e) && return Expr(:., e.args[1], mapref(e.args[2], f, local_name))
         e.head === :. && return Expr(:., mapref(e.args[1], f, local_name), e.args[2:end]...)
         Expr(e.head, Any[mapref(a, f, local_name) for a in e.args]...)
     end

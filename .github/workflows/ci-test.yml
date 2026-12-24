@@ -1,0 +1,49 @@
+name: Test a commit
+
+# The full suite on one commit, before it lands. Started by a push to a temporary
+# `ci/…` branch; `test.yml` tests the development branches on every platform.
+on:
+  push:
+    branches: ['ci/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.group }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # `test/items.jl` has two groups of its own, split by a tag. A number is a
+        # remainder: every other test file falls into exactly one of the eight.
+        group: [items-bridgestan, items-other, '0', '1', '2', '3', '4', '5', '6', '7']
+    env:
+      GROUP: ${{ matrix.group }}
+    # No caches: one saved on a temporary branch is never restored, and it would
+    # push the caches of the development branches out of the repository's quota.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.10'
+      - name: Instantiate test environment
+        run: |
+          julia --project=test test/ci_instantiate.jl
+          julia --project=test -e 'using Pkg; Pkg.precompile()'
+      - name: Download BridgeStan
+        run: julia --project=test -e 'using BridgeStan; path = BridgeStan.get_bridgestan_path(; download=true); stanc = joinpath(path, "bin", "stanc"); isfile(stanc) || run(`make -C $path bin/stanc`); isfile(stanc) || error("BridgeStan setup has no stanc binary at $stanc"); open(ENV["GITHUB_ENV"], "a") do io; println(io, "BRIDGESTAN=", path); println(io, "STANC_PATH=", stanc); end; println(path)'
+      - name: Run this group's tests
+        run: |
+          case "$GROUP" in
+            items-bridgestan) selection=(--file=test/items.jl --tag=bridgestan) ;;
+            items-other) selection=(--file=test/items.jl --skip-tag=bridgestan) ;;
+            [0-7]) mapfile -t selection < <(grep -l '@testitem' test/*.jl | grep -vx 'test/items.jl' |
+                     LC_ALL=C sort | awk -v group="$GROUP" 'NR % 8 == group { print "--file=" $0 }') ;;
+            *) echo "unknown group $GROUP" >&2; exit 1 ;;
+          esac
+          [ "${#selection[@]}" -gt 0 ] || { echo "group $GROUP has no tests" >&2; exit 1; }
+          printf '%s\n' "${selection[@]}"
+          julia --project=test test/runtests.jl "${selection[@]}"

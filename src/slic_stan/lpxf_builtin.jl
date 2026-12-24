@@ -364,6 +364,7 @@ validate_sampling_rhs(lhs, rhs::StanExpr{<:CanonicalExpr}; info) = begin
     _check_restricted_lhs(lhs, canonical; unbound)
     spec = _distribution_hof(head(canonical))
     isnothing(spec) || _validate_distribution_hof(spec, lhs, canonical; unbound)
+    _check_split_outcome(lhs, canonical; info)
     _check_matrix_variate_args(lhs, canonical)
     nothing
 end
@@ -855,6 +856,14 @@ logcdf_expr(::typeof(builtin.skew_normal)) = builtin.skew_normal_lcdf_stable
 logccdf_expr(::typeof(builtin.skew_normal)) = builtin.skew_normal_lccdf_stable
 logcdf_expr(::typeof(builtin.exp_mod_normal)) = builtin.exp_mod_normal_lcdf_stable
 logccdf_expr(::typeof(builtin.exp_mod_normal)) = builtin.exp_mod_normal_lccdf_stable
+# Stan's CDFs and CCDFs of these families lose a small tail, and those of the
+# incomplete-beta ones have NaN or wrong gradients in the shapes; the builtin.jl
+# versions evaluate each tail itself. snag truncated-rng-re-bd555cae.
+for family in (:neg_binomial_2, :neg_binomial, :binomial, :beta, :beta_proportion,
+               :cauchy, :logistic, :gumbel, :frechet)
+    @eval logcdf_expr(::typeof(builtin.$family)) = builtin.$(Symbol(family, :_lcdf_precise))
+    @eval logccdf_expr(::typeof(builtin.$family)) = builtin.$(Symbol(family, :_lccdf_precise))
+end
 
 # `interval_logmass(family, lo, hi, args...)` is the log mass of (lo, hi], the
 # `interval_censored` likelihood. A family with its own interval builtin (which
@@ -875,27 +884,39 @@ expand_inline_or_trace(
 end
 
 # The truncated draws' inversion (`*_conditioning_inverse_rng`, builtin.jl) reads
-# a family's upper tail through `conditioning_logccdf`: the most precise log
-# CCDF it has. Stan Math's `neg_binomial`, `neg_binomial_2` and `binomial` CCDFs
-# lose the tail below ~1e-16 of mass, so these three take their `_lccdf_precise`
-# builtins; any other family its `_lccdf` companion. A custom family needs only
-# `_lcdf` for a two-sided `truncated`, and without `_lccdf` gets `log1m_exp` of
+# a family's upper tail through `conditioning_logccdf`, and so does a two-sided
+# truncated density: the family's log CCDF (`logccdf_expr`). A custom family needs
+# only `_lcdf` for a two-sided `truncated`, and without `_lccdf` gets `log1m_exp` of
 # its log CDF, as precise as the CDF scale allows. snag truncated-rng-re-bd555cae.
-_precise_logccdf(family) = _has_logccdf(family) ? logccdf_expr(family) : nothing
-_precise_logccdf(::typeof(builtin.neg_binomial_2)) = builtin.neg_binomial_2_lccdf_precise
-_precise_logccdf(::typeof(builtin.neg_binomial)) = builtin.neg_binomial_lccdf_precise
-_precise_logccdf(::typeof(builtin.binomial)) = builtin.binomial_lccdf_precise
 expand_inline_or_trace(
     x::CanonicalExpr{typeof(builtin.conditioning_logccdf),<:Tuple{<:StanExpr2{<:types.func},Vararg{Any}}};
     info,
 ) = begin
     family = _family_function(x.args[1])
     rest = x.args[2:end]
-    precise = _precise_logccdf(family)
-    isnothing(precise) || return forward!(CanonicalExpr(precise, rest...); info)
+    _has_logccdf(family) && return forward!(CanonicalExpr(logccdf_expr(family), rest...); info)
     forward!(CanonicalExpr(builtin.log1m_exp,
         forward!(CanonicalExpr(logcdf_expr(family), rest...); info)); info)
 end
+# `tails` of a two-sided truncated density (`conditioning_log_mass_scaled`): a
+# built-in family has an accurate CCDF and one mode, except the periodic
+# `von_mises`. A custom family promises neither.
+_conditioning_tails(family) = _builtin_family(family) && family !== builtin.von_mises
+expand_inline_or_trace(
+    x::CanonicalExpr{typeof(builtin.conditioning_log_mass),<:Tuple{<:StanExpr2{<:types.func},Vararg{Any}}};
+    info,
+) = forward!(CanonicalExpr(builtin.conditioning_log_mass_scaled, x.args[1],
+    Int(_conditioning_tails(_family_function(x.args[1]))), x.args[2:end]...); info)
+# Where a truncated density has no upper tail left: the end of the family's
+# support. A binomial's is its number of trials, past which Stan's density throws.
+# Stan's `von_mises` CDF starts at -pi, not at the start of the support.
+_range_end(x::CanonicalExpr) = get(autokwargs(x), :upper, CanonicalExpr(builtin.positive_infinity))
+_range_end(x::CanonicalExpr{<:Union{typeof.((builtin.binomial, builtin.binomial_logit, builtin.beta_binomial))...}}) = x.args[1]
+_range_end(::CanonicalExpr{typeof(builtin.von_mises)}) = CanonicalExpr(builtin.positive_infinity)
+expand_inline_or_trace(
+    x::CanonicalExpr{typeof(builtin.conditioning_range_end),<:Tuple{<:StanExpr2{<:types.func},Vararg{Any}}};
+    info,
+) = forward!(_range_end(CanonicalExpr(_family_function(x.args[1]), x.args[2:end]...)); info)
 # A family's implied support (its `autokwargs`), where a one-sided real inversion
 # stops widening its bracket: past it Stan's CDFs of bounded families throw.
 # Unbounded sides are infinite.

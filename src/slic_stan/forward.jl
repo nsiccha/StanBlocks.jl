@@ -5094,10 +5094,11 @@ _plate_is_invariant(x, varying) =
 # A random draw is never cell-invariant, whatever its arguments read: lifting
 # `normal_rng(mu0, 1.0)` out of the loop would turn one independent draw per cell
 # into a single shared draw (snag `rng-draw-read-by-9ad81a23`). Deterministic
-# arguments of the draw remain eligible on their own.
+# arguments of the draw remain eligible on their own. So is a dotted draw
+# `normal_rng.(mu, s)`, and a draw passed to an element loop (`jbroadcasted(normal_rng, …)`).
 _plate_mentions_rng(_) = false
 _plate_mentions_rng(x::Expr) =
-    (x.head === :call && _is_rng_callee(x.args[1])) || any(_plate_mentions_rng, x.args)
+    ((x.head === :call || _is_dotted_call(x)) && any(_is_rng_callee, x.args)) || any(_plate_mentions_rng, x.args)
 
 # Only a CALL with at least one binding-mentioning argument is worth lifting: a
 # bare symbol or literal costs nothing per cell, an index into a shared value
@@ -6933,7 +6934,7 @@ _value_syms!(acc, x::Expr) = begin
     elseif x.head === :kw
         _value_syms!(acc, x.args[2])
     elseif x.head === :.
-        _value_syms!(acc, x.args[1])
+        _value_syms!(acc, _is_dotted_call(x) ? x.args[2] : x.args[1])
     else
         foreach(a -> _value_syms!(acc, a), x.args)
     end
@@ -7163,6 +7164,7 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
         o !== nothing && o.name in carried && return gen_ref((; o..., step=replay(o.step)))
         e.head === :call && return Expr(:call, e.args[1], Any[replay(a) for a in e.args[2:end]]...)
         e.head === :kw && return Expr(:kw, e.args[1], replay(e.args[2]))
+        _is_dotted_call(e) && return Expr(:., e.args[1], replay(e.args[2]))
         e.head === :. && return Expr(:., replay(e.args[1]), e.args[2:end]...)
         Expr(e.head, Any[replay(a) for a in e.args]...)
     end
