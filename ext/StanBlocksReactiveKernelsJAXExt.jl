@@ -139,6 +139,15 @@ function ReactiveKernelsJAX.elementwise_call(ctx::Context,
             "jnp.where(jnp.isinf(" * x.code * "), jnp.nan, " * value.code * ")")
 end
 
+# A `@juliacompat` body calls a builtin through `jcall`. ReactiveKernels defines
+# that as a function of the module, whose order is a parameter and no longer a
+# literal, so this call is translated where it stands. Any other builtin takes the
+# ordinary route.
+ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks.jcall), args::Vector{Operand}) =
+    first(args).T === Val{:modified_bessel_first_kind} ?
+        ReactiveKernelsJAX.call(ctx, StanBlocks._julia_modified_bessel_first_kind, args[3:end]) :
+        ReactiveKernelsJAX.source_call(ctx, StanBlocks.jcall, args)
+
 # JAX has no Bessel function J, Y or K of integer order (its `bessel_jn` loses
 # accuracy from moderate arguments), and RK translates none: an upstream
 # boundary (stanblocks-use §5), named here rather than as a branch RK cannot
