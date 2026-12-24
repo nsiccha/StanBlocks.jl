@@ -2174,7 +2174,8 @@ _check_typed_assignment(name, declared::StanType, inferred::StanType; info) = be
     inferred_ct = center_type(inferred)
     inferred_ct <: declared_ct || error(
         "Typed assignment `", name, "::", declared, " = ...` is incompatible with inferred RHS type `",
-        inferred, "`: RHS center `", inferred_ct, "` is not assignable to declared center `", declared_ct, "`."
+        inferred, "`: RHS center `", _stan_type_name(inferred_ct), "` is not assignable to declared center `",
+        _stan_type_name(declared_ct), "`."
     )
 
     declared_size = stan_size(declared)
