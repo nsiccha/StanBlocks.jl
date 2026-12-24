@@ -797,6 +797,19 @@ a nested array (todo 0zjt6sg).
             s + eta[2] + eta * x
         end
         pi_shifted_row(x::vector[k], a::real) = x' + a
+        pi_row_total(x::vector[k], w::row_vector[k]) = x' + w
+        pi_written_rows(x::vector[k], w::row_vector[k], M::matrix[k, k])::real = begin
+            y = x[1:2]' + 1.0
+            y[2] = 0.5
+            y[1] += 2.0
+            z = x[1:2]' - 1.0
+            z = w
+            u = 2.0 * x[1:2]'
+            u .= 3.0
+            R = rep_array(x' + 1.0, 2)
+            R[1] = M[1, 1:k]
+            sum(y) + 10.0 * (z * x) + 100.0 * (R[1] * x) + 1000.0 * (R[2] * x) + 10000.0 * sum(u)
+        end
         pi_mixed_rows(x::vector[k], w::row_vector[k], M::matrix[k, k], a::real)::real = begin
             eta = x' * M + w
             d = x' - w
@@ -806,6 +819,8 @@ a nested array (todo 0zjt6sg).
             for j in 1:k
                 s += eta[j] + 10.0 * d[j] + 100.0 * y[j]
             end
+            t = x' * M + w + a + exp(x' / 10.0)
+            s += t[1] + pi_row_total(x, w) * M * x
             s + 1000.0 * c[3] + 10000.0 * (pi_shifted_row(x, a) * x)
         end
         pi_table(x::vector[k])::real[2, k] = begin
@@ -865,6 +880,7 @@ end
         counts = pi_counts(exp(mu) * w, 3)
         transposed = pi_transposed(exp(mu) * w, A, mu)
         mixed_rows = pi_mixed_rows(exp(mu) * w, w', A, mu)
+        written_rows = pi_written_rows(exp(mu) * w, w', A)
         table_rows = pi_table_rows(exp(mu) * w, idx)
         matrix_rows = pi_matrix_rows(exp(mu) * A, w, 2, idx)
         dot_static = pi_dot_static(exp(mu) * w, 2)
@@ -883,6 +899,7 @@ end
                           ("dot_stored", () -> pi_dot_stored(w, 3)), ("counts", () -> pi_counts(w, 3)),
                           ("transposed", () -> pi_transposed(w, [1.0 2.0; 3.0 4.0], mu)),
                           ("mixed_rows", () -> pi_mixed_rows(w, [5.0, 6.0], [1.0 2.0; 3.0 4.0], mu)),
+                          ("written_rows", () -> pi_written_rows(w, [5.0, 6.0], [1.0 2.0; 3.0 4.0])),
                           ("table_rows", () -> pi_table_rows(w, [2, 1])),
                           ("matrix_rows", () -> pi_matrix_rows(A, [5.0, 6.0], 2, [2, 1])),
                           ("chained", () -> pi_chained(A, [5.0, 6.0], 2)),
@@ -905,6 +922,7 @@ end
     @test @inferred(pi_row_indices(A, w, [2, 1])) isa Float64
     @test @inferred(pi_transposed(w, A, mu)) isa Float64
     @test @inferred(pi_mixed_rows(w, w, A, mu)) isa Float64
+    @test @inferred(pi_written_rows(w, w, A)) isa Float64
     @test @inferred(pi_matrix_rows(A, w, 2, [2, 1])) isa Float64
 end
 @testitem "slic: what a tuple or a record binds in @juliacompat is a local of its own" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
@@ -928,6 +946,17 @@ end
             out::vector[n, k]
             out[1:n] = rep_array(rep_vector(1.0, k + 1), n)
             out
+        end
+        tb_closure_row(x::vector[k])::real = begin
+            y = x[1:2]' + 1.0
+            y[2] = 0.5
+            f = i -> y[i]
+            f(1) + f(2)
+        end
+        tb_row_slice(x::vector[k], w::row_vector[k])::real = begin
+            z = x[1:2]' - 1.0
+            z[1:2] = w
+            z * x
         end
         tb_dictionary(d) = begin
             y = d[:a] + 1.0
@@ -1005,6 +1034,8 @@ end
     @test tb_dot_columns(x, [7.0, 8.0, 9.0], 3) == [[5.0, 7.0], [5.0, 8.0], [5.0, 9.0]]
     @test_throws DimensionMismatch tb_wrong_size(x, 2)
     @test_throws DimensionMismatch tb_wrong_sizes(x, 2)
+    @test tb_closure_row(x) == 6.5
+    @test tb_row_slice(x, [1.0, 2.0]) == 17.0
     d = Dict(:a => [1.0, 3.0])
     @test tb_dictionary(d) == 4.0 + 30.0 && d[:a] == [1.0, 3.0]
     @test @inferred(tb_parts(x)) == 10.0

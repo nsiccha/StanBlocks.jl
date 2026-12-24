@@ -24,10 +24,11 @@ breaking digit).
   array.** `M[1, idx]` is an array then, and `M[1]` is a row. Declare the type of `M` for the
   other one.
 - **`x'` is a row in the Julia method, and so is what is computed from it**, such as
-  `exp(x')` or `x' * M + a`. These were matrices with one row.
-- **`num_elements`, `length` and `dims` of an array of vectors count the entries of its
-  vectors as well**, as in Stan. Stan code can use `num_elements` of such an array in a
-  larger expression now.
+  `exp(x')` or `x' * M + r + a`. These were matrices with one row, and a sum of three
+  terms stopped with an error where one of them was a number.
+- **`num_elements` and `length` of an array of vectors count the entries of its vectors**,
+  as in Stan, and `dims` gives the length of these vectors as well. Stan code can use
+  `num_elements` and `length` of such an array in a larger expression now.
 - **Assigning a vector of another length to an entry of an array of vectors stops with an
   error**, as in Stan. An entry of length 0 can still get any length.
 - **`(; a, b) = p` copies in the Julia method where the function writes into `a` or `b`**, as

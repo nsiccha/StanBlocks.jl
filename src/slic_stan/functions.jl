@@ -850,6 +850,9 @@ for f in (:+, :-)
             _julia_rowwise($bf(x, y), x, y)
     end
 end
+# `a + b + c` is one call in Julia.
+jcall(tag::Val{:+}, scope::_JuliaOrientedScope, x, y, z, rest::Vararg{Any,N}) where {N} =
+    Base.afoldl((a, b) -> jcall(tag, scope, a, b), x, y, z, rest...)
 
 # Julia represents dotted operators as call heads such as `:.*`, not as
 # bindings that can be looked up with `getproperty(Base, name)`.
@@ -1105,11 +1108,12 @@ _julia_external_array(::Type{Union{}}, x) = x
 # Broadcasting over a row gives a 1×n `Matrix`, and so do `+`, `-` and `hcat` of
 # a row and an `x'`. Where all arrays among the operands are rows, the result is a
 # row again; a column or a matrix among them makes it a matrix, as in Stan. What
-# comes from `x'` alone is an adjoint like it, which a body returns as it is.
+# comes from an `x'` is an adjoint like it, which a body returns as it is.
 _julia_row_operands(kind) = kind
 _julia_row_operands(kind, x::LinearAlgebra.AdjointAbsVec, rest::Vararg{Any,N}) where {N} =
-    _julia_row_operands(kind === nothing ? adjoint : kind, rest...)
-_julia_row_operands(kind, x::_JuliaRow, rest::Vararg{Any,N}) where {N} = _julia_row_operands(transpose, rest...)
+    _julia_row_operands(adjoint, rest...)
+_julia_row_operands(kind, x::_JuliaRow, rest::Vararg{Any,N}) where {N} =
+    _julia_row_operands(kind === nothing ? transpose : kind, rest...)
 _julia_row_operands(kind, x::AbstractArray, rest::Vararg{Any,N}) where {N} = nothing
 _julia_row_operands(kind, x, rest::Vararg{Any,N}) where {N} = _julia_row_operands(kind, rest...)
 _julia_rowwise(result, args::Vararg{Any,N}) where {N} = _julia_as_kind(_julia_row_operands(nothing, args...), result)
@@ -1690,6 +1694,8 @@ _deffun_julia_restore!!(A, old, new, I::Vararg{Any,N}) where {N} = old === new ?
 _deffun_julia_entry(::Type, v) = v
 _deffun_julia_entry(::Type{LinearAlgebra.Transpose{T,S}}, v::LinearAlgebra.AdjOrTransAbsVec) where {T,S<:AbstractVector} =
     transpose(convert(S, _julia_row_entries(v)))
+_deffun_julia_entry(::Type{LinearAlgebra.Adjoint{T,S}}, v::LinearAlgebra.AdjOrTransAbsVec) where {T,S<:AbstractVector} =
+    adjoint(convert(S, _julia_row_entries(v)))
 _deffun_julia_store!!(A::StaticArrays.SArray, v, I::Vararg{Integer,N}) where {N} = Base.setindex(A, v, I...)
 _deffun_julia_store!!(A::StaticArrays.SArray, v, I::Vararg{Any,N}) where {N} =
     _julia_static_update(M -> setindex!(M, v, I...), A)
@@ -1743,12 +1749,13 @@ _julia_second(entry::AbstractArray, x::Number) = _deffun_julia_filled(entry, x)
 _deffun_julia_filled(entry, x) = _deffun_julia_dotassign!!(_deffun_julia_owned_copy(entry), x)
 # A row of a static vector is written through its entries (linear indices), and
 # stays a row.
-_deffun_julia_store!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, v, i) =
-    transpose(_deffun_julia_store!!(parent(A), v, i))
-_deffun_julia_dotassign!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, src) =
-    transpose(_deffun_julia_dotassign!!(parent(A), _julia_row_entries(src)))
-_deffun_julia_dotstore!!(A::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}, src, i) =
-    transpose(_deffun_julia_dotstore!!(parent(A), _julia_row_entries(src), i))
+const _JuliaStaticRow = LinearAlgebra.AdjOrTrans{<:Any,<:StaticArrays.SArray}
+_deffun_julia_store!!(A::_JuliaStaticRow, v, i) =
+    _julia_rewrap(A, _deffun_julia_store!!(parent(A), v, i))
+_deffun_julia_dotassign!!(A::_JuliaStaticRow, src) =
+    _julia_rewrap(A, _deffun_julia_dotassign!!(parent(A), _julia_row_entries(src)))
+_deffun_julia_dotstore!!(A::_JuliaStaticRow, src, i) =
+    _julia_rewrap(A, _deffun_julia_dotstore!!(parent(A), _julia_row_entries(src), i))
 function _julia_static_update(write!, A::StaticArrays.SArray)
     M = StaticArrays.MArray(A)
     write!(M)
@@ -1757,7 +1764,7 @@ end
 # A local that a closure in the body also reads is written in place, because
 # rebinding it would box it: it holds a mutable copy of a static value.
 _deffun_julia_mutable(x::StaticArrays.SArray) = StaticArrays.MArray(x)
-_deffun_julia_mutable(x::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}) = transpose(StaticArrays.MArray(parent(x)))
+_deffun_julia_mutable(x::_JuliaStaticRow) = _julia_rewrap(x, StaticArrays.MArray(parent(x)))
 _deffun_julia_mutable(x) = x
 # `a[i] += v`: a slice of a matrix is held as a row or as a plain vector, depending
 # on its indices, so the old numbers take the form of the new ones.
@@ -1783,8 +1790,8 @@ function _deffun_julia_rebind(old::StaticArrays.SArray{S,<:Any,N,L}, new::Abstra
 end
 _deffun_julia_rebind(::Array{<:Any,N}, new::StaticArrays.SArray{<:Any,<:Any,N}, name, fname) where {N} = Array(new)
 # A row stays a row, of the kind of the row it replaces.
-_deffun_julia_rebind(old::_JuliaRow, new::Union{AbstractVector,LinearAlgebra.AdjOrTransAbsVec}, name, fname) =
-    transpose(_deffun_julia_rebind(parent(old), _julia_row_entries(new), name, fname))
+_deffun_julia_rebind(old::LinearAlgebra.AdjOrTransAbsVec, new::Union{AbstractVector,LinearAlgebra.AdjOrTransAbsVec}, name, fname) =
+    _julia_rewrap(old, _deffun_julia_rebind(parent(old), _julia_row_entries(new), name, fname))
 @noinline _deffun_julia_rebind_mismatch(old, new, name, fname) = throw(DimensionMismatch(
     "@deffun $fname: local `$name` holds a $(join(Base.size(old), '×')) value and is rebound to a " *
     "$(join(Base.size(new), '×')) value; a local keeps its size, as Stan's declared local does."
