@@ -33,6 +33,8 @@ breaking digit).
     another function returns in a tuple,
   - in `apply!!` with a result array to reuse, where `out = rep_array(x, n)` with a vector
     changed the caller's `x`.
+- **A row of a declared matrix can be updated in `@juliacompat` functions.**
+  `M[1, :] += M[2, :]` stopped with a `DimensionMismatch`.
 
 ## v0.2.131
 

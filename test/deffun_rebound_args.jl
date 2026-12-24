@@ -327,6 +327,13 @@ the read `out[i, 1]` gave the whole entry `out[i]`, because Julia allows trailin
             M[2, 1:2] += M[1, 1:2]
             M
         end
+        ei_mixed_updates(B::matrix[m, k], idx::int[j])::matrix[m, k] = begin
+            M = 2.0 * B
+            M[1, 1:2] += 2.0 * M[2, idx]
+            M[2, idx] -= 2.0 * B[1, idx]
+            M[1, :] *= B
+            M
+        end
         # A matrix has two indices of its own.
         ei_matrix(A::matrix[m, k])::matrix[m, k] = begin
             out = A
@@ -391,7 +398,9 @@ end
     @test kept(x -> reuse(ei_refilled, x, 2)) == ([[2.0, 4.0], [2.0, 4.0]], true)
     @test ei_picked([1, 3], 3) == 1.0
     @test ei_row_updates([1.0 2.0; 3.0 4.0], [2, 1]) == [14.0 20.0; 20.0 28.0]
-    # A declared matrix is updated by whole rows as well.
+    # [2 4; 6 8], then row 1 plus 2 * [8 6], row 2 minus 2 * [1 2], row 1 times B.
+    @test ei_mixed_updates([1.0 2.0; 3.0 4.0], [2, 1]) == [66.0 100.0; 4.0 4.0]
+    # A declared matrix is updated by whole rows as well, also when a closure reads it.
     @deffun @juliacompat begin
         ei_add_row(B::matrix[m, k])::matrix[m, k] = begin
             M::matrix[m, k] = 2.0 * B
@@ -400,6 +409,24 @@ end
         end
     end
     @test ei_add_row([1.0 2.0; 3.0 4.0]) == [8.0 12.0; 6.0 8.0]
+    @deffun @juliacompat begin
+        ei_captured_row(B::matrix[m, k], x::vector[k])::vector[k] = begin
+            M::matrix[m, k] = 2.0 * B
+            M[1, :] += M[2, :]
+            jmap(xi -> xi + M[1, 1], x)
+        end
+        ei_two(x::vector[k]) = (x[1], 2.0 * x)
+        # An entry, or a row, takes a part of a tuple.
+        ei_tuple_target(B::matrix[m, k], x::vector[k])::matrix[m, k] = begin
+            M = 2.0 * B
+            (M[1, 2], v) = ei_two(x)
+            (s, M[2, 1:2]) = ei_two(v)
+            M[1, 1] = s
+            M
+        end
+    end
+    @test ei_captured_row([1.0 2.0; 3.0 4.0], [1.0, 2.0]) == [9.0, 10.0]
+    @test ei_tuple_target([1.0 2.0; 3.0 4.0], [5.0, 6.0]) == [10.0 5.0; 20.0 24.0]
     # The first part of a tuple holds one vector several times.
     @deffun @juliacompat begin
         ei_pair(x::vector[k], n::int) = (rep_array(2.0 * x, n), 1.0)
@@ -498,6 +525,7 @@ end
         shared = ei_shared(exp(mu) * w, 2)
         refilled = ei_refilled(exp(mu) * w, 2)
         row_updates = sum(ei_row_updates(exp(mu) * A, idx) .* C)
+        mixed_updates = sum(ei_mixed_updates(exp(mu) * A, idx) .* C)
         dotted = ei_dotted(exp(mu) * w, 2)
         matrices = ei_matrices(exp(mu) * A, 2)
     end
@@ -511,7 +539,8 @@ end
     for (name, value) in (("first_entry", ei_read(w, 2, 1)), ("scaled", sum(ei_scale(w, 2))),
                           ("sliced", sum(ei_slice(w, 2))), ("dotcopy", sum(ei_dotcopy(w, 2))),
                           ("column", ei_column(w, 2)), ("matrices", ei_matrices(A, 2)),
-                          ("row_updates", sum(ei_row_updates(A, [2, 1]) .* [1.0 10.0; 100.0 1000.0])))
+                          ("row_updates", sum(ei_row_updates(A, [2, 1]) .* [1.0 10.0; 100.0 1000.0])),
+                          ("mixed_updates", sum(ei_mixed_updates(A, [2, 1]) .* [1.0 10.0; 100.0 1000.0])))
         @test only(draw[names .== name]) ≈ value rtol=1e-13
     end
     for (name, value) in (("written", ei_write(w, 2)), ("updated", ei_update(w, 2)), ("filled", ei_fill(w, 2)),

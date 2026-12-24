@@ -102,8 +102,8 @@ remain consistent. `stan_unc_names` lists the program's unconstrained
 coordinate names exactly as BridgeStan's `param_unc_names` does, without
 building the program; the interface carries the same list as `"unconstrained"`.
 To label the entries of an unconstrained draw, use
-`stan_unc_names(model; order=:values)`: for an array of vectors or matrices
-BridgeStan lists the names in another order than the values.
+`stan_unc_names(model; order=:values)`: for an array with several indices, or one of
+vectors or matrices, BridgeStan lists the names in another order than the values.
 
 ```@example execution
 println(stan_data_json(model))

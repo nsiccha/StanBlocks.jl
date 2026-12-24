@@ -1675,6 +1675,11 @@ end
 _deffun_julia_mutable(x::StaticArrays.SArray) = StaticArrays.MArray(x)
 _deffun_julia_mutable(x::LinearAlgebra.Transpose{<:Any,<:StaticArrays.SArray}) = transpose(StaticArrays.MArray(parent(x)))
 _deffun_julia_mutable(x) = x
+# `a[i] += v`: a slice of a matrix is held as a row or as a plain vector, depending
+# on its indices, so the old numbers take the form of the new ones.
+_deffun_julia_orient(old, new) = old
+_deffun_julia_orient(old::AbstractVector, new::LinearAlgebra.AdjOrTransAbsVec) = transpose(old)
+_deffun_julia_orient(old::LinearAlgebra.AdjOrTransAbsVec, new::AbstractVector) = parent(old)
 # Such a write changes the array itself: one that made a new array would be lost.
 _deffun_julia_in_place(A, written) = A === written ? A : throw(ArgumentError(
     "a local that a closure reads holds a `$(typeof(A))`, which cannot be written in place"))
@@ -2782,8 +2787,6 @@ begin
         holds(base) = !isnothing(static) && base isa Symbol && base in static.locals
         rebinds(base) = holds(base) && !(base in static.captured)
         stored(base, write) = rebinds(base) ? :($base = $write) : :($stan._deffun_julia_in_place($base, $write))
-        # A write with several indices, which may reach into an entry.
-        reaches(lhs) = holds(lhs.args[1]) && length(lhs.args) >= 3 && !(lhs.args[1] in static.numeric)
         # A local a closure reads holds a mutable copy of a static value.
         mutable_rhs(name, rhs) = !isnothing(static) && name in static.captured ?
             :($stan._deffun_julia_mutable($rhs)) : rhs
@@ -2819,8 +2822,7 @@ begin
             length(x.args) == 3 && (value = Expr(:call, x.args[3].value, name, value))
             return :($name = $stan._deffun_julia_rebind($name, $value, $(QuoteNode(name)), $(QuoteNode(fname))))
         elseif (x.head === :(=) || !isnothing(update_op)) && Meta.isexpr(x.args[1], :ref) &&
-                (rebinds(x.args[1].args[1]) || reaches(x.args[1])) &&
-                _deffun_julia_plain_args(x.args[1].args[2:end])
+                holds(x.args[1].args[1]) && _deffun_julia_plain_args(x.args[1].args[2:end])
             base, indices = x.args[1].args[1], x.args[1].args[2:end]
             n = length(indices)
             temps = [gensym(:index) for _ in indices]
@@ -2833,6 +2835,11 @@ begin
             old = _deffun_julia_static_slice(x.args[1], static) ?
                 :($stan._julia_index($(_deffun_julia_read_kind(base, indices, static)), $base, $(temps...))) :
                 :($base[$(temps...)])
+            if update_op in (:+, :-)
+                before, change = gensym(:before), gensym(:change)
+                push!(stmts, :($before = $old), :($change = $rhs))
+                old, rhs = :($stan._deffun_julia_orient($before, $change)), change
+            end
             push!(stmts, :($value = $(isnothing(update_op) ? rhs : Expr(:call, update_op, old, rhs))))
             write = :($stan._deffun_julia_setindex!!($base, $value, $(temps...)))
             push!(stmts, stored(base, write))
@@ -2881,13 +2888,13 @@ begin
             ))))
         elseif x.head === :(=) && x.args[1] isa Symbol
             return Expr(:(=), x.args[1], mutable_rhs(x.args[1], recur(x.args[2])))
-        elseif !isnothing(static) && x.head === :(=) && Meta.isexpr(x.args[1], :tuple) &&
-                any(a -> a isa Symbol && a in static.captured, x.args[1].args)
-            # The parts a closure reads, each bound once: a second binding would box it.
-            parts = Dict{Symbol,Symbol}(a => gensym(a) for a in x.args[1].args if a isa Symbol && a in static.captured)
-            lhs = Expr(:tuple, (get(parts, a, a) for a in x.args[1].args)...)
-            return Expr(:block, Expr(:(=), lhs, recur(x.args[2])),
-                (Expr(:(=), name, mutable_rhs(name, part)) for (name, part) in parts)...)
+        elseif !isnothing(static) && x.head === :(=) && Meta.isexpr(x.args[1], :tuple)
+            # A part a closure reads, or one stored by index, is an assignment of its
+            # own. So a closure's local is bound once: a second binding would box it.
+            own(a) = Meta.isexpr(a, :ref) || a isa Symbol && a in static.captured
+            parts = [own(a) ? gensym(:part) : a for a in x.args[1].args]
+            return Expr(:block, Expr(:(=), Expr(:tuple, parts...), recur(x.args[2])),
+                (recur(Expr(:(=), a, part)) for (a, part) in zip(x.args[1].args, parts) if own(a))...)
         elseif x.head === :(::) && length(x.args) == 2 && x.args[1] isa Symbol
             name, t = x.args
             ct, dims = _deffun_julia_local_type(t)
