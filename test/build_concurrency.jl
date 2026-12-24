@@ -178,8 +178,8 @@ end
     # an unchanged program again in each of them (todo 0j4v5fl).
     using StanBlocks
     code = "parameters { real x; } model { x ~ normal(0, 1); }"
-    unset = [name => nothing for name in ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE", "MAKEFLAGS",
-        "LD_LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH")]
+    unset = Dict{String,Any}(name => nothing for name in ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE", "MAKEFLAGS",
+        "LD_LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH"))
     Sys.iswindows() || mktempdir() do dir
         home = mkpath(joinpath(dir, "bridgestan"))
         tool(folder, name, text) = begin
@@ -189,9 +189,10 @@ end
             path
         end
         folder(name) = mkpath(joinpath(dir, name))
+        # `withenv` must get each name once: it restores a repeated one to its first new value.
         key(folders...; make_args=String[], env...) =
-            withenv(unset..., "PATH" => join(map(folder, folders), ':'),
-                    (string(name) => value for (name, value) in env)...) do
+            withenv(merge(unset, Dict("PATH" => join(map(folder, folders), ':')),
+                    Dict{String,Any}(string(name) => value for (name, value) in env))...) do
                 StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, make_args))
             end
         names = ("make", "c++", "cc", "ar", "ld", "as", "ranlib")
@@ -229,6 +230,29 @@ end
         for name in (:LD_LIBRARY_PATH, :CPATH, :C_INCLUDE_PATH, :CPLUS_INCLUDE_PATH, :LIBRARY_PATH, :COMPILER_PATH)
             @test key("tools"; name => folder("session-1")) != plain
         end
+        # A program this process may not read, or a link that leads nowhere, stops nothing.
+        chmod(tool("odd", "ld", "unreadable"), 0o111)
+        @test key("tools", "odd") == key("tools", "odd") != plain
+        symlink("cc", joinpath(folder("loop"), "cc"))
+        @test key("loop", "tools") == plain
+        # make runs in the BridgeStan tree, so it finds a relative folder there.
+        tool("bridgestan/own", "ld", "own")
+        relative = key("tools"; PATH="own:$(folder("tools"))")
+        @test relative == cd(() -> key("tools"; PATH="own:$(folder("tools"))"), folder("tools")) != plain
+        # The linker that `-fuse-ld=mold` names is found through PATH too.
+        tool("mold", "ld.mold", "mold")
+        @test key("tools", "mold") != plain
+        # Where something else can name a tool, the text of PATH counts: the same
+        # settings then find another program in another folder.
+        tool("gcc-a", "g++-12", "a")
+        tool("gcc-b", "g++-12", "b")
+        for settings in ((; CXX="g++-12"), (; make_args=["CXX=g++-12"]), (; make_args=["CXX:=g++-12"]),
+                (; MAKEFLAGS=" -- CXX=g++-12"))
+            @test key("gcc-a", "tools"; settings...) != key("gcc-b", "tools"; settings...)
+        end
+        @test key("gcc-a", "tools"; make_args=["STAN_THREADS=true"]) == key("gcc-b", "tools"; make_args=["STAN_THREADS=true"])
+        write(joinpath(mkpath(joinpath(home, "make")), "local"), "CXX=g++-12\n")
+        @test key("gcc-a", "tools") != key("gcc-b", "tools")
     end
 end
 

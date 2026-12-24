@@ -2942,10 +2942,13 @@ begin
             targets, value = _deffun_julia_targets(x.args[1]), recur(x.args[2])
             places = filter(a -> Meta.isexpr(a, :ref), targets)
             # In `(v[i], i) = …` the right side decides whether Julia stores at the old or
-            # the new `i`. So, as in Stan, the left side neither reads a name it assigns
-            # nor assigns one twice.
-            read = foldl((names, a) -> _deffun_julia_closure_names!(names, a, true), places; init=Set{Symbol}())
-            names = filter(a -> a isa Symbol && a !== :_, targets)
+            # the new `i`. So, as in Stan, the left side neither reads a variable it
+            # assigns, nor assigns one twice; an indexed place assigns its variable.
+            variable(a) = Meta.isexpr(a, :ref) ? variable(a.args[1]) : a
+            indices(a) = Meta.isexpr(a, :ref) ? Any[indices(a.args[1]); a.args[2:end]] : Any[]
+            read = foldl((names, a) -> _deffun_julia_closure_names!(names, a, true),
+                mapreduce(indices, vcat, places; init=Any[]); init=Set{Symbol}())
+            names = filter(a -> a isa Symbol && a !== :_, map(variable, targets))
             again = findfirst(a -> a in read || count(==(a), names) > 1, names)
             isnothing(again) || error(
                 "@deffun ($fname): `$(x.args[1]) = …` assigns `$(names[again])` twice, or also reads it on the left. Stan refuses that, because the order would decide the result. Assign the parts one at a time."

@@ -364,10 +364,36 @@ _compile_stanc_args(stanc) = isempty(stanc) ? String[] : [join(stanc, ' ')]
 # every session can have a PATH of its own that leads to the same tools. Each
 # name lists all programs of that name in search order, because a wrapper such
 # as ccache runs the next one.
-const _BUILD_TOOLS = ("c++", "g++", "clang++", "cc", "gcc", "clang", "ar", "ld", "as", "ranlib")
+const _BUILD_TOOLS = ("c++", "g++", "clang++", "cc", "gcc", "clang", "ar", "ld", "ld.bfd", "ld.gold",
+    "ld.lld", "ld.mold", "as", "ranlib")
 const _BUILD_TOOL_VARIABLES = ("CXX", "CC", "AR", "LD", "RANLIB", "MAKE")
 
-function _build_tools(make_args)
+# Whether only `_BUILD_TOOLS` can be what a build runs. `make/local`, a make flag
+# and a variable can each name another program, which PATH then leads to, so with
+# one of them the text of PATH stays in the key.
+_default_build_tools(home, make_args, makeflags) =
+    !isfile(joinpath(home, "make", "local")) && isempty(makeflags) &&
+    !any(name -> haskey(ENV, name), _BUILD_TOOL_VARIABLES) &&
+    all(make_args) do arg
+        assigned = match(r"^(\w+)=", arg)
+        !isnothing(assigned) && !(assigned[1] in _BUILD_TOOL_VARIABLES)
+    end
+
+# The program at `path`, resolved, or `nothing` if there is none that can run. One
+# that this process may not read counts by its file's state instead of its bytes.
+function _build_tool(path)
+    unreadable(f, instead) = try
+        f()
+    catch err
+        err isa Union{SystemError,Base.IOError} ? instead() : rethrow()
+    end
+    found = unreadable(() -> Sys.which(path), () -> nothing)
+    found === nothing && return nothing
+    path = realpath(found)
+    (; path, digest=unreadable(() -> _build_file_digest(path), () -> _build_tree_stamp(path)))
+end
+
+function _build_tools(home, make_args)
     names = String[BridgeStan.get_make(), _BUILD_TOOLS...]
     commands = String[get(ENV, name, "") for name in _BUILD_TOOL_VARIABLES]
     for arg in make_args
@@ -377,12 +403,13 @@ function _build_tools(make_args)
     for command in commands, word in Base.shell_split(command)
         startswith(word, '-') || push!(names, word)
     end
+    # make runs in `home`, so a relative folder or program is one there.
     folders = split(get(ENV, "PATH", ""), Sys.iswindows() ? ';' : ':'; keepempty=false)
     tools = Pair{String,Any}[]
     for name in unique!(names)
-        candidates = basename(name) == name ? joinpath.(folders, name) : [name]
-        paths = unique!(String[realpath(path) for path in map(Sys.which, candidates) if path !== nothing])
-        isempty(paths) || push!(tools, name => [(; path, digest=_build_file_digest(path)) for path in paths])
+        candidates = basename(name) == name ? joinpath.(home, folders, name) : [joinpath(home, name)]
+        found = unique!(filter!(!isnothing, map(_build_tool, candidates)))
+        isempty(found) || push!(tools, name => found)
     end
     tools
 end
@@ -524,8 +551,9 @@ function _native_build_context(home, make_args; stanc_args=String[], dependencie
        platform=string(Sys.MACHINE, '/', Sys.KERNEL), make_args,
        cpu=(; target=Sys.CPU_NAME, models=sort!(unique(info.model for info in Sys.cpu_info()))),
        environment, makeflags,
+       path=_default_build_tools(home, make_args, makeflags) ? nothing : get(ENV, "PATH", nothing),
        files=[name => _build_file_digest(joinpath(home, name)) for name in files],
-       tools=_build_tools(make_args))
+       tools=_build_tools(home, make_args))
     # The home's own trees are identified by its BridgeStan version and path.
     # Only builds that name other toolchain paths, or pass stanc arguments,
     # gain an entry, so the keys of builds that do neither are unchanged.
