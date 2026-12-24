@@ -25,7 +25,9 @@ breaking digit).
   other one.
 - **`x'` is a row in the Julia method, and so is what is computed from it**, such as
   `exp(x')` or `x' * M + r + a`. These were matrices with one row, and a sum of three
-  terms stopped with an error where one of them was a number.
+  terms stopped with an error where one of them was a number. *A function that declares a
+  `row_vector` result always gives Julia code a plain vector now, also for `x'`; without a
+  declared result type, such a row stays an adjoint.*
 - **`num_elements` and `length` of an array of vectors count the entries of its vectors**,
   as in Stan, and `dims` gives the length of these vectors as well. Stan code can use
   `num_elements` and `length` of such an array in a larger expression now.

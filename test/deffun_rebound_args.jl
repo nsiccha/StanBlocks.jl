@@ -953,6 +953,12 @@ end
             f = i -> y[i]
             f(1) + f(2)
         end
+        tb_row_made(x::vector[k])::row_vector[k] = x'
+        tb_row_mixed(x::vector[k], w::row_vector[k])::row_vector[k] = fmax(x', w)
+        tb_row_sum(x::vector[k], w::row_vector[k])::row_vector[k] = x' + w + 1.0
+        tb_row_plain(x::vector[k], w::row_vector[k]) = x' + w
+        tb_row_calls(x::vector[k], w::row_vector[k])::real =
+            tb_row_made(x) * x + tb_row_mixed(x, w) * x + tb_row_sum(x, w) * x + tb_row_plain(x, w) * x
         tb_row_slice(x::vector[k], w::row_vector[k])::real = begin
             z = x[1:2]' - 1.0
             z[1:2] = w
@@ -1036,6 +1042,12 @@ end
     @test_throws DimensionMismatch tb_wrong_sizes(x, 2)
     @test tb_closure_row(x) == 6.5
     @test tb_row_slice(x, [1.0, 2.0]) == 17.0
+    # A declared `row_vector` result is a plain vector for Julia, however it was made.
+    @test tb_row_made(x) == x && tb_row_made(x) isa Vector
+    @test tb_row_mixed(x, [1.0, 9.0]) == [5.0, 9.0] && tb_row_mixed(x, [1.0, 9.0]) isa Vector
+    @test tb_row_sum(x, [1.0, 2.0]) == [7.0, 9.0] && tb_row_sum(x, [1.0, 2.0]) isa Vector
+    @test tb_row_plain(x, [1.0, 2.0]) == [6.0 8.0]
+    @test @inferred(tb_row_calls(x, [1.0, 2.0])) == 61.0 + 61.0 + 89.0 + 78.0
     d = Dict(:a => [1.0, 3.0])
     @test tb_dictionary(d) == 4.0 + 30.0 && d[:a] == [1.0, 3.0]
     @test @inferred(tb_parts(x)) == 10.0

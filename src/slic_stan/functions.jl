@@ -1095,7 +1095,8 @@ _julia_row_entries(x::LinearAlgebra.AdjOrTransAbsVec) = parent(x)
 _julia_row_entries(x::AbstractMatrix) = (_julia_check_row(:row_vector, x); vec(x))
 _julia_row_entries(x) = x
 # A result leaves a body as its callers have always received it: a row as a
-# plain vector, also inside a tuple or an array.
+# plain vector, also inside a tuple or an array. Without a declared `row_vector`
+# result, what comes from an `x'` stays the adjoint it is.
 _julia_external(x) = x
 _julia_external(x::_JuliaRow) = parent(x)
 _julia_external(x::Tuple) = map(_julia_external, x)
@@ -2985,7 +2986,8 @@ begin
             return size(x.args[1])
         elseif x.head === :__deffun_julia_result__
             # A value the body returns (`_deffun_julia_mark_results`).
-            return isnothing(static) ? recur(x.args[1]) : :($stan._julia_external($(recur(x.args[1]))))
+            isnothing(static) && return recur(x.args[1])
+            return Expr(:call, static.row_result ? :($stan._julia_row_entries) : :($stan._julia_external), recur(x.args[1]))
         elseif x.head === :__deffun_julia_into__
             # The fill a destination method gives its cache
             # (`_deffun_julia_destination`): the lowered `jcall` with the cache.
@@ -3645,7 +3647,9 @@ begin
         end
         sizes = Dict{Symbol,Symbol}(name => Symbol("##size#", name) for name in uses
             if haskey(top, name) || (haskey(dim_origin, name) && !haskey(counts, name)))
-        static = (; sizes, locals=union(locals, keys(counts)),
+        rv_center, rv_dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
+        row_result = rv_center === :row_vector && length(rv_dims) == 1
+        static = (; sizes, locals=union(locals, keys(counts)), row_result,
             captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), julia_source_body)),
             declared...)
         # A `row_vector` argument is read as its entries (a body that calls
@@ -3691,8 +3695,7 @@ begin
         # scope (`_julia_result`), for the argument types this method takes.
         trait_args = first.(mapped_pos)
         trait_type(a) = a isa Symbol ? Any : Meta.isexpr(a, :(::)) ? a.args[end] : nothing
-        rv_center, rv_dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
-        row_trait = rv_center === :row_vector && length(rv_dims) == 1 &&
+        row_trait = row_result &&
             all(a -> !isnothing(trait_type(a)), trait_args) ?
             :($stan._julia_result_kind(::$typeof($f), ::$Type{<:$Tuple{$(map(trait_type, trait_args)...)}}) =
                 $stan._JuliaRowResult()) : nothing
