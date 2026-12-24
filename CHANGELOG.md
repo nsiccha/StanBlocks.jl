@@ -6,21 +6,18 @@ breaking digit).
 
 ## v0.2.134
 
-- **A compiled Stan program is found again when only the text of `PATH` differs.** The key
-  of a compiled program held that text, so a session with a `PATH` of its own compiled
-  every program once more. Now two texts count as the same when every program name leads
-  to the same files: folders without programs and repeated ones do not count, nor does the
-  order of folders that share no name. A folder's own `rm` is ignored. On Windows the text
-  still counts. *Every key changes with this version, so each program is compiled one more
-  time.*
+- **A compiled Stan program is found again when `PATH` differs only in folders that hold
+  nothing a build could run.** The key of a compiled program held the whole text, so a
+  session with a folder of its own in `PATH` compiled every program once more. Folders that
+  are missing or empty no longer count, nor do those that hold only an `rm` or the helpers
+  some coding agents put there. *Every key changes with this version, so each program is
+  compiled one more time.*
 - **The number of parallel jobs, `-j4` in `MAKEFLAGS` or `make_args`, no longer counts.**
-- **Further settings that can change a build are part of the key:** every variable that
-  starts with `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, `LDLIBS` or `OPENCL`, the library paths of
-  Stan Math such as `EIGEN` and `BOOST`, the search lists of the compiler such as `CPATH`,
+- **Further settings that can change a build are part of the key:** variables that start
+  with `CXXFLAGS_`, `CPPFLAGS_`, `LDFLAGS_`, `LDLIBS_` or `OPENCL`, the library paths of Stan
+  Math such as `EIGEN` and `BOOST`, the search lists of the compiler such as `CPATH`,
   `GNUMAKEFLAGS`, `MAKEFILES`, `BS_ROOT`, and the file that `BASH_ENV` names. A change in
   one of them could reuse a program built without it.
-- **Two odd things in `PATH` no longer stop a build:** an entry with a name too long for
-  the file system, and a link to itself where a compiler is expected.
 - **`stick_simplex_include` never leaves a moment without its file.** On Julia 1.10 and 1.11
   it removed the old file before the new one was in place. A folder at that path was
   deleted with its contents; now the call stops with an error.

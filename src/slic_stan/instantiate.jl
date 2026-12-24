@@ -192,12 +192,11 @@ gradients at points Stan evaluates are BridgeStan's own.
   immutable artifact under `STANBLOCKS_BUILD_DIR`, or `tempdir()/stanblocks`
   when unset. It is keyed by source, ordered `make_args`, source basename,
   build root, BridgeStan version/location, CPU/compiler identities, build
-  configuration, and the state of every toolchain path the build names. Two
-  texts of `PATH` count as the same when every program name leads to the same
-  files: a folder without programs, or a repeated one, does not count, nor does
-  the order of two folders that share no name. (A folder's own `rm` is ignored,
-  and on Windows the text counts.) The number of parallel jobs (`-j`) does not
-  count either.
+  configuration, and the state of every toolchain path the build names. `PATH`
+  counts without the folders that hold nothing a build could run: those that
+  are missing or empty, or hold only an `rm` or the helpers some coding agents
+  put there. The number of parallel jobs (`-j`) does not count. Of the programs
+  found through `PATH`, only the C++ compilers count by content.
   Every call resolves this identity, including identical-source calls after an
   earlier program was loaded. Published libraries are never overwritten.
 - `nan_on_error::Bool = true` — answer `NaN` (with a `NaN`-filled gradient)
@@ -209,9 +208,10 @@ gradients at points Stan evaluates are BridgeStan's own.
   BridgeStan home, where `make` runs) is identified by its resolved path and a
   stamp of every entry beneath it, so a link moved to another tree, or a tree
   rebuilt in place, selects a fresh library. Build environment variables that
-  name paths count the same way, except `PATH` and other search lists such as
-  `CPATH` and `LD_LIBRARY_PATH`, and `BRIDGESTAN` and `BS_ROOT`, which select
-  the home itself. The files a
+  name paths count the same way, except the `PATH` and `LD_LIBRARY_PATH`
+  search lists, `BRIDGESTAN`, which selects the home itself, and variables that
+  are only read, such as `CPATH`, `EIGEN` or `BS_ROOT`, which count as text. The
+  files a
   `USER_HEADER` reaches through quoted `#include` lines count too, as for
   [`stan_library`](@ref StanBlocks.stan_library).
 - `warn::Bool = false` — forwarded to BridgeStan.

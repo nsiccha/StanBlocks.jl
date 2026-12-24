@@ -171,7 +171,7 @@ end
     end
 end
 
-@testitem "artifact identity: search paths that find the same programs share a key" tags=[:slic, :regression] begin
+@testitem "artifact identity: folders of PATH without a build program do not count" tags=[:slic, :regression] begin
     # Every agent session has a PATH of its own, so a key with its plain text
     # compiled an unchanged program again in each of them.
     using StanBlocks
@@ -182,40 +182,32 @@ end
         program(place, name, text="") = (path = joinpath(folder(place), name); write(path, text); chmod(path, 0o755); path)
         # `withenv` must get each name once: it restores a repeated one to its first new value.
         key(folders...; make_args=String[], env...) =
-            withenv(merge(Dict{String,Any}("MAKEFLAGS" => nothing, "GNUMAKEFLAGS" => nothing,
+            withenv(merge(Dict{String,Any}("CXX" => nothing, "MAKEFLAGS" => nothing, "GNUMAKEFLAGS" => nothing,
                     "PATH" => join(map(folder, folders), ':')),
                     Dict{String,Any}(string(name) => value for (name, value) in env))...) do
                 StanBlocks._default_build_path(code, StanBlocks._native_build_context(home, make_args))
             end
-        holds = Dict("a" => ["make", "c++"], "b" => ["c++", "bash"], "c" => ["bash", "helper"], "d" => ["Helper", "ld"], "e" => ["other"])
-        for (place, names) in holds, name in names
-            program(place, name)
-        end
-        # Two orders share a key exactly when each name finds the same files in the same order.
-        orders(items) = isempty(items) ? [String[]] :
-            [[first; rest] for first in items for rest in orders(filter(!=(first), items))]
-        found(order) = Dict(name => filter(place -> name in lowercase.(holds[place]), order)
-            for name in ("make", "c++", "bash", "helper", "ld", "other"))
-        all_orders = orders(sort!(collect(keys(holds))))
-        keys_of, finds = [key(order...) for order in all_orders], found.(all_orders)
-        @test length(unique(keys_of)) == length(unique(finds)) == length(unique(zip(keys_of, finds))) == 8
-        plain = key("a", "b")
-        # Another set of folders finds other programs, wherever the new ones are.
-        @test allunique([plain, key("a"), key("b"), key("a", "b", "c"), key("a", "b", "e"), key("c", "d")])
-        # A folder that is empty, missing, repeated or holds only an `rm` finds none.
+        foreach(name -> program("a", name), ("make", "c++", "g++", "clang++"))
+        program("b", "bash")
+        program("c", "helper")
         program("guard", "rm")
-        symlink(folder("a"), joinpath(dir, "linked"))
-        @test all(==(plain), (key("empty", "a", "b"), key("a", "b", "a"), key("a", "linked", "b"), key("guard", "a", "b"),
+        foreach(name -> program("agent", name), ("apply_patch", "applypatch", "codex-linux-sandbox", ".lock"))
+        plain = key("a", "b")
+        # A folder that is empty, missing or holds only such helpers, or an entry that is a file.
+        @test all(==(plain), (key("empty", "a", "b"), key("guard", "agent", "a", "b"), key("a", "guard", "b"),
             key(; PATH="$dir/missing:$dir/a:$dir/a/make:$dir/b")))
-        # A name added to a folder can make the order count.
-        @test key("a", "e") == key("e", "a")
-        program("e", "make")
-        @test key("a", "e") != key("e", "a")
-        # Entries that can't be looked up, or that depend on who reads them, keep their place.
+        # Any other entry counts, and so do order and repeats: a wrapper such as distcc
+        # cuts PATH after its own folder, so even two folders without a common name matter.
+        @test allunique([plain, key("a"), key("b"), key("b", "a"), key("a", "b", "c"), key("a", "c", "b"), key("a", "b", "a")])
         for entry in ("$dir/$('x'^300)", "", "own", "~/bin")
-            @test key(; PATH="$dir/a:$entry:$dir/c") != key(; PATH="$dir/c:$entry:$dir/a")
+            @test key(; PATH="$dir/a:$entry:$dir/b") != plain
         end
-        @test key("a", "c") == key("c", "a")
+        @test key(; PATH="") != key("empty")
+        # A folder counts as soon as it holds a program, whatever its name.
+        Sys.islinux() && program("empty", String([0x63, 0xe9]))
+        program("guard", "ld")
+        @test key("guard", "a", "b") != plain
+        Sys.islinux() && @test key("empty", "a", "b") != plain
         # The number of parallel jobs builds the same library; other flags may not.
         for flags in ("-j4", "-j 8", "j", "--jobs=2", " -j8 --jobserver-auth=3,4", "-l 2.5")
             @test key("a", "b"; MAKEFLAGS=flags) == plain
@@ -236,6 +228,12 @@ end
         chmod(shell, 0o000)
         @test key("a", "b"; BASH_ENV=shell) != before
         @test key("a", "b"; LDFLAGS="-$('x'^300)") != plain
+        # Those the make files only read count as text, but a make argument by what it names.
+        tree(; settings...) = key("a", "b"; settings...)
+        named = (; env=tree(; BS_ROOT=folder("tree")), arg=tree(; make_args=["BS_ROOT=$dir/tree"]))
+        program("tree", "local")
+        @test tree(; BS_ROOT=folder("tree")) == named.env
+        @test tree(; make_args=["BS_ROOT=$dir/tree"]) != named.arg
     end
 end
 
