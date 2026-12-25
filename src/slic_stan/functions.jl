@@ -4565,6 +4565,58 @@ begin
         foreach(a -> _deffun_julia_value_names!(out, a), read)
         out
     end
+    # The recorded source with the copies Stan's assignment makes. ReactiveKernels reads
+    # `e = v` as Julia, where both names are one array, so a later `e[1] = 5.0` would
+    # change `v` too. Where the assigned local, or a name its value can be, is written by
+    # index or `.=` somewhere in the body, the value is a copy of that name. A call gives a
+    # new array there, and so does a slice.
+    _deffun_julia_source_copies(x, written) = x
+    _deffun_julia_source_copies(x::Expr, written) = begin
+        recur(a) = _deffun_julia_source_copies(a, written)
+        x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
+        x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
+        x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where, :ref)) || return Expr(x.head, map(recur, x.args)...)
+        Expr(:(=), x.args[1], _deffun_julia_source_copy(x.args[1], recur(x.args[2]), written))
+    end
+    _deffun_julia_source_copy(target, value, written) = begin
+        Meta.isexpr(target, :tuple) && Meta.isexpr(value, :tuple) && length(target.args) == length(value.args) &&
+            !any(a -> Meta.isexpr(a, (:..., :parameters, :(=))), (target.args..., value.args...)) &&
+            return Expr(:tuple, map((t, v) -> _deffun_julia_source_copy(t, v, written), target.args, value.args)...)
+        # `(a, b) = t`: only the parts that are written.
+        Meta.isexpr(target, :tuple) && value isa Symbol && !(value in written) &&
+            !any(a -> Meta.isexpr(a, (:..., :parameters)), target.args) &&
+            return Expr(:tuple, map(enumerate(target.args)) do (i, t)
+                _deffun_julia_source_copy(t, :($value[$i]), written)
+            end...)
+        _deffun_julia_copied(value, any(t -> _deffun_julia_owner(t) in written, _deffun_julia_targets(target)), written)
+    end
+    # `value` with a copy of each name it can be: `v` itself, `v'`, the value of a branch or
+    # a block, an entry of an array literal, a part of a tuple, and `t[1]` or `t.a` where the
+    # local is written (`always`).
+    # Only a tuple still has a single index there that gives an array.
+    _deffun_julia_copied(value, always, written) = value
+    _deffun_julia_copied(value::Symbol, always, written) =
+        always || value in written ? :($Base.copy($value)) : value
+    _deffun_julia_copied(value::Expr, always, written) = begin
+        same(a) = _deffun_julia_copied(a, always, written)
+        value.head in (:if, :elseif) && return Expr(value.head, value.args[1], map(same, value.args[2:end])...)
+        value.head in (:tuple, :parameters) && return Expr(value.head, map(value.args) do a
+            Meta.isexpr(a, (:(=), :kw)) && return Expr(a.head, a.args[1], same(a.args[2]))
+            part = same(a)
+            # `(; a, t.b)` names its parts after what it reads.
+            part === a || value.head === :tuple || Meta.isexpr(a, :...) ? part :
+                Expr(:kw, a isa Symbol ? a : a.args[2].value, part)
+        end...)
+        value.head in (Symbol("'"), :(::), :...) && return Expr(value.head, same(value.args[1]), value.args[2:end]...)
+        value.head in (:block, :let) && !isempty(value.args) &&
+            return Expr(value.head, value.args[1:end-1]..., same(value.args[end]))
+        # An array of vectors holds the vectors it is made of.
+        value.head === :vect && return Expr(:vect, map(same, value.args)...)
+        value.head in (:comprehension, :generator) && return Expr(value.head, same(value.args[1]), value.args[2:end]...)
+        part = value.head === :ref && length(value.args) == 2 || value.head === :. && value.args[2] isa QuoteNode
+        named = value.head === :(=) && any(t -> _deffun_julia_owner(t) in written, _deffun_julia_targets(value.args[1]))
+        always && (part || value.head === :(=)) || named ? :($Base.copy($value)) : value
+    end
     # Marks the rebindings of the static lowering that `_deffun_julia_rebind`
     # converts (todo 1i3c11o): an assignment or update of a local inside an
     # `if` branch or a loop body (or `let`) below the binding it replaces, whose
@@ -5023,7 +5075,11 @@ begin
         source_rows = _deffun_julia_holds_rows(places, def_mod, names.locals, peers)
         source_rows || (places = _deffun_julia_source_places(recorded, (; names..., rows=false, uses=Set{Symbol}(), oriented_uses=nothing, assumed=Dict{Symbol,Any}())))
         transformed = _deffun_julia_transform(places, own.locals, def_mod, f, promote_args, nothing, source_rows ? peers : false)
-        source_body = Expr(:block, source, row_entries..., dim_preamble..., transformed.args...)
+        # A write into a row goes through its entries there, so both forms are read.
+        written_there = Set{Symbol}()
+        foreach(b -> _deffun_julia_bindings!(Dict{Symbol,Int}(), written_there, b), (recorded, transformed))
+        source_body = Expr(:block, source, row_entries..., dim_preamble...,
+            _deffun_julia_source_copies(transformed, written_there).args...)
         julia_key = Tuple(item[2] for item in mapped_pos)
         slic_key = Tuple(item[3] for item in mapped_pos)
         julia_def = Expr(:(=), julia_call, julia_body)

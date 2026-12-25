@@ -4,6 +4,16 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.137
+
+- **An assignment copies in the ReactiveKernels translation of `@juliacompat` functions,
+  as it does in Stan.** After `e = v`, a write to `e[1]` changed `v[1]` in JAX as well,
+  without a message, and so did a write to `v[1]` for `e[1]`. The same happened with
+  `r = v'`, with an array stored in a tuple or in `[v, w]`, with one read from a tuple, and
+  with a value a loop carries over (`old = new`).
+- **Bodies that were refused because of it can be translated now**, such as
+  `e = x; e[1] = 5.0` with an argument `x`, and `e = c ? v : w; e[1] = 5.0`.
+
 ## v0.2.136
 
 - **ReactiveKernels translates `@juliacompat` functions that index with fewer or more

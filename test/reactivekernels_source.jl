@@ -750,6 +750,75 @@ end
     end
 end
 
+"""
+Stan assigns by value: after `e = v`, a write to `e[1]` leaves `v` as it is. Julia, and
+ReactiveKernels with it, gives the array a second name, so the recorded source copies
+where one of the two is written later.
+"""
+@testitem "ReactiveKernels source assigns by value as Stan does" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    using StanBlocks.stan
+    @deffun @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+        out::vector[2, k]
+        for i in 1:2
+            out[i] = i * x
+        end
+        out
+    end
+    @deffun @juliacompat with_first(v::vector[k], a::real)::vector[k] = begin
+        w = v
+        w[1] = a
+        w
+    end
+    check_recorded_values([
+        :copied_then_written => (51.0, :(begin v = 1.0 * x; e = v; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :written_after_copy => (15.0, :(begin v = 1.0 * x; e = v; v[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :copied_twice => (511.0, :(begin v = 1.0 * x; e = v; g = e; g[1] = 5.0; v[1] + 10.0 * e[1] + 100.0 * g[1] end)),
+        :updated_entry => (61.0, :(begin v = 1.0 * x; e = v; e[1] += 5.0; v[1] + 10.0 * e[1] end)),
+        :copied_matrix => (72.0, :(begin A = 1.0 * M; B = A; B[1, 2] = 7.0; A[1, 2] + 10.0 * B[1, 2] end)),
+        :written_column => (23.0, :(begin A = 1.0 * M; B = A; B[:, 1] = x; A[2, 1] + 10.0 * B[2, 1] end)),
+        :copied_array => (51.0, :(begin a = multiples(x); b = a; b[1] = 5.0 * x; a[1, 1] + 10.0 * b[1, 1] end)),
+        :array_literal => (51.0, :(begin v = 1.0 * x; a = [v, 2.0 * x]; v[1] = 5.0; a[1, 1] + 10.0 * v[1] end)),
+        :copied_argument => (51.0, :(begin e = x; e[1] = 5.0; x[1] + 10.0 * e[1] end)),
+        :copied_in_function => (91.0, :(begin v = 1.0 * x; w = with_first(v, 9.0); v[1] + 10.0 * w[1] end)),
+        :transposed_vector => (5.0, :(begin v = 1.0 * x; r = v'; v[1] = 5.0; r * x end)),
+        :transposed_matrix => (35.0, :(begin A = 1.0 * M; B = A'; A[2, 1] = 5.0; A[2, 1] + 10.0 * B[1, 2] end)),
+        :chosen_in_branch => (531.0, :(begin v = 1.0 * x; w = 3.0 * x; e = x[1] > 5.0 ? v : w; e[1] = 5.0; v[1] + 10.0 * w[1] + 100.0 * e[1] end)),
+        :assigned_in_branch => (51.0, :(begin v = 1.0 * x; e = 2.0 * x; if x[1] > 0.0; e = v; end; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :value_of_block => (51.0, :(begin v = 1.0 * x; e = begin; w = 2.0 * v; v; end; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :carried_through_loop => (74.0, :(begin
+            old = 1.0 * x
+            new = 1.0 * x
+            for i in 1:3
+                old = new
+                new[1] = old[1] + old[2]
+                new[2] = old[1]
+            end
+            old[1] + 10.0 * new[1]
+        end)),
+        :kept_in_loop => (132.0, :(begin A = 1.0 * M; before = A; for i in 1:2; A[i, 1] = before[1, 1] + i; end; A[1, 1] + 10.0 * A[2, 1] + 100.0 * before[1, 1] end)),
+        :part_of_tuple => (51.0, :(begin v = 1.0 * x; t = (v, 2.0); v[1] = 5.0; t[1][1] + 10.0 * v[1] end)),
+        :nested_tuple => (51.0, :(begin v = 1.0 * x; t = ((v, 1.0), 2.0); v[1] = 5.0; t[1][1][1] + 10.0 * v[1] end)),
+        :read_from_tuple => (151.0, :(begin v = 1.0 * x; t = (v, 2.0); e = t[1]; e[1] = 5.0; v[1] + 10.0 * e[1] + 100.0 * t[1][1] end)),
+        :read_from_record => (151.0, :(begin v = 1.0 * x; t = (a=v, b=2.0); e = t.a; e[1] = 5.0; v[1] + 10.0 * e[1] + 100.0 * t.a[1] end)),
+        :named_after_local => (51.0, :(begin v = 1.0 * x; t = (; v, b=2.0); v[1] = 5.0; t.v[1] + 10.0 * v[1] end)),
+        :only_written_part => (251.0, :(begin v = 1.0 * x; w = 2.0 * x; t = (v, w); (a, b) = t; a[1] = 5.0; t[1][1] + 10.0 * a[1] + 100.0 * b[1] end)),
+        :taken_apart => (351.0, :(begin v = 1.0 * x; n = 3.0; (a, m) = (v, n); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * m end)),
+        :taken_from_tuple => (151.0, :(begin v = 1.0 * x; t = (v, 2.0 * x); (a, b) = t; a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * t[1][1] end)),
+        :twice_in_tuple => (151.0, :(begin v = 1.0 * x; (a, b) = (v, v); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * b[1] end)),
+    ])
+    # Without such a write the source stays as it is written.
+    @deffun @juliacompat never_written(x::vector[k])::real = begin
+        v = 1.0 * x
+        e = v
+        w = 2.0 * x
+        w[1] = 3.0
+        v[1] + e[1] + w[1]
+    end
+    recorded(f, T) = string(StanBlocks.stan._deffun_julia_source(which(f, T).sig)[3])
+    @test !occursin("copy", recorded(never_written, Tuple{Vector{Float64}}))
+    @test occursin("copy", recorded(with_first, Tuple{Vector{Float64},Float64}))
+end
+
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."
 @testitem "ReactiveKernels source reads matrix rows for C++" tags=[:reactivekernels] begin
     using ReactiveKernels
