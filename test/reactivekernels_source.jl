@@ -305,7 +305,7 @@ end
     const x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
     # `host` checks the NumPy code that prepares data too, and `jax=false` that code alone.
     function check_recorded_values(bodies; host=false, jax=true)
-        names, targets = Symbol[], (jax ? ("JAX",) : ())..., (host ? ("NumPy",) : ())...
+        names, targets = Symbol[], String[target for (target, on) in ("JAX" => jax, "NumPy" => host) if on]
         dir = mktempdir()
         for (name, (value, body)) in bodies
             kernel = Symbol(name, :_kernel)
@@ -344,7 +344,7 @@ end
             prepared = importlib.import_module(name + "_prepared")
             return prepared.kernel(scale=1., **prepared.prepare_data(x=x, M=M))
         for name in $(repr(string.(names))):
-            for target in $(repr(collect(targets))):
+            for target in $(repr(targets)):
                 try:
                     print(name + "/" + target, float(value(name, target)))
                 except Exception as e:
@@ -789,16 +789,16 @@ matrices is one array there, whose loop would go through its numbers, so both re
         end
     end
     check_recorded_values([
-        :read => (3.0, :(begin a = multiples(x); s = 0.0; for e in a; s += e[1]; end; s end)),
-        :written => (10.0, :(begin a = multiples(x); s = 0.0; for e in a; a[1, 1] = 9.0; a[2, 1] = 9.0; s += e[1]; end; s end)),
-        :written_nested => (12.0, :(begin a = multiples(x); s = 0.0; for e in a, i in 1:2; a[1, i] = 9.0; s += e[2]; end; s end)),
+        :loop_read => (3.0, :(begin a = multiples(x); s = 0.0; for e in a; s += e[1]; end; s end)),
+        :loop_written => (10.0, :(begin a = multiples(x); s = 0.0; for e in a; a[1, 1] = 9.0; a[2, 1] = 9.0; s += e[1]; end; s end)),
+        :loop_written_nested => (12.0, :(begin a = multiples(x); s = 0.0; for e in a, i in 1:2; a[1, i] = 9.0; s += e[2]; end; s end)),
     ]; host=true, jax=false)
     check_recorded_values([
-        :numbers => (10.0, :(begin v = 1.0 * x; s = 0.0; for e in v; v[1] = 9.0; v[2] = 9.0; s += e; end; s end)),
+        :loop_numbers => (10.0, :(begin v = 1.0 * x; s = 0.0; for e in v; v[1] = 9.0; v[2] = 9.0; s += e; end; s end)),
     ]; host=true)
     for (name, value, body) in (
-            (:counted, 2.0, :(begin a = products(x); s = 0.0; for A in a; s += 1.0; end; s end)),
-            (:collected, 6.0, :(begin a = products(x); sum([A[1, 2] for A in a]) end)))
+            (:loop_counted, 2.0, :(begin a = products(x); s = 0.0; for A in a; s += 1.0; end; s end)),
+            (:loop_collected, 6.0, :(begin a = products(x); sum([A[1, 2] for A in a]) end)))
         @eval @deffun @juliacompat $name(x::vector[k])::real = $body
         kernel = Symbol(name, :_kernel)
         @eval @kernel $kernel(x::Vector{Float64}, scale::Float64) = begin
