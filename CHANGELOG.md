@@ -4,6 +4,25 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.136
+
+- **ReactiveKernels translates `@juliacompat` functions that index with fewer or more
+  indices than dimensions to the values Stan gives.** `sum(M[2])` of a matrix used one
+  number of it in JAX, without a message, and so did `M[1:1]`, `L[end]` and `out[i][j]` of
+  `out::vector[n, k]`. Writes such as `L[1] = x'`, `L[1] += x'` and `out[i] = x` stopped with
+  an error, and `L[1] .= 1.0` changed one number instead of the row.
+- **Row vectors are rows in that translation too**, whether they are read from a matrix,
+  declared, or returned by another function. In JAX, `append_row(M[1, :], M[2, :])` gave one
+  long vector, `M[1] * x` multiplied `x` by one number of `M`, and `M[1, :] * x` stopped with
+  an error.
+- **`num_elements` can be translated again.** ReactiveKernels refused it since 0.2.135.
+- **`r += s` of two row vectors stays a row vector in the Julia method** where one of them
+  comes from an `x'`. It became a matrix with one row, so `r * x` gave a vector with one
+  entry instead of a number.
+- *An array made by `rep_array(x, n)` from a vector `x` still does not work in JAX:
+  ReactiveKernels fills it with single numbers. If `n` is the length of `x`, the values are
+  wrong without a message.*
+
 ## v0.2.135
 
 - **The Julia method of a `@juliacompat` function reads and writes with fewer indices as

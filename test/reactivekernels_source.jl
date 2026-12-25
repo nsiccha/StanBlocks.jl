@@ -297,6 +297,167 @@ end
     end
 end
 
+# Each body with the value Stan's rules give for `x = [1, 2]` and `M = [1 2; 3 4]`: the
+# Julia method and its JAX translation must both return it.
+@testsnippet RecordedSourceValues begin
+    using ReactiveKernels, ReactiveKernelsJAX
+    const x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
+    function check_recorded_values(bodies)
+        names = Symbol[]
+        dir = mktempdir()
+        for (name, (value, body)) in bodies
+            kernel = Symbol(name, :_kernel)
+            @eval @deffun @juliacompat $name(x::vector[k], M::matrix[k, k])::real = $body
+            @eval @kernel $kernel(x::Vector{Float64}, M::Matrix{Float64}) = begin
+                result = $name(x, M)
+                return result
+            end
+            @testset "$name" begin
+                @test Base.invokelatest(getglobal(@__MODULE__, name), x, M) === value
+                write(joinpath(dir, "$name.py"), string(Base.invokelatest(jax_source,
+                    getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)))
+                push!(names, name)
+            end
+        end
+        python = get(ENV, "RK_JAX_PYTHON", "")
+        isempty(python) && return @test_skip "Set RK_JAX_PYTHON to check the translated values"
+        write(joinpath(dir, "values.py"), """
+        import importlib, jax
+        jax.config.update("jax_enable_x64", True)
+        import jax.numpy as jnp
+        x, M = jnp.array([1., 2.]), jnp.array([[1., 2.], [3., 4.]])
+        for name in $(repr(string.(names))):
+            try:
+                print(name, float(importlib.import_module(name).kernel(x=x, M=M)))
+            except Exception as e:
+                print(name, "raised", type(e).__name__, str(e).splitlines()[0])
+        """)
+        printed = Dict(split(line, ' '; limit=2) for line in eachline(`$python $(joinpath(dir, "values.py"))`))
+        for (name, (value, _)) in bodies
+            @testset "$name in JAX" begin
+                @test get(printed, string(name), "missing") == string(value)
+            end
+        end
+    end
+end
+
+"""
+ReactiveKernels reads a recorded body as Julia, where `M[2]` of a matrix is one number.
+The recorded source therefore writes every index as Stan means it: fewer indices than
+dimensions select a row or an entry of the array, in reads and in writes.
+"""
+@testitem "ReactiveKernels source indexes arrays as Stan does" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    check_recorded_values([
+        :index_row => (107.0, :(begin L = 2.0 * M; sum(M[2]) + 50.0 * L[1, 1] end)),
+        :index_rows => (13.0, :(begin sum(M[1:1]) + sum(M[[2, 1]]) end)),
+        :index_last_row => (21.0, :(begin L = 2.0 * M; sum(L[end]) + sum(M[end]) end)),
+        :index_loop => (34.0, :(begin
+            L = 2.0 * M; s = 0.0
+            for i in 1:k
+                s += i * sum(L[i])
+            end
+            s
+        end)),
+        :index_computed => (18.0, :(begin sum((2.0 * M)[2]) + (2.0 * x)[2] end)),
+        :index_closure => (146.0, :(begin L = 2.0 * M; f = i -> sum(L[i]); f(1) + 10.0 * f(2) end)),
+        :index_vector => (18.0, :(begin
+            w = 2.0 * x; s = 0.0
+            for i in 1:k
+                s += sum(w[1:i]) + sum(w[i:end])
+            end
+            s
+        end)),
+        :index_rebound => (2.0, :(begin M = M[1, :]; M[2] end)),
+        :index_vectors => (209.0, :(begin
+            out::vector[3, k]
+            for i in 1:3
+                for j in 1:k
+                    out[i, j] = i * x[j]
+                end
+            end
+            sum(out[3]) + 100.0 * out[2][1]
+        end)),
+        :index_matrices => (10306.0, :(begin
+            out::matrix[2, k, k]
+            out[1] = M; out[2] = 2.0 * M
+            sum(out[2, 1]) + 100.0 * out[1, 2, 1] + 1000.0 * sum(out[1])
+        end)),
+        :store_vectors => (92.0, :(begin
+            out::vector[3, k]
+            for i in 1:3
+                out[i] = i * x
+            end
+            out[2, 1] + 10.0 * sum(out[3])
+        end)),
+        :store_row => (603.0, :(begin L = 2.0 * M; L[1] = x'; sum(L[1]) + 100.0 * L[2, 1] end)),
+        :store_filled => (602.0, :(begin L = 2.0 * M; L[1] .= 1.0; sum(L[1]) + 100.0 * L[2, 1] end)),
+        :store_added => (609.0, :(begin L = 2.0 * M; L[1] += x'; sum(L[1]) + 100.0 * L[2, 1] end)),
+        :store_tuple => (345.0, :(begin
+            w = 2.0 * x; (w[1], s) = (5.0, 3.0)
+            w[1] + 10.0 * w[2] + 100.0 * s
+        end)),
+        :count_elements => (42.0, :(begin 1.0 * num_elements(x) + 10.0 * num_elements(M) end)),
+    ])
+end
+
+"""
+A Stan row vector is a row in the recorded source too, so `append_row` stacks rows and
+`row * vector` is a number, whether the row is a slice, an argument, a local or a result.
+"""
+@testitem "ReactiveKernels source holds row vectors as rows" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    @deffun @juliacompat scaled_row(r::row_vector[k], a::real)::row_vector[k] = begin
+        a * r
+    end
+    @deffun begin
+        @juliacompat rows_block(x::vector[k], M::matrix[k, k])::real = begin
+            B = append_row(rows_late(M), M[2])
+            rows_late(M) * x + 10.0 * cols(B) + 100.0 * rows(B)
+        end
+        @juliacompat rows_late(M::matrix[k, k])::row_vector[k] = begin
+            M[1]
+        end
+    end
+    check_recorded_values([
+        :rows_product => (514.0, :(begin L = 2.0 * M; sum(L[2]) + 100.0 * (M[1] * x) end)),
+        :rows_picked => (8.0, :(begin L = 2.0 * M; L[1, [2, 1]] * x end)),
+        :rows_appended => (8.0, :(begin L = 2.0 * M; append_row(L[1, [2, 1]], L[2, [2, 1]])[2, 1] end)),
+        :rows_slices => (23.0, :(begin B = append_row(M[1, :], M[2, :]); B[2, 1] + 10.0 * rows(B) end)),
+        :rows_reads => (21.0, :(begin B = append_row(M[2], M[1]); B[2, 1] + 10.0 * cols(B) end)),
+        :rows_outer => (22.0, :(begin B = x * M[1]; B[2, 1] + 10.0 * B[1, 2] end)),
+        :rows_repeated => (32.0, :(begin B = rep_matrix(M[1, :], 3); B[3, 2] + 10.0 * rows(B) end)),
+        :rows_added => (44.0, :(begin B = M .+ M[1]; B[2, 1] + 10.0 * B[1, 2] end)),
+        :rows_dotted => (10.0, :(begin r = to_row_vector(x); r * x + sum(r .* M[1]) end)),
+        :rows_sizes => (22.0, :(begin 1.0 * cols(M[1]) + 10.0 * num_elements(M[1]) end)),
+        :rows_sliced => (15.0, :(begin r = M[2]; append_row(r[1:2], r)[1, 2] + r[1:2] * x end)),
+        :rows_local => (50.0, :(begin
+            r::row_vector[k]
+            for i in 1:k
+                r[i] = 2.0 * x[i]
+            end
+            r * x + 10.0 * append_row(r, M)[1, 2]
+        end)),
+        :rows_updated => (16.0, :(begin r::row_vector[k] = M[2]; r += x'; r * x end)),
+        :rows_stored => (22.0, :(begin L = 2.0 * M; L[2] -= M[1]; L[1, :] = L[2] + x'; L[1] * x end)),
+        :rows_array => (17.0, :(begin
+            out::row_vector[3, k]
+            for i in 1:3
+                out[i] = i * M[1]
+            end
+            out[3] * x + out[2, 1]
+        end)),
+        # An array of vectors has none.
+        :rows_none => (17.0, :(begin
+            out::vector[3, k]
+            for i in 1:3
+                out[i] = i * x
+            end
+            M[1] * out[3] + out[2][1]
+        end)),
+        :rows_helper => (22.0, :(begin scaled_row(M[2], 2.0) * x end)),
+        :rows_later_helper => (225.0, :(begin rows_block(x, M) end)),
+    ])
+end
+
 @testitem "ReactiveKernels matrix mapping preserves host inputs and rejects padding" tags=[:reactivekernels] begin
     using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_exponential(x) = matrix_exp(x)

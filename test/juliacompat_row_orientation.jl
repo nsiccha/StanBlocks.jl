@@ -54,6 +54,14 @@ plain vectors they always did.
             jr_use_row(x::vector[n], y::vector[n])::real = jr_make_row(x) * y
             jr_stack_made(x::vector[n])::matrix[2, n] = append_row(jr_make_row(x), jr_make_row(x))
             jr_pass_row(r::row_vector[n], th::vector[n])::real = jr_arg_times(r, th)
+            jr_update(r::row_vector[n], x::vector[n], th::vector[n])::real = begin
+                s = 2.0 * r
+                s += x'
+                for i in 1:2
+                    s -= r
+                end
+                s * th
+            end
             jr_identity(r::row_vector[n])::row_vector[n] = r
             jr_fill_local(x::vector[n])::matrix[2, n] = begin
                 r::row_vector[n]
@@ -113,6 +121,8 @@ end
     @test rowcall(:jr_exp, x, th) ≈ dot(exp.(x), th)
     @test rowcall(:jr_arith, x, th) ≈ 3 * dot(x, th)
     @test rowcall(:jr_row_matrix, x, B) == vec(x' * B)
+    # An updated row stays one, so its product is a number.
+    @test rowcall(:jr_update, x, y, th) === dot(y, th)
     @test rowcall(:jr_cumsum, x, th) ≈ dot(cumsum(x), th)
     @test rowcall(:jr_fill_local, x) == [2x'; x']
     # Another helper's declared row result is a row in a calling body.
