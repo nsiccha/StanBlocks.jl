@@ -1186,23 +1186,79 @@ _julia_source_stored(x::LinearAlgebra.AdjOrTransAbsVec) = Base.vec(x)
 # The kind of what `x[i]` holds: an array of matrices has their rows.
 _julia_base_kind(x, kind::Val) = kind
 _julia_base_kind(::AbstractArray{<:AbstractArray}, ::Val) = Val(:matrix)
-# The recorded source keeps an array of vectors as a matrix, so what a place holds is
-# known by name there: `Val(:array)` for such an array, `Val(:unsure)` where it can be
-# either. `@juliacompat` defines the kind of a function's result, and which arguments
-# its source reads as a matrix.
-_julia_source_result_kind(f) = Val(:value)
-_julia_source_takes_matrix(f, ::Val) = Val(false)
-_julia_source_merged_kind(a::Val, b::Val) = a
-_julia_source_merged_kind(::Val{:array}, ::Val) = Val(:unsure)
-_julia_source_merged_kind(::Val, ::Val{:array}) = Val(:unsure)
-_julia_source_merged_kind(::Val{:array}, ::Val{:array}) = Val(:array)
-_julia_source_row(::Val{:unsure}, J, value::AbstractVector) = _julia_source_unsure()
-const _JULIA_SOURCE_UNSURE = "a value is indexed that can be a matrix or an array of vectors here, " *
-    "so its entries can be row vectors or vectors; declare the type of the argument or local that holds it"
-@noinline _julia_source_unsure() = throw(ArgumentError(_JULIA_SOURCE_UNSURE))
-_julia_source_argument(::Val, ::Val, x) = x
-_julia_source_argument(::Val{true}, ::Val{:array}, x::AbstractMatrix) = _julia_source_unsure()
-_julia_source_argument(::Val{true}, ::Val{:unsure}, x::AbstractMatrix) = _julia_source_unsure()
+# The recorded source keeps an array of vectors as a matrix, so its type does not tell
+# whether `A[1]` is a row vector or a vector. The lowering says what it knows
+# (`_deffun_julia_kind`): `Val(:array)` for such an array, `Val(:unsure)` where it can be
+# either. `gives` are functions whose result is still to be looked at.
+_julia_source_row(::Val{:unsure}, J, value::AbstractVector) = throw(ArgumentError(_JULIA_SOURCE_UNSURE))
+_julia_source_row(kind::Val, J, value, gives...) =
+    _julia_source_row(any(_julia_source_gives_array, gives) ? Val(:unsure) : kind, J, value)
+const _JULIA_SOURCE_UNSURE = "a row is read from a value that can be a matrix or an array of vectors here, " *
+    "so it can be a row vector or a vector; first hold the value in a local with its declared type, " *
+    "such as `A::matrix[n, k] = ...` or `A::vector[n, k] = ...`"
+# An argument `x`, the `i`th one of `f`, that is or can be an array of vectors.
+const _JULIA_SOURCE_ARGUMENT = "an array of vectors is passed to a function that takes the argument for a matrix, " *
+    "because the argument has no declared type; in that function, write `to_vector(A[i])` for the vectors `A[i]`"
+_julia_source_argument(f, i::Val, kind::Val, x, gives...) =
+    _julia_source_mistaken(typeof(f), i, typeof(kind), typeof(x), map(typeof, gives)) ?
+        throw(ArgumentError(_JULIA_SOURCE_ARGUMENT)) : x
+_julia_source_mistaken(F, ::Val{i}, K, T, gives) where {i} = begin
+    K <: Union{Val{:array},Val{:unsure}} || any(_julia_source_gives_array, gives) || return false
+    least = _julia_source_takes(F, i)
+    least > 0 && _julia_source_dims(T) >= least
+end
+# The dimensions of an array the recorded source can have allocated, also in a tuple.
+_julia_source_dims(T) = 0
+_julia_source_dims(::Type{T}) where {T<:Union{Tuple,NamedTuple}} =
+    isconcretetype(T) ? maximum(map(_julia_source_dims, fieldtypes(T)); init=0) : typemax(Int)
+_julia_source_dims(::Type{T}) where {T<:AbstractArray} = begin
+    eltype(T) <: AbstractArray || return ndims(T)
+    # The type of an array of arrays tells, unless its entries are such arrays.
+    inner = _julia_source_dims(eltype(T))
+    inner < 2 ? 0 : ndims(T) + inner
+end
+# What `@juliacompat` records of a method that such arrays concern: its argument types,
+# whether its result is one (`kind`, `gives`), and for each argument the least number of
+# dimensions from which on it is mistaken for a matrix (`takes`, 0 for never).
+_julia_source_traits(f, ::Type) = nothing
+_julia_source_all_traits(F::Type) = begin
+    found = Any[]
+    isdefined(F, :instance) || return found
+    for m in methods(_julia_source_traits, Tuple{F,Type})
+        given = Base.unwrap_unionall(Base.unwrap_unionall(m.sig).parameters[3])
+        T = given.parameters[1] isa TypeVar ? given.parameters[1].ub : given.parameters[1]
+        T <: Tuple && push!(found, (T, Base.invokelatest(_julia_source_traits, F.instance, T)))
+    end
+    filter!(((_, traits),) -> !isnothing(traits), found)
+end
+_julia_source_gives_array(f) = _julia_source_gives_array(typeof(f))
+_julia_source_gives_array(F::Type, seen=Base.IdSet{Any}()) = begin
+    F in seen && return false
+    push!(seen, F)
+    any(_julia_source_all_traits(F)) do (_, traits)
+        given = _julia_source_given(traits)
+        traits.kind in (:array, :unsure) || isnothing(given) || any(g -> _julia_source_gives_array(typeof(g), seen), given)
+    end
+end
+# The functions whose result a method returns, or `nothing` while one is not defined.
+_julia_source_given(traits) = try
+    Base.invokelatest(traits.gives)
+catch e
+    e isa UndefVarError || rethrow()
+    nothing
+end
+_julia_source_least(takes) = (takes = filter(>(0), takes); isempty(takes) ? 0 : minimum(takes))
+# No function, or one that is not defined by `@juliacompat`: `i` says it.
+_julia_source_takes(::Type{Nothing}, i) = i
+_julia_source_takes(F::Type, i) = begin
+    # No function of `@juliacompat`: nothing is known.
+    isdefined(F, :instance) && _julia_source_recorded(F.instance) || return 2
+    _julia_source_least(Int[traits.takes[i] for (_, traits) in _julia_source_all_traits(F) if i in eachindex(traits.takes)])
+end
+_julia_source_recorded(f) = f isa Function && any(methods(f)) do m
+    !isnothing(Base.invokelatest(_deffun_julia_source, m.sig))
+end
+_julia_source_held(x) = x
 # What `L[I...] .= x` spreads: a row over several rows as it is, and into one as its entries.
 _julia_source_spread(x, I...) = x
 _julia_source_spread(x::LinearAlgebra.AdjOrTransAbsVec, i) = Base.vec(x)
@@ -3004,6 +3060,7 @@ begin
     # same holds for a local that is only used in such places (`names.uses`).
     _deffun_julia_source_places(x, names) = x
     _deffun_julia_source_places(x::Symbol, names) = begin
+        x in names.untyped && (names.assumed[x] = 2)
         names.plain && return x
         push!(names.uses, x)
         names.rows && x in names.row_vectors ? _deffun_julia_source_call(:_julia_row, x) : x
@@ -3018,6 +3075,9 @@ begin
         whole(base, indices, n) = Expr(:ref, base, indices..., fill(:(:), max(n - length(indices), 0))...)
         known(a) = get(names.ranks, a.args[1], 0) >= length(a.args) - 1
         unknown(a) = place(a) && !known(a)
+        # An argument without a type that this takes for a matrix, from `least` dimensions on.
+        takes(name, least) = name isa Symbol && name in names.untyped &&
+            (names.assumed[name] = min(least, get(names.assumed, name, least)))
         # `use(form, kind)` for the form of `base[indices...]` that the type of `base` selects.
         select(use, base, indices, kind) = begin
             n = length(indices)
@@ -3025,7 +3085,8 @@ begin
             n > 3 && return form(n)
             # More indices than the array has go on into its entries, and an array of
             # matrices has their rows.
-            entry(k, m) = use(Expr(:ref, whole(base, indices[1:k], k), indices[k+1:end]..., fill(:(:), m - n + k)...), :matrix)
+            entry(k, m) = use(Expr(:ref, whole(base, indices[1:k], k), indices[k+1:end]..., fill(:(:), m - n + k)...),
+                _deffun_julia_ambiguous(kind) ? kind : :matrix)
             row(rank) = n == 1 ? _deffun_julia_source_cases(base, form(rank),
                 LinearAlgebra.AdjOrTransAbsVec => use(whole(base, indices, 1), :row)) : form(rank)
             vectors = n == 1 ? (AbstractVector => form(1),) :
@@ -3044,7 +3105,7 @@ begin
         stored(a) = names.rows ? _deffun_julia_source_call(:_julia_source_stored, a) : a
         # An operand as a vector, for a place where that is enough.
         operand(a) = Meta.isexpr(a, :ref) || !isnothing(_deffun_julia_elementwise_args(a, names)) ||
-            _deffun_julia_orientation(a, names) in (:number, :column) ? flat(a) : stored(flat(a))
+            _deffun_julia_orientation(a, names) in (:number, :column, :matrix) ? flat(a) : stored(flat(a))
         bound(specs) = Symbol[n for s in specs for n in (Meta.isexpr(s, :(=)) ? _deffun_julia_targets(s.args[1]) : (s,)) if n isa Symbol]
         spec(s) = Meta.isexpr(s, :(=)) ? Expr(:(=), s.args[1], recur(s.args[2])) : s
         # The left side of an assignment binds its names, and stores into its places.
@@ -3067,11 +3128,9 @@ begin
             !names.plain && owner isa Symbol && (!single || owner in names.containers) && push!(names.uses, owner)
             base = root isa Symbol ? root : single ? flat(root) : same(root)
             kind = _deffun_julia_source_kind(root, names)
-            if kind isa Tuple
-                # An argument without a type: this reads it as a matrix.
-                names.plain || single && length(indices) > 1 || push!(names.assumed, last(kind))
-                kind = :value
-            end
+            # One entry of as many dimensions as indices is a number in any case.
+            names.plain || takes(owner, all(i -> _deffun_julia_index_class(i, names) === :one, _deffun_julia_all_indices(x)) ?
+                length(_deffun_julia_all_indices(x)) + 1 : 2)
             read(form, kind) = _deffun_julia_source_read(form, kind, names)
             known(x) && return read(whole(base, indices, names.ranks[root]), kind)
             root isa Symbol && length(indices) == 1 && _deffun_julia_orientation(root, names) === :column && return read(whole(base, indices, 1), :array)
@@ -3117,7 +3176,7 @@ begin
             if x.head === :(=)
                 vector || return Expr(:(=), name, recur(value))
                 # A local whose orientation is known, and does not matter, holds a vector.
-                return Expr(:(=), name, orientation in (nothing, :number, :column) ? flat(value) : operand(value))
+                return Expr(:(=), name, orientation in (nothing, :number, :column, :matrix) ? flat(value) : operand(value))
             end
             # An update by numbers, or by what lies as the local does, needs no row.
             given = _deffun_julia_orientation(value, names)
@@ -3125,7 +3184,7 @@ begin
                 given == orientation && (startswith(string(x.head), '.') || x.head in (:+=, :-=)))
             aligned || push!(names.uses, name)
             value = vector && aligned ? operand(value) : recur(value)
-            names.rows && startswith(string(x.head), '.') && !(orientation in (:number, :column)) || return Expr(x.head, name, value)
+            names.rows && startswith(string(x.head), '.') && !(orientation in (:number, :column, :matrix)) || return Expr(x.head, name, value)
             # Translators do not write into a row, but into its entries.
             row = gensym(:row)
             return _deffun_julia_source_cases(name, Expr(x.head, name, value), LinearAlgebra.AdjOrTransAbsVec => Expr(:block,
@@ -3163,27 +3222,41 @@ begin
         elseif x.head === :block && names.plain && !isempty(x.args)
             return Expr(:block, map(recur, x.args[1:end-1])..., same(x.args[end]))
         elseif x.head === :call && x.args[1] in _DEFFUN_JULIA_UNORIENTED && _deffun_julia_own_call(x.args[1], names)
-            return Expr(:call, x.args[1], map(flat, x.args[2:end])...)
+            return Expr(:call, x.args[1], map(a -> a isa Symbol && a in names.untyped ? a : flat(a), x.args[2:end])...)
         elseif names.plain && !isnothing(_deffun_julia_elementwise_args(x, names))
             args = map(operand, _deffun_julia_elementwise_args(x, names))
             return x.head === :. ? Expr(:., x.args[1] isa Symbol ? x.args[1] : recur(x.args[1]), Expr(:tuple, args...)) :
                 Expr(:call, x.args[1], args...)
         elseif names.rows && x.head === :. && length(x.args) == 2 && Meta.isexpr(x.args[2], :tuple) &&
                 _deffun_julia_plain_args(x.args[2].args)
-            return _deffun_julia_source_call(:_julia_broadcast, recur(x.args[1]), map(recur, x.args[2].args)...)
+            return _deffun_julia_source_call(:_julia_broadcast, recur(x.args[1]),
+                map(a -> _deffun_julia_source_argument(nothing, 0, a, recur(a), names), x.args[2].args)...)
         elseif x.head === :call && x.args[1] isa Symbol
             f, args = x.args[1], x.args[2:end]
-            other = !(f in names.locals) && _deffun_julia_generic_call(f, names)
-            other && _deffun_julia_plain_args(args) &&
-                return Expr(:call, f, map(enumerate(args)) do (i, a)
-                    # The function has to know that this is an array of vectors.
-                    kind = _deffun_julia_kind(a, names)
-                    kind isa Union{Nothing,Tuple} || !haskey(names.peers.results, f) && isdefined(names.def_mod, f) &&
-                        Base.invokelatest(_julia_source_takes_matrix, getglobal(names.def_mod, f), Val(i)) === Val(false) ?
-                        recur(a) : _deffun_julia_source_call(:_julia_source_argument,
-                        _deffun_julia_source_call(:_julia_source_takes_matrix, f, :($Val{$i}())), _deffun_julia_kind_value(kind), recur(a))
-                end...)
-            return Expr(:call, f, map(recur, args)...)
+            # Its closures are part of the body. Any other function has to know that an
+            # argument is an array of vectors, and is refused one where it does not.
+            # Stan has no operators for arrays.
+            (haskey(names.closures, f) || Base.isoperator(f) || !(f in names.locals) && !_deffun_julia_generic_call(f, names)) &&
+                return Expr(:call, f, map(recur, args)...)
+            plain = _deffun_julia_plain_args(args)
+            f in names.locals && return Expr(:call, f, map(a -> _deffun_julia_source_argument(nothing, 0, a, recur(a), names), args)...)
+            return Expr(:call, f, map(enumerate(args)) do (i, a)
+                untyped = a isa Symbol && a in names.untyped
+                untyped || _deffun_julia_ambiguous(_deffun_julia_kind(a, names)) || return recur(a)
+                least = plain ? _deffun_julia_source_takes(f, i, args, names) : 2
+                before = untyped ? get(names.assumed, a, nothing) : nothing
+                value = recur(a)
+                if untyped
+                    # Handed on, the argument is what the other function takes it for.
+                    isnothing(before) ? delete!(names.assumed, a) : (names.assumed[a] = before)
+                    least == 0 || takes(a, abs(least))
+                end
+                # A copy is what `a` is (`_deffun_julia_kind`).
+                least == 0 || f in (:copy, :identity) ? value :
+                    _deffun_julia_source_argument(least < 0 ? f : nothing, i, a, value, names, abs(least))
+            end...)
+        elseif x.head === :call
+            return Expr(:call, recur(x.args[1]), map(a -> _deffun_julia_source_argument(nothing, 0, a, recur(a), names), x.args[2:end])...)
         end
         Expr(x.head, map(recur, x.args)...)
     end
@@ -3198,33 +3271,30 @@ begin
         (!_deffun_julia_generic_call(f, names) || !isdefined(names.def_mod, f) ||
             isdefined(Base, f) && getglobal(names.def_mod, f) === getglobal(Base, f))
     # What the body tells about its names, from everything it binds to each of them:
-    # `kinds`, for those that hold arrays of vectors (`_deffun_julia_kind`), `containers`, the
-    # tuples and literals, whose entries can be rows, and `orientations`.
+    # `containers`, the tuples and literals, whose entries can be rows, and `orientations`.
     _deffun_julia_source_facts(body, names) = begin
         row_vectors, vectors, bound = copy(names.row_vectors), Set{Symbol}(), Dict{Symbol,Vector{Any}}()
         _deffun_julia_vectors!(row_vectors, vectors, body)
-        _deffun_julia_bound_values!(bound, body)
-        kinds, containers, orientations = copy(names.kinds), copy(names.containers), copy(names.orientations)
-        foreach(name -> kinds[name] = :array, vectors)
-        # A name of an outer scope, or an argument, has a value from there as well.
-        foreach(name -> name in names.scope && push!(bound[name], nothing), keys(bound))
-        names = (; names..., row_vectors, kinds, containers, orientations, scope=union(names.scope, keys(bound)),
+        inner = Set{Symbol}()
+        _deffun_julia_bound_values!(bound, body, inner)
+        containers, orientations = copy(names.containers), copy(names.orientations)
+        # A name of an outer scope, or an argument, has a value from there as well, and one
+        # that a closure binds can change at an unknown time.
+        foreach(name -> (name in names.scope || name in inner) && push!(bound[name], nothing), keys(bound))
+        names = (; names..., row_vectors, containers, orientations, scope=union(names.scope, keys(bound)),
             judged=IdDict{Any,Any}())
         for _ in 1:length(bound)+1
-            before = (copy(kinds), copy(containers), copy(orientations))
+            before = (copy(containers), copy(orientations))
             empty!(names.judged)
             for (name, values) in bound
                 any(a -> _deffun_julia_holds_entries(a, names), values) && push!(containers, name)
                 (name in vectors || name in row_vectors) && continue
                 nothing in values && (orientations[name] = nothing; continue)
-                others = filter(a -> !_deffun_julia_mentions(a, name), values)
-                kind = isempty(others) ? nothing : mapreduce(a -> _deffun_julia_kind(a, names), _deffun_julia_merged_kind, others)
-                isnothing(kind) ? delete!(kinds, name) : (kinds[name] = kind)
-                orientation = isempty(others) ? nothing : _deffun_julia_orientation(first(others), names)
+                orientation = _deffun_julia_orientation(first(values), names)
                 orientations[name] = orientation
                 all(a -> _deffun_julia_orientation(a, names) == orientation, values) || (orientations[name] = nothing)
             end
-            before == (kinds, containers, orientations) && break
+            before == (containers, orientations) && break
         end
         empty!(names.judged)
         names
@@ -3237,25 +3307,22 @@ begin
     end
     # The facts inside a scope that binds the names `bound` anew.
     _deffun_julia_source_shadow(names, bound) = begin
-        kinds, orientations = copy(names.kinds), copy(names.orientations)
-        arrays = any(kind -> !(kind isa Tuple), values(kinds))
-        for name in bound
-            orientations[name] = nothing
-            arrays ? (kinds[name] = :unsure) : delete!(kinds, name)
-        end
-        (; names..., kinds, orientations, judged=IdDict{Any,Any}(), scope=setdiff(names.scope, bound), row_vectors=setdiff(names.row_vectors, bound),
+        orientations = copy(names.orientations)
+        foreach(name -> orientations[name] = nothing, bound)
+        (; names..., orientations, judged=IdDict{Any,Any}(), scope=setdiff(names.scope, bound), row_vectors=setdiff(names.row_vectors, bound),
             ranks=filter(((name, _),) -> !(name in bound), names.ranks), numbers=setdiff(names.numbers, bound))
     end
     # The values a body binds to each name, and `nothing` for one that is not written there.
-    _deffun_julia_bound_values!(bound, x) = nothing
-    _deffun_julia_bound_values!(bound, x::Expr) = begin
+    # `inner` collects those that closures bind.
+    _deffun_julia_bound_values!(bound, x, inner) = nothing
+    _deffun_julia_bound_values!(bound, x::Expr, inner) = begin
         bind(name, value) = name isa Symbol && push!(get!(Vector{Any}, bound, name), value)
         opaque(a) = foreach(name -> bind(name, nothing), _deffun_julia_targets(a))
         if x.head in (:->, :function, :do)
             # What a closure binds is its own, or changes a local at an unknown time.
-            inner = Dict{Symbol,Vector{Any}}()
-            foreach(a -> _deffun_julia_bound_values!(inner, a), x.args)
-            foreach(name -> haskey(bound, name) && bind(name, nothing), keys(inner))
+            own = Dict{Symbol,Vector{Any}}()
+            foreach(a -> _deffun_julia_bound_values!(own, a, inner), x.args)
+            union!(inner, keys(own))
             return nothing
         elseif Meta.isexpr(x, :(=), 2)
             target, value = x.args
@@ -3272,13 +3339,19 @@ begin
             else
                 bind(target, value)
             end
+        elseif endswith(string(x.head), "=") && length(x.args) == 2 && x.args[1] isa Symbol
+            bind(x.args[1], _deffun_julia_updated(x))
         elseif x.head === :for
             foreach(s -> Meta.isexpr(s, :(=)) && opaque(s.args[1]), _block_statements(x.args[1]))
         end
-        foreach(a -> _deffun_julia_bound_values!(bound, a), x.args)
+        foreach(a -> _deffun_julia_bound_values!(bound, a, inner), x.args)
     end
-    _deffun_julia_mentions(x, name) = x === name
-    _deffun_julia_mentions(x::Expr, name) = any(a -> _deffun_julia_mentions(a, name), x.args)
+    # The value `name op= value` gives.
+    _deffun_julia_updated(x) = begin
+        name, value = x.args
+        op = Symbol(chop(string(x.head)))
+        op === :. ? value : Expr(:call, op, name, value)
+    end
     # The values an expression can have, by its branches.
     _deffun_julia_outcomes(x) = Any[x]
     _deffun_julia_outcomes(x::Expr) = x.head in (:if, :elseif) ? mapreduce(_deffun_julia_outcomes, vcat, x.args[2:end]) :
@@ -3288,40 +3361,299 @@ begin
     _deffun_julia_holds_entries(x::Expr, names) = x.head in (:tuple, :vect) ||
         x.head in (:ref, :., :__deffun_julia_part__) && _deffun_julia_holds_entries(x.args[1], names) ||
         x.head in (:if, :elseif, :block) && any(a -> _deffun_julia_holds_entries(a, names), _deffun_julia_outcomes(x))
-    # What a value is, as far as arrays of vectors are concerned: `:array` for one, `:unsure`
-    # where it can be one, `(:argument, name)` for an argument without a type, and an
-    # expression for the result of a function, which tells itself.
+    # Whether a value is an array of vectors. The recorded source allocates one as a matrix,
+    # so its type does not tell, while `A[1]` is a row of a matrix and a vector of such an
+    # array. `nothing` for a value whose type does tell, or that has one dimension, `:matrix`
+    # for one that is no such array, `:array` for one that is, `:unsure` where it can be
+    # either, and an expression with the functions to be looked at when ReactiveKernels
+    # translates (`_deffun_julia_pending`). What the analysis does not know is `:unsure`.
+    #
+    # All scopes of a body are taken together, by name: a name that is a matrix in one place
+    # and an array in another is `:unsure` in both. An argument without a type counts as a
+    # matrix, and callers refuse to pass anything else (`_deffun_julia_source_argument`).
+    # A block without any such array (`names.peers.arrays`) needs none of this.
     _deffun_julia_kind(x, names) = nothing
-    _deffun_julia_kind(x::Symbol, names) = get(names.kinds, x, nothing)
+    _deffun_julia_kind(x::Symbol, names) = !names.peers.arrays ? nothing : haskey(names.kinds, x) ? names.kinds[x] :
+        haskey(names.closures, x) || x in names.integers || x in names.numbers || x in (:(:), :end, :begin) ? nothing :
+        x in names.locals ? :unsure : :matrix
     _deffun_julia_kind(x::Expr, names) = begin
-        kinds(args) = mapreduce(a -> _deffun_julia_kind(a, names), _deffun_julia_merged_kind, args)
-        x.head in (:if, :elseif, :block) && return kinds(_deffun_julia_outcomes(x))
-        x.head in (:ref, :.) && return _deffun_julia_kind(x.args[1], names)
-        x.head === :__deffun_julia_part__ && return _deffun_julia_kind(x.args[1], names)
-        x.head in (:tuple, :vect) && return any(a -> !(_deffun_julia_kind(a, names) isa Union{Nothing,Tuple}), x.args) ? :unsure : nothing
-        x.head === :call && x.args[1] isa Symbol && !(x.args[1] in names.locals) || return nothing
+        names.peers.arrays || return nothing
+        same(a) = _deffun_julia_kind(a, names)
+        # What a value made from these is, unless it is known better.
+        made(args, other=:matrix) = (kind = _deffun_julia_joined_kind(args, names); _deffun_julia_ambiguous(kind) ? :unsure :
+            isnothing(kind) ? other : kind)
+        x.head in (:quote, :inert, :line, :->, :function, :do) && return nothing
+        x.head === :__deffun_julia_declared__ && return x.args[1]
+        x.head in (:__deffun_julia_part__, :__deffun_julia_result__, :return, :kw, :...) && return isempty(x.args) ? nothing : same(x.args[end])
+        x.head in (:if, :elseif, :block) && return _deffun_julia_joined_kind(filter(a -> a !== x, _deffun_julia_outcomes(x)), names)
+        x.head in (:let, :(=), :local) && return isempty(x.args) ? nothing : same(x.args[end])
+        x.head in (:for, :while) && return nothing
+        x.head in (:tuple, :parameters) && return _deffun_julia_joined_kind(x.args, names)
+        x.head in (:&&, :||, :comparison) && return nothing
+        if x.head === :ref
+            kind = same(x.args[1])
+            _deffun_julia_ambiguous(kind) || return kind
+            # An entry of an array of vectors is a vector.
+            owner, indices = _deffun_julia_write_root(x), _deffun_julia_all_indices(x)
+            entry = owner isa Symbol && length(indices) >= get(names.depths, owner, typemax(Int)) - 1 &&
+                all(i -> _deffun_julia_index_class(i, names) === :one, indices)
+            return entry ? nothing : kind
+        end
+        x.head === :. && return Meta.isexpr(x.args[2], :tuple) ? made(x.args[2].args) : same(x.args[1])
+        # The type of a comprehension or a literal tells what it holds, unless that is such an array.
+        x.head === :vect && return made(x.args, nothing)
+        x.head === :comprehension && return same(x.args[1])
+        x.head === :generator && return made(x.args[1:1], nothing)
+        x.head === :call || return made(x.args)
         f, args = x.args[1], x.args[2:end]
-        f === :append_array && !isempty(args) && return _deffun_julia_kind(args[1], names)
-        (f === names.self || f in _DEFFUN_JULIA_UNORIENTED || !_deffun_julia_generic_call(f, names)) && return nothing
-        # A function of the same block is not defined yet.
-        known = get(names.peers.results, f, nothing)
-        known in (:array, :other, :row) && return known === :array ? known : nothing
-        isdefined(names.def_mod, f) && isnothing(known) ||
-            return names.peers.arrays ? _deffun_julia_source_call(:_julia_source_result_kind, f) : nothing
-        kind = Base.invokelatest(_julia_source_result_kind, getglobal(names.def_mod, f))
-        kind === Val(:array) ? :array : kind === Val(:unsure) ? :unsure : nothing
+        haskey(names.closures, f) && return _deffun_julia_joined_kind(
+            mapreduce(((_, body),) -> _deffun_julia_closure_results!(Any[body], body), vcat, names.closures[f]), names)
+        if !(f isa Symbol) || f in names.locals
+            # A function the body is given, or one of another module.
+            g = _deffun_julia_qualified(f, names)
+            return isnothing(g) || Base.invokelatest(_julia_source_gives_array, g) ? :unsure : made(args)
+        end
+        f === :(:) && return nothing
+        f in _DEFFUN_JULIA_UNORIENTED && _deffun_julia_own_call(f, names) && return nothing
+        f === :append_array && return _deffun_julia_joined_kind(args, names)
+        f in (:head, :tail, :segment, :reverse, :copy, :identity) && !isempty(args) && return same(args[1])
+        f === :to_array_2d || f === :rep_array && length(args) > 2 && return :array
+        f === :rep_array && return !isempty(args) && _deffun_julia_orientation(args[1], names) === :number ? nothing : :unsure
+        # Stan has no arithmetic of arrays.
+        (f in (:+, :-, Symbol(".+"), Symbol(".-"), Symbol(".*"), Symbol("./"), Symbol(".^")) ||
+            f in (:*, :/) && count(a -> !(a isa Number) && !(a in names.integers || a in names.numbers), args) < 2) &&
+            return made(args, nothing)
+        f in (:rep_matrix, :to_matrix, :append_row, :append_col, :diag_matrix, :identity_matrix) && return :matrix
+        !Base.isoperator(f) && _deffun_julia_generic_call(f, names) && _deffun_julia_function(f, names) || return made(args)
+        foldl(_deffun_julia_merged_kind, _deffun_julia_result_kinds(f, args, names); init=nothing)
     end
-    _deffun_julia_merged_kind(a, b) = a == b ? a : isnothing(a) && b isa Tuple || isnothing(b) && a isa Tuple ? nothing :
-        a isa Tuple ? _deffun_julia_merged_kind(nothing, b) : b isa Tuple ? _deffun_julia_merged_kind(a, nothing) :
-        a isa Expr || b isa Expr ?
-            _deffun_julia_source_call(:_julia_source_merged_kind, _deffun_julia_kind_value(a), _deffun_julia_kind_value(b)) : :unsure
-    _deffun_julia_kind_value(kind) = kind isa Expr ? kind : :($Val{$(QuoteNode(something(kind, :value)))}())
-    # How a value lies: `:number`, `:row` or `:column`. Where the body does not tell what a
+    _deffun_julia_joined_kind(args, names) = foldl((kind, a) -> _deffun_julia_merged_kind(kind, _deffun_julia_kind(a, names)), args; init=nothing)
+    _deffun_julia_ambiguous(kind) = kind in (:array, :unsure) || Meta.isexpr(kind, :__deffun_julia_pending__)
+    _deffun_julia_merged_kind(a, b) = a == b || isnothing(b) ? a : isnothing(a) ? b : a === :unsure || b === :unsure ? :unsure :
+        !(a isa Expr) && !(b isa Expr) ? :unsure : begin
+            parts = union(a isa Expr ? a.args : Any[QuoteNode(a)], b isa Expr ? b.args : Any[QuoteNode(b)])
+            kinds = filter(p -> p isa QuoteNode, parts)
+            # A function that turns out to give an array, beside a matrix, is `:unsure` as well.
+            length(kinds) > 1 || QuoteNode(:array) in kinds ? :unsure : Expr(:__deffun_julia_pending__, parts...)
+        end
+    # `Val(kind)`, and the functions whose results are still to be looked at.
+    _deffun_julia_kind_value(kind) = :($Val{$(QuoteNode(kind in (:array, :unsure) ? kind : :value))}())
+    _deffun_julia_pending(kind) = Meta.isexpr(kind, :__deffun_julia_pending__) ? filter(p -> !(p isa QuoteNode), kind.args) : Any[]
+    _deffun_julia_all_indices(x) = reduce(vcat, _deffun_julia_brackets(x); init=Any[])
+    # Everything a closure returns.
+    _deffun_julia_closure_results!(out, x) = out
+    _deffun_julia_closure_results!(out, x::Expr) = begin
+        x.head === :return && append!(out, x.args)
+        x.head in (:->, :function, :do) || foreach(a -> _deffun_julia_closure_results!(out, a), x.args)
+        out
+    end
+    # The kind and the number of dimensions of a declared type, or `nothing` for one that
+    # does not tell.
+    _deffun_julia_declared_kind(t) = begin
+        t isa Union{Symbol,Expr} || return nothing
+        ct, dims = _deffun_julia_local_type(t)
+        ct isa Symbol || return nothing
+        n = max(length(dims), _julia_matrix_type(ct) ? 2 : 0)
+        given(kind) = Expr(:__deffun_julia_declared__, kind, n)
+        _julia_matrix_type(ct) || ct === :row_vector && n > 1 ? given(:matrix) :
+            _julia_vector_type(ct) || ct in (:real, :int, :complex) || ct === :anything && n > 1 ? given(n > 1 ? :array : nothing) : nothing
+    end
+    # Everything that gives a name its value, in all scopes of a body: `given`, by name, and
+    # `closures`, the parameters and the body of those bound to a name. `declared` are the
+    # names whose type tells instead.
+    _deffun_julia_given!(out, x, declared=Set{Symbol}()) = nothing
+    _deffun_julia_given!(out, x::Expr, declared=_deffun_julia_declared_names!(Set{Symbol}(), x)) = begin
+        give(name, value) = name isa Symbol && push!(get!(Vector{Any}, out.given, name), value)
+        part(value) = Expr(:__deffun_julia_part__, value)
+        spread(target, value) = target isa Symbol ? give(target, value) :
+            Meta.isexpr(target, :(::)) ? spread(target.args[1], value) :
+            foreach(name -> give(name, part(value)), _deffun_julia_targets(target))
+        x.head in (:quote, :inert) && return nothing
+        closure = _deffun_julia_closure(x)
+        if !isnothing(closure)
+            name, params, body = closure
+            isnothing(name) || push!(get!(Vector{Any}, out.closures, name), (params, body))
+            names = Symbol[n for p in params for n in _deffun_julia_parameter_names(p)]
+            # Only a call that the body writes passes a value that is not guarded.
+            foreach(n -> give(n, 0), names)
+            foreach(p -> Meta.isexpr(p, (:kw, :(=))) && foreach(n -> give(n, p.args[2]), _deffun_julia_parameter_names(p)), params)
+            return _deffun_julia_given!(out, body, _deffun_julia_declared_names!(setdiff(declared, names), body))
+        elseif x.head === :call && x.args[1] isa Symbol
+            push!(get!(Vector{Any}, out.calls, x.args[1]), x.args[2:end])
+        elseif Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol
+            kind = _deffun_julia_declared_kind(x.args[2])
+            isnothing(kind) || give(x.args[1], kind)
+        elseif x.head in (:for, :let, :generator, :filter)
+            specs = x.head in (:for, :let) ? _block_statements(x.args[1]) : x.args[2:end]
+            for s in specs
+                Meta.isexpr(s, :(=)) && isnothing(_deffun_julia_closure(s)) && spread(s.args[1], x.head === :let ? s.args[2] : part(s.args[2]))
+            end
+        elseif endswith(string(x.head), "=") && length(x.args) == 2 && !(x.head in (:(==), :!=, :<=, :>=))
+            target, value = x.args
+            while Meta.isexpr(value, :(=), 2)
+                value = value.args[2]
+            end
+            typed = Meta.isexpr(target, :(::), 2) && !isnothing(_deffun_julia_declared_kind(target.args[2]))
+            owner = Meta.isexpr(target, :(::), 2) ? target.args[1] : _deffun_julia_write_root(target)
+            if typed || owner in declared
+            elseif target isa Symbol
+                give(target, x.head === :(=) ? value : _deffun_julia_updated(x))
+            elseif Meta.isexpr(target, :tuple) && Meta.isexpr(value, :tuple) && length(value.args) == length(target.args) &&
+                    _deffun_julia_plain_args(value.args) && all(a -> a isa Symbol, target.args)
+                foreach((name, v) -> name in declared || give(name, v), target.args, value.args)
+            elseif Meta.isexpr(target, (:tuple, :parameters))
+                foreach(name -> name isa Symbol ? name in declared || give(name, part(value)) : give(_deffun_julia_write_root(name), part(value)),
+                    _deffun_julia_targets(target))
+            else
+                give(owner, part(value))
+            end
+        end
+        foreach(a -> _deffun_julia_given!(out, a, declared), x.args)
+    end
+    # The names whose declared type tells what they hold, in this scope and not in its closures.
+    _deffun_julia_declared_names!(out, x) = out
+    _deffun_julia_declared_names!(out, x::Expr) = begin
+        Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && !isnothing(_deffun_julia_declared_kind(x.args[2])) && push!(out, x.args[1])
+        isnothing(_deffun_julia_closure(x)) && foreach(a -> _deffun_julia_declared_names!(out, a), x.args)
+        out
+    end
+    # `(name, parameters, body)` of a function that `x` defines, with `nothing` for no name.
+    _deffun_julia_closure(x) = nothing
+    _deffun_julia_closure(x::Expr) = begin
+        params(a) = Meta.isexpr(a, :tuple) ? a.args : Any[a]
+        signature(a) = Meta.isexpr(a, (:(::), :where)) ? signature(a.args[1]) : a
+        x.head === :-> && return (nothing, params(x.args[1]), x.args[2])
+        x.head === :(=) && length(x.args) == 2 && x.args[1] isa Symbol && Meta.isexpr(x.args[2], :->) &&
+            return (x.args[1], params(x.args[2].args[1]), x.args[2].args[2])
+        (x.head === :(=) || x.head === :function) && length(x.args) == 2 || return nothing
+        call = signature(x.args[1])
+        Meta.isexpr(call, :call) ? (call.args[1] isa Symbol ? call.args[1] : nothing, call.args[2:end], x.args[2]) :
+            x.head === :function ? (nothing, params(call), x.args[2]) : nothing
+    end
+    _deffun_julia_parameter_names(p) = p isa Symbol ? Symbol[p] : Meta.isexpr(p, (:(::), :kw, :(=), :...)) ?
+        _deffun_julia_parameter_names(p.args[1]) : Meta.isexpr(p, (:tuple, :parameters)) ?
+        Symbol[n for a in p.args for n in _deffun_julia_parameter_names(a)] : Symbol[]
+    # The kinds of all names of a body (`_deffun_julia_kind`), from those of its arguments.
+    _deffun_julia_source_kinds(body, names, arguments) = begin
+        out = (; given=Dict{Symbol,Vector{Any}}(), closures=Dict{Symbol,Vector{Any}}(), calls=Dict{Symbol,Vector{Any}}())
+        _deffun_julia_given!(out, body)
+        # A name that is bound to something else as well is any function.
+        closures = filter(((name, _),) -> !haskey(out.given, name) && !haskey(arguments, name), out.closures)
+        for (name, methods) in closures, (params, _) in methods, args in get(out.calls, name, Any[])
+            paired = _deffun_julia_plain_args(args) && length(args) == length(params) &&
+                !any(p -> Meta.isexpr(p, (:kw, :(=), :..., :parameters)), params)
+            for (i, p) in enumerate(params), n in _deffun_julia_parameter_names(p)
+                append!(get!(Vector{Any}, out.given, n), paired ? args[i:i] : args)
+            end
+        end
+        kinds, depths = Dict{Symbol,Any}(arguments), Dict{Symbol,Int}()
+        foreach(name -> get!(kinds, name, nothing), keys(out.given))
+        for (name, values) in out.given
+            all(v -> Meta.isexpr(v, :__deffun_julia_declared__), values) && allequal(map(v -> v.args[2], values)) &&
+                !haskey(arguments, name) && (depths[name] = values[1].args[2])
+        end
+        names = (; names..., kinds, depths, closures)
+        while names.peers.arrays
+            before = copy(kinds)
+            for (name, values) in out.given
+                kinds[name] = _deffun_julia_merged_kind(kinds[name], _deffun_julia_joined_kind(values, names))
+            end
+            before == kinds && break
+        end
+        names
+    end
+    # Whether `f` is a function that `@juliacompat` defines or can still define.
+    _deffun_julia_function(f::Symbol, names) = get!(names.functions, f) do
+        haskey(names.peers.results, f) || !isdefined(names.def_mod, f) ||
+            Base.invokelatest(_julia_source_recorded, getglobal(names.def_mod, f))
+    end
+    # What the methods of `f` that these arguments can select give.
+    _deffun_julia_result_kinds(f, args, names) = begin
+        kinds = Any[]
+        classes = _deffun_julia_plain_args(args) ? Any[_deffun_julia_class(a, names) for a in args] : nothing
+        for method in get(names.peers.results, f, ())
+            _deffun_julia_selects(method.classes, classes) || continue
+            push!(kinds, method.kind === :unknown ? Expr(:__deffun_julia_pending__, f) : method.kind === :row ? nothing : method.kind)
+        end
+        isdefined(names.def_mod, f) || return isempty(kinds) ? Any[Expr(:__deffun_julia_pending__, f)] : kinds
+        for (_, traits) in _deffun_julia_methods(f, classes, names)
+            given = isnothing(traits) ? () : _julia_source_given(traits)
+            push!(kinds, !isnothing(traits) && traits.kind in (:array, :unsure) ? traits.kind :
+                isnothing(given) ? Expr(:__deffun_julia_pending__, f) :
+                any(g -> Base.invokelatest(_julia_source_gives_array, g), given) ? :unsure : :matrix)
+        end
+        kinds
+    end
+    # From how many dimensions on `f` mistakes an array of vectors, its `i`th argument, for a
+    # matrix: 0 for never, and a negative number where that is known at translation only.
+    _deffun_julia_source_takes(f, i, args, names) = begin
+        classes = Any[_deffun_julia_class(a, names) for a in args]
+        peers = filter(method -> _deffun_julia_selects(method.classes, classes), get(names.peers.results, f, []))
+        any(method -> isnothing(method.classes) || method.classes[i] === nothing, peers) && return -2
+        isdefined(names.def_mod, f) || return isempty(peers) ? -2 : 0
+        f in (:size, :axes) && return length(args) == 2 ? 0 : 2
+        _deffun_julia_function(f, names) || return 2
+        _julia_source_least(Int[traits.takes[i] for (_, traits) in _deffun_julia_methods(f, classes, names)
+            if !isnothing(traits) && i in eachindex(traits.takes)])
+    end
+    # The methods of `f` that arguments of these classes can select, with their traits.
+    _deffun_julia_methods(f, classes, names) = begin
+        g = getglobal(names.def_mod, f)
+        traits = Base.invokelatest(_julia_source_all_traits, Core.Typeof(g))
+        out = Any[]
+        for m in Base.invokelatest(methods, g)
+            sig = Base.unwrap_unionall(m.sig)
+            T = Base.rewrap_unionall(Tuple{sig.parameters[2:end]...}, m.sig)
+            isnothing(classes) || m.isva || length(classes) == length(sig.parameters) - 1 && all(enumerate(classes)) do (i, class)
+                isnothing(class) || typeintersect(Base.rewrap_unionall(sig.parameters[i+1], m.sig), class) !== Union{}
+            end || continue
+            # A method that default values give has fewer arguments than its traits.
+            n = length(sig.parameters) - 1
+            i = findfirst(traits) do (given, _)
+                own = Base.unwrap_unionall(given)
+                length(own.parameters) >= n && (T == given || length(own.parameters) > n &&
+                    T == Base.rewrap_unionall(Tuple{own.parameters[1:n]...}, given))
+            end
+            push!(out, (m, isnothing(i) ? nothing : last(traits[i])))
+        end
+        out
+    end
+    # The function `A.B.f` names, or `nothing`.
+    _deffun_julia_qualified(x, names) = begin
+        path = Any[]
+        while Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+            pushfirst!(path, x.args[2].value)
+            x = x.args[1]
+        end
+        !isempty(path) && x isa Symbol && !(x in names.locals) || return nothing
+        foldl((m, name) -> m isa Module && isdefined(m, name) ? getglobal(m, name) : nothing, pushfirst!(path, x); init=names.def_mod)
+    end
+    # The type an argument has for certain, or `nothing`, and whether a method takes it.
+    _deffun_julia_class(a, names) = begin
+        rank = a isa Symbol ? get(names.ranks, a, 0) : 0
+        rank > 0 && return AbstractArray{<:Any,rank}
+        orientation = _deffun_julia_orientation(a, names)
+        orientation === :number ? Number : orientation === :column ? AbstractVector : orientation === :matrix ? AbstractMatrix : nothing
+    end
+    _deffun_julia_selects(method, given) = isnothing(method) || isnothing(given) || length(method) == length(given) &&
+        all(((a, b),) -> isnothing(a) || isnothing(b) || typeintersect(a, b) !== Union{}, zip(method, given))
+    # `value`, the lowered argument `a`, `i`th one of `f` or of an unknown function
+    # (`nothing`), which refuses an array of vectors where the function would mistake it.
+    _deffun_julia_source_argument(f, i, a, value, names, least=2) = begin
+        a isa Expr && a.head in (:parameters, :kw, :...) && return isempty(a.args) || !names.peers.arrays ? value :
+            Expr(a.head, value.args[1:end-1]..., _deffun_julia_source_argument(nothing, 0, a.args[end], value.args[end], names))
+        kind = _deffun_julia_kind(a, names)
+        _deffun_julia_ambiguous(kind) && !(_deffun_julia_orientation(a, names) in (:number, :row, :column)) || return value
+        _deffun_julia_source_call(:_julia_source_argument, f, :($Val{$(isnothing(f) ? least : i)}()), _deffun_julia_kind_value(kind), value,
+            _deffun_julia_pending(kind)...)
+    end
+    # How a value lies: `:number`, `:row`, `:column`, or `:matrix` for one of two dimensions. Where the body does not tell what a
     # base is, its name and the kinds of its indices, which are the same for the same.
     _deffun_julia_orientation(x, names) = x isa Number ? :number : nothing
     _deffun_julia_orientation(x::Symbol, names) = x in names.integers || x in names.numbers ? :number :
         x in names.row_vectors ? :row : haskey(names.orientations, x) ? names.orientations[x] :
-        get(names.ranks, x, 0) == 1 ? :column : nothing
+        get(names.ranks, x, 0) == 1 ? :column : _deffun_julia_is_matrix(x, names) ? :matrix : nothing
+    _deffun_julia_is_matrix(x, names) = get(names.ranks, x, 0) == 2 && _deffun_julia_source_kind(x, names) === :matrix
     # Each expression is judged once (`names.judged`), also where many contain it.
     _deffun_julia_orientation(x::Expr, names) = get!(() -> _deffun_julia_judge(x, names), names.judged, x)
     _deffun_julia_judge(x, names) = begin
@@ -3333,6 +3665,7 @@ begin
             f = x.args[1]
             f in (:to_row_vector, :rep_row_vector, :row) && _deffun_julia_own_call(f, names) && return :row
             f in (:to_vector, :rep_vector) && _deffun_julia_own_call(f, names) && return :column
+            f in (:rep_matrix, :identity_matrix, :diag_matrix) && _deffun_julia_own_call(f, names) && return :matrix
             return f in _DEFFUN_JULIA_UNORIENTED && f !== :to_array_1d && _deffun_julia_own_call(f, names) ? :number : nothing
         end
         Meta.isexpr(x, :ref) && length(x.args) >= 2 && x.args[1] isa Symbol && _deffun_julia_plain_args(x.args[2:end]) || return nothing
@@ -3342,10 +3675,10 @@ begin
         all(c -> c isa Symbol && c in (:one, :span, :several), classes) || return (root, classes)
         lies = _deffun_julia_orientation(root, names)
         lies in (:row, :column) && return n > 1 ? nothing : single ? :number : lies
-        rank, kind = get(names.ranks, root, 0), _deffun_julia_source_kind(root, names)
+        rank, kind = lies === :matrix ? 2 : get(names.ranks, root, 0), _deffun_julia_source_kind(root, names)
         single && rank == n && return :number
-        kind === :unsure || root in names.containers ? nothing :
-            kind === :matrix && rank in (0, 2) && n <= 2 ? (single ? (n == 1 ? :row : :number) :
+        kind === :unsure || Meta.isexpr(kind, :__deffun_julia_pending__) || root in names.containers ? nothing :
+            (kind === :matrix || lies === :matrix) && rank == 2 && n <= 2 ? (single ? (n == 1 ? :row : :number) :
                 n == 1 || count(==(:one), classes) == 0 ? nothing : first(classes) === :one ? :row : :column) :
             kind === :array && rank == 2 && n <= 2 ? (n == 1 && !single || count(==(:one), classes) == 0 ? nothing : :column) :
             (root, classes)
@@ -3365,7 +3698,7 @@ begin
     # lie alike, or are numbers.
     _deffun_julia_elementwise_args(x, names) = nothing
     _deffun_julia_elementwise_args(x::Expr, names) =
-        _deffun_julia_orientation(x, names) in (nothing, :number) ? nothing : _deffun_julia_elementwise_operands(x, names)
+        _deffun_julia_orientation(x, names) in (nothing, :number, :matrix) ? nothing : _deffun_julia_elementwise_operands(x, names)
     _deffun_julia_indexed(x) = Meta.isexpr(x, :ref) || Meta.isexpr(x, :.) && _deffun_julia_indexed(x.args[1])
     # What an index selects, as far as it is written: one entry, a range of them, or a
     # list. `nothing` where only its type tells. Stan has no arithmetic of index arrays.
@@ -3401,7 +3734,9 @@ begin
         indices = form.args[2:end]
         J, class = last(_deffun_julia_outer_indices(form, names)), _deffun_julia_index_class(last(indices), names)
         names.rows && !names.plain && class !== :one || return form
-        row(kind, J) = _deffun_julia_source_call(:_julia_source_row, kind isa Expr ? kind : :($Val{$(QuoteNode(kind))}()), J, form)
+        row(kind, J) = Meta.isexpr(kind, :__deffun_julia_pending__) ?
+            _deffun_julia_source_call(:_julia_source_row, _deffun_julia_kind_value(kind), J, form, _deffun_julia_pending(kind)...) :
+            _deffun_julia_source_call(:_julia_source_row, kind isa Expr ? kind : :($Val{$(QuoteNode(kind))}()), J, form)
         n = length(indices)
         n == 1 && return kind !== :row ? form : isnothing(class) ? row(:matrix, J) : _deffun_julia_source_call(:_julia_row, form)
         # A read that is known to select several rows, or an entry of an array.
@@ -3415,13 +3750,12 @@ begin
     _deffun_julia_source_kind(x, names) = begin
         root = _deffun_julia_write_root(x)
         root in names.row_vectors && return :row
-        kind = _deffun_julia_kind(root, names)
-        kind in (:array, :unsure) && return kind
-        kind isa Expr || (kind = something(_deffun_julia_value_kind(root, names), kind, :value))
+        kind = _deffun_julia_kind(x, names)
+        _deffun_julia_ambiguous(kind) && return kind
+        kind = _deffun_julia_value_kind(root, names) === :matrix ? :matrix : :value
         # What `x[i]` holds is a matrix where `x` is an array of them.
-        root === x || !(kind isa Union{Expr,Tuple} || kind === :value) ? kind : root isa Symbol && !(kind isa Tuple) ?
-            _deffun_julia_source_call(:_julia_base_kind, root, _deffun_julia_kind_value(kind)) :
-            root isa Symbol ? kind : :matrix
+        root === x || kind === :matrix ? kind : root isa Symbol ?
+            _deffun_julia_source_call(:_julia_base_kind, root, _deffun_julia_kind_value(kind)) : :matrix
     end
     _deffun_julia_source_call(f, args...) = Expr(:call, GlobalRef(StanBlocks, f), args...)
     # The names declared as one row vector, and as arrays of vectors.
@@ -3459,30 +3793,70 @@ begin
     # A function that is not defined yet, and not in the same block either, may give one.
     _deffun_julia_gives_row(f::Symbol, def_mod, peers) =
         f in (:row, :rep_row_vector, :to_row_vector, :columns_dot_product, :columns_dot_self, :transpose) ||
-        _deffun_julia_generic_call(f, def_mod) && (haskey(peers.results, f) ? peers.results[f] === :row :
-            !isdefined(def_mod, f) ||
-            length(methods(_julia_result_kind, Tuple{Core.Typeof(getglobal(def_mod, f)),Type})) > 1)
-    # What the functions of a `@deffun` block declare to return, by name: `:row`, `:array` for
-    # an array of vectors, `:other`, or `:unknown`. And whether any of them has such an array.
-    _deffun_julia_peers(x) = begin
-        results, arrays = Dict{Symbol,Symbol}(), Set{Symbol}()
+        _deffun_julia_generic_call(f, def_mod) && (any(method -> method.kind === :row, get(peers.results, f, ())) ||
+            (isdefined(def_mod, f) ? length(methods(_julia_result_kind, Tuple{Core.Typeof(getglobal(def_mod, f)),Type})) > 1 :
+                !haskey(peers.results, f)))
+    # The functions of a `@deffun` block, by name: for each method what it declares to return
+    # (`kind`: `:row`, or that of `_deffun_julia_kind`, or `:unknown`), and the types of its
+    # arguments (`classes`). And whether the block can meet an array of vectors at all.
+    _deffun_julia_peers(x, def_mod, is_juliacompat) = begin
+        results = Dict{Symbol,Vector{Any}}()
+        is_juliacompat || _deffun_julia_marks(x) || return (; results, arrays=false)
         _deffun_julia_peers!(results, x)
-        _deffun_julia_vectors!(Set{Symbol}(), arrays, x, true)
-        (; results, arrays=!isempty(arrays) || :array in values(results))
+        (; results, arrays=isnothing(def_mod) || _deffun_julia_meets_arrays(x, def_mod, results))
     end
+    _deffun_julia_marks(x) = false
+    _deffun_julia_marks(x::Expr) = x.head in (:block, :macrocall) &&
+        (_is_juliacompat_macrocall(x) || any(_deffun_julia_marks, x.args))
     _deffun_julia_peers!(results, x) = nothing
     _deffun_julia_peers!(results, x::Expr) = begin
         x.head in (:block, :macrocall) && return foreach(a -> _deffun_julia_peers!(results, a), x.args)
         signature = x.head in (:(=), :function) ? x.args[1] : x
         call, rv = Meta.isexpr(signature, :(::), 2) ? signature.args : (signature, nothing)
         Meta.isexpr(call, :call) && call.args[1] isa Symbol || return nothing
-        center, dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
-        kind = center in (nothing, :anything) ? :unknown : center === :row_vector && length(dims) == 1 ? :row :
-            center isa Symbol && center !== :row_vector && _julia_vector_type(center) && length(dims) > 1 ? :array : :other
-        # Methods of one name can differ. The call finds out by its types whether it is a row.
-        other = get(results, call.args[1], kind)
-        results[call.args[1]] = other === kind ? kind : :row in (other, kind) ? :row : :unknown
+        declared = _deffun_julia_declared_kind(rv)
+        kind = Meta.isexpr(rv, :ref) && rv.args[1] === :row_vector && length(rv.args) == 2 ? :row :
+            isnothing(declared) ? :unknown : declared.args[1]
+        class(a) = begin
+            Meta.isexpr(a, :(::)) || return nothing
+            given = _deffun_julia_declared_kind(a.args[end])
+            isnothing(given) ? nothing : given.args[2] == 0 ? Number : AbstractArray{<:Any,given.args[2]}
+        end
+        classes = _deffun_julia_plain_args(call.args[2:end]) ? Any[class(a) for a in call.args[2:end]] : nothing
+        push!(get!(Vector{Any}, results, call.args[1]), (; kind, classes))
         nothing
+    end
+    # Whether one is declared there, or can come out of a function.
+    _deffun_julia_meets_arrays(x, def_mod, results, closures=Set{Symbol}()) = false
+    _deffun_julia_meets_arrays(x::Expr, def_mod, results,
+            closures=setdiff(_deffun_julia_closure_bindings!((Set{Symbol}(), Set{Symbol}()), x)..., keys(results))) = begin
+        if Meta.isexpr(x, :(::), 2)
+            kind = _deffun_julia_declared_kind(x.args[2])
+            isnothing(kind) || kind.args[1] !== :array || return true
+        elseif x.head === :call && x.args[1] isa Symbol
+            f = x.args[1]
+            f in (:rep_array, :to_array_2d) && return true
+            if !(f in closures || Base.isoperator(f)) && _deffun_julia_generic_call(f, def_mod)
+                # An argument that is a function, or one that is defined later, can give one.
+                isdefined(def_mod, f) || haskey(results, f) || return true
+                isdefined(def_mod, f) && Base.invokelatest(_julia_source_gives_array, getglobal(def_mod, f)) && return true
+            end
+        elseif x.head === :call && x.args[1] isa Expr
+            f = _deffun_julia_qualified(x.args[1], (; locals=Set{Symbol}(), def_mod))
+            (isnothing(f) || Base.invokelatest(_julia_source_gives_array, f)) && return true
+        end
+        any(a -> _deffun_julia_meets_arrays(a, def_mod, results, closures), x.args)
+    end
+    # The names bound to closures, and those of parameters, which can be any function.
+    _deffun_julia_closure_bindings!(out, x) = out
+    _deffun_julia_closure_bindings!(out, x::Expr) = begin
+        closure = _deffun_julia_closure(x)
+        if !isnothing(closure)
+            isnothing(closure[1]) || push!(out[1], closure[1])
+            foreach(p -> union!(out[2], _deffun_julia_parameter_names(p)), closure[2])
+        end
+        foreach(a -> _deffun_julia_closure_bindings!(out, a), x.args)
+        out
     end
     # Whether `jcall` has no method of its own for `f`, and calls what the module binds.
     _deffun_julia_generic_call(f::Symbol, def_mod) = begin
@@ -4284,29 +4658,36 @@ begin
         end
         row_vectors, vectors = Set{Symbol}(), Set{Symbol}()
         foreach(a -> _deffun_julia_vectors!(row_vectors, vectors, a), flat_args)
-        kinds = Dict{Symbol,Any}(name => :array for name in vectors)
-        for name in arg_names
-            name in flat_args && get(counts, name, 0) == 0 && (kinds[name] = (:argument, name))
+        # What the arguments hold. Callers see to it that one without a type is no array of
+        # vectors where that matters (`names.assumed`).
+        kinds, untyped = Dict{Symbol,Any}(name => nothing for name in seen_dims), Set{Symbol}()
+        for a in flat_args
+            name = _julia_arg_name(a)
+            name isa Symbol || continue
+            kind = Meta.isexpr(a, :(::)) ? _deffun_julia_declared_kind(a.args[end]) : nothing
+            isnothing(kind) && push!(untyped, name)
+            kinds[name] = isnothing(kind) ? :matrix : kind.args[1]
         end
         numbers = Set{Symbol}(a.args[1] for a in flat_args if Meta.isexpr(a, :(::), 2) && a.args[1] isa Symbol &&
             a.args[2] in (:real, :int) && get(counts, a.args[1], 0) == 0)
-        assumed = Set{Symbol}()
-        names = _deffun_julia_source_facts(julia_source_body, (; ranks=_deffun_julia_source_ranks(julia_source_body,
+        assumed = Dict{Symbol,Int}()
+        names = _deffun_julia_source_facts(julia_source_body, _deffun_julia_source_kinds(julia_source_body, (; ranks=_deffun_julia_source_ranks(julia_source_body,
                 [(_julia_arg_name(a), item[2]) for (a, item) in zip(flat_args, mapped)], declared.numeric, counts),
             static.locals, declared.oriented, declared.arrays, row_vectors, row_result, integers=keys(integers), numbers,
-            kinds, containers=Set{Symbol}(), orientations=Dict{Symbol,Any}(), scope=Set{Symbol}(arg_names), assumed,
-            judged=IdDict{Any,Any}(), generic=Dict{Symbol,Bool}(), rows=true, plain=false, def_mod, self=f, peers))
+            containers=Set{Symbol}(), orientations=Dict{Symbol,Any}(), scope=Set{Symbol}(arg_names), assumed, untyped,
+            judged=IdDict{Any,Any}(), generic=Dict{Symbol,Bool}(), functions=Dict{Symbol,Bool}(), rows=true, plain=false, def_mod, peers), kinds))
         # Which locals are used where a row matters: fewer of them, once those that only
         # pass a value to the others are known.
         marked_source, uses_row, places = _deffun_julia_mark_results(julia_source_body, true), nothing, nothing
         for _ in 1:3
             found = Set{Symbol}()
+            empty!(assumed)
             places = _deffun_julia_source_places(marked_source, (; names..., uses=found, oriented_uses=uses_row))
             uses_row == found && break
             uses_row = found
         end
         source_rows = _deffun_julia_holds_rows(places, def_mod, static.locals, peers)
-        source_rows || (places = _deffun_julia_source_places(julia_source_body, (; names..., rows=false, uses=Set{Symbol}(), oriented_uses=nothing)))
+        source_rows || (places = _deffun_julia_source_places(julia_source_body, (; names..., rows=false, uses=Set{Symbol}(), oriented_uses=nothing, assumed=Dict{Symbol,Int}())))
         transformed = _deffun_julia_transform(places, locals, def_mod, f, promote_args, nothing, source_rows ? peers : false)
         source_body = Expr(:block, source, row_entries..., dim_preamble..., transformed.args...)
         julia_key = Tuple(item[2] for item in mapped_pos)
@@ -4325,14 +4706,15 @@ begin
             all(a -> !isnothing(trait_type(a)), trait_args) ?
             :($stan._julia_result_kind(::$typeof($f), ::$Type{<:$Tuple{$(map(trait_type, trait_args)...)}}) =
                 $stan._JuliaRowResult()) : nothing
-        # What a caller's recorded source has to know about this one (`_julia_source_row`).
-        result_kind = !(rv_center in (nothing, :anything)) ? (rv_center isa Symbol && rv_center !== :row_vector &&
-                _julia_vector_type(rv_center) && length(rv_dims) > 1 ? :array : nothing) :
-            mapreduce(a -> _deffun_julia_kind(a, names), _deffun_julia_merged_kind, push!(_deffun_julia_results!(Any[], marked_source), nothing)[1:max(end - 1, 1)])
-        source_traits = Any[:($stan._julia_source_takes_matrix(::$typeof($f), ::$Val{$i}) = $Val(true))
-            for (i, a) in enumerate(first.(mapped_pos)) if source_rows && _julia_arg_name(a) in assumed]
-        result_kind isa Union{Nothing,Tuple} ||
-            push!(source_traits, :($stan._julia_source_result_kind(::$typeof($f)) = $(_deffun_julia_kind_value(result_kind))))
+        # What a caller's recorded source has to know about this one (`_julia_source_traits`).
+        declared_result = _deffun_julia_declared_kind(rv)
+        result_kind = isnothing(declared_result) ? _deffun_julia_joined_kind(_deffun_julia_results!(Any[], marked_source), names) :
+            declared_result.args[1]
+        takes = Tuple(get(assumed, something(_julia_arg_name(a), :_), 0) for a in first.(mapped_pos))
+        source_traits = !_deffun_julia_ambiguous(result_kind) && all(==(0), takes) ? nothing :
+            :($stan._julia_source_traits(::$typeof($f), ::$Type{<:$Tuple{$(map(a -> something(trait_type(a), Any), trait_args)...)}}) =
+                (; kind=$(QuoteNode(result_kind in (:array, :unsure) ? result_kind : nothing)), takes=$takes,
+                    gives=() -> ($(_deffun_julia_pending(result_kind)...),)))
         # A destination method (`_julia_into`): the same body, with the fill
         # that binds its result filling `cache`. Positional arguments only.
         destination = positional_only ? _deffun_julia_destination_local(
@@ -4368,7 +4750,7 @@ begin
                 $dest_def
                 $twin_def
                 $row_trait
-                $(source_traits...)
+                $source_traits
                 $source_registration
             end
         end
@@ -4495,7 +4877,7 @@ begin
         (; fun_sizes, fun_checks, hidden_size_names, fun_size_alias_names, fun_size_candidates)
     end
 
-    deffun(x::Expr; docstring="", source=LineNumberNode(0, :none), is_lhs=false, is_lpxf=false, is_inline=false, is_juliacompat=false, is_stanonly=false, emit_julia=true, _shim_kwarg_specs=nothing, def_mod=nothing, peers=_deffun_julia_peers(x)) = if x.head == :block
+    deffun(x::Expr; docstring="", source=LineNumberNode(0, :none), is_lhs=false, is_lpxf=false, is_inline=false, is_juliacompat=false, is_stanonly=false, emit_julia=true, _shim_kwarg_specs=nothing, def_mod=nothing, peers=_deffun_julia_peers(x, def_mod, is_juliacompat)) = if x.head == :block
         seen_lpxf_bases = Set{Symbol}()
         for arg in x.args
             _is_expr(arg) || continue

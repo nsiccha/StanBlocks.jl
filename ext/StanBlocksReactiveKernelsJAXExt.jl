@@ -148,16 +148,15 @@ ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks.jcall), args
         ReactiveKernelsJAX.call(ctx, StanBlocks._julia_modified_bessel_first_kind, args[3:end]) :
         ReactiveKernelsJAX.source_call(ctx, StanBlocks.jcall, args)
 
-# Where the recorded source cannot tell what an index selects, these say so.
-const _MATRIX_OR_ARRAY = Union{Val{:array},Val{:unsure}}
+# Where the recorded source cannot tell a matrix from an array of vectors, these say so.
 ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_row), args::Vector{Operand}) =
-    args[1].T === Val{:unsure} && args[3].T <: AbstractVector ?
+    args[3].T <: AbstractVector && (args[1].T === Val{:unsure} || any(g -> StanBlocks._julia_source_gives_array(g.T), args[4:end])) ?
         ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_UNSURE, ReactiveKernelsJAX.location(ctx)) :
-        ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_row, args)
+        ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_row, args[1:3])
 ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_argument), args::Vector{Operand}) =
-    args[1].T === Val{true} && args[2].T <: _MATRIX_OR_ARRAY && args[3].T <: AbstractMatrix ?
-        ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_UNSURE, ReactiveKernelsJAX.location(ctx)) :
-        ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_argument, args)
+    StanBlocks._julia_source_mistaken(args[1].T, args[2].T(), args[3].T, args[4].T, map(g -> g.T, args[5:end])) ?
+        ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_ARGUMENT, ReactiveKernelsJAX.location(ctx)) :
+        ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_held, args[4:4])
 ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_refused), args::Vector{Operand}) =
     ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_REFUSED, ReactiveKernelsJAX.location(ctx))
 

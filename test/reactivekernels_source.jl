@@ -556,21 +556,107 @@ A Stan row vector is a row in the recorded source too, so `append_row` stacks ro
         end)),
         :rows_later_helper => (225.0, :(begin rows_block(x, M) end)),
     ])
-    # A function that does not declare its argument reads it as a matrix.
-    @deffun @juliacompat first_rows(A)::real = begin
+end
+
+"JAX holds an array of vectors as a matrix, so its type does not tell whether `A[1]` is a row."
+@testitem "ReactiveKernels source tells arrays of vectors from matrices" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    using StanBlocks.stan
+    @deffun @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+        out::vector[2, k]
+        for i in 1:2
+            out[i] = i * x
+        end
+        out
+    end
+    # One function whose methods give a matrix and an array of vectors.
+    @deffun @juliacompat twice(x::vector[k])::vector[2, k] = multiples(x)
+    @deffun @juliacompat twice(M::matrix[k, k])::matrix[k, k] = 2.0 * M
+    # Functions that do not declare their argument, and do not mistake it for a matrix.
+    @deffun @juliacompat first_entries(A)::real = begin
+        s = 0.0
+        for i in 1:2
+            s += A[i][1] + sum(A[i] - A[1])
+        end
+        s
+    end
+    @deffun @juliacompat first_vector(A)::real = 1.0 * rows(to_vector(A[1]))
+    # These take it for one, or hand it to one that does.
+    @deffun @juliacompat first_rows(A)::real = 1.0 * rows(A[1])
+    @deffun @juliacompat handed_on(A)::real = first_rows(A)
+    @deffun @juliacompat either_rows(A, B, s)::real = begin
+        C = s > 0.0 ? A : B
+        1.0 * rows(C[1])
+    end
+    @deffun @juliacompat inner_rows(A)::real = 1.0 * rows(A[1][1])
+    @deffun @juliacompat field_rows(p)::real = 1.0 * rows(p.a[1])
+    @deffun @juliacompat called_rows(f, x)::real = begin
+        A = f(x)
         1.0 * rows(A[1])
     end
-    @deffun @juliacompat undeclared_array(x::vector[k], M::matrix[k, k])::real = begin
-        out::vector[2, k]
-        out[1] = x; out[2] = M * x
-        first_rows(out)
+    check_recorded_values([
+        :arrays_by_method => (21.0, :(begin
+            A = twice(M); B = twice(x)
+            1.0 * rows(A[1]) + 10.0 * rows(B[1])
+        end)),
+        :arrays_in_closures => (222.0, :(begin
+            f = A -> 1.0 * rows(A[1]); g = y -> multiples(y); h = () -> multiples(x)
+            v = g(x)
+            f(multiples(x)) + 10.0 * rows(v[1]) + 100.0 * rows(h()[1])
+        end)),
+        :arrays_beside_matrices => (121.0, :(begin
+            (A, B) = (multiples(x), M)
+            f = (D, i) -> D[i] * x
+            C = append_array(A, A)
+            1.0 * rows(B[1]) + 10.0 * rows(C[3]) + 20.0 * f(M, 1)
+        end)),
+        :arrays_of_matrices_renamed => (116.0, :(begin
+            out::matrix[2, k, k]
+            out[1] = M; out[2] = 2.0 * M
+            B = out; w = B[:, 1]
+            sum(w[2]) + 10.0 * (B[1, 2] * x)
+        end)),
+        :arrays_declared => (22.0, :(begin
+            t = (; a = multiples(x), b = M)
+            A::vector[2, k] = t.a
+            1.0 * rows(A[1]) + 10.0 * A[2][1]
+        end)),
+        :arrays_not_mistaken => (24.0, :(begin
+            A = multiples(x)
+            first_entries(A) + 10.0 * first_vector(A) - 2.0 + first_rows(M) - first_rows(2.0 * M)
+        end)),
+    ])
+    passed, read = "an array of vectors is passed to a function that takes the argument for a matrix",
+        "a row is read from a value that can be a matrix or an array of vectors here"
+    for (name, message, body) in [
+        (:refused_undeclared, passed, :(first_rows(multiples(x)))),
+        (:refused_handed_on, passed, :(handed_on(multiples(x)))),
+        (:refused_either, passed, :(either_rows(multiples(x), multiples(x), x[1]))),
+        (:refused_unknown_closure, passed, :(begin f = A -> 1.0 * rows(A[1]); g = f; g(multiples(x)) end)),
+        (:refused_field, passed, :(field_rows((; a = multiples(x), b = x)))),
+        (:refused_three_dimensions, passed, :(begin
+            out::vector[2, 2, k]
+            for i in 1:2, j in 1:2
+                out[i, j] = i * j * x
+            end
+            inner_rows(out)
+        end)),
+        (:refused_called, read, :(called_rows(multiples, x))),
+        (:refused_tuple, read, :(begin t = (multiples(x), M); 1.0 * rows(t[1][1]) end)),
+        (:refused_branch, read, :(begin A = M; if x[1] > 0.0; A = multiples(x); end; 1.0 * rows(A[1]) end)),
+        (:refused_later, read, :(begin A = multiples_later(x); 1.0 * rows(A[1]) end)),
+    ]
+        @eval @deffun @juliacompat $name(x::vector[k], M::matrix[k, k])::real = $body
+        kernel = Symbol(name, :_kernel)
+        @eval @kernel $kernel(x::Vector{Float64}, M::Matrix{Float64}) = begin
+            result = $name(x, M)
+            return result
+        end
+        name === :refused_later && @eval @deffun @juliacompat multiples_later(x::vector[k])::vector[2, k] = multiples(x)
+        @testset "$name" begin
+            @test Base.invokelatest(getglobal(@__MODULE__, name), x, M) === 2.0
+            @test_throws message Base.invokelatest(jax_source, getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)
+        end
     end
-    @kernel undeclared_kernel(x::Vector{Float64}, M::Matrix{Float64}) = begin
-        result = undeclared_array(x, M)
-        return result
-    end
-    @test undeclared_array(x, M) === 2.0
-    @test_throws "declare the type of the argument" jax_source(undeclared_kernel; have=(:x, :M), want=:result)
 end
 
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."

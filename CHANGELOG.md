@@ -21,9 +21,11 @@ breaking digit).
 - **`r += s` of two row vectors stays a row vector in the Julia method** where one of them
   comes from an `x'`. It became a matrix with one row, so `r * x` gave a vector with one
   entry instead of a number.
-- **What the translation cannot tell, it refuses.** A function that reads `A[1]` of an
-  argument without a declared type takes it for the row of a matrix. If a caller passes an
-  array of vectors, JAX translation stops and asks for the type.
+- **What the translation cannot tell, it refuses.** JAX holds an array of vectors as a
+  matrix, while `A[1]` is a row of one and a vector of the other. Where a function body does
+  not show which of the two `A` is, JAX translation stops and says what to write: a local
+  with a declared type such as `A::vector[n, k] = f(x)`, or `to_vector(A[i])` in a function
+  that does not declare its argument.
 - *Functions with a declared `row_vector` argument or result can no longer be called with
   rows in C++ code from ReactiveKernels, which has no row vectors. It says so.*
 - *An array made by `rep_array(x, n)` from a vector `x` still does not work in JAX:
