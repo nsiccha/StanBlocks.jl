@@ -15,6 +15,8 @@ breaking digit).
   declared, or returned by another function. In JAX, `append_row(M[1, :], M[2, :])` gave one
   long vector, `M[1] * x` multiplied `x` by one number of `M`, and `M[1, :] * x` stopped with
   an error.
+- **A helper with a `row_vector[k]` argument can be given a row of a matrix there.**
+  `h(M[2])` stopped with an error in JAX.
 - **`num_elements` can be translated again.** ReactiveKernels refused it since 0.2.135.
 - **`r += s` of two row vectors stays a row vector in the Julia method** where one of them
   comes from an `x'`. It became a matrix with one row, so `r * x` gave a vector with one

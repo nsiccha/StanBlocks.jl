@@ -396,6 +396,34 @@ dimensions select a row or an entry of the array, in reads and in writes.
             w = 2.0 * x; (w[1], s) = (5.0, 3.0)
             w[1] + 10.0 * w[2] + 100.0 * s
         end)),
+        :store_dotted => (17.0, :(begin w = 2.0 * x; w[1:2] .*= 3.0; w[2:2] .-= 1.0; sum(w) end)),
+        :index_end_in_call => (6.0, :(begin L = 2.0 * M; M[1, min(end, 2)] + L[1, min(end, 2)] end)),
+        # What `A[i]` holds of an array of numbers has no rows.
+        :index_numbers => (121.0, :(begin
+            A::real[2, k, 3]
+            for i in 1:2
+                for j in 1:k
+                    for l in 1:3
+                        A[i, j, l] = i + 10.0 * j + 100.0 * l
+                    end
+                end
+            end
+            sum(append_array(A[1][2], A[1][1])[1:1])
+        end)),
+        :index_four_dimensions => (12121.0, :(begin
+            A::real[2, 3, 2, 2]
+            for i in 1:2
+                for j in 1:3
+                    for l in 1:2
+                        for m in 1:2
+                            A[i, j, l, m] = i + 10.0 * j + 100.0 * l + 1000.0 * m
+                        end
+                    end
+                end
+            end
+            B = A
+            1000.0 * num_elements(B[1]) + B[1, 2, 1, 1] - 1000.0
+        end)),
         :count_elements => (42.0, :(begin 1.0 * num_elements(x) + 10.0 * num_elements(M) end)),
     ])
 end
@@ -416,6 +444,14 @@ A Stan row vector is a row in the recorded source too, so `append_row` stacks ro
         @juliacompat rows_late(M::matrix[k, k])::row_vector[k] = begin
             M[1]
         end
+    end
+    # A caller passes a row, and `k` is its length.
+    @deffun @juliacompat row_total(r::row_vector[k], y::vector[k])::real = begin
+        s = 0.0
+        for i in 1:k
+            s += r[i] * y[i]
+        end
+        s
     end
     check_recorded_values([
         :rows_product => (514.0, :(begin L = 2.0 * M; sum(L[2]) + 100.0 * (M[1] * x) end)),
@@ -454,8 +490,61 @@ A Stan row vector is a row in the recorded source too, so `append_row` stacks ro
             M[1] * out[3] + out[2][1]
         end)),
         :rows_helper => (22.0, :(begin scaled_row(M[2], 2.0) * x end)),
+        :rows_sized_helper => (16.0, :(begin row_total(M[2], x) + row_total(to_row_vector(x), x) end)),
+        :rows_written => (22.0, :(begin
+            r = M[1, :]; r[1] = 7.0
+            q = rep_row_vector(0.0, k)
+            for i in 1:k
+                q[i] += r[i]
+            end
+            r * x + q * x
+        end)),
+        :rows_copied => (1305.0, :(begin r = M[1, :]; q = r; r[1] = 9.0; q * x + 100.0 * (r * x) end)),
+        :rows_literal => (7.0, :(begin a = [M[1, :], M[2, :]]; sum(a[2]) end)),
+        # Inside a closure or a comprehension, `r` can be another value than the row outside.
+        :rows_shadowed => (132.0, :(begin
+            r::row_vector[k] = M[1]
+            g = (r, q) -> r[1] + 10.0 * rows(r) + 100.0 * rows(q)
+            g(x, r) + sum([r * 2.0 for r in x]) + r * x
+        end)),
+        :rows_in_closure => (4.0, :(begin
+            g = y -> begin
+                r::row_vector[k]
+                for i in 1:k
+                    r[i] = y[i]
+                end
+                1.0 * rows(r)
+            end
+            g(x) + sum(M[1]')
+        end)),
         :rows_later_helper => (225.0, :(begin rows_block(x, M) end)),
     ])
+end
+
+"The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."
+@testitem "ReactiveKernels source reads matrix rows for C++" tags=[:reactivekernels] begin
+    using ReactiveKernels
+    for (name, body) in [
+        :cpp_row_sum => :(sum(A[1, :])),
+        :cpp_row_local => :(begin w = A[1, :]; w[1] end),
+        :cpp_row_stored => :(begin w = 2.0 * x; w[1:2] = A[1, :]; w[1] end),
+        :cpp_row_dotted => :(sum(exp.(A[1, :]))),
+    ]
+        kernel = Symbol(name, :_kernel)
+        @eval @deffun @juliacompat $name(x::vector[k])::real = begin
+            A = rep_matrix(1.0, k, k)
+            A[1, 1] = x[2]
+            $body
+        end
+        @eval @kernel $kernel(x::Vector{Float64}) = begin
+            result = $name(x)
+            return result
+        end
+        @testset "$name" begin
+            source = string(Base.invokelatest(cpp_source, getglobal(@__MODULE__, kernel); want=:result))
+            @test occursin("double kernel(", source)
+        end
+    end
 end
 
 @testitem "ReactiveKernels matrix mapping preserves host inputs and rejects padding" tags=[:reactivekernels] begin
