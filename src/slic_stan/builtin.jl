@@ -5584,6 +5584,13 @@ end
         (anything[m,n],) => int
         (anything[m,n,o],) => int
     end
+    # The entries of an array of vectors, row vectors or matrices, for the bound
+    # of a loop over it (`_entry_count`, forward.jl).
+    typeof(_array_entries) => begin
+        (anything[m,n],) => int
+        (anything[m,n,o],) => int
+        (anything[m,n,o,p],) => int
+    end
     Union{typeof.((minimum, maximum))...} => begin
         (real[n],) => real
         (int[n],) => int

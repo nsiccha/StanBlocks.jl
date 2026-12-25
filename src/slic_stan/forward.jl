@@ -1056,13 +1056,25 @@ _fresh_value_index(info) = _fresh_inline_name(:value_index__vi_, info)
 
 # Loop bound: `1:length(container)`. `length` dispatches per container type —
 # `num_elements(x)` for vectors/arrays, `cols(X)` / `num_elements(ends)` for the
-# view usertypes — so one form covers every supported container.
+# view usertypes. An array of vectors, row vectors or matrices is the exception:
+# its `length` counts all numbers, as `num_elements` does, while the loop goes
+# through its entries, Stan's `size(x)` (todo 13u7ojs).
 #
 # Inside a UDF the result is sized `num_elements(x)` for an argument `x`; at a
 # call site that size is the argument's declared shape (`vector[K] theta` gives
 # `K`, passes.jl `_deanon_element_count`), so a parameter argument still sizes
 # its result by data.
-_value_iter_count(container) = CanonicalExpr(Colon(), 1, CanonicalExpr(length, container))
+_value_iter_count(container) = CanonicalExpr(Colon(), 1, _entry_count(container))
+_entry_count(container) =
+    CanonicalExpr(_is_array_of_containers(type(container)) ? _array_entries : length, container)
+# An array of numbers with two dimensions is a matrix in Julia, whose loop goes
+# through the numbers, so it keeps its `length`.
+_is_array_of_containers(t) =
+    center_type(t) <: Union{types.any_vector,types.matrix} && l_ndim(t) >= 1 ||
+    _is_scalar_array(t) && l_ndim(t) >= 3
+# Prints as Stan's `size`. `size` itself is not used, since Julia's gives a tuple.
+_array_entries(x::AbstractVector) = length(x)
+_array_entries(x::AbstractArray) = size(x, 1)
 _value_iter_elem(container, vi) = CanonicalExpr(getindex, container, vi)
 
 # ── Save/restore a set of names around a scoped loop body ─────────────────────
@@ -1518,10 +1530,10 @@ _checked_iterable(c, ctx, what) = begin
     )
     c
 end
-# `1:min(length(c1), length(c2), …)` — zip stops at the shortest container.
+# `1:min(count(c1), count(c2), …)` — zip stops at the shortest container.
 _zip_count(containers) = CanonicalExpr(Colon(), 1, foldl(
-    (acc, c) -> CanonicalExpr(min, acc, CanonicalExpr(length, c)),
-    containers[2:end]; init=CanonicalExpr(length, containers[1])
+    (acc, c) -> CanonicalExpr(min, acc, _entry_count(c)),
+    containers[2:end]; init=_entry_count(containers[1])
 ))
 function _destructure_iteration(lhs::TupleExpr, source_raw; info)
     names = lhs.args

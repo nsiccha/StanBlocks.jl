@@ -325,7 +325,7 @@ _stray_series_reads!(acc, x::StanExpr, codes, outer=nothing) = begin
             push!(acc, (codes[expr(e.args[1])], something(outer, _stan_snippet(x))))
         return acc
     end
-    head(e) in (builtin.num_elements, size, length) && length(e.args) == 1 && return acc
+    head(e) in (builtin.num_elements, size, length, _array_entries) && length(e.args) == 1 && return acc
     _stray_series_reads!(acc, e, codes, _stan_snippet(x))
 end
 _stray_series_reads!(acc, x::CanonicalExpr, codes, outer=nothing) =
