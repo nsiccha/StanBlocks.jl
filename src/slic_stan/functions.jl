@@ -1180,11 +1180,12 @@ _julia_source_row(::Val{:value}, J::_JuliaSpan, value::AbstractVector{<:Integer}
 const _JULIA_SOURCE_REFUSED = "an array of more than four dimensions is indexed with fewer indices, " *
     "and its type is not declared; declare it, or write all indices"
 @noinline _julia_source_refused(x) = throw(ArgumentError(_JULIA_SOURCE_REFUSED))
-# What is stored into a slice of an array: a row as its entries.
-# The copy an assignment makes in Stan (`_deffun_julia_source_copies`).
+# The copy an assignment makes in Stan (`_deffun_julia_source_copies`). The vectors in an
+# array are not copied themselves: ReactiveKernels refuses more bodies then.
 _julia_source_copy(x) = x
 _julia_source_copy(x::AbstractArray) = Base.copy(x)
 _julia_source_copy(x::Union{Tuple,NamedTuple}) = map(_julia_source_copy, x)
+# What is stored into a slice of an array: a row as its entries.
 _julia_source_stored(x) = x
 _julia_source_stored(x::LinearAlgebra.AdjOrTransAbsVec) = Base.vec(x)
 # The kind of what `x[i]` holds: an array of matrices has their rows.
@@ -4556,8 +4557,9 @@ begin
         Expr(:(=), lhs, shared ? Expr(:__deffun_julia_own__, recur(rhs), :_deffun_julia_own, names...) : recur(rhs))
     end
     # The names whose memory the value of an expression can share. An index and a
-    # callee are none, and a broadcast makes a new array. A local function can hand
-    # back what it reads from outside (`reads`), wherever it is called.
+    # callee are none, and a broadcast counts as a new array, as it is for functions that
+    # give numbers. A local function can hand back what it reads from outside (`reads`),
+    # wherever it is called, also where it is written (`(i -> v)(1)`).
     _deffun_julia_value_names!(out, x, reads) = out
     _deffun_julia_value_names!(out, x::Symbol, reads) = begin
         (x in out || x in (:end, :begin, :(:), :_)) && return out
@@ -4569,22 +4571,37 @@ begin
         dotted = x.head === :call && x.args[1] isa Symbol && startswith(string(x.args[1]), ".") ||
             x.head === :. && Meta.isexpr(x.args[2], :tuple)
         read = dotted ? () :
-            x.head in (:call, :kw) ? x.args[(x.head === :call && haskey(reads, x.args[1]) ? 1 : 2):end] :
+            x.head in (:call, :kw) ? x.args[(x.head === :call && (haskey(reads, x.args[1]) || _deffun_julia_written_function(x.args[1])) ? 1 : 2):end] :
             x.head in (:ref, :., :(::)) ? x.args[1:1] :
             x.head === :macrocall ? x.args[3:end] : x.args
         foreach(a -> _deffun_julia_value_names!(out, a, reads), read)
         out
     end
+    _deffun_julia_written_function(f) = Meta.isexpr(f, (:->, :if, :block, :let))
     # The names from outside that the value of each local function can share. Another
-    # local function it calls is one of them, and stands for what that one reads.
+    # local function it calls is one of them, and stands for what that one reads. So is
+    # the function that a second name (`h = g`) stands for.
     _deffun_julia_function_reads(x) = begin
         functions, reads = _deffun_julia_named_functions!(Any[], x), Dict{Symbol,Vector{Symbol}}()
         foreach(f -> (reads[f[1]] = Symbol[]), functions)
+        while _deffun_julia_second_names!(functions, reads, x) end
         for (name, params, body) in functions
             inside = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
             union!(reads[name], setdiff(_deffun_julia_value_names!(Symbol[], body, reads), inside))
         end
         reads
+    end
+    # Adds the names that are given a local function known so far, and tells whether there are new ones.
+    _deffun_julia_second_names!(functions, reads, x) = false
+    _deffun_julia_second_names!(functions, reads, x::Expr) = begin
+        found = false
+        if x.head === :(=) && x.args[1] isa Symbol && !haskey(reads, x.args[1]) &&
+                any(v -> haskey(reads, v), _deffun_julia_outcomes(x.args[2]))
+            push!(functions, (x.args[1], (), x.args[2]))
+            reads[x.args[1]] = Symbol[]
+            found = true
+        end
+        foldl((new, a) -> _deffun_julia_second_names!(functions, reads, a) || new, x.args; init=found)
     end
     _deffun_julia_named_functions!(out, x) = out
     _deffun_julia_named_functions!(out, x::Expr) = begin
@@ -4598,7 +4615,7 @@ begin
     # change `v` too. Where the assigned local, or a name its value can share memory with,
     # is written by index or `.=` somewhere in the body, the value is a copy. What a name
     # holds is not always known, so `_julia_source_copy` leaves a number as it is. `facts`
-    # has the names `written`, those that hold numbers only (`plain`), and what each local
+    # has the names `written`, those whose entries are numbers (`plain`), and what each local
     # function can hand back from outside (`reads`).
     _deffun_julia_source_copies(x, facts) = x
     _deffun_julia_source_copies(x::Expr, facts) = begin
@@ -4652,23 +4669,28 @@ begin
             :($stan._julia_source_copy($value)) : value
     end
     # Whether a call in the recorded source can give an array it was given: one of a local
-    # function or of one defined elsewhere, `to_vector`, and what this lowering wraps around
-    # a value. The methods of `jcall` make a new array, and so does an operator, except `+v`.
+    # function or of one defined elsewhere, `to_vector`, `reshape`, and what this lowering
+    # wraps around a value. The other methods of `jcall` make a new array, though its entries
+    # can be vectors they were given, and so does an operator, except `+v`.
     _deffun_julia_hands_back(x) = begin
         f = x.args[1]
+        _deffun_julia_written_function(f) && return true
         name = _syntax_name(f)
         name === :jcall || return f isa Symbol && f !== :(:) || name in (
             :_deffun_julia_validate, :_julia_source_stored, :_julia_row_entries, :_julia_row, :_julia_external)
         at = findfirst(a -> Meta.isexpr(a, :call, 1) && Meta.isexpr(a.args[1], :curly, 2) && a.args[1].args[1] === Val, x.args)
         isnothing(at) && return true
         tag = x.args[at].args[1].args[2].value
-        tag in (:to_vector, :to_row_vector) && return true
+        tag in (:to_vector, :to_row_vector, :reshape) && return true
         # After the tag come the scope and the operands.
         Base.isoperator(tag) && return length(x.args) == at + 2 && tag in (:+, :*)
         !any(methods(jcall, Tuple{Val{tag},Vararg{Any}})) do m
             Base.unwrap_unionall(m.sig).parameters[2] === Val{tag}
         end
     end
+    _deffun_julia_declares_anything(x) = x isa Expr && (Meta.isexpr(x, :(::)) &&
+        (Meta.isexpr(x.args[end], :ref) ? x.args[end].args[1] : x.args[end]) === :anything ||
+        any(_deffun_julia_declares_anything, x.args))
     # The helper through which a row is written (`_deffun_julia_source_places`): the row
     # itself was copied where it was assigned.
     _deffun_julia_row_helper(target, value) = target isa Symbol && startswith(string(target), "##row#") &&
@@ -5135,7 +5157,9 @@ begin
         # A write into a row goes through its entries there, so both forms are read.
         written_there = Set{Symbol}()
         foreach(b -> _deffun_julia_bindings!(Dict{Symbol,Int}(), written_there, b), (recorded, transformed))
-        plain = Set{Symbol}(n for n in union(arg_names, keys(own.counts)) if !isnothing(_deffun_julia_orientation(n, names)))
+        # An array of `anything` can hold vectors, and other names can hold that array.
+        plain = any(_deffun_julia_declares_anything, (flat_args..., recorded)) ? Set{Symbol}() :
+            Set{Symbol}(n for n in union(arg_names, keys(own.counts)) if !isnothing(_deffun_julia_orientation(n, names)))
         source_body = Expr(:block, source, row_entries..., dim_preamble..., _deffun_julia_source_copies(transformed,
             (; written=written_there, plain, reads=_deffun_julia_function_reads(transformed))).args...)
         julia_key = Tuple(item[2] for item in mapped_pos)

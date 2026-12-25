@@ -15,9 +15,9 @@ breaking digit).
   `e = x; e[1] = 5.0` with an argument `x`, and `e = c ? v : w; e[1] = 5.0`.
 - **ReactiveKernels 0.2.291 or later is required.** Before that version, the NumPy code that
   prepares data did not copy a slice: after `h = y[1:2]`, a write to `y[1]` changed `h[1]`.
-- **What a local function hands back is a copy in the Julia version too.** After
-  `g = i -> v; e = g(1)`, a write to `e[1]` changed `v[1]`, and Julia gave another number
-  than Stan.
+- **What a local function hands back is a copy in the Julia version too,** also where it is
+  called under a second name or passed to another function. After `g = i -> v; e = g(1)`, a
+  write to `e[1]` changed `v[1]`, and Julia gave another number than Stan.
 
 ## v0.2.136
 

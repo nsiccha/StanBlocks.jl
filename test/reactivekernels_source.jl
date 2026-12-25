@@ -788,6 +788,13 @@ where one of the two is written later.
     end
     @deffun @juliacompat same_value(v) = v
     @deffun @juliacompat value_twice(v) = (v, v)
+    @deffun @juliacompat any_entries(a::anything[n])::real = begin
+        b = a; s = 0.0
+        for i in 1:2
+            e = b[1]; b[1] = 2.0 * e; s += e[1]
+        end
+        s
+    end
     check_recorded_values([
         :copied_then_written => (51.0, :(begin v = 1.0 * x; e = v; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
         :written_after_copy => (15.0, :(begin v = 1.0 * x; e = v; v[1] = 5.0; v[1] + 10.0 * e[1] end)),
@@ -839,6 +846,11 @@ where one of the two is written later.
         :handed_back => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = same_value(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
         :handed_back_twice => (2.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; (a, b) = value_twice(v); a[1] = 5.0; s += b[1]; end; s end)),
         :handed_back_locally => (3.0, :(begin v = 1.0 * x; g = u -> u; s = 0.0; for i in 1:2; e = g(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :handed_back_renamed => (3.0, :(begin v = 1.0 * x; g = i -> v; h = g; s = 0.0; for i in 1:2; e = h(1); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :handed_back_directly => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = (j -> v)(1); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :reshaped => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = reshape(v, 2, 1); v[1] = v[1] + 1.0; s += e[1, 1]; end; s end)),
+        # `anything[n]` can be an array of vectors.
+        :any_entries => (3.0, :(any_entries([1.0 * x, 2.0 * x]))),
         :read_from_outside => (51.0, :(begin v = 1.0 * x; g = i -> v; e = g(1); e[1] = 5.0; v[1] + 10.0 * e[1] end)),
         :outside_written => (15.0, :(begin v = 1.0 * x; g = i -> v; e = g(1); v[1] = 5.0; v[1] + 10.0 * e[1] end)),
         :converted => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = to_vector(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),

@@ -183,6 +183,30 @@ end
             e[1] = 5.0
             t[1][1] + 10.0 * e[1]
         end
+        # A local function can have a second name, be passed on, or be called where it is written.
+        @juliacompat lf_apply(f, i) = f(i)
+        @juliacompat lf_renamed(x::vector[n])::real = begin
+            v = x .* 1.0
+            g = i -> v
+            h = g
+            e = h(1)
+            e[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_passed(x::vector[n])::real = begin
+            v = x .* 1.0
+            g = i -> v
+            h = g
+            e = lf_apply(h, 1)
+            e[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_direct(x::vector[n])::real = begin
+            v = x .* 1.0
+            e = (i -> v)(1)
+            e[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
         # The parameter `v` of `g` is another variable than the local `v`.
         @juliacompat lf_parameter(x::vector[n])::real = begin
             v = x .* 1.0
@@ -194,7 +218,8 @@ end
         end
     end
     for (f, expected) in ((lf_written, 51.0), (lf_source, 15.0), (lf_argument, 51.0), (lf_nested, 15.0),
-                          (lf_part, 51.0), (lf_parameter, 21.0))
+                          (lf_part, 51.0), (lf_renamed, 51.0), (lf_passed, 51.0), (lf_direct, 51.0),
+                          (lf_parameter, 21.0))
         x = [1.0, 2.0]
         @test f(x) === expected
         @test x == [1.0, 2.0]
