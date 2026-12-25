@@ -1199,6 +1199,8 @@ const _JULIA_SOURCE_UNSURE = "a row is read from a value that can be a matrix or
 # An argument `x`, the `i`th one of `f`, that is or can be an array of vectors.
 const _JULIA_SOURCE_ARGUMENT = "an array of vectors is passed to a function that takes the argument for a matrix, " *
     "because the argument has no declared type; in that function, write `to_vector(A[i])` for the vectors `A[i]`"
+const _JULIA_SOURCE_TUPLE = "a tuple that holds an array of vectors is passed to a function that can take the array for a matrix, " *
+    "because the argument has no declared type; pass the array as an argument of its own"
 const _JULIA_SOURCE_METHODS = "an array of vectors is passed to a function that has a method for a matrix as well, " *
     "and that one would be called; give the two methods different names"
 _julia_source_argument(f, i::Val, kind::Val, x, gives...) = begin
@@ -1209,7 +1211,7 @@ end
 _julia_source_mistaken(F, ::Val{i}, K, T, gives) where {i} = begin
     K <: Union{Val{:array},Val{:unsure}} || any(G -> _julia_source_gives_array(G, (:array, :unsure)), gives) || return nothing
     least = _julia_source_takes(F, i)
-    least > 0 && _julia_source_dims(T) >= least && return _JULIA_SOURCE_ARGUMENT
+    least > 0 && _julia_source_dims(T) >= least && return T <: Union{Tuple,NamedTuple} ? _JULIA_SOURCE_TUPLE : _JULIA_SOURCE_ARGUMENT
     F !== Nothing && isdefined(F, :instance) && T <: AbstractArray{<:Number} &&
         any(m -> _julia_source_diverts(m, i, T), methods(F.instance)) ? _JULIA_SOURCE_METHODS : nothing
 end
@@ -1230,10 +1232,14 @@ _julia_source_entries(kind::Val, x, gives...) =
     _julia_source_loops(typeof(kind), typeof(x), map(typeof, gives)) ? throw(ArgumentError(_JULIA_SOURCE_LOOP)) : x
 _julia_source_loops(K, T, gives) = !(T <: Union{Number,AbstractVector}) &&
     (K <: Union{Val{:array},Val{:numbers},Val{:unsure}} || any(_julia_source_gives_array, gives))
-# The dimensions of an array the recorded source can have allocated, also in a tuple.
+# The dimensions of an array the recorded source can have allocated, also in a tuple. The
+# index that reads it from a `Tuple` counts as one more, while a field has a name.
 _julia_source_dims(T) = 0
-_julia_source_dims(::Type{T}) where {T<:Union{Tuple,NamedTuple}} =
-    isconcretetype(T) ? maximum(map(_julia_source_dims, fieldtypes(T)); init=0) : typemax(Int)
+_julia_source_dims(::Type{T}) where {T<:Union{Tuple,NamedTuple}} = begin
+    isconcretetype(T) || return typemax(Int)
+    inner = maximum(map(_julia_source_dims, fieldtypes(T)); init=0)
+    T <: Tuple && 1 < inner < typemax(Int) ? inner + 1 : inner
+end
 _julia_source_dims(::Type{T}) where {T<:AbstractArray} = begin
     eltype(T) <: AbstractArray || return ndims(T)
     # The type of an array of arrays tells, unless its entries are such arrays.
@@ -1242,8 +1248,9 @@ _julia_source_dims(::Type{T}) where {T<:AbstractArray} = begin
 end
 # What `@juliacompat` records of a method that such arrays concern: its argument types,
 # whether its result is one (`kind`, `gives`, and `of`, the arguments that are functions
-# whose result it gives), and for each argument the least number of dimensions from which on
-# it is mistaken for a matrix (`takes`, 0 for never). `with_numbers` holds the same number for
+# whose result it gives) and its declared number of dimensions (`dims`, 0 where that is not
+# certain), and for each argument the least number of dimensions from which on it is
+# mistaken for a matrix (`takes`, 0 for never). `with_numbers` holds the same number for
 # calls where the arguments at the given positions, which are indices, are numbers.
 _julia_source_traits(f, ::Type) = nothing
 _julia_source_all_traits(F::Type) = begin
@@ -3538,8 +3545,14 @@ begin
         names.peers.arrays || return nothing
         same(a) = _deffun_julia_kind(a, names)
         # What a value made from these is, unless it is known better.
-        made(args, other=:matrix) = (kind = _deffun_julia_joined_kind(args, names); kind === :numbers ? kind : _deffun_julia_ambiguous(kind) ? :unsure :
-            isnothing(kind) ? other : kind)
+        # Stan has no arithmetic of arrays, so what comes from an array of numbers is an entry
+        # there. Each part is looked at once, because expressions can be deep.
+        made(args, other=:matrix; arithmetic=false) = begin
+            kinds = Any[same(a) for a in args]
+            arithmetic && filter!(!=(:numbers), kinds)
+            kind = foldl(_deffun_julia_merged_kind, kinds; init=nothing)
+            kind === :numbers ? kind : _deffun_julia_ambiguous(kind) ? :unsure : isnothing(kind) ? other : kind
+        end
         x.head in (:quote, :inert, :line, :->, :function, :do) && return nothing
         x.head === :__deffun_julia_declared__ && return x.args[1]
         x.head in (:__deffun_julia_part__, :__deffun_julia_result__, :return, :kw, :...) && return isempty(x.args) ? nothing : same(x.args[end])
@@ -3551,11 +3564,12 @@ begin
         if x.head === :ref
             kind = same(x.args[1])
             _deffun_julia_ambiguous(kind) || return kind
-            # An entry of an array of vectors is a vector.
+            # An entry of an array of vectors is a vector, and one of an array of numbers is
+            # a number or an array with one dimension.
             owner, indices = _deffun_julia_write_root(x), _deffun_julia_all_indices(x)
-            entry = owner isa Symbol && length(indices) >= get(names.depths, owner, typemax(Int)) - 1 &&
-                all(i -> _deffun_julia_index_class(i, names) === :one, indices)
-            return entry ? nothing : kind
+            n = owner isa Symbol ? get(names.depths, owner, 0) : 0
+            n == 0 && (n = kind === :numbers ? 3 : typemax(Int))
+            return length(indices) >= n - 1 && all(i -> _deffun_julia_index_class(i, names) === :one, indices) ? nothing : kind
         end
         x.head === :. && return Meta.isexpr(x.args[2], :tuple) ? made(x.args[2].args) : same(x.args[1])
         # The type of a comprehension or a literal tells what it holds, unless that is such an array.
@@ -3579,15 +3593,35 @@ begin
         f === :to_array_2d && return :numbers
         f === :rep_array && return isempty(args) || _deffun_julia_orientation(args[1], names) !== :number ?
             (length(args) > 2 ? :array : :unsure) : length(args) > 2 ? :numbers : nothing
-        # Stan has no arithmetic of arrays.
         (f in (:+, :-, Symbol(".+"), Symbol(".-"), Symbol(".*"), Symbol("./"), Symbol(".^")) ||
             f in (:*, :/) && count(a -> !(a isa Number) && !(a in names.integers || a in names.numbers), args) < 2) &&
-            return made(args, nothing)
-        f in (:rep_matrix, :to_matrix, :append_row, :append_col, :diag_matrix, :identity_matrix) && return :matrix
-        !Base.isoperator(f) && _deffun_julia_generic_call(f, names) && _deffun_julia_function(f, names) || return made(args)
+            return made(args, nothing; arithmetic=true)
+        (f in (:rep_matrix, :to_matrix, :append_row, :append_col, :diag_matrix, :identity_matrix, :cov_exp_quad) ||
+            startswith(string(f), "gp_") && endswith(string(f), "_cov")) && return :matrix
+        !Base.isoperator(f) && _deffun_julia_generic_call(f, names) && _deffun_julia_function(f, names) ||
+            return made(args; arithmetic=Base.isoperator(f))
         foldl(_deffun_julia_merged_kind, _deffun_julia_result_kinds(f, args, names); init=nothing)
     end
     _deffun_julia_joined_kind(args, names) = foldl((kind, a) -> _deffun_julia_merged_kind(kind, _deffun_julia_kind(a, names)), args; init=nothing)
+    # The number of dimensions of such an array, or 0 where it is not known.
+    _deffun_julia_dims(x, names) = 0
+    _deffun_julia_dims(x::Symbol, names) = get(names.depths, x, 0)
+    _deffun_julia_dims(x::Expr, names) = begin
+        x.head === :__deffun_julia_declared__ && return x.args[2]
+        x.head === :call && x.args[1] isa Symbol || return 0
+        f, args = x.args[1], x.args[2:end]
+        haskey(names.closures, f) || f in names.locals ? 0 :
+            f === :to_array_2d ? 2 :
+            f === :rep_array ? (_deffun_julia_plain_args(args) && _deffun_julia_kind(x, names) === :numbers ? length(args) - 1 : 0) :
+            !Base.isoperator(f) && _deffun_julia_generic_call(f, names) && _deffun_julia_function(f, names) ?
+                _deffun_julia_result_dims(f, _deffun_julia_classes(args, names), names) : 0
+    end
+    _deffun_julia_result_dims(f, classes, names) = begin
+        dims = Int[method.dims for method in get(names.peers.results, f, ()) if _deffun_julia_selects(method.classes, classes)]
+        isdefined(names.def_mod, f) &&
+            append!(dims, Int[isnothing(traits) ? 0 : traits.dims for (_, traits) in _deffun_julia_methods(f, classes, names)])
+        !isempty(dims) && allequal(dims) ? dims[1] : 0
+    end
     _deffun_julia_ambiguous(kind) = kind in (:array, :numbers, :unsure) || Meta.isexpr(kind, :__deffun_julia_pending__)
     # Whether a function has to know it of an argument.
     _deffun_julia_guarded(kind) = kind !== :numbers && _deffun_julia_ambiguous(kind)
@@ -3622,6 +3656,12 @@ begin
             ct in (:real, :int, :complex) ? given(n > 1 ? :numbers : nothing) :
             _julia_vector_type(ct) || ct === :anything && n > 1 ? given(n > 1 ? :array : nothing) : nothing
     end
+    # The number of dimensions, or 0 where it is not certain: an array of `anything` can
+    # hold arrays.
+    _deffun_julia_declared_dims(t) = begin
+        kind = _deffun_julia_declared_kind(t)
+        isnothing(kind) || first(_deffun_julia_local_type(t)) === :anything ? 0 : kind.args[2]
+    end
     # Everything that gives a name its value, in all scopes of a body: `given`, by name, and
     # `closures`, the parameters and the body of those bound to a name. `declared` are the
     # names whose type tells instead.
@@ -3641,7 +3681,9 @@ begin
             # Only a call that the body writes passes a value that is not guarded.
             foreach(n -> give(n, 0), names)
             foreach(p -> Meta.isexpr(p, (:kw, :(=))) && foreach(n -> give(n, p.args[2]), _deffun_julia_parameter_names(p)), params)
-            return _deffun_julia_given!(out, body, _deffun_julia_declared_names!(setdiff(declared, names), body))
+            # What it gives a name of the code around it does not have the type declared there:
+            # in Stan that is a variable of its own.
+            return _deffun_julia_given!(out, body, _deffun_julia_declared_names!(Set{Symbol}(), body))
         elseif x.head === :call && x.args[1] isa Symbol
             push!(get!(Vector{Any}, out.calls, x.args[1]), x.args[2:end])
         elseif Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol
@@ -3669,7 +3711,7 @@ begin
                 foreach(name -> name isa Symbol ? name in declared || give(name, part(value)) : give(_deffun_julia_write_root(name), part(value)),
                     _deffun_julia_targets(target))
             else
-                give(owner, part(value))
+                give(owner, Expr(:__deffun_julia_part__, :entry, value))
             end
         end
         foreach(a -> _deffun_julia_given!(out, a, declared), x.args)
@@ -3713,19 +3755,41 @@ begin
         kinds, depths = Dict{Symbol,Any}(arguments), Dict{Symbol,Int}()
         parameters = filter(name -> !haskey(out.given, name) && !haskey(out.closures, name), keys(arguments))
         foreach(name -> get!(kinds, name, nothing), keys(out.given))
+        foreach(name -> haskey(names.known_dims, name) && (depths[name] = names.known_dims[name]), parameters)
         for (name, values) in out.given
             all(v -> Meta.isexpr(v, :__deffun_julia_declared__), values) && allequal(map(v -> v.args[2], values)) &&
                 !haskey(arguments, name) && (depths[name] = values[1].args[2])
         end
         names = (; names..., kinds, depths, closures, parameters)
-        while names.peers.arrays
-            before = copy(kinds)
+        names.peers.arrays || return names
+        first_kinds, declared = copy(kinds), length(depths)
+        _deffun_julia_settle_kinds!(names, out.given)
+        # These kinds tell which methods a call can select, and so the dimensions of its
+        # result. With those, more of its entries are known to be vectors or numbers.
+        while true
+            before = length(depths)
             for (name, values) in out.given
-                kinds[name] = _deffun_julia_merged_kind(kinds[name], _deffun_julia_joined_kind(values, names))
+                haskey(depths, name) && continue
+                # A write into an entry leaves them as they are.
+                dims = Int[_deffun_julia_dims(v, names) for v in values if !(Meta.isexpr(v, :__deffun_julia_part__) && length(v.args) > 1)]
+                haskey(arguments, name) && push!(dims, get(names.known_dims, name, 0))
+                !isempty(dims) && allequal(dims) && dims[1] > 0 && (depths[name] = dims[1])
             end
-            before == kinds && break
+            before == length(depths) && break
         end
+        length(depths) > declared && _deffun_julia_settle_kinds!(names, out.given, first_kinds)
         names
+    end
+    _deffun_julia_settle_kinds!(names, given, from=names.kinds) = begin
+        merge!(names.kinds, from)
+        while true
+            empty!(names.judged)
+            before = copy(names.kinds)
+            for (name, values) in given
+                names.kinds[name] = _deffun_julia_merged_kind(names.kinds[name], _deffun_julia_joined_kind(values, names))
+            end
+            before == names.kinds && return nothing
+        end
     end
     # Whether `f` is a function that `@juliacompat` defines or can still define.
     _deffun_julia_function(f::Symbol, names) = get!(names.functions, f) do
@@ -4005,13 +4069,14 @@ begin
         declared = _deffun_julia_declared_kind(rv)
         kind = Meta.isexpr(rv, :ref) && rv.args[1] === :row_vector && length(rv.args) == 2 ? :row :
             isnothing(declared) ? :unknown : declared.args[1]
+        dims = _deffun_julia_declared_dims(rv)
         class(a) = begin
             Meta.isexpr(a, :(::)) || return nothing
             given = _deffun_julia_declared_kind(a.args[end])
             isnothing(given) ? nothing : given.args[2] == 0 ? Number : AbstractArray{<:Any,given.args[2]}
         end
         classes = _deffun_julia_plain_args(call.args[2:end]) ? Any[class(a) for a in call.args[2:end]] : nothing
-        push!(get!(Vector{Any}, results, call.args[1]), (; kind, classes))
+        push!(get!(Vector{Any}, results, call.args[1]), (; kind, dims, classes))
         nothing
     end
     # Whether one is declared there, or can come out of a function. In a function, `closures`
@@ -4069,14 +4134,16 @@ begin
         end
         out
     end
-    # Whether the result is or can be an array of vectors, or from how many dimensions on the
-    # `i`th argument may not be one. `nothing` where that is looked at in any case.
+    # What the result is if it is or can be such an array, with its dimensions, and `false`
+    # otherwise, or from how many dimensions on the `i`th argument may not be an array of
+    # vectors. `nothing` where that is looked at in any case.
     _deffun_julia_assumed(f, classes, i, names) = begin
         if i == 0
             # What a function that is passed gives is known to the call only.
             any(((_, traits),) -> !isnothing(traits) && !isempty(traits.of), _deffun_julia_methods(f, classes, names)) && return true
             kind = foldl(_deffun_julia_merged_kind, _deffun_julia_method_kinds(f, classes, names); init=nothing)
-            Meta.isexpr(kind, :__deffun_julia_pending__) || return _deffun_julia_ambiguous(kind)
+            Meta.isexpr(kind, :__deffun_julia_pending__) ||
+                return _deffun_julia_ambiguous(kind) && (kind, _deffun_julia_result_dims(f, classes, names))
             # Without such an array in the block, nothing looks at it.
             return names.peers.arrays ? nothing : false
         end
@@ -4925,12 +4992,14 @@ begin
         # What the arguments hold. Callers see to it that one without a type is no array of
         # vectors where that matters (`names.assumed`).
         kinds, untyped = Dict{Symbol,Any}(name => nothing for name in seen_dims), Set{Symbol}()
+        known_dims = Dict{Symbol,Int}()
         for a in flat_args
             name = _julia_arg_name(a)
             name isa Symbol || continue
             kind = Meta.isexpr(a, :(::)) ? _deffun_julia_declared_kind(a.args[end]) : nothing
             isnothing(kind) && push!(untyped, name)
             kinds[name] = isnothing(kind) ? :matrix : kind.args[1]
+            isnothing(kind) || (known_dims[name] = _deffun_julia_declared_dims(a.args[end]))
         end
         numbers = Set{Symbol}(a.args[1] for a in flat_args if Meta.isexpr(a, :(::), 2) && a.args[1] isa Symbol &&
             a.args[2] in (:real, :int) && get(own.counts, a.args[1], 0) == 0)
@@ -4939,7 +5008,7 @@ begin
         names = _deffun_julia_source_facts(recorded, _deffun_julia_source_kinds(recorded, (; ranks=_deffun_julia_source_ranks(recorded,
                 [(_julia_arg_name(a), item[2]) for (a, item) in zip(flat_args, mapped)], own.declared.numeric, own.counts),
             locals=union(own.locals, keys(own.counts)), own.declared.oriented, own.declared.arrays, row_vectors, row_result, integers=keys(integers), numbers,
-            containers=Set{Symbol}(), orientations=Dict{Symbol,Any}(), scope=Set{Symbol}(arg_names), assumed, untyped, positions,
+            containers=Set{Symbol}(), orientations=Dict{Symbol,Any}(), scope=Set{Symbol}(arg_names), assumed, untyped, positions, known_dims,
             judged=IdDict{Any,Any}(), generic=Dict{Symbol,Bool}(), functions=Dict{Symbol,Bool}(), rows=true, plain=false, summed=false, def_mod, peers), kinds))
         # Which locals are used where a row matters: fewer of them, once those that only
         # pass a value to the others are known.
@@ -4973,6 +5042,7 @@ begin
                 $stan._JuliaRowResult()) : nothing
         # What a caller's recorded source has to know about this one (`_julia_source_traits`).
         declared_result = _deffun_julia_declared_kind(rv)
+        result_dims = _deffun_julia_declared_dims(rv)
         result_kind = isnothing(declared_result) ? _deffun_julia_joined_kind(_deffun_julia_results!(Any[], marked_source), names) :
             declared_result.args[1]
         # A result of a function it is given: the positions of those among the arguments.
@@ -4985,8 +5055,8 @@ begin
         assumptions = Tuple(k => v for (k, v) in _deffun_julia_assumptions!(Dict{Any,Any}(), recorded, names) if !isnothing(v))
         source_traits = !_deffun_julia_ambiguous(result_kind) && all(==(0), takes) ? nothing :
             :($stan._julia_source_traits(::$typeof($f), ::$Type{<:$Tuple{$(map(a -> something(trait_type(a), Any), trait_args)...)}}) =
-                (; kind=$(QuoteNode(result_kind in (:array, :numbers, :unsure) ? result_kind : nothing)), takes=$takes, with_numbers=$with_numbers, of=$of,
-                    gives=() -> ($(gives...),)))
+                (; kind=$(QuoteNode(result_kind in (:array, :numbers, :unsure) ? result_kind : nothing)), dims=$result_dims,
+                    takes=$takes, with_numbers=$with_numbers, of=$of, gives=() -> ($(gives...),)))
         # A destination method (`_julia_into`): the same body, with the fill
         # that binds its result filling `cache`. Positional arguments only.
         destination = positional_only ? _deffun_julia_destination_local(

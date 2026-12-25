@@ -592,10 +592,13 @@ end
     @deffun @juliacompat entry(A, i, j) = A[i, j]
     # An array of numbers is a matrix in Julia as well.
     @deffun @juliacompat corners(A::real[n, k])::real = A[1, 2] + A[2, 1]
+    @deffun @juliacompat total(A::matrix[n, k])::real = sum(A)
+    @deffun @juliacompat scaled_total(A::real[n, k], C::matrix[n, k])::real = total(A[1, 2] * C)
     @deffun @juliacompat scaled(v::vector[k])::real = dot_self(v)
     @deffun @juliacompat twice_scaled(A)::real = 2.0 * scaled(A)
     @deffun @juliacompat scaled(M::matrix[n, k])::real = sum(M)
     @deffun @juliacompat field_rows(p)::real = 1.0 * rows(p.a[1])
+    @deffun @juliacompat part_rows(p)::real = 1.0 * rows(p[1][1])
     @deffun @juliacompat called_rows(f, x)::real = begin
         A = f(x)
         1.0 * rows(A[1])
@@ -645,6 +648,18 @@ end
             end
             corners(A) + corners(rep_array(2.0, 2, 2)) + entry(A, 2, 1) - 1.0
         end)),
+        # An entry of an array is a number, so what it is multiplied with stays a matrix.
+        :entries_of_arrays => (29.0, :(begin
+            A = rep_array(2.0, 2, 2); v = multiples(x)
+            s = v[2][1]
+            B = A[1, 2] * x * x'; C = to_vector(A[1]) * x'
+            total(A[1, 2] * M) + total(s * M) + scaled_total(A, M) - 33.0 + rows(B[1]) + rows(C[1])
+        end)),
+        # Work that doubles with each level would not end here.
+        :deep_expressions => (1.0, :(begin
+            A = multiples(x)
+            $(foldl((e, _) -> :(0.5 * ($e + x[1])), 1:24; init=:(A[1][1])))
+        end)),
         :indices_as_arguments => (6.0, :(begin
             A = multiples(x)
             entry(A, 1, 2) + entry(A, 2, 2)
@@ -683,6 +698,7 @@ end
         end)),
     ])
     @deffun @juliacompat new_method(M::matrix[k, k])::matrix[k, k] = 2.0 * M
+    held = "a tuple that holds an array of vectors is passed to a function that can take the array for a matrix"
     passed, read = "an array of vectors is passed to a function that takes the argument for a matrix",
         "a row is read from a value that can be a matrix or an array of vectors here"
     for (name, message, body) in [
@@ -690,7 +706,8 @@ end
         (:refused_handed_on, passed, :(handed_on(multiples(x)))),
         (:refused_either, passed, :(either_rows(multiples(x), multiples(x), x[1]))),
         (:refused_unknown_closure, passed, :(begin f = A -> 1.0 * rows(A[1]); g = f; g(multiples(x)) end)),
-        (:refused_field, passed, :(field_rows((; a = multiples(x), b = x)))),
+        (:refused_part, held, :(part_rows((multiples(x), x)))),
+        (:refused_field, held, :(field_rows((; a = multiples(x), b = x)))),
         (:refused_three_dimensions, passed, :(begin
             out::vector[2, 2, k]
             for i in 1:2, j in 1:2
@@ -701,6 +718,15 @@ end
         (:refused_called, read, :(called_rows(multiples, x))),
         (:refused_tuple, read, :(begin t = (multiples(x), M); 1.0 * rows(t[1][1]) end)),
         (:refused_branch, read, :(begin A = M; if x[1] > 0.0; A = multiples(x); end; 1.0 * rows(A[1]) end)),
+        # In Stan the closure's `A` is a variable of its own.
+        (:refused_in_closure, read, :(begin
+            s = 0.0
+            if x[1] > 5.0
+                A::matrix[k, k] = M; s += A[1] * x
+            end
+            g = y -> begin A = multiples(y); 1.0 * rows(A[1]) end
+            s + g(x)
+        end)),
         (:refused_slice, passed, :(begin B = first_two(multiples(x)); 1.0 * rows(B[1]) end)),
         (:refused_method, "a function that has a method for a matrix as well", :(first_sum(multiples(x)) - 1.0)),
         (:refused_loop, "a loop runs over the entries of an array of vectors", :(sum([v[1] for v in multiples(x)]) - 1.0)),
