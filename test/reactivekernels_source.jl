@@ -297,6 +297,493 @@ end
     end
 end
 
+# Each body with the value Stan's rules give for `x = [1, 2]` and `M = [1 2; 3 4]`: the
+# Julia method and its JAX translation must both return it.
+@testsnippet RecordedSourceValues begin
+    using ReactiveKernels, ReactiveKernelsJAX
+    const x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
+    function check_recorded_values(bodies)
+        names = Symbol[]
+        dir = mktempdir()
+        for (name, (value, body)) in bodies
+            kernel = Symbol(name, :_kernel)
+            @eval @deffun @juliacompat $name(x::vector[k], M::matrix[k, k])::real = $body
+            @eval @kernel $kernel(x::Vector{Float64}, M::Matrix{Float64}) = begin
+                result = $name(x, M)
+                return result
+            end
+            @testset "$name" begin
+                @test Base.invokelatest(getglobal(@__MODULE__, name), x, M) === value
+                write(joinpath(dir, "$name.py"), string(Base.invokelatest(jax_source,
+                    getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)))
+                push!(names, name)
+            end
+        end
+        python = get(ENV, "RK_JAX_PYTHON", "")
+        isempty(python) && return @test_skip "Set RK_JAX_PYTHON to check the translated values"
+        write(joinpath(dir, "values.py"), """
+        import importlib, jax
+        jax.config.update("jax_enable_x64", True)
+        import jax.numpy as jnp
+        x, M = jnp.array([1., 2.]), jnp.array([[1., 2.], [3., 4.]])
+        for name in $(repr(string.(names))):
+            try:
+                print(name, float(importlib.import_module(name).kernel(x=x, M=M)))
+            except Exception as e:
+                print(name, "raised", type(e).__name__, str(e).splitlines()[0])
+        """)
+        printed = Dict(split(line, ' '; limit=2) for line in eachline(`$python $(joinpath(dir, "values.py"))`))
+        for (name, (value, _)) in bodies
+            @testset "$name in JAX" begin
+                @test get(printed, string(name), "missing") == string(value)
+            end
+        end
+    end
+end
+
+"""
+ReactiveKernels reads a recorded body as Julia, where `M[2]` of a matrix is one number.
+The recorded source therefore writes every index as Stan means it: fewer indices than
+dimensions select a row or an entry of the array, in reads and in writes.
+"""
+@testitem "ReactiveKernels source indexes arrays as Stan does" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    check_recorded_values([
+        :index_row => (107.0, :(begin L = 2.0 * M; sum(M[2]) + 50.0 * L[1, 1] end)),
+        :index_rows => (13.0, :(begin sum(M[1:1]) + sum(M[[2, 1]]) end)),
+        :index_last_row => (21.0, :(begin L = 2.0 * M; sum(L[end]) + sum(M[end]) end)),
+        :index_loop => (34.0, :(begin
+            L = 2.0 * M; s = 0.0
+            for i in 1:k
+                s += i * sum(L[i])
+            end
+            s
+        end)),
+        :index_computed => (18.0, :(begin sum((2.0 * M)[2]) + (2.0 * x)[2] end)),
+        :index_closure => (146.0, :(begin L = 2.0 * M; f = i -> sum(L[i]); f(1) + 10.0 * f(2) end)),
+        :index_vector => (18.0, :(begin
+            w = 2.0 * x; s = 0.0
+            for i in 1:k
+                s += sum(w[1:i]) + sum(w[i:end])
+            end
+            s
+        end)),
+        :index_rebound => (2.0, :(begin M = M[1, :]; M[2] end)),
+        :index_vectors => (209.0, :(begin
+            out::vector[3, k]
+            for i in 1:3
+                for j in 1:k
+                    out[i, j] = i * x[j]
+                end
+            end
+            sum(out[3]) + 100.0 * out[2][1]
+        end)),
+        :index_matrices => (10306.0, :(begin
+            out::matrix[2, k, k]
+            out[1] = M; out[2] = 2.0 * M
+            sum(out[2, 1]) + 100.0 * out[1, 2, 1] + 1000.0 * sum(out[1])
+        end)),
+        :store_vectors => (92.0, :(begin
+            out::vector[3, k]
+            for i in 1:3
+                out[i] = i * x
+            end
+            out[2, 1] + 10.0 * sum(out[3])
+        end)),
+        :store_row => (603.0, :(begin L = 2.0 * M; L[1] = x'; sum(L[1]) + 100.0 * L[2, 1] end)),
+        :store_filled => (602.0, :(begin L = 2.0 * M; L[1] .= 1.0; sum(L[1]) + 100.0 * L[2, 1] end)),
+        :store_added => (609.0, :(begin L = 2.0 * M; L[1] += x'; sum(L[1]) + 100.0 * L[2, 1] end)),
+        :store_tuple => (345.0, :(begin
+            w = 2.0 * x; (w[1], s) = (5.0, 3.0)
+            w[1] + 10.0 * w[2] + 100.0 * s
+        end)),
+        :store_dotted => (17.0, :(begin w = 2.0 * x; w[1:2] .*= 3.0; w[2:2] .-= 1.0; sum(w) end)),
+        :index_end_in_call => (6.0, :(begin L = 2.0 * M; M[1, min(end, 2)] + L[1, min(end, 2)] end)),
+        # What `A[i]` holds of an array of numbers has no rows.
+        :index_numbers => (121.0, :(begin
+            A::real[2, k, 3]
+            for i in 1:2
+                for j in 1:k
+                    for l in 1:3
+                        A[i, j, l] = i + 10.0 * j + 100.0 * l
+                    end
+                end
+            end
+            sum(append_array(A[1][2], A[1][1])[1:1])
+        end)),
+        :index_four_dimensions => (12121.0, :(begin
+            A::real[2, 3, 2, 2]
+            for i in 1:2
+                for j in 1:3
+                    for l in 1:2
+                        for m in 1:2
+                            A[i, j, l, m] = i + 10.0 * j + 100.0 * l + 1000.0 * m
+                        end
+                    end
+                end
+            end
+            B = A
+            1000.0 * num_elements(B[1]) + B[1, 2, 1, 1] - 1000.0
+        end)),
+        :count_elements => (42.0, :(begin 1.0 * num_elements(x) + 10.0 * num_elements(M) end)),
+    ])
+end
+
+"""
+A Stan row vector is a row in the recorded source too, so `append_row` stacks rows and
+`row * vector` is a number, whether the row is a slice, an argument, a local or a result.
+"""
+@testitem "ReactiveKernels source holds row vectors as rows" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    @deffun @juliacompat scaled_row(r::row_vector[k], a::real)::row_vector[k] = begin
+        a * r
+    end
+    @deffun begin
+        @juliacompat rows_block(x::vector[k], M::matrix[k, k])::real = begin
+            B = append_row(rows_late(M), M[2])
+            rows_late(M) * x + 10.0 * cols(B) + 100.0 * rows(B)
+        end
+        @juliacompat rows_late(M::matrix[k, k])::row_vector[k] = begin
+            M[1]
+        end
+    end
+    # A caller passes a row, and `k` is its length.
+    @deffun @juliacompat row_total(r::row_vector[k], y::vector[k])::real = begin
+        s = 0.0
+        for i in 1:k
+            s += r[i] * y[i]
+        end
+        s
+    end
+    @deffun @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+        out::vector[2, k]
+        for i in 1:2
+            out[i] = i * x
+        end
+        out
+    end
+    check_recorded_values([
+        :rows_product => (514.0, :(begin L = 2.0 * M; sum(L[2]) + 100.0 * (M[1] * x) end)),
+        :rows_picked => (8.0, :(begin L = 2.0 * M; L[1, [2, 1]] * x end)),
+        :rows_appended => (8.0, :(begin L = 2.0 * M; append_row(L[1, [2, 1]], L[2, [2, 1]])[2, 1] end)),
+        :rows_slices => (23.0, :(begin B = append_row(M[1, :], M[2, :]); B[2, 1] + 10.0 * rows(B) end)),
+        :rows_reads => (21.0, :(begin B = append_row(M[2], M[1]); B[2, 1] + 10.0 * cols(B) end)),
+        :rows_outer => (22.0, :(begin B = x * M[1]; B[2, 1] + 10.0 * B[1, 2] end)),
+        :rows_repeated => (32.0, :(begin B = rep_matrix(M[1, :], 3); B[3, 2] + 10.0 * rows(B) end)),
+        :rows_added => (44.0, :(begin B = M .+ M[1]; B[2, 1] + 10.0 * B[1, 2] end)),
+        :rows_dotted => (10.0, :(begin r = to_row_vector(x); r * x + sum(r .* M[1]) end)),
+        :rows_sizes => (22.0, :(begin 1.0 * cols(M[1]) + 10.0 * num_elements(M[1]) end)),
+        :rows_sliced => (15.0, :(begin r = M[2]; append_row(r[1:2], r)[1, 2] + r[1:2] * x end)),
+        :rows_local => (50.0, :(begin
+            r::row_vector[k]
+            for i in 1:k
+                r[i] = 2.0 * x[i]
+            end
+            r * x + 10.0 * append_row(r, M)[1, 2]
+        end)),
+        :rows_updated => (16.0, :(begin r::row_vector[k] = M[2]; r += x'; r * x end)),
+        :rows_stored => (22.0, :(begin L = 2.0 * M; L[2] -= M[1]; L[1, :] = L[2] + x'; L[1] * x end)),
+        :rows_array => (17.0, :(begin
+            out::row_vector[3, k]
+            for i in 1:3
+                out[i] = i * M[1]
+            end
+            out[3] * x + out[2, 1]
+        end)),
+        # An array of vectors has none.
+        :rows_none => (17.0, :(begin
+            out::vector[3, k]
+            for i in 1:3
+                out[i] = i * x
+            end
+            M[1] * out[3] + out[2][1]
+        end)),
+        :rows_helper => (22.0, :(begin scaled_row(M[2], 2.0) * x end)),
+        :rows_sized_helper => (16.0, :(begin row_total(M[2], x) + row_total(to_row_vector(x), x) end)),
+        :rows_written => (22.0, :(begin
+            r = M[1, :]; r[1] = 7.0
+            q = rep_row_vector(0.0, k)
+            for i in 1:k
+                q[i] += r[i]
+            end
+            r * x + q * x
+        end)),
+        :rows_copied => (1305.0, :(begin r = M[1, :]; q = r; r[1] = 9.0; q * x + 100.0 * (r * x) end)),
+        :rows_literal => (7.0, :(begin a = [M[1, :], M[2, :]]; sum(a[2]) end)),
+        # Inside a closure or a comprehension, `r` can be another value than the row outside.
+        :rows_shadowed => (132.0, :(begin
+            r::row_vector[k] = M[1]
+            g = (r, q) -> r[1] + 10.0 * rows(r) + 100.0 * rows(q)
+            g(x, r) + sum([r * 2.0 for r in x]) + r * x
+        end)),
+        :rows_in_closure => (4.0, :(begin
+            g = y -> begin
+                r::row_vector[k]
+                for i in 1:k
+                    r[i] = y[i]
+                end
+                1.0 * rows(r)
+            end
+            g(x) + sum(M[1]')
+        end)),
+        :rows_in_tuple => (13.0, :(begin
+            t = (M[1], M[2]); u = t
+            append_row(t[1], t[2])[2, 1] + 10.0 * rows(u[1])
+        end)),
+        :rows_in_function => (21.0, :(begin sum((v -> v * sum(M[2])).(M[1])) end)),
+        :rows_spread => (21.0, :(begin L = 2.0 * M; L[1:2] .= M[1]; L[2, 1] + 10.0 * L[1, 2] end)),
+        :rows_reversed => (14.0, :(begin
+            append_row(M[1, end:-1:1], M[2, end:-1:1])[2, 1] + 10.0 * rows(M[1, end:-1:1])
+        end)),
+        :rows_updated_in_place => (22.0, :(begin
+            r = M[1, :]; r .+= 1.0
+            q = M[2, :]; q .*= 2.0
+            r * x + sum(q)
+        end)),
+        # Nor has an array of vectors under another name, or from a function or a closure.
+        :rows_none_renamed => (222.0, :(begin
+            out::vector[2, k]
+            for i in 1:2
+                out[i] = i * x
+            end
+            B = out; v = multiples(x)
+            g = y -> begin
+                own::vector[2, k]
+                for i in 1:2
+                    own[i] = i * y
+                end
+                1.0 * rows(own[2])
+            end
+            1.0 * rows(B[1]) + 10.0 * rows(v[1]) + 100.0 * g(x)
+        end)),
+        :rows_later_helper => (225.0, :(begin rows_block(x, M) end)),
+    ])
+end
+
+"JAX holds an array of vectors as a matrix, so its type does not tell whether `A[1]` is a row."
+@testitem "ReactiveKernels source tells arrays of vectors from matrices" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    using StanBlocks.stan
+    @deffun @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+        out::vector[2, k]
+        for i in 1:2
+            out[i] = i * x
+        end
+        out
+    end
+    # One function whose methods give a matrix and an array of vectors.
+    @deffun @juliacompat twice(x::vector[k])::vector[2, k] = multiples(x)
+    @deffun @juliacompat twice(M::matrix[k, k])::matrix[k, k] = 2.0 * M
+    # Functions that do not declare their argument, and do not mistake it for a matrix.
+    @deffun @juliacompat first_entries(A)::real = begin
+        s = 0.0
+        for i in 1:2
+            s += A[i][1] + sum(A[i] - A[1])
+        end
+        s
+    end
+    @deffun @juliacompat first_vector(A)::real = 1.0 * rows(to_vector(A[1]))
+    # These take it for one, or hand it to one that does.
+    @deffun @juliacompat first_rows(A)::real = 1.0 * rows(A[1])
+    @deffun @juliacompat handed_on(A)::real = first_rows(A)
+    @deffun @juliacompat either_rows(A, B, s)::real = begin
+        C = s > 0.0 ? A : B
+        1.0 * rows(C[1])
+    end
+    @deffun @juliacompat inner_rows(A)::real = 1.0 * rows(A[1][1])
+    @deffun @juliacompat first_two(A) = A[1:2]
+    @deffun @juliacompat entry(A, i, j) = A[i, j]
+    # An array of numbers is a matrix in Julia as well.
+    @deffun @juliacompat corners(A::real[n, k])::real = A[1, 2] + A[2, 1]
+    @deffun @juliacompat total(A::matrix[n, k])::real = sum(A)
+    @deffun @juliacompat scaled_total(A::real[n, k], C::matrix[n, k])::real = total(A[1, 2] * C)
+    @deffun @juliacompat scaled(v::vector[k])::real = dot_self(v)
+    @deffun @juliacompat twice_scaled(A)::real = 2.0 * scaled(A)
+    @deffun @juliacompat scaled(M::matrix[n, k])::real = sum(M)
+    @deffun @juliacompat field_rows(p)::real = 1.0 * rows(p.a[1])
+    @deffun @juliacompat part_rows(p)::real = 1.0 * rows(p[1][1])
+    @deffun @juliacompat called_rows(f, x)::real = begin
+        A = f(x)
+        1.0 * rows(A[1])
+    end
+    @deffun @juliacompat halved(M::matrix[k, k])::matrix[k, k] = 0.5 * M
+    @deffun @juliacompat given_row(f, M, x)::real = f(M)[1] * x
+    # JAX would call the method for a matrix, which gives another value.
+    @deffun @juliacompat first_sum(A)::real = 1.0 * sum(A[1])
+    @deffun @juliacompat first_sum(M::matrix[n, k])::real = 100.0
+    check_recorded_values([
+        # Stan has another `A` and another `r` in each block.
+        :arrays_in_separate_blocks => (440.0, :(begin
+            s = 0.0
+            for i in 1:2
+                A::vector[2, k]; r::row_vector[k]
+                A[1] = x; A[2] = i * x; r = M[i]
+                s += rows(A[2]) + r * x
+            end
+            for i in 1:2
+                A = 2.0 * M; r = 2.0 * x
+                s += 10.0 * rows(A[1]) + 100.0 * rows(r)
+            end
+            s
+        end)),
+        :functions_as_arguments => (2.5, :(given_row(halved, M, x))),
+        # Stan lifts `a` and `r` out of the first `if`, because the code behind it reads them.
+        :names_out_of_branches => (13.0, :(begin
+            if x[1] > 0.0
+                a::real = 2.0; r::vector[k] = x
+            else
+                a = 3.0; r = 2.0 * x
+            end
+            if x[1] > 5.0
+                a = 4.0
+            elseif x[1] > 4.0
+                a = 5.0
+            end
+            for i in 1:2
+                r = r + x
+            end
+            2.0 * a + sum(r)
+        end)),
+        :arrays_of_numbers => (17.0, :(begin
+            A::real[2, k]
+            for i in 1:2, j in 1:2
+                A[i, j] = i * M[i, j]
+            end
+            corners(A) + corners(rep_array(2.0, 2, 2)) + entry(A, 2, 1) - 1.0
+        end)),
+        # An entry of an array is a number, so what it is multiplied with stays a matrix.
+        :entries_of_arrays => (29.0, :(begin
+            A = rep_array(2.0, 2, 2); v = multiples(x)
+            s = v[2][1]
+            B = A[1, 2] * x * x'; C = to_vector(A[1]) * x'
+            total(A[1, 2] * M) + total(s * M) + scaled_total(A, M) - 33.0 + rows(B[1]) + rows(C[1])
+        end)),
+        # Work that doubles with each level would not end here.
+        :deep_expressions => (1.0, :(begin
+            A = multiples(x)
+            $(foldl((e, _) -> :(0.5 * ($e + x[1])), 1:24; init=:(A[1][1])))
+        end)),
+        :indices_as_arguments => (6.0, :(begin
+            A = multiples(x)
+            entry(A, 1, 2) + entry(A, 2, 2)
+        end)),
+        # A method that is defined later, and that a vector does not select.
+        :methods_defined_later => (10.0, :(twice_scaled(x))),
+        :arrays_by_method => (21.0, :(begin
+            A = twice(M); B = twice(x)
+            1.0 * rows(A[1]) + 10.0 * rows(B[1])
+        end)),
+        :arrays_in_closures => (222.0, :(begin
+            f = A -> 1.0 * rows(A[1]); g = y -> multiples(y); h = () -> multiples(x)
+            v = g(x)
+            f(multiples(x)) + 10.0 * rows(v[1]) + 100.0 * rows(h()[1])
+        end)),
+        :arrays_beside_matrices => (121.0, :(begin
+            (A, B) = (multiples(x), M)
+            f = (D, i) -> D[i] * x
+            C = append_array(A, A)
+            1.0 * rows(B[1]) + 10.0 * rows(C[3]) + 20.0 * f(M, 1)
+        end)),
+        :arrays_of_matrices_renamed => (116.0, :(begin
+            out::matrix[2, k, k]
+            out[1] = M; out[2] = 2.0 * M
+            B = out; w = B[:, 1]
+            sum(w[2]) + 10.0 * (B[1, 2] * x)
+        end)),
+        :arrays_declared => (22.0, :(begin
+            t = (; a = multiples(x), b = M)
+            A::vector[2, k] = t.a
+            1.0 * rows(A[1]) + 10.0 * A[2][1]
+        end)),
+        :arrays_not_mistaken => (24.0, :(begin
+            A = multiples(x)
+            first_entries(A) + 10.0 * first_vector(A) - 2.0 + first_rows(M) - first_rows(2.0 * M)
+        end)),
+    ])
+    @deffun @juliacompat new_method(M::matrix[k, k])::matrix[k, k] = 2.0 * M
+    held = "a tuple that holds an array of vectors is passed to a function that can take the array for a matrix"
+    passed, read = "an array of vectors is passed to a function that takes the argument for a matrix",
+        "a row is read from a value that can be a matrix or an array of vectors here"
+    for (name, message, body) in [
+        (:refused_undeclared, passed, :(first_rows(multiples(x)))),
+        (:refused_handed_on, passed, :(handed_on(multiples(x)))),
+        (:refused_either, passed, :(either_rows(multiples(x), multiples(x), x[1]))),
+        (:refused_unknown_closure, passed, :(begin f = A -> 1.0 * rows(A[1]); g = f; g(multiples(x)) end)),
+        (:refused_part, held, :(part_rows((multiples(x), x)))),
+        (:refused_named_part, held, :(part_rows((; a = multiples(x), b = x)))),
+        (:refused_field, held, :(field_rows((; a = multiples(x), b = x)))),
+        (:refused_three_dimensions, passed, :(begin
+            out::vector[2, 2, k]
+            for i in 1:2, j in 1:2
+                out[i, j] = i * j * x
+            end
+            inner_rows(out)
+        end)),
+        (:refused_called, read, :(called_rows(multiples, x))),
+        (:refused_tuple, read, :(begin t = (multiples(x), M); 1.0 * rows(t[1][1]) end)),
+        (:refused_branch, read, :(begin A = M; if x[1] > 0.0; A = multiples(x); end; 1.0 * rows(A[1]) end)),
+        # In Stan the closure's `A` is a variable of its own.
+        (:refused_in_closure, read, :(begin
+            s = 0.0
+            if x[1] > 5.0
+                A::matrix[k, k] = M; s += A[1] * x
+            end
+            g = y -> begin A = multiples(y); 1.0 * rows(A[1]) end
+            s + g(x)
+        end)),
+        (:refused_slice, passed, :(begin B = first_two(multiples(x)); 1.0 * rows(B[1]) end)),
+        (:refused_method, "a function that has a method for a matrix as well", :(first_sum(multiples(x)) - 1.0)),
+        (:refused_loop, "a loop runs over the entries of an array of vectors", :(sum([v[1] for v in multiples(x)]) - 1.0)),
+        (:refused_new_method, "`new_method`, or a function it calls, has another method since this function was defined",
+            :(begin A = new_method(x); 1.0 * rows(A[1]) end)),
+        (:refused_later, read, :(begin A = multiples_later(x); 1.0 * rows(A[1]) end)),
+    ]
+        @eval @deffun @juliacompat $name(x::vector[k], M::matrix[k, k])::real = $body
+        kernel = Symbol(name, :_kernel)
+        @eval @kernel $kernel(x::Vector{Float64}, M::Matrix{Float64}) = begin
+            result = $name(x, M)
+            return result
+        end
+        name === :refused_new_method && @eval @deffun @juliacompat new_method(x::vector[k])::vector[2, k] = multiples(x)
+        name === :refused_later && @eval @deffun @juliacompat multiples_later(x::vector[k])::vector[2, k] = multiples(x)
+        @testset "$name" begin
+            @test Base.invokelatest(getglobal(@__MODULE__, name), x, M) === 2.0
+            @test_throws message Base.invokelatest(jax_source, getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)
+        end
+    end
+end
+
+"The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."
+@testitem "ReactiveKernels source reads matrix rows for C++" tags=[:reactivekernels] begin
+    using ReactiveKernels
+    for (name, body) in [
+        :cpp_row_sum => :(sum(A[1, :])),
+        :cpp_row_local => :(begin w = A[1, :]; w[1] end),
+        :cpp_row_stored => :(begin w = 2.0 * x; w[1:2] = A[1, :]; w[1] end),
+        :cpp_row_dotted => :(sum(exp.(A[1, :]))),
+        :cpp_row_scaled => :(begin r = 2.0 * A[1, :]; r[1] + sum(r) end),
+        :cpp_row_updated => :(begin r = A[1, :]; r .+= 1.0; r += A[2, :]; sum(r) end),
+        :cpp_same_block => :(begin w = cpp_later(x); w[1] end),
+    ]
+        kernel = Symbol(name, :_kernel)
+        @eval @deffun begin
+            @juliacompat $name(x::vector[k])::real = begin
+                A = rep_matrix(1.0, k, k)
+                A[1, 1] = x[2]
+                $body
+            end
+            @juliacompat cpp_later(x::vector[k])::vector[k] = begin
+                2.0 * x
+            end
+        end
+        @eval @kernel $kernel(x::Vector{Float64}) = begin
+            result = $name(x)
+            return result
+        end
+        @testset "$name" begin
+            source = string(Base.invokelatest(cpp_source, getglobal(@__MODULE__, kernel); want=:result))
+            @test occursin("double kernel(", source)
+        end
+    end
+end
+
 @testitem "ReactiveKernels matrix mapping preserves host inputs and rejects padding" tags=[:reactivekernels] begin
     using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_exponential(x) = matrix_exp(x)
