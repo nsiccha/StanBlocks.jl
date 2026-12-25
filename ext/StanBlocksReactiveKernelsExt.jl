@@ -29,8 +29,11 @@ function deffun_source(f, argument_types::Type{<:Tuple})
         method = which(f, argument_types)
         source = StanBlocks._deffun_julia_source(method.sig)
         isnothing(source) && return nothing
-        original, names, body, mod = source
+        original, names, body, mod, assumptions = source
         original === method || return nothing
+        # Methods defined since then can have changed what the source relies on.
+        changed = StanBlocks._deffun_julia_outdated(assumptions, mod)
+        isnothing(changed) || (body = :($(StanBlocks._julia_source_outdated)($(Val(changed)))))
         TraceableSource(names, body, mod)
     end
 end

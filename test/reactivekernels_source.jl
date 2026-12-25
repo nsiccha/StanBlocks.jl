@@ -588,12 +588,33 @@ end
         1.0 * rows(C[1])
     end
     @deffun @juliacompat inner_rows(A)::real = 1.0 * rows(A[1][1])
+    @deffun @juliacompat first_two(A) = A[1:2]
     @deffun @juliacompat field_rows(p)::real = 1.0 * rows(p.a[1])
     @deffun @juliacompat called_rows(f, x)::real = begin
         A = f(x)
         1.0 * rows(A[1])
     end
+    @deffun @juliacompat halved(M::matrix[k, k])::matrix[k, k] = 0.5 * M
+    @deffun @juliacompat given_row(f, M, x)::real = f(M)[1] * x
+    # JAX would call the method for a matrix, which gives another value.
+    @deffun @juliacompat first_sum(A)::real = 1.0 * sum(A[1])
+    @deffun @juliacompat first_sum(M::matrix[n, k])::real = 100.0
     check_recorded_values([
+        # Stan has another `A` and another `r` in each block.
+        :arrays_in_separate_blocks => (440.0, :(begin
+            s = 0.0
+            for i in 1:2
+                A::vector[2, k]; r::row_vector[k]
+                A[1] = x; A[2] = i * x; r = M[i]
+                s += rows(A[2]) + r * x
+            end
+            for i in 1:2
+                A = 2.0 * M; r = 2.0 * x
+                s += 10.0 * rows(A[1]) + 100.0 * rows(r)
+            end
+            s
+        end)),
+        :functions_as_arguments => (2.5, :(given_row(halved, M, x))),
         :arrays_by_method => (21.0, :(begin
             A = twice(M); B = twice(x)
             1.0 * rows(A[1]) + 10.0 * rows(B[1])
@@ -625,6 +646,7 @@ end
             first_entries(A) + 10.0 * first_vector(A) - 2.0 + first_rows(M) - first_rows(2.0 * M)
         end)),
     ])
+    @deffun @juliacompat new_method(M::matrix[k, k])::matrix[k, k] = 2.0 * M
     passed, read = "an array of vectors is passed to a function that takes the argument for a matrix",
         "a row is read from a value that can be a matrix or an array of vectors here"
     for (name, message, body) in [
@@ -643,6 +665,11 @@ end
         (:refused_called, read, :(called_rows(multiples, x))),
         (:refused_tuple, read, :(begin t = (multiples(x), M); 1.0 * rows(t[1][1]) end)),
         (:refused_branch, read, :(begin A = M; if x[1] > 0.0; A = multiples(x); end; 1.0 * rows(A[1]) end)),
+        (:refused_slice, passed, :(begin B = first_two(multiples(x)); 1.0 * rows(B[1]) end)),
+        (:refused_method, "a function that has a method for a matrix as well", :(first_sum(multiples(x)) - 1.0)),
+        (:refused_loop, "a loop runs over the entries of an array of vectors", :(sum([v[1] for v in multiples(x)]) - 1.0)),
+        (:refused_new_method, "`new_method` has another method since this function was defined",
+            :(begin A = new_method(x); 1.0 * rows(A[1]) end)),
         (:refused_later, read, :(begin A = multiples_later(x); 1.0 * rows(A[1]) end)),
     ]
         @eval @deffun @juliacompat $name(x::vector[k], M::matrix[k, k])::real = $body
@@ -651,6 +678,7 @@ end
             result = $name(x, M)
             return result
         end
+        name === :refused_new_method && @eval @deffun @juliacompat new_method(x::vector[k])::vector[2, k] = multiples(x)
         name === :refused_later && @eval @deffun @juliacompat multiples_later(x::vector[k])::vector[2, k] = multiples(x)
         @testset "$name" begin
             @test Base.invokelatest(getglobal(@__MODULE__, name), x, M) === 2.0

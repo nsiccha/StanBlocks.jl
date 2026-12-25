@@ -25,7 +25,10 @@ breaking digit).
   matrix, while `A[1]` is a row of one and a vector of the other. Where a function body does
   not show which of the two `A` is, JAX translation stops and says what to write: a local
   with a declared type such as `A::vector[n, k] = f(x)`, or `to_vector(A[i])` in a function
-  that does not declare its argument.
+  that does not declare its argument. It also stops at a loop over the entries of such an
+  array, and at a call that would select a method for matrices.
+- **Blocks that declare a variable of the same name have separate variables in JAX**, as in
+  Stan. The type declared in one block was applied in the others.
 - *Functions with a declared `row_vector` argument or result can no longer be called with
   rows in C++ code from ReactiveKernels, which has no row vectors. It says so.*
 - *An array made by `rep_array(x, n)` from a vector `x` still does not work in JAX:
