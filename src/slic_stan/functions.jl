@@ -4597,37 +4597,39 @@ begin
     # `e = v` as Julia, where both names are one array, so a later `e[1] = 5.0` would
     # change `v` too. Where the assigned local, or a name its value can share memory with,
     # is written by index or `.=` somewhere in the body, the value is a copy. What a name
-    # holds is not known here, so `_julia_source_copy` leaves a number as it is.
-    _deffun_julia_source_copies(x, written, reads) = x
-    _deffun_julia_source_copies(x::Expr, written, reads) = begin
-        recur(a) = _deffun_julia_source_copies(a, written, reads)
+    # holds is not always known, so `_julia_source_copy` leaves a number as it is. `facts`
+    # has the names `written`, those that hold numbers only (`plain`), and what each local
+    # function can hand back from outside (`reads`).
+    _deffun_julia_source_copies(x, facts) = x
+    _deffun_julia_source_copies(x::Expr, facts) = begin
+        recur(a) = _deffun_julia_source_copies(a, facts)
         x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
         x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
         x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where, :ref)) || return Expr(x.head, map(recur, x.args)...)
         _deffun_julia_row_helper(x.args...) && return x
-        Expr(:(=), x.args[1], _deffun_julia_source_copy(x.args[1], recur(x.args[2]), written, reads))
+        Expr(:(=), x.args[1], _deffun_julia_source_copy(x.args[1], recur(x.args[2]), facts))
     end
-    _deffun_julia_source_copy(target, value, written, reads) = begin
-        always = any(t -> _deffun_julia_owner(t) in written, _deffun_julia_targets(target))
+    _deffun_julia_source_copy(target, value, facts) = begin
+        always = any(t -> _deffun_julia_owner(t) in facts.written, _deffun_julia_targets(target))
         parts = Meta.isexpr(target, :tuple) && !any(a -> Meta.isexpr(a, (:..., :parameters)), target.args) ? target.args : ()
-        same(t, v) = _deffun_julia_source_copy(t, v, written, reads)
+        same(t, v) = _deffun_julia_source_copy(t, v, facts)
         # `(a, b) = (v, w)` and `(a, b) = t`: only the parts that are written.
         if !isempty(parts) && Meta.isexpr(value, :tuple) && length(parts) == length(value.args) &&
                 !any(a -> Meta.isexpr(a, (:..., :parameters, :(=))), value.args)
             return Expr(:tuple, map(same, parts, value.args)...)
-        elseif always && !isempty(parts) && value isa Symbol && !(value in written)
+        elseif always && !isempty(parts) && value isa Symbol && !(value in facts.written)
             return Expr(:tuple, (same(t, :($value[$i])) for (i, t) in enumerate(parts))...)
         end
-        _deffun_julia_copied(value, always, written, reads)
+        _deffun_julia_copied(value, always, facts)
     end
     # `value` with a copy of what it can share: a name, `v'`, the value of a branch or a
     # block, an entry of an array literal, a part of a tuple, the result of a function that
-    # can hand back its argument, and `t[1]` or `t.a` where the local is written (`always`).
-    _deffun_julia_copied(value, always, written, reads) = value
-    _deffun_julia_copied(value::Symbol, always, written, reads) =
-        always || value in written ? :($stan._julia_source_copy($value)) : value
-    _deffun_julia_copied(value::Expr, always, written, reads) = begin
-        same(a) = _deffun_julia_copied(a, always, written, reads)
+    # can hand back its argument, and `a[1]`, `t[1]` or `t.a`.
+    _deffun_julia_copied(value, always, facts) = value
+    _deffun_julia_copied(value::Symbol, always, facts) =
+        always || value in facts.written ? :($stan._julia_source_copy($value)) : value
+    _deffun_julia_copied(value::Expr, always, facts) = begin
+        same(a) = _deffun_julia_copied(a, always, facts)
         value.head in (:if, :elseif) && return Expr(value.head, value.args[1], map(same, value.args[2:end])...)
         value.head in (:tuple, :parameters) && return Expr(value.head, map(value.args) do a
             Meta.isexpr(a, (:(=), :kw)) && return Expr(a.head, a.args[1], same(a.args[2]))
@@ -4642,9 +4644,11 @@ begin
         # An array of vectors holds the vectors it is made of.
         value.head === :vect && return Expr(:vect, map(same, value.args)...)
         value.head in (:comprehension, :generator) && return Expr(value.head, same(value.args[1]), value.args[2:end]...)
-        shares() = always || any(in(written), _deffun_julia_value_names!(Symbol[], value, reads))
-        part = always && (value.head === :ref && length(value.args) == 2 || value.head === :. && value.args[2] isa QuoteNode)
-        part || value.head === :(=) && shares() || value.head === :call && shares() && _deffun_julia_hands_back(value) ?
+        shares() = always || any(in(facts.written), _deffun_julia_value_names!(Symbol[], value, facts.reads))
+        # One index gives a number, unless the name can be a tuple or an array of vectors.
+        part = value.head === :ref ? length(value.args) == 2 && !(value.args[1] in facts.plain) :
+            value.head === :. && value.args[2] isa QuoteNode
+        (part || value.head === :(=) || value.head === :call && _deffun_julia_hands_back(value)) && shares() ?
             :($stan._julia_source_copy($value)) : value
     end
     # Whether a call in the recorded source can give an array it was given: one of a local
@@ -5131,8 +5135,9 @@ begin
         # A write into a row goes through its entries there, so both forms are read.
         written_there = Set{Symbol}()
         foreach(b -> _deffun_julia_bindings!(Dict{Symbol,Int}(), written_there, b), (recorded, transformed))
-        source_body = Expr(:block, source, row_entries..., dim_preamble...,
-            _deffun_julia_source_copies(transformed, written_there, _deffun_julia_function_reads(transformed)).args...)
+        plain = Set{Symbol}(n for n in union(arg_names, keys(own.counts)) if !isnothing(_deffun_julia_orientation(n, names)))
+        source_body = Expr(:block, source, row_entries..., dim_preamble..., _deffun_julia_source_copies(transformed,
+            (; written=written_there, plain, reads=_deffun_julia_function_reads(transformed))).args...)
         julia_key = Tuple(item[2] for item in mapped_pos)
         slic_key = Tuple(item[3] for item in mapped_pos)
         julia_def = Expr(:(=), julia_call, julia_body)

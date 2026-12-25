@@ -824,6 +824,11 @@ where one of the two is written later.
         :taken_apart => (351.0, :(begin v = 1.0 * x; n = 3.0; (a, m) = (v, n); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * m end)),
         :taken_from_tuple => (151.0, :(begin v = 1.0 * x; t = (v, 2.0 * x); (a, b) = t; a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * t[1][1] end)),
         :twice_in_tuple => (151.0, :(begin v = 1.0 * x; (a, b) = (v, v); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * b[1] end)),
+        # An entry of an array of vectors, where that array is written.
+        :entry_replaced => (51.0, :(begin a = multiples(x); e = a[1]; a[1] = 5.0 * x; e[1] + 10.0 * a[1, 1] end)),
+        :entry_in_loop => (3.0, :(begin a = multiples(x); s = 0.0; for i in 1:2; e = a[i]; a[i] = 0.0 * x; s += e[1]; end; s end)),
+        :entries_swapped => (12.0, :(begin a = multiples(x); for i in 1:1; e = a[1]; a[1] = a[2]; a[2] = e; end; a[1, 1] + 10.0 * a[2, 1] end)),
+        :entry_as_size => (3.0, :(begin p = [1, 2]; q = p; p[1] = 2; n = q[2]; s = 0.0; for i in 1:n; s += x[i]; end; s end)),
         # A function can hand back the array it was given, or one it reads from outside.
         :handed_back => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = same_value(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
         :handed_back_twice => (2.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; (a, b) = value_twice(v); a[1] = 5.0; s += b[1]; end; s end)),
@@ -850,6 +855,16 @@ where one of the two is written later.
     end
     recorded(f, T) = string(StanBlocks.stan._deffun_julia_source(which(f, T).sig)[3])
     @test !occursin("copy", recorded(never_written, Tuple{Vector{Float64}}))
+    # Nor is a number read from a vector copied.
+    @deffun @juliacompat running_sum(x::vector[k])::vector[k] = begin
+        out = 1.0 * x
+        for i in 2:k
+            before = out[i-1]
+            out[i] += before
+        end
+        out
+    end
+    @test !occursin("copy", recorded(running_sum, Tuple{Vector{Float64}}))
     @test occursin("copy", recorded(with_first, Tuple{Vector{Float64},Float64}))
 end
 
