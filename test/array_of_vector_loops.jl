@@ -106,6 +106,68 @@ round read past the end of an array of two vectors (todo 13u7ojs).
             end
             s
         end
+        # A write into the loop variable stays in its copy.
+        @juliacompat al_own_enumerate(x::vector[k])::real = begin
+            a = al_pair(x)
+            s = 0.0
+            for (i, e) in enumerate(a)
+                e[1] = 9.0
+                s += e[1]
+            end
+            s + a[1, 1] + 10.0 * a[2, 1]
+        end
+        @juliacompat al_own_zip(x::vector[k])::real = begin
+            a = al_pair(x)
+            b = al_pair(x)
+            s = 0.0
+            for (e, f) in zip(a, b)
+                e .= 9.0
+                f[1] = 7.0
+                s += e[2] + f[1]
+            end
+            s + a[1, 1] + 10.0 * a[2, 1] + 100.0 * b[1, 1]
+        end
+        @juliacompat al_own_nested(x::vector[k])::real = begin
+            a = al_pair(x)
+            s = 0.0
+            for e in a, i in 1:2
+                e[i] = 9.0
+                s += e[2]
+            end
+            s + a[1, 1] + 10.0 * a[2, 1]
+        end
+        # An array of arrays of vectors has arrays of vectors as its entries.
+        @juliacompat al_grid(x::vector[k])::vector[2, 3, k] = begin
+            out::vector[2, 3, k]
+            for i in 1:2, j in 1:3
+                out[i, j] = (i + 10.0 * j) * x
+            end
+            out
+        end
+        @juliacompat al_over_grid(x::vector[k])::real = begin
+            a = al_grid(x)
+            s = 0.0
+            for r in a
+                a[2, 3, 1] = 0.0
+                s += 1.0 + r[3, 1]
+            end
+            s + sum([r[2, 1] for r in a])
+        end
+        # `size` written by hand, and the length of a ragged vector, keep their names.
+        al_by_size(x::vector[k])::real = begin
+            s = 0.0
+            for i in 1:size(x)
+                s += x[i]
+            end
+            s
+        end
+        al_ragged(r)::real = begin
+            s = 0.0
+            for v in r
+                s += sum(v)
+            end
+            s
+        end
         @juliacompat al_repeat(x::vector[k], n::int)::vector[n, k] = begin
             out::vector[n, k]
             for i in 1:n
@@ -185,8 +247,8 @@ end
     using .ArrayOfVectorLoops: al_comprehension, al_for, al_enumerate, al_zip, al_zip_numbers,
         al_row_vectors, al_over_matrices, al_repeat, al_argument, al_numbers, al_written, al_written_enumerate,
         al_written_zip, al_written_nested, al_written_closure, al_count_matrices, al_enumerate_matrices,
-        al_written_matrices
-    model = @slic (; K=3, N=2, obs=0.2) begin
+        al_written_matrices, al_own_enumerate, al_own_zip, al_own_nested, al_over_grid, al_by_size, al_ragged
+    model = @slic (; K=3, N=2, obs=0.2, ragged=[[1.0, 2.0], [3.0], [1.0, 1.0, 2.0]]) begin
         x::vector[K] ~ normal(0.0, 1.0)
         xs = al_repeat(x, N)
         # Sizes a transformed parameter, so its size has to be data.
@@ -208,6 +270,12 @@ end
         count_matrices = al_count_matrices(x)
         enumerate_matrices = al_enumerate_matrices(x)
         written_matrices = al_written_matrices(x)
+        own_enumerate = al_own_enumerate(x)
+        own_zip = al_own_zip(x)
+        own_nested = al_own_nested(x)
+        over_grid = al_over_grid(x)
+        by_size = al_by_size(x)
+        over_ragged = x[1] * al_ragged(ragged)
     end
     @test stanc_compiles(model)
     code = stan_code(model)
@@ -229,10 +297,14 @@ end
                              ("written_closure", al_written_closure, 10.0),
                              ("count_matrices", al_count_matrices, 2.0),
                              ("enumerate_matrices", al_enumerate_matrices, 248.0),
-                             ("written_matrices", al_written_matrices, 11.0))
+                             ("written_matrices", al_written_matrices, 11.0),
+                             ("own_enumerate", al_own_enumerate, 39.0), ("own_zip", al_own_zip, 153.0),
+                             ("own_nested", al_own_nested, 45.0), ("over_grid", al_over_grid, 76.0))
         @test f(x) ≈ value
         @test only(draw[names .== name]) ≈ value
     end
+    @test only(draw[names .== "by_size"]) ≈ 7.0
+    @test only(draw[names .== "over_ragged"]) ≈ 10.0
     @test x == [1.0, 2.0, 4.0]
     @test @inferred(al_written(x)) isa Float64
     @test @inferred(al_enumerate_matrices(x)) isa Float64

@@ -781,6 +781,7 @@ matrices is one array there, whose loop would go through its numbers, so both re
             out[2] = 2.0 * x
             out
         end
+        @juliacompat doubled(x::vector[k])::vector[k] = 2.0 * x
         @juliacompat products(x::vector[k])::matrix[2, k, k] = begin
             out::matrix[2, k, k]
             out[1] = x * x'
@@ -791,9 +792,12 @@ matrices is one array there, whose loop would go through its numbers, so both re
     check_recorded_values([
         :loop_read => (3.0, :(begin a = multiples(x); s = 0.0; for e in a; s += e[1]; end; s end)),
         :loop_written => (10.0, :(begin a = multiples(x); s = 0.0; for e in a; a[1, 1] = 9.0; a[2, 1] = 9.0; s += e[1]; end; s end)),
+        :loop_own_write => (25.0, :(begin a = multiples(x); s = 0.0; for e in a, i in 1:2; e[i] = 9.0; s += e[2]; end; s + a[1, 1] end)),
         :loop_written_nested => (12.0, :(begin a = multiples(x); s = 0.0; for e in a, i in 1:2; a[1, i] = 9.0; s += e[2]; end; s end)),
     ]; host=true, jax=false)
     check_recorded_values([
+        # The array comes from a function, so only its type tells what the loop goes through.
+        :loop_result => (11.0, :(begin v = doubled(x); s = 0.0; for e in v; v[2] = 9.0; s += e; end; s end)),
         :loop_numbers => (10.0, :(begin v = 1.0 * x; s = 0.0; for e in v; v[1] = 9.0; v[2] = 9.0; s += e; end; s end)),
     ]; host=true)
     for (name, value, body) in (
