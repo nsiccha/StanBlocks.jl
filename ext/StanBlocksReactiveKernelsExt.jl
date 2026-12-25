@@ -20,11 +20,28 @@ function allocation_source(f, argument_types)
     TraceableSource(names, :(Array{$element}(undef, dims)), StanBlocks)
 end
 
+# A function with keywords has no recorded source, so its compiled code is read. It calls
+# other `@juliacompat` functions by `_julia_held_call` and `_julia_held_apply`, which choose
+# between two methods of one function when they are compiled. Here they call the function
+# itself, whose source is recorded, and a row it gives as a plain vector is one again.
+function held_source(f, argument_types)
+    types = argument_types.parameters
+    first_argument = f === StanBlocks._julia_held_call ? 3 : 2
+    callee = f === StanBlocks._julia_held_call ? StanBlocks._jcall_callee(types[2].instance, types[1].instance) :
+        types[1] <: Function && isdefined(types[1], :instance) ? types[1].instance : nothing
+    kind = callee isa Function ? StanBlocks._julia_held_kind(callee, types[first_argument:end]) : :plain
+    names = Tuple(Symbol(:argument_, i) for i in eachindex(types))
+    call = :(jcall($(names...)))
+    TraceableSource(names, kind === :row ? :(_julia_row($call)) : kind === :unsure ? :(_julia_held_unsure()) : call, StanBlocks)
+end
+
 function deffun_source(f, argument_types::Type{<:Tuple})
     StanBlocks._with_slic_read() do
         hasmethod(f, argument_types) || return nothing
         if f === StanBlocks._deffun_julia_alloc || f === StanBlocks._deffun_julia_alloc_type
             return allocation_source(f, argument_types)
+        elseif f === StanBlocks._julia_held_call || f === StanBlocks._julia_held_apply
+            return held_source(f, argument_types)
         end
         method = which(f, argument_types)
         source = StanBlocks._deffun_julia_source(method.sig)

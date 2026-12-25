@@ -913,6 +913,10 @@ where one of the two is written later.
         :outside_written => (15.0, :(begin v = 1.0 * x; g = i -> v; e = g(1); v[1] = 5.0; v[1] + 10.0 * e[1] end)),
         :converted => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = to_vector(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
         :typed_row => (11.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; r::row_vector[k] = v'; v[1] = v[1] + 1.0; s += r * x; end; s end)),
+        # `.*=` and the like write into the array too, and Julia's method agrees.
+        :dotted_update => (309.0, :(begin v = 1.0 * x; e = v; v .*= 3.0; sum(v) + 100.0 * sum(e) end)),
+        :dotted_row => (310.0, :(begin r = M[1, :]; e = r; r .+= M[2, :]; sum(r) + 100.0 * sum(e) end)),
+        :dotted_loop => (8.0, :(begin v = x; s = 0.0; for i in 1:2; e = v; v .+= 1.0; s += sum(e); end; s end)),
         # A name that also holds an array elsewhere can hold a number or a tuple here.
         :holds_number => (18.0, :(begin s = 0.0; for i in 1:2; w = 1.0 * x; w[1] = 5.0; s += w[1]; end; for i in 1:2; w = 2.0; z = w; s += z * z; end; s end)),
         :holds_tuple => (10.0, :(begin s = 0.0; for i in 1:2; w = 1.0 * x; w[1] = 3.0; s += w[1]; end; for i in 1:2; w = (x, 2.0); u = w; s += u[1][1] * u[2]; end; s end)),
@@ -942,6 +946,37 @@ where one of the two is written later.
     end
     @test !occursin("copy", recorded(running_sum, Tuple{Vector{Float64}}))
     @test occursin("copy", recorded(with_first, Tuple{Vector{Float64},Float64}))
+end
+
+"""
+A function with keywords has no recorded source: ReactiveKernels translates its compiled
+code, where a call of another `@juliacompat` function, or of a function it is given, asks no
+question that has no translation.
+"""
+@testitem "ReactiveKernels translates functions with keywords" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    @deffun @juliacompat begin
+        keyword_sum(r)::real = begin sum(r) end
+        keyword_double(r) = begin 2.0 * r end
+        keyword_scaled(x::vector[n]; a = 2.0)::real = begin a * sum(x) end
+        keyword_calling(x::vector[n]; a = 2.0)::real = begin a * keyword_sum(x) end
+        keyword_undeclared(x::vector[n]; a = 2.0)::real = begin a * sum(keyword_double(x)) end
+        keyword_given(f, x::vector[n]; a = 2.0)::real = begin a * f(x) end
+        keyword_function(x::vector[n]; f = keyword_sum)::real = begin 3.0 * f(x) end
+        keyword_row(x::vector[n]; a = 2.0)::real = begin a * (keyword_double(rep_row_vector(1.0, n)) * x) end
+    end
+    check_recorded_values([
+        :with_keyword => (6.0, :(begin keyword_scaled(x) end)),
+        :keyword_calls => (6.0, :(begin keyword_calling(x) end)),
+        :keyword_calls_undeclared => (12.0, :(begin keyword_undeclared(x) end)),
+        :keyword_calls_given => (6.0, :(begin keyword_given(keyword_sum, x) end)),
+        :keyword_is_function => (9.0, :(begin keyword_function(x) end)),
+        :keyword_calls_row => (12.0, :(begin keyword_row(x) end)),
+    ])
+    @kernel keyword_in_cpp(x::Vector{Float64}) = begin
+        result = keyword_calling(x)
+        return result
+    end
+    @test occursin("double kernel(", string(cpp_source(keyword_in_cpp; want=:result)))
 end
 
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."

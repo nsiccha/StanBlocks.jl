@@ -19,7 +19,7 @@ MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git"
 SelectiveTests = {url = "https://github.com/nsiccha/SelectiveTests.jl.git", rev = "aee4dfba34623188dc7bb35d0e5fbac83edeaabc"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3c8788e3aaed0a7b2ad2c73181e5af6bbb4e0b3b"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8"}
-ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8", subdir = "packages/ReactiveKernelsJAX"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6999877f72ab33a300dbd41df2d13be8765e1c99"}
+ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6999877f72ab33a300dbd41df2d13be8765e1c99", subdir = "packages/ReactiveKernelsJAX"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "28f97903a0890be1989a377223e60c325c7a2409"}
 StanBlocks = {path = "../.."}

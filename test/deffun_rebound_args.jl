@@ -62,6 +62,37 @@ loop variable are refused at definition time, naming the fix.
 end
 
 """
+`.+=` and the other dotted updates write into the array their target has, as `.=` does.
+They did not count as a write, so `q = r; r .+= 1.0` changed `q` as well, and
+`out = x; out .+= 1.0` the caller's data. Only Julia runs these: Stan has no such update.
+"""
+@testitem "slic: a dotted update in @juliacompat changes no other local" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    @deffun @juliacompat begin
+        du_source(x::vector[n])::real = begin r = x; r .+= 1.0; sum(r) + 100.0 * sum(x) end
+        du_read(x::vector[n])::real = begin r = 1.0 * x; q = r; r .*= 3.0; sum(r) + 100.0 * sum(q) end
+        du_loop(x::vector[n])::real = begin r = x; s = 0.0; for i in 1:2; q = r; r .+= 1.0; s += sum(q); end; s end
+        du_entry(x::vector[n])::real = begin
+            out::vector[2, n]
+            out[1] = x
+            out[2] = x
+            out[1] .-= 1.0
+            sum(out[1]) + 100.0 * sum(out[2])
+        end
+        du_field(x::vector[n])::real = begin p = (a=x, b=2.0); p.a .+= 1.0; sum(p.a) + 100.0 * sum(x) end
+        du_matrix(M::matrix[m, n])::real = begin A = M; A ./= 2.0; sum(A) + 100.0 * sum(M) end
+        du_row(M::matrix[m, n])::real = begin r = M[1, :]; q = r; r .+= M[2, :]; sum(r) + 100.0 * sum(q) end
+    end
+    @testset "$f" for (f, x, expected) in (
+            (du_source, [1.0, 2.0], 305.0), (du_read, [1.0, 2.0], 309.0), (du_loop, [1.0, 2.0], 8.0),
+            (du_entry, [1.0, 2.0], 301.0), (du_field, [1.0, 2.0], 305.0),
+            (du_matrix, [1.0 2.0; 3.0 4.0], 1005.0), (du_row, [1.0 2.0; 3.0 4.0], 310.0))
+        before = copy(x)
+        @test @inferred(f(x)) == expected
+        @test x == before
+    end
+end
+
+"""
 Stan assigns arrays by value. The Julia version of a `@juliacompat` function bound
 `out = x` to the same array, so `out[1] = 0.0` changed the caller's data, although
 `out = x` is the copy that the refusal of a write into an argument recommends. A

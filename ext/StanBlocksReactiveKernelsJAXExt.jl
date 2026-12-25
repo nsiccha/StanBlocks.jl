@@ -169,6 +169,8 @@ ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_sourc
     ReactiveKernelsJAX.refuse(StanBlocks._julia_source_outdated_message(only(args[1].T.parameters)), ReactiveKernelsJAX.location(ctx))
 ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_refused), args::Vector{Operand}) =
     ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_REFUSED, ReactiveKernelsJAX.location(ctx))
+ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_held_unsure), args::Vector{Operand}) =
+    ReactiveKernelsJAX.refuse(StanBlocks._JULIA_HELD_UNSURE, ReactiveKernelsJAX.location(ctx))
 
 # JAX has no Bessel function J, Y or K of integer order (its `bessel_jn` loses
 # accuracy from moderate arguments), and RK translates none: an upstream

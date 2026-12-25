@@ -141,6 +141,193 @@ end
     @test (A, x, y, th, v, B, X) == inputs
 end
 
+# A row vector stays one where it passes through a helper without a declared result, an
+# array of row vectors, a closure or an array of matrices (todo `0f44fqx`).
+@testsnippet JuliaCompatRowPaths begin
+    using StanBlocks, BridgeStan
+    import StanBlocks.stan: @deffun, instantiate, stan_model
+    rowpaths = Module(:JuliaCompatRowPaths)
+    Core.eval(rowpaths, :(using StanBlocks; import StanBlocks.stan: @deffun))
+    Core.eval(rowpaths, quote
+        @deffun @juliacompat begin
+            jp_double(r) = begin 2.0 * r end
+            jp_add(r, a) = begin s = r; s += a; s end
+            jp_pick(M, i) = begin i > 1 ? M[i] : 3.0 * M[1] end
+            jp_nested(M) = begin jp_double(jp_add(M[1], M[2])) end
+            jp_square(x::vector[k])::matrix[k, k] = begin
+                M::matrix[k, k]
+                for i in 1:k, j in 1:k
+                    M[i, j] = 2.0 * (i - 1) + j
+                end
+                M
+            end
+            jp_rows(x::vector[k])::row_vector[2, k] = begin
+                out::row_vector[2, k]
+                out[1] = x'
+                out[2] = 3.0 * x'
+                out
+            end
+            jp_untyped(x::vector[k])::real = begin M = jp_square(x); sum(jp_double(M[1]) .* M[2]) end
+            jp_updated(x::vector[k])::real = begin M = jp_square(x); jp_add(M[1], M[2]) * x end
+            jp_branch(x::vector[k])::real = begin M = jp_square(x); jp_pick(M, 2) * x + 100.0 * (jp_pick(M, 1) * x) end
+            jp_through(x::vector[k])::real = begin M = jp_square(x); jp_nested(M) * x end
+            jp_stacked(x::vector[k])::matrix[2, k] = begin M = jp_square(x); append_row(jp_double(M[1]), M[2]) end
+            jp_column(x::vector[k])::real = begin M = jp_square(x); M[1] * jp_double(x) end
+            jp_array_entry(x::vector[k])::real = begin out = jp_rows(x); out[2] * x end
+            jp_array_local(x::vector[k])::real = begin out = jp_rows(x); r = out[2]; r * x end
+            jp_array_loop(x::vector[k])::real = begin s = 0.0; for r in jp_rows(x); s += r * x; end; s end
+            jp_array_direct(x::vector[k])::real = begin jp_rows(x)[2] * x end
+            jp_closure(x::vector[k])::real = begin M = jp_square(x); g = x -> x[2] * M[1]'; g(M) end
+            jp_closure_result(x::vector[k])::real = begin y = 1.0 * x; g = x -> x[2] * y; g(jp_square(x)) end
+            jp_matrices(x::vector[k])::real = begin
+                A::matrix[2, 2, k, k]
+                for i in 1:2, j in 1:2
+                    A[i, j] = (i + 10.0 * j) * jp_square(x)
+                end
+                A[2, 1, 1] * x
+            end
+            jp_copy(x::vector[k])::real = begin M = jp_square(x); r = M[1, :]; q = r; r += M[2, :]; r * x + 100.0 * (q * x) end
+        end
+    end)
+    # The value for `x = [1, 2]`, where `jp_square(x)` is `[1 2; 3 4]`.
+    rowpath_values = (jp_untyped=22.0, jp_updated=16.0, jp_branch=1511.0, jp_through=32.0, jp_column=10.0,
+        jp_array_entry=15.0, jp_array_local=15.0, jp_array_loop=20.0, jp_array_direct=15.0, jp_closure=11.0,
+        jp_closure_result=11.0, jp_matrices=60.0, jp_copy=516.0)
+    # The generated quantity `v_f = f(x)` of each function `f` of `mod`, from compiled Stan.
+    function rowpath_stan(mod, fs, x)
+        model = Core.eval(mod, Expr(:macrocall, Symbol("@slic"), LineNumberNode(@__LINE__, @__FILE__), :((; K=2, obs=0.2)), Expr(:block,
+            :(x::vector[K] ~ normal(0.0, 1.0)), :(obs ~ normal(x[1], 1.0)), [:($(Symbol(:v_, f)) = $f(x)) for f in fs]...)))
+        problem = Base.invokelatest(() -> instantiate(stan_model(model)))
+        names = BridgeStan.param_names(problem.model; include_tp=true, include_gq=true)
+        draw = BridgeStan.param_constrain(problem.model, x; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(problem.model, 1))
+        Dict(f => only(draw[names .== "v_$f"]) for f in fs)
+    end
+end
+
+@testitem "@juliacompat: a row vector stays one through helpers, arrays and closures" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths] begin
+    x = [1.0, 2.0]
+    call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
+    @testset "$f in Julia" for (f, value) in pairs(rowpath_values)
+        @test call(f, x) ≈ value
+    end
+    @test call(:jp_stacked, x) == [2.0 4.0; 3.0 4.0]
+    # Whoever calls such a function directly still gets plain vectors.
+    M = call(:jp_square, x)
+    @test M == [1.0 2.0; 3.0 4.0]
+    @test call(:jp_pick, M, 2) isa Vector{Float64}
+    @test call(:jp_pick, M, 1) == [3.0, 6.0]
+    @test call(:jp_nested, M) == [8.0, 12.0]
+    @test call(:jp_nested, M) isa Vector{Float64}
+    @test call(:jp_double, x) == [2.0, 4.0]
+    @test call(:jp_rows, x) == [[1.0, 2.0], [3.0, 6.0]]
+    @test call(:jp_rows, x) isa Vector{Vector{Float64}}
+    # Stan gives the same.
+    in_stan = rowpath_stan(rowpaths, keys(rowpath_values), x)
+    @testset "$f in Stan" for (f, value) in pairs(rowpath_values)
+        @test in_stan[f] ≈ value
+    end
+end
+
+@testitem "@juliacompat: a body calls the method Julia finds, with rows" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths] begin
+    using Test: @inferred
+    x = [1.0, 2.0]
+    Core.eval(rowpaths, quote
+        @deffun @juliacompat begin
+            # A more specific method whose result is no row, beside one without types.
+            jq_over(x) = begin 2.0 * x end
+            jq_over(x::matrix[m, n])::real = begin sum(x) end
+            jq_method(x::vector[k])::real = begin M = jp_square(x); jq_over(M) + 100.0 * sum(jq_over(x)) end
+            # A default value, declared or not, and a tail.
+            jq_scaled(r, a = 2.0) = begin a * r end
+            jq_scaled_row(r::row_vector[n], a = 2.0)::row_vector[n] = begin a * r end
+            jq_default(x::vector[k])::real = begin M = jp_square(x); s = jp_double(M[1]); sum(jq_scaled(s) .* s) end
+            jq_default_row(x::vector[k])::real = begin M = jp_square(x); sum(jq_scaled_row(M[1]) .* jp_double(M[2])) end
+            # A function that is an argument.
+            jq_apply(f, r)::real = begin s = jp_double(r); sum(f(s) .* s) end
+            jq_passed(x::vector[k])::real = begin M = jp_square(x); jq_apply(jp_double, M[1]) end
+            # A row of an array of numbers, which a function without types takes for one of a matrix.
+            jq_array(x::vector[k])::real[k, k] = begin
+                a::real[k, k]
+                for i in 1:k, j in 1:k
+                    a[i, j] = 2.0 * (i - 1) + j
+                end
+                a
+            end
+            jq_pick(a) = begin a[1] end
+            jq_takes(b::real[n])::real = begin sum(b) end
+            jq_entry(x::vector[k])::real = begin a = jq_array(x); jq_takes(jq_pick(a)) end
+            jq_appended(x::vector[k])::real = begin
+                b = jq_pick(jq_array(x))
+                out::real[k] = jq_pick(jq_array(x))
+                c = append_array(b, out)
+                c[2] + 10.0 * c[3]
+            end
+            # Its own name as an argument.
+            jq_own(x, jq_own) = begin jq_own * x end
+            jq_itself(x::vector[k])::real = begin M = jp_square(x); jq_own(M[2], 2.0) * x end
+            # A closure's own arguments, with the names of declared rows.
+            jq_stacked(r::row_vector[k], s::row_vector[k])::real = begin
+                g = (r, s) -> append_row(r, s)
+                c = g(r', s')
+                c[2] + 10.0 * c[3]
+            end
+            jq_closure(x::vector[k])::real = begin M = jp_square(x); jq_stacked(M[1], M[2]) end
+        end
+    end)
+    values = (jq_method=610.0, jq_default=40.0, jq_default_row=44.0, jq_passed=40.0, jq_entry=3.0,
+        jq_appended=12.0, jq_itself=22.0, jq_closure=32.0)
+    call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
+    in_stan = rowpath_stan(rowpaths, keys(values), x)
+    @testset "$f" for (f, value) in pairs(values)
+        @test call(f, x) ≈ value
+        @test in_stan[f] ≈ value
+        @test only(Base.invokelatest(Base.return_types, getproperty(rowpaths, f), (Vector{Float64},))) === Float64
+    end
+    @test call(:jq_own, x, 3.0) == [3.0, 6.0]
+    @test call(:jq_scaled, x) == [2.0, 4.0]
+    @test call(:jq_pick, [1.0 2.0; 3.0 4.0]) isa Vector{Float64}
+
+    # What only Julia takes: a tail, a function of another module, and closures with
+    # defaults, keywords or a body of their own.
+    Core.eval(rowpaths, :(module Other
+        using StanBlocks
+        import StanBlocks.stan: @deffun
+        @deffun @juliacompat other_double(r) = begin 2.0 * r end
+    end))
+    Core.eval(rowpaths, quote
+        @deffun @juliacompat begin
+            jr_tail(r, rest...) = begin 2.0 * r end
+            jr_keyword(r; a = 2.0) = begin a * r end
+            jr_keyword_given(r, x; f = jr_keyword) = begin f(r) * x end
+            jr_tailed(x::vector[k])::real = begin M = jp_square(x); jr_tail(M[2], 1.0, 2.0) * x end
+            jr_keywords(x::vector[k])::real = begin M = jp_square(x); jr_keyword(M[2]; a = 3.0) * x end
+            jr_keyword_function(x::vector[k])::real = begin M = jp_square(x); jr_keyword_given(M[2], x) end
+            jr_other(x::vector[k])::real = begin M = jp_square(x); Other.other_double(M[2]) * x end
+            jr_defaults(x::vector[k])::real = begin M = jp_square(x); y = 1.0 * x; g = (a, x = M) -> a * (x[2] * y); g(2.0) end
+            jr_default_row(x::vector[k])::real = begin M = jp_square(x); y = 1.0 * x; g = (a, x = M[2]) -> a * (x * y); g(2.0) end
+            jr_options(x::vector[k])::real = begin M = jp_square(x); y = 1.0 * x; g = (a; x = M) -> a * (x[2] * y); g(2.0) end
+            jr_size(x::vector[k])::real = begin g = function (k) rep_vector(1.0, k) end; sum(g(5)) + k end
+        end
+    end)
+    @testset "$f" for (f, value) in pairs((jr_tailed=22.0, jr_keywords=33.0, jr_keyword_function=22.0,
+            jr_other=22.0, jr_defaults=22.0, jr_default_row=22.0, jr_options=22.0, jr_size=7.0))
+        @test call(f, x) ≈ value
+        @test only(Base.invokelatest(Base.return_types, getproperty(rowpaths, f), (Vector{Float64},))) === Float64
+    end
+
+    # A new definition replaces the old one for the functions that call it too.
+    Core.eval(rowpaths, :(@deffun @juliacompat js_new(r) = begin 2.0 * r end))
+    Core.eval(rowpaths, :(@deffun @juliacompat js_calls(x::vector[k])::real = begin M = jp_square(x); sum(js_new(M[1])) end))
+    @test call(:js_calls, x) == 6.0
+    Core.eval(rowpaths, :(@deffun @juliacompat js_new(r) = begin 100.0 + sum(r) end))
+    @test call(:js_calls, x) == 103.0
+    Core.eval(rowpaths, :(@deffun @juliacompat js_new(r) = begin 3.0 * r end))
+    @test call(:js_calls, x) == 9.0
+    # So does a more specific one that comes later.
+    Core.eval(rowpaths, :(@deffun @juliacompat js_new(r::row_vector[n])::real = begin 7.0 * sum(r) end))
+    @test call(:js_calls, x) == 21.0
+end
+
 @testitem "@juliacompat: row-orientation helpers remain valid Stan" tags=[:slic, :juliacompat, :stanc] setup=[JuliaCompatRowHelpers] begin
     model = Core.eval(rowhelpers, quote
         @slic (; A = [1.0 2.0 3.0; 4.0 5.0 6.0], x = [1.0, 2.0, 3.0], th = [0.5, -1.0, 2.0], v = [1.0, 2.0]) begin

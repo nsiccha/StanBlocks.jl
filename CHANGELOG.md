@@ -4,6 +4,27 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.140
+
+- **A row vector stays one in the Julia method of a `@juliacompat` function** where it
+  passes through a function without a declared result, comes out of an array of row vectors
+  that a function returned, or is a row of a declared array of matrices with two array dimensions.
+  It became a plain vector: `sum(h(M[1]) .* M[2])` gave 42 instead of 22 for
+  `M = [1 2; 3 4]` and `h(r) = begin 2.0 * r end`, and `h(M[1]) * x` stopped. If you call
+  such a function yourself, you still get plain vectors. Two limits: declare an array of
+  matrices that a function returned (`A::matrix[2, k, k] = f(x)`) before you read a row of
+  one, and a method written in plain Julia, without `@deffun`, is not used by other
+  `@juliacompat` functions where the `@deffun` one it replaces or refines can return a row.
+- **The argument of a closure is its own in the Julia method**, also when the function has an
+  argument of the same name. `g = x -> x[2] * v; g(M)` in a function of `x::vector[k]` read
+  one number of `M` instead of its second row.
+- **`.+=`, `.*=` and the other dotted updates change no other local in the Julia method.**
+  After `q = r`, `r .+= 1.0` changed `q` as well, and after `out = x`, `out .+= 1.0` changed the
+  caller's array.
+- **StanBlocks is tested with ReactiveKernels 0.2.341.** Versions 0.2.316 to 0.2.340 refuse a
+  `@juliacompat` function that branches on the type of what a function it is given returns;
+  use 0.2.341 or newer for those. The lowest supported version stays 0.2.291.
+
 ## v0.2.139
 
 - **A loop over an array of vectors goes through its vectors in Stan.** `for v in out`,

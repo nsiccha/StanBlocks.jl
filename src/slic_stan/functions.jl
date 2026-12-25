@@ -806,6 +806,22 @@ _julia_result(::_JuliaRowScope, f::F, args::Tuple, result) where {F} =
 _julia_result(::_JuliaRowScope, f::F, args::Tuple, result::Number) where {F} = result
 _julia_oriented(::Nothing, result) = result
 _julia_oriented(::_JuliaRowResult, result) = _julia_row(result)
+_julia_oriented(::_JuliaRowResult, result::Number) = result
+# Every `@juliacompat` method has a second one of the same signature, `_julia_held`, which
+# hands a row on as a row. Another method's body calls that one. The two are defined
+# together, so that a call finds the same method of both, and a new definition replaces
+# both. Only a method written in plain Julia has none: where it is more specific than a
+# `@juliacompat` one whose result can be a row, such a call does not reach it.
+function _julia_held end
+# Both are known when the caller is compiled.
+_julia_is_held(f::F, args::Tuple) where {F} = hasmethod(_julia_held, typeof((f, args...)))
+# Whether `f` takes the arguments only with each row as its entries. A function without
+# declared arguments reads a row of what is an array for Stan as a row vector (Julia has
+# one type for both), and a function of an array takes no row.
+_julia_misfits(f::F, args::Tuple) where {F} =
+    !hasmethod(f, typeof(args)) && hasmethod(f, typeof(map(_julia_array_entries, args)))
+_julia_array_entries(x) = x
+_julia_array_entries(x::LinearAlgebra.AdjOrTransAbsVec) = Base.vec(x)
 jcall(f, args::Vararg{Any,N}) where {N} = f(args...)
 function jcall(tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) where {N}
     f = _jcall_callee(scope, tag)
@@ -817,6 +833,41 @@ function Core.kwcall(kwargs::NamedTuple, ::typeof(jcall), tag::Val, scope::_Juli
     f = _jcall_callee(scope, tag)
     _julia_result(scope, f, args, f(args...; kwargs...))
 end
+# The same for a call that a method's own body makes of a function no builtin stands for
+# (`_deffun_julia_may_hold`). It is no part of `jcall`, whose body ReactiveKernels translates.
+function _julia_held_call(tag::Val, scope::_JuliaRowScope, args::Vararg{Any,N}) where {N}
+    f = _jcall_callee(scope, tag)
+    _julia_misfits(f, args) && return _julia_held_call(tag, scope, map(_julia_array_entries, args)...)
+    _julia_is_held(f, args) ? _julia_held(f, args...) : _julia_result(scope, f, args, f(args...))
+end
+function Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_held_call), tag::Val, scope::_JuliaRowScope, args::Vararg{Any,N}) where {N}
+    f = _jcall_callee(scope, tag)
+    _julia_misfits(f, args) && return _julia_held_call(tag, scope, map(_julia_array_entries, args)...; kwargs...)
+    _julia_is_held(f, args) ? _julia_held(f, args...; kwargs...) :
+        _julia_result(scope, f, args, f(args...; kwargs...))
+end
+# The same for a callee that is a value, in a function with keywords. ReactiveKernels reads
+# the compiled code of such a function, where it translates no branch, so the questions
+# stand in functions whose source `StanBlocksReactiveKernelsExt` gives.
+function _julia_held_apply(f::F, args::Vararg{Any,N}) where {F,N}
+    _julia_misfits(f, args) && return _julia_held_apply(f, map(_julia_array_entries, args)...)
+    _julia_is_held(f, args) ? _julia_held(f, args...) : f(args...)
+end
+function Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_held_apply), f::F, args::Vararg{Any,N}) where {F,N}
+    _julia_misfits(f, args) && return _julia_held_apply(f, map(_julia_array_entries, args)...; kwargs...)
+    _julia_is_held(f, args) ? _julia_held(f, args...; kwargs...) : f(args...; kwargs...)
+end
+# What that source depends on: whether the result is a row that `f` itself gives as a plain
+# vector (`:row`), holds one somewhere (`:unsure`), or neither.
+_julia_held_kind(@nospecialize(f), @nospecialize(types)) = begin
+    signature = Tuple{typeof(f),types...}
+    hasmethod(_julia_held, signature) || return :plain
+    held = Core.Compiler.return_type(_julia_held, signature)
+    held === Core.Compiler.return_type(f, Tuple{types...}) ? :plain : held <: _JuliaRow ? :row : :unsure
+end
+const _JULIA_HELD_UNSURE = "the result of a function called here holds row vectors, " *
+    "and its type is not declared; declare it"
+@noinline _julia_held_unsure() = throw(ArgumentError(_JULIA_HELD_UNSURE))
 
 # Stan vectorises its math builtins elementwise. A unary one applies to each
 # element of a container. A binary or ternary one takes any mix of scalars and
@@ -1167,6 +1218,8 @@ _julia_index_all(::Val{:matrix}, x::AbstractMatrix, i::Integer, J) =
     _julia_index_matrix_row(J, _julia_getindex(x, i, J))
 _julia_index_all(::Val{:matrix}, x::AbstractArray{<:Any,3}, n::Integer, i::Integer, J) =
     _julia_index_matrix_row(J, _julia_getindex(x, n, i, J))
+_julia_index_all(::Val{:matrix}, x::AbstractArray{<:Any,4}, m::Integer, n::Integer, i::Integer, J) =
+    _julia_index_matrix_row(J, _julia_getindex(x, m, n, i, J))
 # An array of indices reads an array of a base that may be either.
 const _JuliaSpan = Union{Colon,AbstractRange,StaticArrays.SUnitRange}
 _julia_index_all(::Val{:value}, x::AbstractMatrix{<:Real}, i::Integer, J::_JuliaSpan) =
@@ -1479,6 +1532,11 @@ jcall(tag::Val{:to_matrix}, scope::_JuliaScope, x, m::_JuliaSize, n::_JuliaSize)
 jcall(::Val{:to_matrix}, ::_JuliaScope, x::StaticArrays.StaticArray, ::_JuliaStaticSize{m}, ::_JuliaStaticSize{n}) where {m,n} =
     Base.reshape(x, StaticArrays.Size(m, n))
 jcall(::Val{:append_array}, ::_JuliaScope, xs...) = vcat(xs...)
+# A row here is one of an array (`_julia_misfits`).
+jcall(::Val{:append_array}, ::_JuliaOrientedScope, x::LinearAlgebra.AdjOrTransAbsVec, y) = vcat(Base.vec(x), y)
+jcall(::Val{:append_array}, ::_JuliaOrientedScope, x, y::LinearAlgebra.AdjOrTransAbsVec) = vcat(x, Base.vec(y))
+jcall(::Val{:append_array}, ::_JuliaOrientedScope, x::LinearAlgebra.AdjOrTransAbsVec, y::LinearAlgebra.AdjOrTransAbsVec) =
+    vcat(Base.vec(x), Base.vec(y))
 jcall(::Val{:append_row}, ::_JuliaScope, xs...) = vcat(xs...)
 # Stan's `append_row` of row vectors stacks them into a matrix, one row each.
 # Julia holds a row vector as a plain vector (or as a one-row matrix, `x'`), so
@@ -2881,6 +2939,8 @@ begin
     # it to the row-stacking tag (`jcall(::Val{:append_row_of_rows}, …)`).
     _deffun_julia_row_appends(x, rows) = x
     _deffun_julia_row_appends(x::Expr, rows) = begin
+        closure = _deffun_julia_closure_arguments(x)
+        isnothing(closure) || (rows = setdiff(rows, closure))
         args = map(a -> _deffun_julia_row_appends(a, rows), x.args)
         x.head === :call && args[1] === :append_row && length(args) > 1 &&
             all(a -> a isa Symbol && a in rows, args[2:end]) &&
@@ -2904,7 +2964,12 @@ begin
     _deffun_julia_excluded_definition(s::Symbol) =
         _deffun_julia_unsupported_call(s) || occursin(r"_(lp[dm]f|lc?cdf|cdf)s$", string(s))
 
-    _deffun_julia_call(f, args, locals, def_mod, fname, rows=false) = begin
+    # A call in a method's own body whose callee can have a `_julia_held` method: a function
+    # that is none of Julia's or ours, or that is not defined yet.
+    _deffun_julia_may_hold(f::Symbol, def_mod) = _deffun_julia_generic_call(f, def_mod) &&
+        (!isdefined(def_mod, f) || (callee = getglobal(def_mod, f); callee isa Function && !(callee isa Core.Builtin) &&
+            !(Base.moduleroot(parentmodule(callee)) in (Base, Core, @__MODULE__))))
+    _deffun_julia_call(f, args, locals, def_mod, fname, rows=false, static=nothing) = begin
         # A Julia range keeps its syntax in the emitted body. There is no
         # Stan compatibility shim for colon; calling it directly preserves
         # the definition module's binding and structured loop information.
@@ -2920,7 +2985,11 @@ begin
         if f isa Symbol && !(f in locals)
             tag = :($Val{$(QuoteNode(f))}())
             scope = :($stan._JuliaCallScope{$def_mod,$rows}())
-            Expr(:call, :($stan.jcall), params..., tag, scope, positional...)
+            called = !isnothing(static) && _deffun_julia_may_hold(f, def_mod) ? :_julia_held_call : :jcall
+            Expr(:call, :($stan.$called), params..., tag, scope, positional...)
+        elseif !isnothing(static) && (f isa Symbol || Meta.isexpr(f, (:., :ref, :call)))
+            static.positional ? _deffun_julia_held_local(f, params, positional) :
+                Expr(:call, :($stan._julia_held_apply), params..., f, positional...)
         else
             # A local (a higher-order argument) or computed callee is called as
             # written.  Passed to `jcall` instead, a function argument is never
@@ -2928,6 +2997,26 @@ begin
             # `::Function` and every call through it dispatches at run time.
             Expr(:call, f, params..., positional...)
         end
+    end
+
+    # A call of a local or computed callee in a method's own body: of its `_julia_held`
+    # method where it has one. The callee is called right here too, for the reason above.
+    _deffun_julia_held_local(f, params, positional) = begin
+        stmts = Any[]
+        bound(x) = (name = gensym(:arg); push!(stmts, Expr(:(=), name, x)); name)
+        callee = f isa Symbol ? f : bound(f)
+        names = Any[Meta.isexpr(a, :...) ? Expr(:..., bound(a.args[1])) : bound(a) for a in positional]
+        options = map(params) do p
+            Expr(:parameters, (Meta.isexpr(a, :kw) ? Expr(:kw, a.args[1], bound(a.args[2])) :
+                Meta.isexpr(a, :...) ? Expr(:..., bound(a.args[1])) : a for a in p.args)...)
+        end
+        entries = [a isa Symbol ? :($a = $stan._julia_array_entries($a)) :
+            :($(a.args[1]) = map($stan._julia_array_entries, $(a.args[1]))) for a in names]
+        given = Expr(:tuple, names...)
+        isempty(names) || push!(stmts, Expr(:if, :($stan._julia_misfits($callee, $given)), Expr(:block, entries...)))
+        push!(stmts, Expr(:if, :($stan._julia_is_held($callee, $given)),
+            Expr(:call, :($stan._julia_held), options..., callee, names...), Expr(:call, callee, options..., names...)))
+        Expr(:block, stmts...)
     end
 
     # The static lowering holds an array of vectors as one. The recorded source keeps
@@ -2961,6 +3050,16 @@ begin
     # a read whose indices may be more than the dimensions of its base, or fewer
     # (`_julia_index`): any but one number of an array declared with as many.
     _deffun_julia_range(x) = Meta.isexpr(x, :call) && length(x.args) == 3 && x.args[1] === :(:)
+    # The names a closure takes as arguments, or `nothing` where `x` is none.
+    _deffun_julia_closure_arguments(x) =
+        x.head in (:->, :function) && length(x.args) == 2 || x.head === :(=) && Meta.isexpr(x.args[1], :call) ?
+            Symbol[n for a in (Meta.isexpr(x.args[1], :call) ? x.args[1].args[2:end] : (x.args[1],))
+                for n in _deffun_julia_argument_names(a)] : nothing
+    # Those of one argument, or of a list of them: `(a; b)` is a block, and a default comes as `=` or `kw`.
+    _deffun_julia_argument_names(x) = x isa Symbol ? Symbol[x] : Symbol[]
+    _deffun_julia_argument_names(x::Expr) =
+        x.head in (:tuple, :parameters, :block, :...) ? reduce(vcat, map(_deffun_julia_argument_names, x.args); init=Symbol[]) :
+        x.head in (:kw, :(=)) || x.head === :(::) && length(x.args) == 2 ? _deffun_julia_argument_names(x.args[1]) : Symbol[]
     _deffun_julia_static_slice(x::Expr, static) = !isnothing(static) && x.head === :ref &&
         length(x.args) >= 2 && (any(i -> _deffun_julia_range(i) || i === :(:), x.args[2:end]) ||
             x.args[1] in static.oriented ||
@@ -4275,6 +4374,14 @@ begin
         mutable_rhs(name, rhs) = !isnothing(static) && name in static.captured ?
             :($stan._deffun_julia_mutable($rhs)) : rhs
         update_op = _deffun_julia_update_op(x.head)
+        # What is known of a name by its declaration does not hold for the argument of a
+        # closure that has the same name.
+        closure = !isnothing(static) && _deffun_julia_closure_arguments(x)
+        if closure isa Vector && any(n -> n in static.oriented || n in static.arrays || haskey(static.numeric, n) || haskey(static.sizes, n), closure)
+            inner = (; static..., sizes=filter(((n, _),) -> !(n in closure), static.sizes), oriented=setdiff(static.oriented, closure), arrays=setdiff(static.arrays, closure),
+                numeric=filter(((n, _),) -> !(n in closure), static.numeric))
+            return Expr(x.head, recur(x.args[1]), _deffun_julia_transform(x.args[2], locals, def_mod, fname, promote_args, inner, rows))
+        end
         # A write into an indexed place of a local, one bracket at a time: the entry
         # each bracket leads to is read, written, and stored again where it was.
         written(target) = !isnothing(static) && Meta.isexpr(target, :ref) &&
@@ -4305,7 +4412,7 @@ begin
             return size(x.args[1])
         elseif x.head === :__deffun_julia_result__
             # A value the body returns (`_deffun_julia_mark_results`).
-            isnothing(static) && return recur(x.args[1])
+            (isnothing(static) || static.held) && return recur(x.args[1])
             return Expr(:call, static.row_result ? :($stan._julia_row_entries) : :($stan._julia_external), recur(x.args[1]))
         elseif x.head === :__deffun_julia_into__
             # The fill a destination method gives its cache
@@ -4381,6 +4488,7 @@ begin
                 tag = _deffun_julia_alloc_tag(ct, dims, static)
                 row = !isnothing(static) && ct === :row_vector && tag === :real
                 row && (rhs = :($stan._julia_row_entries($rhs)))
+                !isnothing(static) && ct === :real && length(dims) == 1 && (rhs = :($stan._julia_array_entries($rhs)))
                 value = :($stan._deffun_julia_validate(
                     $rhs, $Val{$(QuoteNode(tag))}(), ($(tdims...),), $(QuoteNode(name))
                 ))
@@ -4457,7 +4565,7 @@ begin
                 _deffun_julia_size_positions(f, length(x.args) - 1)
             args = [i in positions ? size(a) : recur(a) for (i, a) in enumerate(x.args[2:end])]
             return _deffun_julia_call(f, args, locals, def_mod, fname,
-                rows !== false && (!isnothing(static) || f isa Symbol && _deffun_julia_row_call(f, def_mod, rows)))
+                rows !== false && (!isnothing(static) || f isa Symbol && _deffun_julia_row_call(f, def_mod, rows)), static)
         end
         Expr(x.head, map(recur, x.args)...)
     end
@@ -4490,13 +4598,13 @@ begin
         out
     end
     # Every binding of a name in the body (assignments, updates, loop variables,
-    # closure arguments), and the locals written by index or `.=`.
+    # closure arguments), and the locals written by index or by `.=`, `.+=` and the like.
     _deffun_julia_bindings!(counts, written, x) = counts
     _deffun_julia_bindings!(counts, written, x::Expr) = begin
         bind(n) = n isa Symbol && (counts[n] = get(counts, n, 0) + 1)
-        if x.head === :(=) || x.head === :.= || !isnothing(_deffun_julia_update_op(x.head))
+        if x.head === :(=) || _deffun_julia_fills(x.head) || !isnothing(_deffun_julia_update_op(x.head))
             for lhs in _deffun_julia_targets(x.args[1])
-                if Meta.isexpr(lhs, :ref) || x.head === :.=
+                if Meta.isexpr(lhs, :ref) || _deffun_julia_fills(x.head)
                     root = _deffun_julia_owner(lhs)
                     root isa Symbol && push!(written, root)
                 else
@@ -4517,6 +4625,9 @@ begin
         foreach(a -> _deffun_julia_bindings!(counts, written, a), x.args)
         counts
     end
+    # Whether an assignment with this head writes into the memory its target has: `.=`, `.+=`, `.*=`.
+    _deffun_julia_fills(head) = head in (
+        :.=, :.+=, :.-=, :.*=, :./=, :.\=, :.^=, :.÷=, :.%=, :.|=, :.&=, :.⊻=, :.<<=, :.>>=, :.>>>=)
     # The local that `out[i] = v` or `out[i][j] = v` writes into, and all locals of
     # which an entry is itself written in place (`out[i][j] = v`, `out[i, j] = v`,
     # `out[i] .= v`). `numeric` holds the names known to hold numbers.
@@ -4528,15 +4639,15 @@ begin
     _deffun_julia_brackets(x) = Meta.isexpr(x, :ref) ? Any[_deffun_julia_brackets(x.args[1])..., x.args[2:end]] : Any[]
     _deffun_julia_entry_writes!(out, x, numeric) = out
     _deffun_julia_entry_writes!(out, x::Expr, numeric) = begin
-        if x.head === :.= || x.head === :(=) || !isnothing(_deffun_julia_update_op(x.head))
+        if _deffun_julia_fills(x.head) || x.head === :(=) || !isnothing(_deffun_julia_update_op(x.head))
             for lhs in _deffun_julia_targets(x.args[1])
                 root = _deffun_julia_owner(lhs)
                 root isa Symbol || continue
                 field = root !== _deffun_julia_write_root(lhs)
                 inside = Meta.isexpr(lhs, :ref) ?
-                    field || x.head === :.= || Meta.isexpr(lhs.args[1], :ref) ||
+                    field || _deffun_julia_fills(x.head) || Meta.isexpr(lhs.args[1], :ref) ||
                         length(lhs.args) >= 3 && !haskey(numeric, root) :
-                    field && x.head === :.=
+                    field && _deffun_julia_fills(x.head)
                 inside && push!(out, root)
             end
         end
@@ -5008,9 +5119,12 @@ begin
         else
             arg
         end
+        # A keyword too: a body passes one that is a function on (`_julia_held_apply`).
+        specialized_keyword(arg) = arg isa Symbol ? specialized(arg) : Meta.isexpr(arg, :kw) ?
+            Expr(:kw, specialized_keyword(arg.args[1]), arg.args[2:end]...) : arg
         julia_call_args = Any[]
         if !isnothing(params)
-            push!(julia_call_args, Expr(:parameters, first.(mapped_kw)...))
+            push!(julia_call_args, Expr(:parameters, map(specialized_keyword, first.(mapped_kw))...))
         end
         append!(julia_call_args, map(specialized, first.(mapped_pos)))
         with_params(call) = isempty(static_params) ? call : Expr(:where, call, static_params...)
@@ -5136,7 +5250,8 @@ begin
             if haskey(top, name) || (haskey(dim_origin, name) && !haskey(counts, name)))
         rv_center, rv_dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
         row_result = rv_center === :row_vector && length(rv_dims) == 1
-        static = (; sizes, locals=union(locals, keys(counts)), row_result,
+        static = (; sizes, locals=union(locals, keys(counts)), row_result, held=false,
+            positional=isnothing(params),
             captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), julia_source_body)),
             declared...)
         # A `row_vector` argument is read as its entries (a body that calls
@@ -5155,7 +5270,7 @@ begin
         reads = _deffun_julia_function_reads(julia_source_body)
         # The arguments are bound on entry, at the body's own level.
         marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(b, written, entries, reads), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
-        static_body(b) = Expr(:block, source, row_entries..., dim_preamble..., size_preamble...,
+        static_body(b, static=static) = Expr(:block, source, row_entries..., dim_preamble..., size_preamble...,
                 _deffun_julia_holding(row_holds, map(marked(b).args) do st
             name = top_name(st)
             (isnothing(name) || !haskey(top, name) || !haskey(sizes, name)) &&
@@ -5227,6 +5342,37 @@ begin
             (; written=written_there, plain, reads=_deffun_julia_function_reads(transformed))).args...)
         julia_key = Tuple(item[2] for item in mapped_pos)
         slic_key = Tuple(item[3] for item in mapped_pos)
+        # `_julia_held` hands a row on as one. Where the result can be or hold a row that the
+        # function does not declare, it has the body, and the function gives what it gives
+        # with plain vectors. Everywhere else it calls the function.
+        named(a) = a === :_ ? gensym(:arg) : !(a isa Expr) ? a :
+            a.head === :(::) ? Expr(:(::), length(a.args) == 1 ? gensym(:arg) : named(a.args[1]), a.args[end]) :
+            a.head in (:kw, :...) ? Expr(a.head, named(a.args[1]), a.args[2:end]...) : a
+        held_args = map(named, first.(mapped_pos))
+        handed = Any[Meta.isexpr(a, :...) ? Expr(:..., _julia_arg_name(a)) : _julia_arg_name(a) for a in held_args]
+        options = isnothing(params) ? () :
+            (Expr(:parameters, (Expr(:kw, name, name) for name in map(_julia_arg_name, params.args))...),)
+        signature(callee...) = begin
+            empty!(static_params)
+            call = Expr(:call, callee[1], (isnothing(params) ? () : (Expr(:parameters, map(specialized_keyword, first.(mapped_kw))...),))...,
+                callee[2:end]..., map(specialized, held_args)...)
+            with_params(call)
+        end
+        # An argument can have the function's name.
+        itself = f in arg_names ? GlobalRef(def_mod, f) : f
+        holds = !row_result &&
+            (rv_center === :row_vector || isnothing(rv_center) || rv_center === :anything && isempty(rv_dims) || !(rv_center isa Symbol)) &&
+            (rv_center === :row_vector || any(r -> !(_deffun_julia_orientation(r, names) in (:number, :column, :matrix)),
+                _deffun_julia_results!(Any[], marked_source)))
+        held_body = Expr(:call, itself, options..., handed...)
+        row_result && (held_body = :($stan._julia_oriented($stan._JuliaRowResult(), $held_body)))
+        if holds
+            held_body = static_body(_deffun_julia_mark_results(julia_source_body, true), (; static..., held=true))
+            julia_body = Expr(:block, source,
+                :($stan._julia_external($(Expr(:call, :($stan._julia_held), options..., itself, handed...)))))
+            julia_call = signature(f)
+        end
+        held_def = Expr(:(=), signature(:($stan._julia_held), Expr(:(::), :($typeof($f)))), Expr(:block, source, held_body))
         julia_def = Expr(:(=), julia_call, julia_body)
         empty!(static_params)
         twin_call = Expr(:call, :($stan._julia_size_twin), Expr(:(::), :($typeof($f))),
@@ -5289,6 +5435,7 @@ begin
         end
         quote
             if $stan._register_deffun_julia_signature!($f, $(QuoteNode(julia_key)), $(QuoteNode(slic_key)))
+                $held_def
                 $julia_def
                 $dest_def
                 $twin_def
