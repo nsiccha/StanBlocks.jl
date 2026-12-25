@@ -119,7 +119,7 @@ jobs:
           . /etc/os-release
           echo "NATIVE_TOOLCHAIN=${ID}${VERSION_ID}-gcc$(g++ -dumpfullversion)-glibc$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" >> "$GITHUB_ENV"
       - name: Cache BridgeStan toolchain
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.bridgestan
           key: bridgestan-v4-${{ runner.os }}-${{ env.NATIVE_TOOLCHAIN }}-${{ hashFiles('Project.toml') }}
@@ -131,7 +131,7 @@ jobs:
       - name: Select the compiled-model directory
         run: echo "STANBLOCKS_BUILD_DIR=${RUNNER_TEMP}/stanblocks" >> "$GITHUB_ENV"
       - name: Cache compiled Stan models
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ env.STANBLOCKS_BUILD_DIR }}
           key: stanmodels-v2-${{ runner.os }}-${{ env.NATIVE_TOOLCHAIN }}-${{ matrix.julia-version }}-${{ github.sha }}
