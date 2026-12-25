@@ -42,6 +42,8 @@ twice with one signature, which stanc rejects (todo `0qs0j1q`).
         b ~ normal(scaled(df; k = 2.0) + scaled(y; k = 2.0), 1)
     end
     @test occursin("kwcall_scaled(", stan_code(keyword)) && occursin("kwcall__2_scaled(", stan_code(keyword))
+    # The definition of a keyword method is bound to `kwcall`, whatever its name.
+    @test Set(d.name for d in stan_descriptor(keyword).definitions if d.binding === :kwcall) == Set([:kwcall_scaled, :kwcall__2_scaled])
     @test stanc_compiles(keyword)
 
     # One of the two alone keeps the function's name.
