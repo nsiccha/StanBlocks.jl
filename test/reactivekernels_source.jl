@@ -589,6 +589,12 @@ end
     end
     @deffun @juliacompat inner_rows(A)::real = 1.0 * rows(A[1][1])
     @deffun @juliacompat first_two(A) = A[1:2]
+    @deffun @juliacompat entry(A, i, j) = A[i, j]
+    # An array of numbers is a matrix in Julia as well.
+    @deffun @juliacompat corners(A::real[n, k])::real = A[1, 2] + A[2, 1]
+    @deffun @juliacompat scaled(v::vector[k])::real = dot_self(v)
+    @deffun @juliacompat twice_scaled(A)::real = 2.0 * scaled(A)
+    @deffun @juliacompat scaled(M::matrix[n, k])::real = sum(M)
     @deffun @juliacompat field_rows(p)::real = 1.0 * rows(p.a[1])
     @deffun @juliacompat called_rows(f, x)::real = begin
         A = f(x)
@@ -615,6 +621,36 @@ end
             s
         end)),
         :functions_as_arguments => (2.5, :(given_row(halved, M, x))),
+        # Stan lifts `a` and `r` out of the first `if`, because the code behind it reads them.
+        :names_out_of_branches => (13.0, :(begin
+            if x[1] > 0.0
+                a::real = 2.0; r::vector[k] = x
+            else
+                a = 3.0; r = 2.0 * x
+            end
+            if x[1] > 5.0
+                a = 4.0
+            elseif x[1] > 4.0
+                a = 5.0
+            end
+            for i in 1:2
+                r = r + x
+            end
+            2.0 * a + sum(r)
+        end)),
+        :arrays_of_numbers => (17.0, :(begin
+            A::real[2, k]
+            for i in 1:2, j in 1:2
+                A[i, j] = i * M[i, j]
+            end
+            corners(A) + corners(rep_array(2.0, 2, 2)) + entry(A, 2, 1) - 1.0
+        end)),
+        :indices_as_arguments => (6.0, :(begin
+            A = multiples(x)
+            entry(A, 1, 2) + entry(A, 2, 2)
+        end)),
+        # A method that is defined later, and that a vector does not select.
+        :methods_defined_later => (10.0, :(twice_scaled(x))),
         :arrays_by_method => (21.0, :(begin
             A = twice(M); B = twice(x)
             1.0 * rows(A[1]) + 10.0 * rows(B[1])
@@ -668,7 +704,7 @@ end
         (:refused_slice, passed, :(begin B = first_two(multiples(x)); 1.0 * rows(B[1]) end)),
         (:refused_method, "a function that has a method for a matrix as well", :(first_sum(multiples(x)) - 1.0)),
         (:refused_loop, "a loop runs over the entries of an array of vectors", :(sum([v[1] for v in multiples(x)]) - 1.0)),
-        (:refused_new_method, "`new_method` has another method since this function was defined",
+        (:refused_new_method, "`new_method`, or a function it calls, has another method since this function was defined",
             :(begin A = new_method(x); 1.0 * rows(A[1]) end)),
         (:refused_later, read, :(begin A = multiples_later(x); 1.0 * rows(A[1]) end)),
     ]
