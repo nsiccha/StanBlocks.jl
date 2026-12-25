@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.137
+## v0.2.138
 
 - **An assignment copies in the ReactiveKernels translation of `@juliacompat` functions,
   as it does in Stan.** After `e = v`, a write to `e[1]` changed `v[1]` in JAX as well,
@@ -18,6 +18,14 @@ breaking digit).
 - **What a local function hands back is a copy in the Julia version too,** also where it is
   called under a second name or passed to another function. After `g = i -> v; e = g(1)`, a
   write to `e[1]` changed `v[1]`, and Julia gave another number than Stan.
+
+## v0.2.137
+
+- **Loading StanBlocks no longer discards compiled code that asks a function for its
+  name.** One method was left out in 0.2.132: `nameof` of the function that a `@deffun`
+  with keyword arguments defines its body on. It matched `nameof(f)` in every package where
+  Julia knows only that `f` is a function. Generated Stan programs, messages and
+  descriptors are unchanged.
 
 ## v0.2.136
 

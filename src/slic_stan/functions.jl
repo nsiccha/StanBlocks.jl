@@ -330,7 +330,7 @@ end
 # Type the call as a SLIC call site types it. A keyword `@deffun` registers an
 # `@inline` shim (functions.jl `deffun`): its expansion fills each omitted
 # keyword from its declared default, refuses an undeclared or missing required
-# one, and calls the `_KwCall` method. That expansion, like any `@inline`
+# one, and calls the `kwcall` method. That expansion, like any `@inline`
 # body's, is traced in a scope of its own, so the statements it traces bind only
 # there and none joins the enclosing trace's pending statements. Any other call
 # keeps its keywords on the node, where `_reject_call_kwargs` refuses them.
@@ -659,13 +659,17 @@ autotype(x::StanType; kwargs...) = begin
 end
 
 # The function a `@deffun` with `N` keyword arguments defines its body on:
-# `_KwCall{N}()(kwargs..., f, args...)`, after Julia's `Core.kwcall`. `N` is part
+# `kwcall{N}()(kwargs..., f, args...)`, after Julia's `Core.kwcall`. `N` is part
 # of the emitted name (`kwcall_f`, `kwcall2_f`, `kwcall3_f`) because Stan tells
 # overloads apart by argument types alone: `f(x; a, b)` and `f(x, y; a)` would
 # both be `kwcall_f(real, real, real)`.
-struct _KwCall{N} <: Function end
-Base.nameof(::_KwCall) = :kwcall
-Base.show(io::IO, ::_KwCall) = print(io, "kwcall")
+#
+# The type is lowercase because `nameof` of such a function is the name of its
+# type. A `nameof` method would match every `nameof(f)` of a function not known at
+# compile time, and loading StanBlocks would discard the compiled code of packages
+# that make such a call (snag `nameof-method-fo-c3c7fab3`).
+struct kwcall{N} <: Function end
+Base.show(io::IO, ::kwcall) = print(io, "kwcall")
 
 struct StanFunction3
     docstring::AbstractString
@@ -5405,7 +5409,7 @@ begin
         # Kwargs (`f(x; sigma=1.0, alpha=2.0) = body`) mirror Julia's own
         # lowering: emit a canonical body method in which each kwarg is a
         # parameter of its own, in declaration order, ahead of the function:
-        # `_KwCall{2}()(sigma, alpha, ::typeof(f), x)::T = body`. They are not
+        # `kwcall{2}()(sigma, alpha, ::typeof(f), x)::T = body`. They are not
         # packed into one named tuple: a Stan tuple cannot hold a function, so
         # a function-valued kwarg beside another one lost its identity there
         # (snag `function-valued-3d11a3cb`), a kwarg's annotation was dropped,
@@ -5458,10 +5462,10 @@ begin
             # Canonical body method. Its head is spliced as a bare Function
             # value at args[1] of the inner `:call` Expr; SLIC resolves it via
             # `forward!(::Function)`.
-            kwcall = _KwCall{length(kwarg_specs)}()
+            keyword_method = kwcall{length(kwarg_specs)}()
             kwarg_formals = [Meta.isexpr(p, :kw) ? p.args[1] : p for p in params.args]
             canonical_body = Expr(:block, source, body.args...)
-            canonical_call = Expr(:call, kwcall, kwarg_formals...,
+            canonical_call = Expr(:call, keyword_method, kwarg_formals...,
                 Expr(:(::), Expr(:call, :typeof, f)),
                 canonical_positional...)
             canonical_sig = _returning(canonical_call, rv)
@@ -5472,7 +5476,7 @@ begin
             shim_call = Expr(:call, f, positional...)
             shim_sig = _returning(shim_call, rv)
             shim_body = Expr(:block, source,
-                Expr(:call, kwcall, (s.name for s in kwarg_specs)...,
+                Expr(:call, keyword_method, (s.name for s in kwarg_specs)...,
                     f, positional_names...))
             shim_def = Expr(:(=), shim_sig, shim_body)
             inline_shim = Expr(:macrocall, Symbol("@inline"), source, shim_def)
@@ -6268,7 +6272,7 @@ func_name(x::StanExpr2{<:types.usertype}) = [string(center_type(x).name.name)]
 func_name(x::StanExpr2{<:types.tokenof}) = [func_name(type(x).info.value)]
 func_name(::Type{T}) where {T<:types.anything} = string(T.name.name)
 func_name(x::Function) = string(x)
-func_name(::_KwCall{N}) where {N} = N == 1 ? "kwcall" : string("kwcall", N)
+func_name(::kwcall{N}) where {N} = N == 1 ? "kwcall" : string("kwcall", N)
 
 # A Julia module is part of a callable's identity, whereas Stan has one flat
 # function namespace. Allocate names once per emission from the collected
