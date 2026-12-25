@@ -1233,12 +1233,12 @@ _julia_source_entries(kind::Val, x, gives...) =
 _julia_source_loops(K, T, gives) = !(T <: Union{Number,AbstractVector}) &&
     (K <: Union{Val{:array},Val{:numbers},Val{:unsure}} || any(_julia_source_gives_array, gives))
 # The dimensions of an array the recorded source can have allocated, also in a tuple. The
-# index that reads it from a `Tuple` counts as one more, while a field has a name.
+# index that reads it from there counts as one more, which a named tuple can have as well.
 _julia_source_dims(T) = 0
 _julia_source_dims(::Type{T}) where {T<:Union{Tuple,NamedTuple}} = begin
     isconcretetype(T) || return typemax(Int)
     inner = maximum(map(_julia_source_dims, fieldtypes(T)); init=0)
-    T <: Tuple && 1 < inner < typemax(Int) ? inner + 1 : inner
+    1 < inner < typemax(Int) ? inner + 1 : inner
 end
 _julia_source_dims(::Type{T}) where {T<:AbstractArray} = begin
     eltype(T) <: AbstractArray || return ndims(T)

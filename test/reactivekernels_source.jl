@@ -707,6 +707,7 @@ end
         (:refused_either, passed, :(either_rows(multiples(x), multiples(x), x[1]))),
         (:refused_unknown_closure, passed, :(begin f = A -> 1.0 * rows(A[1]); g = f; g(multiples(x)) end)),
         (:refused_part, held, :(part_rows((multiples(x), x)))),
+        (:refused_named_part, held, :(part_rows((; a = multiples(x), b = x)))),
         (:refused_field, held, :(field_rows((; a = multiples(x), b = x)))),
         (:refused_three_dimensions, passed, :(begin
             out::vector[2, 2, k]
