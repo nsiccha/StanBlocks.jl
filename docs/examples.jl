@@ -1,6 +1,6 @@
 module DocsExamples
 using StanBlocks, Distributions, LogDensityProblems, AlgebraOfVega
-import HTMXObjects # Loads AlgebraOfVega's captioned, theme-aware HTML extension.
+using DocsFits: fit_figure
 using BridgeStan, Markdown, SHA, TOML, Statistics, Printf
 
 const ROOT = dirname(@__DIR__)
@@ -15,7 +15,6 @@ const MODELS = Dict{String,Module}(map(EXAMPLES) do name
     name => mod
 end)
 const RESULTS = Dict{String,Any}()
-const FIGURES = Dict{String,String}()
 const RECEIPTS = Dict{String,Dict{String,Any}}()
 const BLUE = "#2a78d6"
 const ORANGE = "#eb6834"
@@ -187,8 +186,7 @@ function figure(name)
     else
         error("Unknown figure $name")
     end
-    FIGURES[name] = to_html(spec, caption; plot_id="stanblocks-$name", source=:vendor, base="../vendor", runtime=:linked)
-    nothing
+    fit_figure(spec; caption)
 end
 
 function reproduce(name)
@@ -214,11 +212,6 @@ function reproduce(name)
 end
 
 function publish_assets(public)
-    mkpath(joinpath(public,"figures"))
-    for (name, html) in FIGURES
-        write(joinpath(public,"figures","$name.html"),html)
-    end
-    cp(vega_vendor_dir(), joinpath(public,"vendor"); force=true)
     for name in keys(MODELS)
         source=joinpath(ROOT,"research",name)
         target=joinpath(public,"research",name)
