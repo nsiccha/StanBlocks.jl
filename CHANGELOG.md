@@ -13,6 +13,9 @@ breaking digit).
   with a value a loop carries over (`old = new`).
 - **Bodies that were refused because of it can be translated now**, such as
   `e = x; e[1] = 5.0` with an argument `x`, and `e = c ? v : w; e[1] = 5.0`.
+- **What a local function hands back is a copy in the Julia version too.** After
+  `g = i -> v; e = g(1)`, a write to `e[1]` changed `v[1]`, and Julia gave another number
+  than Stan.
 
 ## v0.2.136
 

@@ -298,12 +298,13 @@ end
 end
 
 # Each body with the value Stan's rules give for `x = [1, 2]` and `M = [1 2; 3 4]`: the
-# Julia method and its JAX translation must both return it.
+# Julia method and its JAX translation must both return it, and with `host=true` also the
+# NumPy code that prepares data.
 @testsnippet RecordedSourceValues begin
     using ReactiveKernels, ReactiveKernelsJAX
     const x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
-    function check_recorded_values(bodies)
-        names = Symbol[]
+    function check_recorded_values(bodies; host=false)
+        names, targets = Symbol[], host ? ("JAX", "NumPy") : ("JAX",)
         dir = mktempdir()
         for (name, (value, body)) in bodies
             kernel = Symbol(name, :_kernel)
@@ -318,6 +319,15 @@ end
                     getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)))
                 push!(names, name)
             end
+            host || continue
+            prepared = Symbol(name, :_prepared)
+            @eval @kernel $prepared(x::Vector{Float64}, M::Matrix{Float64}, scale::Float64) = begin
+                value = $name(x, M)
+                result = scale * value
+                return result
+            end
+            write(joinpath(dir, "$prepared.py"), string(Base.invokelatest(jax_source,
+                getglobal(@__MODULE__, prepared); have=(:x, :M, :scale), want=:result, data=(:x, :M))))
         end
         python = get(ENV, "RK_JAX_PYTHON", "")
         isempty(python) && return @test_skip "Set RK_JAX_PYTHON to check the translated values"
@@ -325,17 +335,24 @@ end
         import importlib, jax
         jax.config.update("jax_enable_x64", True)
         import jax.numpy as jnp
-        x, M = jnp.array([1., 2.]), jnp.array([[1., 2.], [3., 4.]])
+        import numpy as np
+        def value(name, target):
+            x, M = np.array([1., 2.]), np.array([[1., 2.], [3., 4.]])
+            if target == "JAX":
+                return importlib.import_module(name).kernel(x=jnp.array(x), M=jnp.array(M))
+            prepared = importlib.import_module(name + "_prepared")
+            return prepared.kernel(scale=1., **prepared.prepare_data(x=x, M=M))
         for name in $(repr(string.(names))):
-            try:
-                print(name, float(importlib.import_module(name).kernel(x=x, M=M)))
-            except Exception as e:
-                print(name, "raised", type(e).__name__, str(e).splitlines()[0])
+            for target in $(repr(collect(targets))):
+                try:
+                    print(name + "/" + target, float(value(name, target)))
+                except Exception as e:
+                    print(name + "/" + target, "raised", type(e).__name__, str(e).splitlines()[0])
         """)
         printed = Dict(split(line, ' '; limit=2) for line in eachline(`$python $(joinpath(dir, "values.py"))`))
-        for (name, (value, _)) in bodies
-            @testset "$name in JAX" begin
-                @test get(printed, string(name), "missing") == string(value)
+        for (name, (value, _)) in bodies, target in targets
+            @testset "$name in $target" begin
+                @test get(printed, "$name/$target", "missing") == string(value)
             end
         end
     end
@@ -769,6 +786,8 @@ where one of the two is written later.
         w[1] = a
         w
     end
+    @deffun @juliacompat same_value(v) = v
+    @deffun @juliacompat value_twice(v) = (v, v)
     check_recorded_values([
         :copied_then_written => (51.0, :(begin v = 1.0 * x; e = v; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
         :written_after_copy => (15.0, :(begin v = 1.0 * x; e = v; v[1] = 5.0; v[1] + 10.0 * e[1] end)),
@@ -805,14 +824,29 @@ where one of the two is written later.
         :taken_apart => (351.0, :(begin v = 1.0 * x; n = 3.0; (a, m) = (v, n); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * m end)),
         :taken_from_tuple => (151.0, :(begin v = 1.0 * x; t = (v, 2.0 * x); (a, b) = t; a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * t[1][1] end)),
         :twice_in_tuple => (151.0, :(begin v = 1.0 * x; (a, b) = (v, v); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * b[1] end)),
-    ])
+        # A function can hand back the array it was given, or one it reads from outside.
+        :handed_back => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = same_value(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :handed_back_twice => (2.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; (a, b) = value_twice(v); a[1] = 5.0; s += b[1]; end; s end)),
+        :handed_back_locally => (3.0, :(begin v = 1.0 * x; g = u -> u; s = 0.0; for i in 1:2; e = g(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :read_from_outside => (51.0, :(begin v = 1.0 * x; g = i -> v; e = g(1); e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :outside_written => (15.0, :(begin v = 1.0 * x; g = i -> v; e = g(1); v[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :converted => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = to_vector(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :typed_row => (11.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; r::row_vector[k] = v'; v[1] = v[1] + 1.0; s += r * x; end; s end)),
+        # A name that also holds an array elsewhere can hold a number or a tuple here.
+        :holds_number => (18.0, :(begin s = 0.0; for i in 1:2; w = 1.0 * x; w[1] = 5.0; s += w[1]; end; for i in 1:2; w = 2.0; z = w; s += z * z; end; s end)),
+        :holds_tuple => (10.0, :(begin s = 0.0; for i in 1:2; w = 1.0 * x; w[1] = 3.0; s += w[1]; end; for i in 1:2; w = (x, 2.0); u = w; s += u[1][1] * u[2]; end; s end)),
+        :takes_nested_apart => (325.0, :(begin t = ((1.0 * x, 2.0), 3.0); ((a, m), b) = t; a[1] = 5.0; a[1] + 10.0 * m + 100.0 * b end)),
+    ]; host=true)
     # Without such a write the source stays as it is written.
     @deffun @juliacompat never_written(x::vector[k])::real = begin
         v = 1.0 * x
         e = v
         w = 2.0 * x
         w[1] = 3.0
-        v[1] + e[1] + w[1]
+        w[2] += 1.0
+        t = (e, 3.0)
+        (a, b) = t
+        v[1] + e[1] + w[1] + a[1] + b
     end
     recorded(f, T) = string(StanBlocks.stan._deffun_julia_source(which(f, T).sig)[3])
     @test !occursin("copy", recorded(never_written, Tuple{Vector{Float64}}))
