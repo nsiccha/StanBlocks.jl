@@ -453,6 +453,13 @@ A Stan row vector is a row in the recorded source too, so `append_row` stacks ro
         end
         s
     end
+    @deffun @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+        out::vector[2, k]
+        for i in 1:2
+            out[i] = i * x
+        end
+        out
+    end
     check_recorded_values([
         :rows_product => (514.0, :(begin L = 2.0 * M; sum(L[2]) + 100.0 * (M[1] * x) end)),
         :rows_picked => (8.0, :(begin L = 2.0 * M; L[1, [2, 1]] * x end)),
@@ -517,8 +524,53 @@ A Stan row vector is a row in the recorded source too, so `append_row` stacks ro
             end
             g(x) + sum(M[1]')
         end)),
+        :rows_in_tuple => (13.0, :(begin
+            t = (M[1], M[2]); u = t
+            append_row(t[1], t[2])[2, 1] + 10.0 * rows(u[1])
+        end)),
+        :rows_in_function => (21.0, :(begin sum((v -> v * sum(M[2])).(M[1])) end)),
+        :rows_spread => (21.0, :(begin L = 2.0 * M; L[1:2] .= M[1]; L[2, 1] + 10.0 * L[1, 2] end)),
+        :rows_reversed => (14.0, :(begin
+            append_row(M[1, end:-1:1], M[2, end:-1:1])[2, 1] + 10.0 * rows(M[1, end:-1:1])
+        end)),
+        :rows_updated_in_place => (22.0, :(begin
+            r = M[1, :]; r .+= 1.0
+            q = M[2, :]; q .*= 2.0
+            r * x + sum(q)
+        end)),
+        # Nor has an array of vectors under another name, or from a function or a closure.
+        :rows_none_renamed => (222.0, :(begin
+            out::vector[2, k]
+            for i in 1:2
+                out[i] = i * x
+            end
+            B = out; v = multiples(x)
+            g = y -> begin
+                own::vector[2, k]
+                for i in 1:2
+                    own[i] = i * y
+                end
+                1.0 * rows(own[2])
+            end
+            1.0 * rows(B[1]) + 10.0 * rows(v[1]) + 100.0 * g(x)
+        end)),
         :rows_later_helper => (225.0, :(begin rows_block(x, M) end)),
     ])
+    # A function that does not declare its argument reads it as a matrix.
+    @deffun @juliacompat first_rows(A)::real = begin
+        1.0 * rows(A[1])
+    end
+    @deffun @juliacompat undeclared_array(x::vector[k], M::matrix[k, k])::real = begin
+        out::vector[2, k]
+        out[1] = x; out[2] = M * x
+        first_rows(out)
+    end
+    @kernel undeclared_kernel(x::Vector{Float64}, M::Matrix{Float64}) = begin
+        result = undeclared_array(x, M)
+        return result
+    end
+    @test undeclared_array(x, M) === 2.0
+    @test_throws "declare the type of the argument" jax_source(undeclared_kernel; have=(:x, :M), want=:result)
 end
 
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."
@@ -529,12 +581,20 @@ end
         :cpp_row_local => :(begin w = A[1, :]; w[1] end),
         :cpp_row_stored => :(begin w = 2.0 * x; w[1:2] = A[1, :]; w[1] end),
         :cpp_row_dotted => :(sum(exp.(A[1, :]))),
+        :cpp_row_scaled => :(begin r = 2.0 * A[1, :]; r[1] + sum(r) end),
+        :cpp_row_updated => :(begin r = A[1, :]; r .+= 1.0; r += A[2, :]; sum(r) end),
+        :cpp_same_block => :(begin w = cpp_later(x); w[1] end),
     ]
         kernel = Symbol(name, :_kernel)
-        @eval @deffun @juliacompat $name(x::vector[k])::real = begin
-            A = rep_matrix(1.0, k, k)
-            A[1, 1] = x[2]
-            $body
+        @eval @deffun begin
+            @juliacompat $name(x::vector[k])::real = begin
+                A = rep_matrix(1.0, k, k)
+                A[1, 1] = x[2]
+                $body
+            end
+            @juliacompat cpp_later(x::vector[k])::vector[k] = begin
+                2.0 * x
+            end
         end
         @eval @kernel $kernel(x::Vector{Float64}) = begin
             result = $name(x)

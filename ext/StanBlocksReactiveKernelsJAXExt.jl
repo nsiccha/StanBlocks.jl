@@ -148,6 +148,19 @@ ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks.jcall), args
         ReactiveKernelsJAX.call(ctx, StanBlocks._julia_modified_bessel_first_kind, args[3:end]) :
         ReactiveKernelsJAX.source_call(ctx, StanBlocks.jcall, args)
 
+# Where the recorded source cannot tell what an index selects, these say so.
+const _MATRIX_OR_ARRAY = Union{Val{:array},Val{:unsure}}
+ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_row), args::Vector{Operand}) =
+    args[1].T === Val{:unsure} && args[3].T <: AbstractVector ?
+        ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_UNSURE, ReactiveKernelsJAX.location(ctx)) :
+        ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_row, args)
+ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_argument), args::Vector{Operand}) =
+    args[1].T === Val{true} && args[2].T <: _MATRIX_OR_ARRAY && args[3].T <: AbstractMatrix ?
+        ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_UNSURE, ReactiveKernelsJAX.location(ctx)) :
+        ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_argument, args)
+ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_refused), args::Vector{Operand}) =
+    ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_REFUSED, ReactiveKernelsJAX.location(ctx))
+
 # JAX has no Bessel function J, Y or K of integer order (its `bessel_jn` loses
 # accuracy from moderate arguments), and RK translates none: an upstream
 # boundary (stanblocks-use §5), named here rather than as a branch RK cannot
