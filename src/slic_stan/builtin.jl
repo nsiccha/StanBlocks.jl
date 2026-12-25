@@ -2817,6 +2817,8 @@ import Statistics
     num_elements(::row_vector[n])::int
     num_elements(::matrix[m,n])::int
     num_elements(::anything[n])::int
+    num_elements(::anything[_, _])::int
+    num_elements(::anything[_, _, _])::int
 
     # rows/cols for vectors
     rows(::vector[n])::int
@@ -5579,6 +5581,8 @@ end
         (matrix[m,n],) => int
         (real[n],) => int
         (int[n],) => int
+        (anything[m,n],) => int
+        (anything[m,n,o],) => int
     end
     Union{typeof.((minimum, maximum))...} => begin
         (real[n],) => real
