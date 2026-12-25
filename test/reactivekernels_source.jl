@@ -298,12 +298,13 @@ end
 end
 
 # Each body with the value Stan's rules give for `x = [1, 2]` and `M = [1 2; 3 4]`: the
-# Julia method and its JAX translation must both return it.
+# Julia method and its JAX translation must both return it, and with `host=true` also the
+# NumPy code that prepares data.
 @testsnippet RecordedSourceValues begin
     using ReactiveKernels, ReactiveKernelsJAX
     const x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
-    function check_recorded_values(bodies)
-        names = Symbol[]
+    function check_recorded_values(bodies; host=false)
+        names, targets = Symbol[], host ? ("JAX", "NumPy") : ("JAX",)
         dir = mktempdir()
         for (name, (value, body)) in bodies
             kernel = Symbol(name, :_kernel)
@@ -318,6 +319,15 @@ end
                     getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)))
                 push!(names, name)
             end
+            host || continue
+            prepared = Symbol(name, :_prepared)
+            @eval @kernel $prepared(x::Vector{Float64}, M::Matrix{Float64}, scale::Float64) = begin
+                value = $name(x, M)
+                result = scale * value
+                return result
+            end
+            write(joinpath(dir, "$prepared.py"), string(Base.invokelatest(jax_source,
+                getglobal(@__MODULE__, prepared); have=(:x, :M, :scale), want=:result, data=(:x, :M))))
         end
         python = get(ENV, "RK_JAX_PYTHON", "")
         isempty(python) && return @test_skip "Set RK_JAX_PYTHON to check the translated values"
@@ -325,17 +335,24 @@ end
         import importlib, jax
         jax.config.update("jax_enable_x64", True)
         import jax.numpy as jnp
-        x, M = jnp.array([1., 2.]), jnp.array([[1., 2.], [3., 4.]])
+        import numpy as np
+        def value(name, target):
+            x, M = np.array([1., 2.]), np.array([[1., 2.], [3., 4.]])
+            if target == "JAX":
+                return importlib.import_module(name).kernel(x=jnp.array(x), M=jnp.array(M))
+            prepared = importlib.import_module(name + "_prepared")
+            return prepared.kernel(scale=1., **prepared.prepare_data(x=x, M=M))
         for name in $(repr(string.(names))):
-            try:
-                print(name, float(importlib.import_module(name).kernel(x=x, M=M)))
-            except Exception as e:
-                print(name, "raised", type(e).__name__, str(e).splitlines()[0])
+            for target in $(repr(collect(targets))):
+                try:
+                    print(name + "/" + target, float(value(name, target)))
+                except Exception as e:
+                    print(name + "/" + target, "raised", type(e).__name__, str(e).splitlines()[0])
         """)
         printed = Dict(split(line, ' '; limit=2) for line in eachline(`$python $(joinpath(dir, "values.py"))`))
-        for (name, (value, _)) in bodies
-            @testset "$name in JAX" begin
-                @test get(printed, string(name), "missing") == string(value)
+        for (name, (value, _)) in bodies, target in targets
+            @testset "$name in $target" begin
+                @test get(printed, "$name/$target", "missing") == string(value)
             end
         end
     end
@@ -748,6 +765,125 @@ end
             @test_throws message Base.invokelatest(jax_source, getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)
         end
     end
+end
+
+"""
+Stan assigns by value: after `e = v`, a write to `e[1]` leaves `v` as it is. Julia, and
+ReactiveKernels with it, gives the array a second name, so the recorded source copies
+where one of the two is written later.
+"""
+@testitem "ReactiveKernels source assigns by value as Stan does" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    using StanBlocks.stan
+    @deffun @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+        out::vector[2, k]
+        for i in 1:2
+            out[i] = i * x
+        end
+        out
+    end
+    @deffun @juliacompat with_first(v::vector[k], a::real)::vector[k] = begin
+        w = v
+        w[1] = a
+        w
+    end
+    @deffun @juliacompat same_value(v) = v
+    @deffun @juliacompat value_twice(v) = (v, v)
+    @deffun @juliacompat any_entries(a::anything[n])::real = begin
+        b = a; s = 0.0
+        for i in 1:2
+            e = b[1]; b[1] = 2.0 * e; s += e[1]
+        end
+        s
+    end
+    check_recorded_values([
+        :copied_then_written => (51.0, :(begin v = 1.0 * x; e = v; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :written_after_copy => (15.0, :(begin v = 1.0 * x; e = v; v[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :copied_twice => (511.0, :(begin v = 1.0 * x; e = v; g = e; g[1] = 5.0; v[1] + 10.0 * e[1] + 100.0 * g[1] end)),
+        :updated_entry => (61.0, :(begin v = 1.0 * x; e = v; e[1] += 5.0; v[1] + 10.0 * e[1] end)),
+        :copied_matrix => (72.0, :(begin A = 1.0 * M; B = A; B[1, 2] = 7.0; A[1, 2] + 10.0 * B[1, 2] end)),
+        :written_column => (23.0, :(begin A = 1.0 * M; B = A; B[:, 1] = x; A[2, 1] + 10.0 * B[2, 1] end)),
+        :copied_array => (51.0, :(begin a = multiples(x); b = a; b[1] = 5.0 * x; a[1, 1] + 10.0 * b[1, 1] end)),
+        :array_literal => (51.0, :(begin v = 1.0 * x; a = [v, 2.0 * x]; v[1] = 5.0; a[1, 1] + 10.0 * v[1] end)),
+        :copied_argument => (51.0, :(begin e = x; e[1] = 5.0; x[1] + 10.0 * e[1] end)),
+        :copied_in_function => (91.0, :(begin v = 1.0 * x; w = with_first(v, 9.0); v[1] + 10.0 * w[1] end)),
+        :transposed_vector => (5.0, :(begin v = 1.0 * x; r = v'; v[1] = 5.0; r * x end)),
+        :transposed_matrix => (35.0, :(begin A = 1.0 * M; B = A'; A[2, 1] = 5.0; A[2, 1] + 10.0 * B[1, 2] end)),
+        :chosen_in_branch => (531.0, :(begin v = 1.0 * x; w = 3.0 * x; e = x[1] > 5.0 ? v : w; e[1] = 5.0; v[1] + 10.0 * w[1] + 100.0 * e[1] end)),
+        :assigned_in_branch => (51.0, :(begin v = 1.0 * x; e = 2.0 * x; if x[1] > 0.0; e = v; end; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :value_of_block => (51.0, :(begin v = 1.0 * x; e = begin; w = 2.0 * v; v; end; e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :carried_through_loop => (74.0, :(begin
+            old = 1.0 * x
+            new = 1.0 * x
+            for i in 1:3
+                old = new
+                new[1] = old[1] + old[2]
+                new[2] = old[1]
+            end
+            old[1] + 10.0 * new[1]
+        end)),
+        :kept_in_loop => (132.0, :(begin A = 1.0 * M; before = A; for i in 1:2; A[i, 1] = before[1, 1] + i; end; A[1, 1] + 10.0 * A[2, 1] + 100.0 * before[1, 1] end)),
+        :part_of_tuple => (51.0, :(begin v = 1.0 * x; t = (v, 2.0); v[1] = 5.0; t[1][1] + 10.0 * v[1] end)),
+        :nested_tuple => (51.0, :(begin v = 1.0 * x; t = ((v, 1.0), 2.0); v[1] = 5.0; t[1][1][1] + 10.0 * v[1] end)),
+        :read_from_tuple => (151.0, :(begin v = 1.0 * x; t = (v, 2.0); e = t[1]; e[1] = 5.0; v[1] + 10.0 * e[1] + 100.0 * t[1][1] end)),
+        :read_from_record => (151.0, :(begin v = 1.0 * x; t = (a=v, b=2.0); e = t.a; e[1] = 5.0; v[1] + 10.0 * e[1] + 100.0 * t.a[1] end)),
+        :named_after_local => (51.0, :(begin v = 1.0 * x; t = (; v, b=2.0); v[1] = 5.0; t.v[1] + 10.0 * v[1] end)),
+        :only_written_part => (251.0, :(begin v = 1.0 * x; w = 2.0 * x; t = (v, w); (a, b) = t; a[1] = 5.0; t[1][1] + 10.0 * a[1] + 100.0 * b[1] end)),
+        :taken_apart => (351.0, :(begin v = 1.0 * x; n = 3.0; (a, m) = (v, n); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * m end)),
+        :taken_from_tuple => (151.0, :(begin v = 1.0 * x; t = (v, 2.0 * x); (a, b) = t; a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * t[1][1] end)),
+        :twice_in_tuple => (151.0, :(begin v = 1.0 * x; (a, b) = (v, v); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * b[1] end)),
+        # A slice taken from a copy, which is written afterwards.
+        :slice_of_copy => (91.0, :(begin y = x; h = y[1:2]; y[1] = 9.0; h[1] + 10.0 * y[1] end)),
+        :row_of_copy => (91.0, :(begin B = M; r = B[1]; B[1, 1] = 9.0; r[1] + 10.0 * B[1, 1] end)),
+        :column_of_copy => (91.0, :(begin B = M; c = B[:, 1]; B[1, 1] = 9.0; c[1] + 10.0 * B[1, 1] end)),
+        :reshaped_copy => (91.0, :(begin y = to_vector(M); A = to_matrix(y, 2, 2); y[1] = 9.0; A[1, 1] + 10.0 * y[1] end)),
+        :slice_in_tuple => (91.0, :(begin y = x; (h, g) = (y[1:2], 1.0); y[1] = 9.0; h[1] * g + 10.0 * y[1] end)),
+        # An entry of an array of vectors, where that array is written.
+        :entry_replaced => (51.0, :(begin a = multiples(x); e = a[1]; a[1] = 5.0 * x; e[1] + 10.0 * a[1, 1] end)),
+        :entry_in_loop => (3.0, :(begin a = multiples(x); s = 0.0; for i in 1:2; e = a[i]; a[i] = 0.0 * x; s += e[1]; end; s end)),
+        :entries_swapped => (12.0, :(begin a = multiples(x); for i in 1:1; e = a[1]; a[1] = a[2]; a[2] = e; end; a[1, 1] + 10.0 * a[2, 1] end)),
+        :entry_as_size => (3.0, :(begin p = [1, 2]; q = p; p[1] = 2; n = q[2]; s = 0.0; for i in 1:n; s += x[i]; end; s end)),
+        # A function can hand back the array it was given, or one it reads from outside.
+        :handed_back => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = same_value(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :handed_back_twice => (2.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; (a, b) = value_twice(v); a[1] = 5.0; s += b[1]; end; s end)),
+        :handed_back_locally => (3.0, :(begin v = 1.0 * x; g = u -> u; s = 0.0; for i in 1:2; e = g(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :handed_back_renamed => (3.0, :(begin v = 1.0 * x; g = i -> v; h = g; s = 0.0; for i in 1:2; e = h(1); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :handed_back_directly => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = (j -> v)(1); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :reshaped => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = reshape(v, 2, 1); v[1] = v[1] + 1.0; s += e[1, 1]; end; s end)),
+        # `anything[n]` can be an array of vectors.
+        :any_entries => (3.0, :(any_entries([1.0 * x, 2.0 * x]))),
+        :read_from_outside => (51.0, :(begin v = 1.0 * x; g = i -> v; e = g(1); e[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :outside_written => (15.0, :(begin v = 1.0 * x; g = i -> v; e = g(1); v[1] = 5.0; v[1] + 10.0 * e[1] end)),
+        :converted => (3.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; e = to_vector(v); v[1] = v[1] + 1.0; s += e[1]; end; s end)),
+        :typed_row => (11.0, :(begin v = 1.0 * x; s = 0.0; for i in 1:2; r::row_vector[k] = v'; v[1] = v[1] + 1.0; s += r * x; end; s end)),
+        # A name that also holds an array elsewhere can hold a number or a tuple here.
+        :holds_number => (18.0, :(begin s = 0.0; for i in 1:2; w = 1.0 * x; w[1] = 5.0; s += w[1]; end; for i in 1:2; w = 2.0; z = w; s += z * z; end; s end)),
+        :holds_tuple => (10.0, :(begin s = 0.0; for i in 1:2; w = 1.0 * x; w[1] = 3.0; s += w[1]; end; for i in 1:2; w = (x, 2.0); u = w; s += u[1][1] * u[2]; end; s end)),
+        :takes_nested_apart => (325.0, :(begin t = ((1.0 * x, 2.0), 3.0); ((a, m), b) = t; a[1] = 5.0; a[1] + 10.0 * m + 100.0 * b end)),
+    ]; host=true)
+    # Without such a write the source stays as it is written.
+    @deffun @juliacompat never_written(x::vector[k])::real = begin
+        v = 1.0 * x
+        e = v
+        w = 2.0 * x
+        w[1] = 3.0
+        w[2] += 1.0
+        t = (e, 3.0)
+        (a, b) = t
+        v[1] + e[1] + w[1] + a[1] + b
+    end
+    recorded(f, T) = string(StanBlocks.stan._deffun_julia_source(which(f, T).sig)[3])
+    @test !occursin("copy", recorded(never_written, Tuple{Vector{Float64}}))
+    # Nor is a number read from a vector copied.
+    @deffun @juliacompat running_sum(x::vector[k])::vector[k] = begin
+        out = 1.0 * x
+        for i in 2:k
+            before = out[i-1]
+            out[i] += before
+        end
+        out
+    end
+    @test !occursin("copy", recorded(running_sum, Tuple{Vector{Float64}}))
+    @test occursin("copy", recorded(with_first, Tuple{Vector{Float64},Float64}))
 end
 
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."

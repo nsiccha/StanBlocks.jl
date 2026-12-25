@@ -144,6 +144,88 @@ local that shares memory with another value is now a copy if either is written.
     @test x == [1.0 2.0; 3.0 4.0]
 end
 
+@testitem "slic: what a @juliacompat local function hands back is a copy" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    # `g` reads `v` from outside, so `e = g(1)` would be a second name of the array `v`.
+    @deffun begin
+        @juliacompat lf_written(x::vector[n])::real = begin
+            v = x .* 1.0
+            g = i -> v
+            e = g(1)
+            e[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_source(x::vector[n])::real = begin
+            v = x .* 1.0
+            g = i -> v
+            e = g(1)
+            v[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_argument(x::vector[n])::real = begin
+            g = i -> x
+            e = g(1)
+            e[1] = 5.0
+            x[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_nested(x::vector[n])::real = begin
+            v = x .* 1.0
+            h = i -> g(i)
+            g = i -> v
+            e = h(1)
+            v[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_part(x::vector[n])::real = begin
+            v = x .* 1.0
+            t = (v, 2.0)
+            g = i -> t[1]
+            e = g(1)
+            e[1] = 5.0
+            t[1][1] + 10.0 * e[1]
+        end
+        # A local function can have a second name, be passed on, or be called where it is written.
+        @juliacompat lf_apply(f, i) = f(i)
+        @juliacompat lf_renamed(x::vector[n])::real = begin
+            v = x .* 1.0
+            g = i -> v
+            h = g
+            e = h(1)
+            e[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_passed(x::vector[n])::real = begin
+            v = x .* 1.0
+            g = i -> v
+            h = g
+            e = lf_apply(h, 1)
+            e[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        @juliacompat lf_direct(x::vector[n])::real = begin
+            v = x .* 1.0
+            e = (i -> v)(1)
+            e[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+        # The parameter `v` of `g` is another variable than the local `v`.
+        @juliacompat lf_parameter(x::vector[n])::real = begin
+            v = x .* 1.0
+            w = x .* 2.0
+            g = v -> v
+            e = g(w)
+            w[1] = 5.0
+            v[1] + 10.0 * e[1]
+        end
+    end
+    for (f, expected) in ((lf_written, 51.0), (lf_source, 15.0), (lf_argument, 51.0), (lf_nested, 15.0),
+                          (lf_part, 51.0), (lf_renamed, 51.0), (lf_passed, 51.0), (lf_direct, 51.0),
+                          (lf_parameter, 21.0))
+        x = [1.0, 2.0]
+        @test f(x) === expected
+        @test x == [1.0, 2.0]
+    end
+end
+
 @testitem "slic: values stored in a @juliacompat array, tuple or record are copies" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     @deffun begin
         @juliacompat sc_steps(x::vector[k], n::int)::vector[n, k] = begin

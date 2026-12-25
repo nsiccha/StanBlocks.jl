@@ -4,6 +4,21 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.138
+
+- **An assignment copies in the ReactiveKernels translation of `@juliacompat` functions,
+  as it does in Stan.** After `e = v`, a write to `e[1]` changed `v[1]` in JAX as well,
+  without a message, and so did a write to `v[1]` for `e[1]`. The same happened with
+  `r = v'`, with an array stored in a tuple or in `[v, w]`, with one read from a tuple, and
+  with a value a loop carries over (`old = new`).
+- **Bodies that were refused because of it can be translated now**, such as
+  `e = x; e[1] = 5.0` with an argument `x`, and `e = c ? v : w; e[1] = 5.0`.
+- **ReactiveKernels 0.2.291 or later is required.** Before that version, the NumPy code that
+  prepares data did not copy a slice: after `h = y[1:2]`, a write to `y[1]` changed `h[1]`.
+- **What a local function hands back is a copy in the Julia version too,** also where it is
+  called under a second name or passed to another function. After `g = i -> v; e = g(1)`, a
+  write to `e[1]` changed `v[1]`, and Julia gave another number than Stan.
+
 ## v0.2.137
 
 - **Loading StanBlocks no longer discards compiled code that asks a function for its
