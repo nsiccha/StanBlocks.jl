@@ -108,6 +108,10 @@ across distances.
 Main.DocsExamples.figure("golf")
 ```
 
+```@raw html
+<ScientificFigure src="/figures/golf.html" title="golf model result" />
+```
+
 Compare the orange observations with the blue intervals and the shape of the
 blue probability curve. A persistent pattern of discrepancies across adjacent
 distances would suggest that the angle-only assumption misses structure. An

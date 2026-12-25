@@ -8,8 +8,3 @@ cache
 .jupyter_cache/
 _site/
 _qprivate_files/
-
-# Written by make.jl from the installed DocsFits and AlgebraOfVega.
-src/.vitepress/theme/docsfits-figure.ts
-src/.vitepress/vega-head.mts
-src/public/aov/
