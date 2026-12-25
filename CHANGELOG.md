@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.139
+
+- **A loop over an array of vectors goes through its vectors in Stan.** `for v in out`,
+  `enumerate(out)`, `zip(out, …)` and `[v[1] for v in out]` ran to the count of all numbers in
+  `out`, and the model stopped with "index out of range". The same holds for arrays of row
+  vectors and of matrices.
+- **A loop over an array of matrices goes through its matrices in Julia.** It went through
+  the single numbers, without a message: `for M in out` over two 2 × 2 matrices had 8 rounds.
+- **A loop that writes into the array it goes through gives Stan's value in Julia.** Each round
+  has a copy of its vector. In `for e in a; a[2, 1] = 9.0; s += e[1]; end`, the write changed
+  `e` as well. The same holds for the NumPy code that prepares data for ReactiveKernels.
+- **ReactiveKernels translations refuse a loop over an array of matrices.** The NumPy code
+  counted its numbers. The message says what to write instead.
+
 ## v0.2.138
 
 - **An assignment copies in the ReactiveKernels translation of `@juliacompat` functions,

@@ -303,8 +303,9 @@ end
 @testsnippet RecordedSourceValues begin
     using ReactiveKernels, ReactiveKernelsJAX
     const x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
-    function check_recorded_values(bodies; host=false)
-        names, targets = Symbol[], host ? ("JAX", "NumPy") : ("JAX",)
+    # `host` checks the NumPy code that prepares data too, and `jax=false` that code alone.
+    function check_recorded_values(bodies; host=false, jax=true)
+        names, targets = Symbol[], (jax ? ("JAX",) : ())..., (host ? ("NumPy",) : ())...
         dir = mktempdir()
         for (name, (value, body)) in bodies
             kernel = Symbol(name, :_kernel)
@@ -315,7 +316,7 @@ end
             end
             @testset "$name" begin
                 @test Base.invokelatest(getglobal(@__MODULE__, name), x, M) === value
-                write(joinpath(dir, "$name.py"), string(Base.invokelatest(jax_source,
+                jax && write(joinpath(dir, "$name.py"), string(Base.invokelatest(jax_source,
                     getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)))
                 push!(names, name)
             end
@@ -763,6 +764,54 @@ end
         @testset "$name" begin
             @test Base.invokelatest(getglobal(@__MODULE__, name), x, M) === 2.0
             @test_throws message Base.invokelatest(jax_source, getglobal(@__MODULE__, kernel); have=(:x, :M), want=:result)
+        end
+    end
+end
+
+"""
+`for v in out` goes through the vectors of an array of vectors, and each round has its own
+copy of one. JAX refuses the loop; the NumPy code that prepares data runs it. An array of
+matrices is one array there, whose loop would go through its numbers, so both refuse it.
+"""
+@testitem "ReactiveKernels source loops over the entries of an array" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    @deffun begin
+        @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+            out::vector[2, k]
+            out[1] = x
+            out[2] = 2.0 * x
+            out
+        end
+        @juliacompat products(x::vector[k])::matrix[2, k, k] = begin
+            out::matrix[2, k, k]
+            out[1] = x * x'
+            out[2] = 2.0 * (x * x')
+            out
+        end
+    end
+    check_recorded_values([
+        :read => (3.0, :(begin a = multiples(x); s = 0.0; for e in a; s += e[1]; end; s end)),
+        :written => (10.0, :(begin a = multiples(x); s = 0.0; for e in a; a[1, 1] = 9.0; a[2, 1] = 9.0; s += e[1]; end; s end)),
+        :written_nested => (12.0, :(begin a = multiples(x); s = 0.0; for e in a, i in 1:2; a[1, i] = 9.0; s += e[2]; end; s end)),
+    ]; host=true, jax=false)
+    check_recorded_values([
+        :numbers => (10.0, :(begin v = 1.0 * x; s = 0.0; for e in v; v[1] = 9.0; v[2] = 9.0; s += e; end; s end)),
+    ]; host=true)
+    for (name, value, body) in (
+            (:counted, 2.0, :(begin a = products(x); s = 0.0; for A in a; s += 1.0; end; s end)),
+            (:collected, 6.0, :(begin a = products(x); sum([A[1, 2] for A in a]) end)))
+        @eval @deffun @juliacompat $name(x::vector[k])::real = $body
+        kernel = Symbol(name, :_kernel)
+        @eval @kernel $kernel(x::Vector{Float64}, scale::Float64) = begin
+            value = $name(x)
+            result = scale * value
+            return result
+        end
+        @testset "$name" begin
+            @test Base.invokelatest(getglobal(@__MODULE__, name), x) === value
+            for data in ((), (:x,))
+                @test_throws "a loop runs over the entries of an array of vectors or matrices" Base.invokelatest(
+                    jax_source, getglobal(@__MODULE__, kernel); have=(:x, :scale), want=:result, data)
+            end
         end
     end
 end

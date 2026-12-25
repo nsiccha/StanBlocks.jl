@@ -1184,6 +1184,12 @@ _julia_source_row(::Val{:value}, J::_JuliaSpan, value::AbstractVector{<:Integer}
 const _JULIA_SOURCE_REFUSED = "an array of more than four dimensions is indexed with fewer indices, " *
     "and its type is not declared; declare it, or write all indices"
 @noinline _julia_source_refused(x) = throw(ArgumentError(_JULIA_SOURCE_REFUSED))
+# What `for v in x` goes through. An array of matrices, or of more dimensions, is one
+# Julia array, which would give its numbers. Stan gives its entries, each read when its
+# round begins.
+_julia_loop_entries(x) = x
+_julia_loop_entries(x::AbstractArray{<:Number,3}) = (x[i, :, :] for i in axes(x, 1))
+_julia_loop_entries(x::AbstractArray{<:Number,4}) = (x[i, :, :, :] for i in axes(x, 1))
 # The copy an assignment makes in Stan (`_deffun_julia_source_copies`). The vectors in an
 # array are not copied themselves: ReactiveKernels refuses more bodies then.
 _julia_source_copy(x) = x
@@ -1234,13 +1240,14 @@ _julia_source_diverts(m::Method, i, T) = begin
     P = Base.rewrap_unionall(P, m.sig)
     typeintersect(P, T) !== Union{} && typeintersect(P, AbstractArray{<:AbstractVector,ndims(T)-1}) === Union{}
 end
-# A loop over such an array would run over its numbers.
-const _JULIA_SOURCE_LOOP = "a loop runs over the entries of an array of vectors; " *
+# A loop over such an array, or over an array of matrices, would run over its numbers.
+const _JULIA_SOURCE_LOOP = "a loop runs over the entries of an array of vectors or matrices; " *
     "write it over their indices, such as `for i in 1:size(A, 1)`"
 _julia_source_entries(kind::Val, x, gives...) =
     _julia_source_loops(typeof(kind), typeof(x), map(typeof, gives)) ? throw(ArgumentError(_JULIA_SOURCE_LOOP)) : x
 _julia_source_loops(K, T, gives) = !(T <: Union{Number,AbstractVector}) &&
-    (K <: Union{Val{:array},Val{:numbers},Val{:unsure}} || any(_julia_source_gives_array, gives))
+    (K <: Union{Val{:array},Val{:numbers},Val{:unsure}} || T <: AbstractArray && ndims(T) > 2 ||
+        any(_julia_source_gives_array, gives))
 # The dimensions of an array the recorded source can have allocated, also in a tuple. The
 # index that reads it from there counts as one more, which a named tuple can have as well.
 _julia_source_dims(T) = 0
@@ -3266,10 +3273,12 @@ begin
         operand(a) = Meta.isexpr(a, :ref) || !isnothing(_deffun_julia_elementwise_args(a, names)) ||
             _deffun_julia_orientation(a, names) in (:number, :column, :matrix) ? flat(a) : stored(flat(a))
         bound(specs) = Symbol[n for s in specs for n in (Meta.isexpr(s, :(=)) ? _deffun_julia_targets(s.args[1]) : (s,)) if n isa Symbol]
-        # What a loop runs over: `value`, the lowered `a`.
+        # What a loop runs over: `value`, the lowered `a`. Only the types tell whether what
+        # is no vector here is an array of matrices.
         entries_of(a, value) = begin
             kind = _deffun_julia_kind(a, names)
-            _deffun_julia_ambiguous(kind) || return value
+            _deffun_julia_ambiguous(kind) || !_deffun_julia_range(a) &&
+                !(_deffun_julia_orientation(a, names) in (:number, :column, :row)) || return value
             _deffun_julia_source_call(:_julia_source_entries, _deffun_julia_kind_value(kind), value, _deffun_julia_pending(kind)...)
         end
         spec(s) = Meta.isexpr(s, :(=)) ? Expr(:(=), s.args[1], entries_of(s.args[2], recur(s.args[2]))) : s
@@ -4304,6 +4313,8 @@ begin
             # `_deffun_julia_mark_owned`; a name no path has bound yet is skipped.
             others = map(n -> Expr(:if, Expr(:isdefined, n), n, nothing), x.args[3:end])
             return :($stan.$(x.args[2])($(recur(x.args[1])), $(others...)))
+        elseif x.head === :__deffun_julia_entries__
+            return :($stan._julia_loop_entries($(recur(only(x.args)))))
         elseif x.head === :__deffun_julia_own_entry__
             others = map(n -> Expr(:if, Expr(:isdefined, n), n, nothing), x.args[3:end])
             return :($stan._deffun_julia_own_entry($(x.args[1]), $(recur(x.args[2])), $(others...)))
@@ -4534,8 +4545,14 @@ begin
     _deffun_julia_mark_owned(x, written, entries, reads) = x
     _deffun_julia_mark_owned(x::Expr, written, entries, reads) = begin
         recur(a) = _deffun_julia_mark_owned(a, written, entries, reads)
-        x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
-        x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
+        x.head === :for && return _deffun_julia_rounds(_deffun_julia_entries(x, 1), recur(x.args[2])) do target, source, body
+            names = _deffun_julia_value_names!(Symbol[], source, reads)
+            any(in(written), names) || return nothing
+            # `let` binds the names once, so a closure that reads one does not box it.
+            entry = Expr(:(=), target, Expr(:__deffun_julia_own__, target, :_deffun_julia_own, names...))
+            Expr(:block, Expr(:let, entry, body))
+        end
+        x.head === :generator && return Expr(:generator, recur(x.args[1]), _deffun_julia_entries(x, 2).args[2:end]...)
         x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where)) || return Expr(x.head, map(recur, x.args)...)
         lhs, rhs = x.args
         if Meta.isexpr(rhs, :__deffun_julia_into__)
@@ -4559,6 +4576,31 @@ begin
             return Expr(:(=), lhs, Expr(:__deffun_julia_own__, recur(rhs), :_deffun_julia_own_entries, names...))
         shared = (!isempty(names) || length(targets) > 1) && any(in(written), Iterators.flatten((targets, names)))
         Expr(:(=), lhs, shared ? Expr(:__deffun_julia_own__, recur(rhs), :_deffun_julia_own, names...) : recur(rhs))
+    end
+    # A loop or a generator (`from` is where its bindings start) that goes through the
+    # entries of each container, also inside `enumerate` and `zip` (`_julia_loop_entries`).
+    _deffun_julia_entries(x, from) = begin
+        entries(c) = _deffun_julia_range(c) ? c :
+            Meta.isexpr(c, :call) && c.args[1] in (:enumerate, :zip) ? Expr(:call, c.args[1], map(entries, c.args[2:end])...) :
+            Expr(:__deffun_julia_entries__, c)
+        bound(s) = Meta.isexpr(s, :(=)) ? Expr(:(=), s.args[1], entries(s.args[2])) :
+            Meta.isexpr(s, :block) ? Expr(:block, map(bound, s.args)...) : s
+        Expr(x.head, (i < from || x.head === :for && i > from ? a : bound(a) for (i, a) in enumerate(x.args))...)
+    end
+    # A loop whose variable is a copy of the entry it goes through, as in Stan, where
+    # `copied(target, source, body)` gives the body with that copy, and `nothing` where the
+    # body writes into no array the entry can share. A range gives numbers.
+    _deffun_julia_rounds(copied, x, body) = begin
+        specs = _block_statements(x.args[1])
+        for (i, s) in enumerate(specs)
+            Meta.isexpr(s, :(=)) && !_deffun_julia_range(s.args[2]) || continue
+            # What comes after it in `for v in a, i in 1:n` belongs to one round of `v`.
+            rest = i == length(specs) ? body :
+                Expr(:block, _deffun_julia_rounds(copied, Expr(:for, Expr(:block, specs[i+1:end]...), body), body))
+            inner = copied(s.args[1], s.args[2], rest)
+            isnothing(inner) || return Expr(:for, i == 1 ? s : Expr(:block, specs[1:i]...), inner)
+        end
+        Expr(:for, x.args[1], body)
     end
     # The names whose memory the value of an expression can share. An index and a
     # callee are none, and a broadcast counts as a new array, as it is for functions that
@@ -4624,7 +4666,11 @@ begin
     _deffun_julia_source_copies(x, facts) = x
     _deffun_julia_source_copies(x::Expr, facts) = begin
         recur(a) = _deffun_julia_source_copies(a, facts)
-        x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
+        x.head === :for && return _deffun_julia_rounds(x, recur(x.args[2])) do target, source, body
+            names = _deffun_julia_value_names!(Symbol[], source, facts.reads)
+            any(n -> n in facts.written && !(n in facts.plain), names) || return nothing
+            Expr(:block, Expr(:(=), target, :($stan._julia_source_copy($target))), body.args...)
+        end
         x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
         x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where, :ref)) || return Expr(x.head, map(recur, x.args)...)
         _deffun_julia_row_helper(x.args...) && return x
@@ -6477,7 +6523,7 @@ end
 # `_emission_names` must never give such a function a module-qualified alias.
 # Stan has no `num_elements__2` (todo 0yuprgh).
 _spells_stan_library(f) = false
-for (f, nm) in ((length, "num_elements"), (minimum, "min"), (maximum, "max"), (abs2, "square"))
+for (f, nm) in ((length, "num_elements"), (_array_entries, "size"), (minimum, "min"), (maximum, "max"), (abs2, "square"))
     @eval func_name(::typeof($f)) = $nm
     @eval _spells_stan_library(::typeof($f)) = true
 end

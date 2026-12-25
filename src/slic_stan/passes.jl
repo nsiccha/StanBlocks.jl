@@ -45,8 +45,9 @@ _deanon_size_expr(_, s, _, tok) = s
 # A result size the callee counts off one of its own arguments (`length(x)`,
 # `num_elements(x)`, `rows(X)`, `cols(X)` — a value comprehension
 # `[f(xi) for xi in x]` runs `1:length(x)`, one over `EachCol(X)` runs
-# `1:cols(X)`) is read off that argument's declared sizes at the call: `K` for
-# a `vector[K] theta`, not `num_elements(theta)`. Stan sizes a `transformed
+# `1:cols(X)`, one over an array of vectors runs to its number of entries,
+# `_array_entries`) is read off that argument's declared sizes at the call: `K`
+# for a `vector[K] theta`, not `num_elements(theta)`. Stan sizes a `transformed
 # parameters` or `model` declaration by data only, so the call-site spelling of
 # a parameter argument was rejected, while declared sizes are always data. An
 # argument without such sizes (a tuple, a ragged view, an array under
@@ -54,7 +55,8 @@ _deanon_size_expr(_, s, _, tok) = s
 _deanon_element_count(e::CanonicalExpr, x, tok) = begin
     h = head(e)
     count = h === length || h === builtin.num_elements
-    (count || h === builtin.rows || h === builtin.cols) && length(e.args) == 1 || return nothing
+    entries = h === _array_entries
+    (count || entries || h === builtin.rows || h === builtin.cols) && length(e.args) == 1 || return nothing
     a = e.args[1]
     a isa StanExpr && expr(a) isa Symbol || return nothing
     arg = _deanon_size_expr(expr(a), a, x, tok)
@@ -67,6 +69,7 @@ _deanon_element_count(e::CanonicalExpr, x, tok) = begin
     (ct <: types.any_vector || ct <: types.matrix || ct === types.real || ct === types.int) &&
         !isempty(sizes) && length(sizes) == stan_ndim(T) + (ct <: types.square_matrix) &&
         all(s -> s isa Integer || s isa StanExpr2{<:types.int,0}, sizes) || return nothing
+    entries && return first(sizes)
     count && return foldl(sizes) do p, q
         StanExpr(CanonicalExpr(*, p, q), StanType(types.int; qual=_promote_qual(qual(p), qual(q))))
     end
