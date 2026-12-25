@@ -824,6 +824,12 @@ where one of the two is written later.
         :taken_apart => (351.0, :(begin v = 1.0 * x; n = 3.0; (a, m) = (v, n); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * m end)),
         :taken_from_tuple => (151.0, :(begin v = 1.0 * x; t = (v, 2.0 * x); (a, b) = t; a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * t[1][1] end)),
         :twice_in_tuple => (151.0, :(begin v = 1.0 * x; (a, b) = (v, v); a[1] = 5.0; v[1] + 10.0 * a[1] + 100.0 * b[1] end)),
+        # A slice taken from a copy, which is written afterwards.
+        :slice_of_copy => (91.0, :(begin y = x; h = y[1:2]; y[1] = 9.0; h[1] + 10.0 * y[1] end)),
+        :row_of_copy => (91.0, :(begin B = M; r = B[1]; B[1, 1] = 9.0; r[1] + 10.0 * B[1, 1] end)),
+        :column_of_copy => (91.0, :(begin B = M; c = B[:, 1]; B[1, 1] = 9.0; c[1] + 10.0 * B[1, 1] end)),
+        :reshaped_copy => (91.0, :(begin y = to_vector(M); A = to_matrix(y, 2, 2); y[1] = 9.0; A[1, 1] + 10.0 * y[1] end)),
+        :slice_in_tuple => (91.0, :(begin y = x; (h, g) = (y[1:2], 1.0); y[1] = 9.0; h[1] * g + 10.0 * y[1] end)),
         # An entry of an array of vectors, where that array is written.
         :entry_replaced => (51.0, :(begin a = multiples(x); e = a[1]; a[1] = 5.0 * x; e[1] + 10.0 * a[1, 1] end)),
         :entry_in_loop => (3.0, :(begin a = multiples(x); s = 0.0; for i in 1:2; e = a[i]; a[i] = 0.0 * x; s += e[1]; end; s end)),
