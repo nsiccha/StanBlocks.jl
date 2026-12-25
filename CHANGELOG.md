@@ -4,6 +4,14 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.136
+
+- **Loading StanBlocks no longer discards compiled code that asks a function for its
+  name.** One method was left out in 0.2.132: `nameof` of the function that a `@deffun`
+  with keyword arguments defines its body on. It matched `nameof(f)` in every package where
+  Julia knows only that `f` is a function. Generated Stan programs, messages and
+  descriptors are unchanged.
+
 ## v0.2.135
 
 - **The Julia method of a `@juliacompat` function reads and writes with fewer indices as
