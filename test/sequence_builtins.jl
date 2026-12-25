@@ -110,12 +110,14 @@ vector held as an adjoint stays one.
     @test call(:shim_head, v, 0) == Float64[]
     @test call(:shim_tail, v, 4) == v
     @test call(:shim_reverse, v) == [4.0, 3.0, 2.0, 1.0]
-    @test call(:shim_reverse_rv, v) == [4.0 3.0 2.0 1.0]
+    # The caller of a declared `row_vector` result gets a plain vector.
+    @test call(:shim_reverse_rv, v) == [4.0, 3.0, 2.0, 1.0]
     for k in (-1, 5), f in (:shim_head, :shim_tail)
         @test_throws BoundsError call(f, v, k)
     end
     jcall(name, args...) = StanBlocks.jcall(Val(name), shims, args...)
     @test jcall(:head, v', 2) == [1.0 2.0]
+    @test jcall(:reverse, v') == [4.0 3.0 2.0 1.0]
     @test jcall(:tail, transpose(v), 1) == transpose([4.0])
     @test jcall(:reverse, [3, 1, 2]) == [2, 1, 3]
     @test jcall(:head, [[1.0, 2.0], [3.0]], 1) == [[1.0, 2.0]]
@@ -172,7 +174,8 @@ an index of `v` even when `n == 0`, and so must `i + n - 1` when `n > 0`.
     @test seg(v, 4, 1) == [4.0]
     @test seg(v, 3, 0) == Float64[]
     @test seg(v, 4, 0) == Float64[]
-    @test seg_rv(v, 2, 3) == [2.0 3.0 4.0]
+    @test seg_rv(v, 2, 3) == [2.0, 3.0, 4.0]
+    @test StanBlocks.jcall(Val(:segment), @__MODULE__, v', 2, 3) == [2.0 3.0 4.0]
     @test lagged_products(v) == 2.0 + 6.0 + 12.0
     for (i, k) in ((0, 1), (0, 0), (5, 0), (3, 3), (1, 5), (2, -1))
         @test_throws BoundsError seg(v, i, k)

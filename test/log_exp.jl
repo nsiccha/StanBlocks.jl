@@ -82,7 +82,7 @@ end
             @test actual ≈ dx rtol=2e-14 atol=0
         end
         value, (actual,) = gradient(x -> sum(f(x)), points)
-        @test value == sum(f(points))
+        @test value ≈ sum(f(points)) rtol=4eps() # the order of adding may differ
         @test actual ≈ expected rtol=2e-14 atol=0
     end
 end
