@@ -7407,25 +7407,43 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             haskey(plates, s) && step === plates[s].idx && (step = plates[s].steps)
             ((n, i) for i in setup_steps(step))
         end
-        defined = Set(k for s in pending for k in coordinates(fill_key(s), s))
-        filled = Set{Any}()
-        while !isempty(pending)
-            i = findfirst(pending) do s
-                all(read_keys!(Set{Any}(), _stmt_rhs(s))) do key
-                    all(coordinates(key, s)) do k
-                        in_setup && first(k) in carried && !(k in defined) && error(
-                            label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
-                        !(k in defined) || k in filled
-                    end
+        producer = Dict{Any,Int}()
+        for (i, s) in enumerate(pending), k in coordinates(fill_key(s), s)
+            producer[k] = i
+        end
+        # Visit each right-hand side once. Reads of several coordinates of
+        # one draw give just one edge, since we build the edges reader by reader.
+        readers = [Int[] for _ in pending]
+        remaining = zeros(Int, length(pending))
+        ready = BinaryMinHeap{Int}()
+        for (i, s) in enumerate(pending)
+            for key in read_keys!(Set{Any}(), _stmt_rhs(s)), k in coordinates(key, s)
+                j = get(producer, k, 0)
+                if j == 0
+                    in_setup && first(k) in carried && error(
+                        label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
+                    continue  # e.g. a lag filled on an earlier iteration
                 end
+                !isempty(readers[j]) && last(readers[j]) == i && continue
+                push!(readers[j], i)
+                remaining[i] += 1
             end
-            i === nothing && error(
+            iszero(remaining[i]) && push!(ready, i)
+        end
+        # Keep the first ready statement in source order, even when an
+        # earlier statement just became ready. This preserves seeded draws.
+        for _ in eachindex(pending)
+            isempty(ready) && error(
                 label, ": the observation of `", join(sort!(String.(collect(carried))), "`, `"),
-                "` reads its own current value (through `", pending[1],
+                "` reads its own current value (through `", pending[findfirst(>(0), remaining)],
                 "`) — a scan observes each element given earlier ones only.")
-            s = popat!(pending, i)
+            i = pop!(ready)
+            s = pending[i]
             emit(s, mrw === nothing ? (shadow(s),) : (shadow(s), mrw.completed(s)...))
-            union!(filled, coordinates(fill_key(s), s))
+            for j in readers[i]
+                remaining[j] -= 1
+                iszero(remaining[j]) && push!(ready, j)
+            end
         end
         out
     end
