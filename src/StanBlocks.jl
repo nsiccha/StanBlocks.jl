@@ -21,6 +21,7 @@ export family_support
 
 using OrderedCollections, JSON, StanLogDensityProblems, LogDensityProblems, Markdown
 using BridgeStan
+using DataStructures: BinaryMinHeap
 import SHA
 import LinearAlgebra
 import LogExpFunctions
