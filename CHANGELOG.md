@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.143
+## v0.2.144
 
 - **A closure that assigns a variable of the function around it changes that variable in Stan
   code too**, as in Julia. In `s = 1.0; g = i -> begin s = i; s end; e = g(5.0)`, Stan gave the
@@ -79,6 +79,15 @@ breaking digit).
   into `a`**: 10 instead of 3 in one example.
 - An argument written as `(a, b)`, as in `f((a, b)) = …`, stops with a message that says what to
   write instead. It was a `MethodError` of an internal function.
+
+## v0.2.143
+
+- **Every nonempty directory on `PATH` now counts toward the compiled library's
+  cache key.** StanBlocks used to skip directories containing only commands such
+  as `rg` or `rm`. Two copies of `rg` used by `make/local` could produce different
+  compiler flags and still select the same library. Sessions that differ only by
+  missing or empty directories with absolute paths still share a build.
+  **Each Stan program will compile once more** to avoid reusing an incorrect library.
 
 ## v0.2.142
 
