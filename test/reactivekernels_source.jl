@@ -360,6 +360,45 @@ end
 end
 
 """
+A function without declared types gives back a row where it is given one. The recorded source
+calls it for the plain vector of its entries, which made it a column: NumPy code gave 42
+instead of 22 for the first of these, and others were refused (todo 0c8qbh6).
+"""
+@testitem "ReactiveKernels source holds the row that another function gives" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    @deffun @juliacompat begin
+        twice(r) = begin 2.0 * r end
+        added(r, a) = begin s = r; s += a; s end
+        picked(L, i) = begin i > 1 ? L[i] : 3.0 * L[1] end
+        through(L) = begin twice(added(L[1], L[2])) end
+        grid_of(x::vector[k])::matrix[k, k] = begin
+            L::matrix[k, k]
+            for i in 1:k, j in 1:k
+                L[i, j] = 2.0 * (i - 1) + j
+            end
+            L
+        end
+        two_rows(x::vector[k])::row_vector[2, k] = begin
+            out::row_vector[2, k]
+            out[1] = x'
+            out[2] = 3.0 * x'
+            out
+        end
+    end
+    check_recorded_values([
+        :row_untyped => (22.0, :(begin L = grid_of(x); sum(twice(L[1]) .* L[2]) end)),
+        :row_updated => (16.0, :(begin L = grid_of(x); added(L[1], L[2]) * x end)),
+        :row_branch => (1511.0, :(begin L = grid_of(x); picked(L, 2) * x + 100.0 * (picked(L, 1) * x) end)),
+        :row_through => (32.0, :(begin L = grid_of(x); through(L) * x end)),
+        :row_column => (10.0, :(begin L = grid_of(x); L[1] * twice(x) end)),
+        :row_closure => (11.0, :(begin L = grid_of(x); g = x -> x[2] * L[1]'; g(L) end)),
+        :row_copy => (516.0, :(begin L = grid_of(x); r = L[1, :]; q = r; r += L[2, :]; r * x + 100.0 * (q * x) end)),
+        :rows_entry => (15.0, :(begin out = two_rows(x); out[2] * x end)),
+        :rows_local => (15.0, :(begin out = two_rows(x); r = out[2]; r * x end)),
+        :rows_direct => (15.0, :(begin two_rows(x)[2] * x end)),
+    ]; host=true)
+end
+
+"""
 ReactiveKernels reads a recorded body as Julia, where `M[2]` of a matrix is one number.
 The recorded source therefore writes every index as Stan means it: fewer indices than
 dimensions select a row or an entry of the array, in reads and in writes.
@@ -919,6 +958,53 @@ matrices is one array there, whose loop would go through its numbers, so both re
 end
 
 """
+`for m in a[1]` over an entry of an array of vectors goes through the entry itself, so later
+rounds see what the body writes into `a`. The recorded source holds `a` as a matrix, whose
+row `a[1]` is a new vector: JAX and NumPy missed the write (todo 1q36p6t).
+"""
+@testitem "ReactiveKernels source reads the entry a loop goes through in each round" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    @deffun @juliacompat multiples(x::vector[k])::vector[2, k] = begin
+        out::vector[2, k]
+        out[1] = x
+        out[2] = 2.0 * x
+        out
+    end
+    on_entries(loop) = :(begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; s = 0.0; j = 1; $loop; s end)
+    check_recorded_values([name => (value, on_entries(loop)) for (name, value, loop) in (
+        (:entry_read, 3.0, :(for m in a[1]; s += m; end)),
+        (:entry_written, 10.0, :(for m in a[1]; a[1, 2] = 9.0; s += m; end)),
+        (:entry_own_write, 20.0, :(for m in a[1]; a[1, 2] = 9.0; m = 2.0 * m; s += m; end)),
+        (:entry_by_name, 10.0, :(for m in a[j]; j = 2; a[1, 2] = 9.0; s += m; end)),
+        (:entry_inner, 21.0, :(for i in 1:2, m in a[i]; a[i, 2] = 9.0; s += m; end)),
+        (:entry_outer, 30.0, :(for m in a[1], i in 1:2; a[1, 2] = 9.0; s += i * m; end)),
+        (:entry_break, 10.0, :(for m in a[1]; a[1, 2] = 9.0; s += m; if s > 5.0; break; end; end)),
+        # A new vector in its place: the loop goes on through the old one.
+        (:entry_stored, 3.0, :(for m in a[1]; a[1] = 3.0 * x; s += m; end)),
+        # `a[j]` is another entry than `a[j - 1]`, so the loop does not see its writes.
+        (:entry_beside, 3.0, :(begin j = 2; for m in a[j - 1]; a[j] = m * x; a[j, 1] = 2.0; s += m; end; end)),
+        (:entry_before, 3.0, :(for i in 2:2, m in a[i - 1]; a[i] = m * x; a[i, 1] = 2.0; s += m; end)))]; host=true)
+    # The value of an updated entry reads what the rounds before it wrote.
+    check_recorded_values([:entry_updated => (62.0, :(begin w = 1.0 * x; for i in 1:k; w[i] += sum(w[1:i]); end; w[1] + 10.0 * w[2] end))]; host=true)
+    check_recorded_values([
+        :entry_zipped => (19.0, on_entries(:(for (d, m) in zip(x, a[1]); a[1, 2] = 9.0; s += d * m; end))),
+        # A row of a matrix is a copy.
+        :entry_of_matrix => (3.0, :(begin L = x * x'; s = 0.0; for m in L[1]; L[1, 2] = 9.0; s += m; end; s end)),
+        :entry_of_result => (10.0, :(begin a = multiples(x); s = 0.0; for m in a[1]; a[1, 2] = 9.0; s += m; end; s end)),
+        # The numbers of a matrix, column by column, are read when the loop reaches them.
+        :matrix_written => (14.0, :(begin M = x * x'; s = 0.0; for m in M; M[2, 2] = 9.0; s += m; end; s end)),
+        :matrix_order => (321.0, :(begin M = rep_matrix(1.0, 3, 1); M[2, 1] = 2.0; M[3, 1] = 3.0; s = 0.0; p = 1.0; for m in M; s += p * m; p *= 10.0; end; s end)),
+    ]; host=true, jax=false)
+    @eval @deffun @juliacompat entry_mixed(x::vector[k])::real = $(on_entries(:(for m in a[1]; a[1, 2] = 9.0; a[1] = 3.0 * x; s += m; end)))
+    @kernel entry_mixed_kernel(x::Vector{Float64}) = begin
+        result = entry_mixed(x)
+        return result
+    end
+    @test entry_mixed(x) === 10.0
+    # The Python function stops with this message, whatever it is given.
+    @test occursin(r"\n    raise ValueError\(\"[^\n]*Give the loop a variable of its own", string(jax_source(entry_mixed_kernel; have=(:x,), want=:result)))
+end
+
+"""
 Stan assigns by value: after `e = v`, a write to `e[1]` leaves `v` as it is. Julia, and
 ReactiveKernels with it, gives the array a second name, so the recorded source copies
 where one of the two is written later.
@@ -1047,6 +1133,7 @@ code, where a call of another `@juliacompat` function, or of a function it is gi
 question that has no translation.
 """
 @testitem "ReactiveKernels translates functions with keywords" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    using ReactiveKernelsCpp: cpp_source
     @deffun @juliacompat begin
         keyword_sum(r)::real = begin sum(r) end
         keyword_double(r) = begin 2.0 * r end
@@ -1078,7 +1165,7 @@ end
 
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."
 @testitem "ReactiveKernels source reads matrix rows for C++" tags=[:reactivekernels] begin
-    using ReactiveKernels
+    using ReactiveKernels, ReactiveKernelsCpp
     for (name, body) in [
         :cpp_row_sum => :(sum(A[1, :])),
         :cpp_row_local => :(begin w = A[1, :]; w[1] end),

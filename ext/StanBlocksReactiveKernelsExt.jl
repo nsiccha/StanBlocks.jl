@@ -20,11 +20,11 @@ function allocation_source(f, argument_types)
     TraceableSource(names, :(Array{$element}(undef, dims)), StanBlocks)
 end
 
-# A function with keywords has no recorded source, so its compiled code is read. It calls
-# other `@juliacompat` functions by the functions below, which choose between the methods of
-# one when they are compiled. Here they call the function itself, whose source is recorded,
-# and a row it gives as a plain vector is one again.
-const HELD_CALLS = (StanBlocks._julia_held_call, StanBlocks._julia_held_apply,
+# A body calls other `@juliacompat` functions by the functions below, which choose between the
+# methods of one when they are compiled. Here they call the function itself, whose source is
+# recorded, and a row it gives as a plain vector is one again. A function with keywords has no
+# recorded source, so its compiled code is read.
+const HELD_CALLS = (StanBlocks._julia_held_call, StanBlocks._julia_source_call, StanBlocks._julia_held_apply,
     StanBlocks._julia_held_broadcast, StanBlocks._julia_held_map)
 function held_source(f, argument_types)
     types = argument_types.parameters
@@ -32,11 +32,19 @@ function held_source(f, argument_types)
     f === StanBlocks._julia_held_broadcast && return TraceableSource(names, :(_julia_broadcast($(names...))), StanBlocks)
     call = :(jcall($(names...)))
     f === StanBlocks._julia_held_map && return TraceableSource(names, call, StanBlocks)
-    called = f === StanBlocks._julia_held_call
+    recorded = f === StanBlocks._julia_source_call
+    called = recorded || f === StanBlocks._julia_held_call
     callee = called ? StanBlocks._jcall_callee(types[2].instance, types[1].instance) :
         types[1] <: Function && isdefined(types[1], :instance) ? types[1].instance : nothing
     kind = callee isa Function ? StanBlocks._julia_held_kind(callee, types[(called ? 3 : 2):end]) : :plain
-    TraceableSource(names, kind === :row ? :(_julia_row($call)) : kind === :unsure ? :(_julia_held_unsure()) : call, StanBlocks)
+    # `types[1]` is `Val{name}` and `types[2]` has the module of the call. The kind says whether
+    # the result is a row, so nothing of `jcall` is needed.
+    recorded && callee isa Function &&
+        (call = Expr(:call, GlobalRef(types[2].parameters[1], only(types[1].parameters)), names[3:end]...))
+    # An array of rows is a matrix here, which a recorded source reads as such an array. Compiled
+    # code doesn't.
+    refused = kind === :unsure || kind === :rows && !recorded
+    TraceableSource(names, kind === :row ? :(_julia_row($call)) : refused ? :(_julia_held_unsure()) : call, StanBlocks)
 end
 
 # The array can be a local or the result of a call. Its type is available here,

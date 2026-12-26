@@ -3696,6 +3696,9 @@ _is_construction(c::StanExpr) = begin
     h isa StanExpr && expr(h) isa Type && expr(h) <: _PairedContainer
 end
 _trace_container_read(x; info) = fold_shape_query(_trace_stan_expr(x, info))
+# A construction is no variable, but its components are (`_hold_value`).
+_hold_value(x::CanonicalExpr, value::StanExpr2{<:_PairedContainer}; info) = _is_construction(value) ?
+    forward!(remake(x, map(a -> _hold_source(a; info), x.args)...); info) : _hold_source(value; info)
 _ragged_mem(rv::StanExpr) = expr(rv).args[1]
 _ragged_ends(rv::StanExpr) = expr(rv).args[2]
 _view_matrix(v::StanExpr) = expr(v).args[1]
