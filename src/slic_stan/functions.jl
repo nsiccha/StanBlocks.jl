@@ -1019,13 +1019,19 @@ end
 end
 # A call of such a function. Stan's is called where that one does not take the arguments.
 @inline _julia_own_call(tag::Val{_JuliaOwn{name}}, scope::_JuliaRowScope, args::Vararg{Any,N}) where {name,N} =
-    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_held_call(tag, scope, args...) : jcall(Val{name}(), scope, args...)
+    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_held_call(tag, scope, args...) : jcall(Val{name}(), _julia_stan_scope(scope), args...)
 @inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_own_call), tag::Val{_JuliaOwn{name}}, scope::_JuliaRowScope, args::Vararg{Any,N}) where {name,N} =
-    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_held_call(tag, scope, args...; kwargs...) : jcall(Val{name}(), scope, args...; kwargs...)
+    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_held_call(tag, scope, args...; kwargs...) : jcall(Val{name}(), _julia_stan_scope(scope), args...; kwargs...)
+_julia_stan_scope(::_JuliaCallScope{M,Rows}) where {M,Rows} = _JuliaCallScope{builtin,Rows}()
 # The same function where a body writes `square.(x)`: each entry decides which one is called.
 struct _JuliaOwnFunction{T,S} <: Function end
 @inline (::_JuliaOwnFunction{T,S})(args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...)
 @inline _julia_takes(f::F, args::Tuple) where {F} = _julia_mode(_julia_choice(f, args)) !== :given || hasmethod(f, typeof(args))
+_julia_takes_types(@nospecialize(f), @nospecialize(types)) = begin
+    choice = Core.Compiler.return_type(_julia_choice, Tuple{typeof(f),Tuple{types...}})
+    choice isa DataType && choice <: _JuliaChosen && choice.parameters[1] !== :given || hasmethod(f, Tuple{types...})
+end
+@inline _julia_own_broadcast(::T, ::S, args::Vararg{Any,N}) where {T,S,N} = _julia_broadcast(_JuliaOwnFunction{T,S}(), args...)
 # The same call in the recorded source. ReactiveKernels takes the type of its result from here,
 # and the value from the source that `StanBlocksReactiveKernelsExt` gives.
 @inline _julia_source_call(tag::Val, scope::_JuliaRowScope, args::Vararg{Any,N}) where {N} = _julia_held_call(tag, scope, args...)
@@ -3686,8 +3692,8 @@ begin
             own = _is_own_spelling(f)
             tag = own ? :($Val{$_JuliaOwn{$(QuoteNode(_plain_spelling(f)))}}()) : :($Val{$(QuoteNode(f))}())
             held = _deffun_julia_may_hold(f, def_mod)
-            scope = :($stan._JuliaCallScope{$def_mod,$(rows || held)}())
-            called = isnothing(static) ? (held ? :_julia_source_call : :jcall) : own ? :_julia_own_call : held ? :_julia_held_call :
+            scope = :($stan._JuliaCallScope{$def_mod,$(rows || held || own)}())
+            called = own ? :_julia_own_call : isnothing(static) ? (held ? :_julia_source_call : :jcall) : held ? :_julia_held_call :
                 f in (:map, :jmap) && !isempty(positional) && _deffun_julia_passes(positional[1], locals, def_mod) ? :_julia_held_map : :jcall
             Expr(:call, :($stan.$called), params..., tag, scope, positional...)
         elseif !isnothing(static) && !Meta.isexpr(f, :curly)
@@ -5173,9 +5179,8 @@ begin
             return Expr(:call, :($stan._julia_into), cache, lowered.args[2:end]...)
         elseif x.head === :. && x.args[1] isa Symbol && _is_own_spelling(x.args[1])
             name = _plain_spelling(x.args[1])
-            isnothing(static) && return recur(Expr(:., GlobalRef(def_mod, name), x.args[2]))
-            own = :($stan._JuliaOwnFunction{$Val{$stan._JuliaOwn{$(QuoteNode(name))}},$stan._JuliaCallScope{$def_mod,true}}())
-            return :($stan._julia_broadcast($own, $(map(recur, x.args[2].args)...)))
+            return :($stan._julia_own_broadcast($Val{$stan._JuliaOwn{$(QuoteNode(name))}}(), $stan._JuliaCallScope{$def_mod,true}(),
+                $(map(recur, x.args[2].args)...)))
         elseif !isnothing(static) && x.head === :. && length(x.args) == 2 &&
                 Meta.isexpr(x.args[2], :tuple) && _deffun_julia_plain_args(x.args[2].args)
             # `f.(x...)`: a broadcast over rows is a row (`_julia_broadcast`).
