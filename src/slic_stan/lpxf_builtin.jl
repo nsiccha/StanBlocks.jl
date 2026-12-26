@@ -179,14 +179,15 @@ _is_compile_time_nothing(x) = x === nothing || x === :nothing ||
     (x isa QuoteNode && x.value === nothing)
 _forward_call_kwargs(
     x::CanonicalExpr,
-    resolved_head::StanExpr2{<:types.func};
+    resolved_head::StanExpr2{<:types.func},
+    before=Any[];
     info,
 ) = begin
     _check_call_keywords(_family_function(resolved_head), x)
     spec = _distribution_hof(_family_function(resolved_head))
     optional = isnothing(spec) ? () :
         (get(spec, :optional_kwargs, ())..., get(spec, :forwarded_kwargs, ())...)
-    isempty(optional) && return forward!(x.kwargs; info)
+    isempty(optional) && return _forward_keywords(x.kwargs, before; info)
     # A distribution HOF owns these kwargs at trace time. Explicit `nothing`
     # is equivalent to omission and must disappear before generic symbol/type
     # resolution; present bounds remain on the canonical call so `autotype`
@@ -196,7 +197,7 @@ _forward_call_kwargs(
         for (key, value) in pairs(x.kwargs)
         if !(key in optional && _is_compile_time_nothing(value))
     ]...)
-    forward!(kept; info)
+    _forward_keywords(kept, before; info)
 end
 # A sampling family or public combinator refuses a keyword it does not take:
 # dropping it changed the model without a word (`y ~ normal(mu, s; uper = hi)` lost
@@ -575,25 +576,29 @@ _family_values_tokenized(args) = map(args) do a
 end
 _forward_call_args(x::CanonicalExpr, resolved_head::StanExpr2{<:types.func}; info) = begin
     spec = _distribution_hof(_family_function(resolved_head))
-    isnothing(spec) && return forward!(x.args; info)
+    isnothing(spec) && return _forward_in_order(x; info)
     i = spec.family_arg
     fam = i <= length(x.args) ? x.args[i] : nothing
     called = _is_canonical_expr(fam) ? _family_value_token(_forward_head(head(fam), info)) : nothing
     # A bare family name resolves as a call head does (`_forward_family_slot`),
     # so neither a same-named value nor the parameter being sampled captures it:
     # `beta ~ restricted(beta, 2, 2; …)` (snag `parameter-named-c73ee917`).
-    isnothing(called) && return _family_values_tokenized(map(enumerate(x.args)) do (j, a)
-        j == i && a isa Union{Symbol,GlobalRef} ? _forward_family_slot(a, info) : forward!(a; info)
-    end)
+    traced = Any[]
+    trace_next!(f) = push!(traced, _trace_after!(f, (_, v, changes) -> _held_before(v, changes; info), traced; info))
+    if isnothing(called)
+        for (j, a) in enumerate(x.args)
+            trace_next!(() -> j == i && a isa Union{Symbol,GlobalRef} ? _forward_family_slot(a, info) : forward!(a; info))
+        end
+        return _family_values_tokenized(Tuple(traced))
+    end
     isempty(fam.kwargs) || error(
         "$(spec.name): the family call `$(nameof(type(called).info.value))(...)` takes " *
         "only positional arguments; keyword argument(s) " *
         "`$(join(keys(fam.kwargs), ", "))` belong on `$(spec.name)` itself"
     )
-    before = forward!(x.args[1:i-1]; info)
-    inner = forward!(fam.args; info)
-    after = forward!(x.args[i+1:end]; info)
-    _family_values_tokenized((before..., called, after..., inner...))
+    foreach(a -> trace_next!(() -> forward!(a; info)), (x.args[1:i-1]..., fam.args..., x.args[i+1:end]...))
+    n = length(fam.args)
+    _family_values_tokenized((traced[1:i-1]..., called, traced[i+n:end]..., traced[i:i+n-1]...))
 end
 # The implementation call a bounded combinator lowers to: optional bounds select
 # the lower/upper/two-sided variant and become positional, `interval_censored`

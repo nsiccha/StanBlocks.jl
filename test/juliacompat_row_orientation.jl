@@ -167,6 +167,14 @@ end
                 out[2] = 3.0 * x'
                 out
             end
+            # The same without a declared result, and one that hands on an array it is given.
+            jp_listed(x::vector[k]) = begin
+                out::row_vector[2, k]
+                out[1] = x'
+                out[2] = 3.0 * x'
+                out
+            end
+            jp_same_rows(a) = begin a end
             jp_untyped(x::vector[k])::real = begin M = jp_square(x); sum(jp_double(M[1]) .* M[2]) end
             jp_updated(x::vector[k])::real = begin M = jp_square(x); jp_add(M[1], M[2]) * x end
             jp_branch(x::vector[k])::real = begin M = jp_square(x); jp_pick(M, 2) * x + 100.0 * (jp_pick(M, 1) * x) end
@@ -177,6 +185,11 @@ end
             jp_array_local(x::vector[k])::real = begin out = jp_rows(x); r = out[2]; r * x end
             jp_array_loop(x::vector[k])::real = begin s = 0.0; for r in jp_rows(x); s += r * x; end; s end
             jp_array_direct(x::vector[k])::real = begin jp_rows(x)[2] * x end
+            jp_listed_entry(x::vector[k])::real = begin out = jp_listed(x); out[2] * x end
+            jp_listed_direct(x::vector[k])::real = begin jp_listed(x)[2] * x end
+            jp_listed_sum(x::vector[k])::real = begin r = x'; sum(jp_listed(x)[2] .* r) end
+            jp_listed_loop(x::vector[k])::real = begin s = 0.0; for r in jp_listed(x); s += r * x; end; s end
+            jp_listed_passed(x::vector[k])::real = begin r = x'; sum(jp_same_rows(jp_listed(x))[2] .* r) end
             jp_closure(x::vector[k])::real = begin M = jp_square(x); g = x -> x[2] * M[1]'; g(M) end
             jp_closure_result(x::vector[k])::real = begin y = 1.0 * x; g = x -> x[2] * y; g(jp_square(x)) end
             jp_matrices(x::vector[k])::real = begin
@@ -191,7 +204,8 @@ end
     end)
     # The value for `x = [1, 2]`, where `jp_square(x)` is `[1 2; 3 4]`.
     rowpath_values = (jp_untyped=22.0, jp_updated=16.0, jp_branch=1511.0, jp_through=32.0, jp_column=10.0,
-        jp_array_entry=15.0, jp_array_local=15.0, jp_array_loop=20.0, jp_array_direct=15.0, jp_closure=11.0,
+        jp_array_entry=15.0, jp_array_local=15.0, jp_array_loop=20.0, jp_array_direct=15.0,
+        jp_listed_entry=15.0, jp_listed_direct=15.0, jp_listed_sum=15.0, jp_listed_loop=20.0, jp_listed_passed=15.0, jp_closure=11.0,
         jp_closure_result=11.0, jp_matrices=60.0, jp_copy=516.0)
     # The generated quantity `v_f = f(x)` of each function `f` of `mod`, from compiled Stan.
     function rowpath_stan(mod, fs, x)
@@ -221,6 +235,8 @@ end
     @test call(:jp_double, x) == [2.0, 4.0]
     @test call(:jp_rows, x) == [[1.0, 2.0], [3.0, 6.0]]
     @test call(:jp_rows, x) isa Vector{Vector{Float64}}
+    @test call(:jp_listed, x) == [[1.0, 2.0], [3.0, 6.0]]
+    @test call(:jp_listed, x) isa Vector{Vector{Float64}}
     # Stan gives the same.
     in_stan = rowpath_stan(rowpaths, keys(rowpath_values), x)
     @testset "$f in Stan" for (f, value) in pairs(rowpath_values)

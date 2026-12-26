@@ -160,6 +160,20 @@ struct SubModel#{P,N,L}
     locals#::L
 end
 
+# A change that a statement makes to the variable `name`: a new value where `index` is `nothing`,
+# else a write at that index. `replaced`: the entry there gets a new value (`a[1] = v`). Otherwise
+# its content is written (`a[1] .= v`), which who holds the entry sees too. `certain`: it is made
+# wherever a later statement runs, so it is in no branch or loop that has ended. `handed`: a
+# function `f!` assigned its argument there, which is meant for the variable it was called with.
+# `old`: it is a write into the array that the variable had before it got a new one.
+struct _Change
+    name::Symbol
+    index::Any
+    replaced::Bool
+    certain::Bool
+    handed::Bool
+    old::Bool
+end
 # All mutable compiler scratch belongs to one explicit transpilation. Keeping it
 # on the model / UDF `info` graph makes nested tracing and re-entrancy visible in
 # the call graph; no state is inherited implicitly from the current Julia Task.
@@ -232,8 +246,18 @@ mutable struct TraceContext
     # its default size names (`y_n`) was given (tracing.jl `_name_sizes!`).
     taken_names::Set{Symbol}
     size_names::Dict{Symbol,Dict{Symbol,Symbol}}
+    # What the traced statements change, in the order in which they run (`_Change`).
+    changes::Vector{_Change}
+    # The variables that hold an array from before such a change (forward.jl `_hold_array`): the
+    # name and the index it had, and whether another array is there for certain now.
+    held_arrays::Dict{Symbol,Tuple{Symbol,Tuple,Bool}}
+    # The variables, or the entries `a[i]`, that the body being traced has as arguments that it
+    # assigns, each as the array's name and the index.
+    assigned_arguments::Vector{Any}
+    # The call that is the whole value of the `return` being traced (forward.jl `_forward_return!`).
+    returned_call::Any
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}())
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing)
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value

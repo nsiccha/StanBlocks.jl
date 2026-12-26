@@ -8,6 +8,9 @@ only (todo 12ur3y7).
 Julia evaluates what a loop goes through once, before the loop. The emitted Stan reads an
 entry of it in every round, so it saw what the body had changed (todo 1s4msap).
 
+The write into a static vector gives the variable a new value, so a loop over a static vector
+that writes into it went on through the old one in Julia (todo 05f4x2r).
+
 `f.(r)` and `jbroadcasted(f, r)` went through the first entry of a row vector only, because
 they took its length from the first dimension (todo 0p3gu8j).
 """
@@ -15,11 +18,13 @@ they took its length from the first dimension (todo 0p3gu8j).
     using StanBlocks
     import StanBlocks.stan: @deffun, instantiate, stan_model
     import BridgeStan
+    using StanBlocks.StaticArrays: SVector
     const X = [1.0, 2.0, 4.0]
     @deffun @juliacompat begin
         lr_pair(x::vector[k]) = begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; a end
         lr_same(x) = begin x end
         @inline lr_same_inline(x) = begin x end
+        lr_table(x::vector[k]) = begin M::matrix[2, k]; M[1] = x'; M[2] = 2.0 * x'; M end
         lr_mats(x::vector[k]) = begin a::matrix[2, k, k]; a[1] = x * x'; a[2] = 2.0 * x * x'; a end
     end
     # Each body with its value for `X`. `a` holds `x` and `2x`, or `x * x'` and `2 * x * x'`.
@@ -78,6 +83,14 @@ they took its length from the first dimension (todo 0p3gu8j).
         returned = (7.0, :(v = 1.0 * x; for e in lr_same(v); v[2] = 9.0; s += e; end)),
         # Julia sees what is written into an array by index.
         written_entry = (14.0, :(a::vector[2, k] = lr_pair(x); for m in a[1]; a[1, 2] = 9.0; s += m; end)),
+        written_vector = (14.0, :(v = 1.0 * x; for e in v; v[2] = 9.0; s += e; end)),
+        written_numbered = (31.0, :(v = 1.0 * x; for (i, e) in enumerate(v); v[2] = 9.0; s += i * e; end)),
+        written_zipped = (35.0, :(v = 1.0 * x; for (d, e) in zip(x, v); v[2] = 9.0; s += d * e; end)),
+        written_both = (23.0, :(v = 1.0 * x; w = 1.0 * x; for (d, e) in zip(v, w); v[2] = 9.0; w[3] = 1.0; s += d * e; end)),
+        written_first = (28.0, :(v = 1.0 * x; for e in v, j in 1:2; v[2] = 9.0; s += e; end)),
+        written_inner = (28.0, :(v = 1.0 * x; for j in 1:2, e in v; v[2] = 9.0 * j; s += e; end; s -= 9.0)),
+        written_later = (84.0, :(v = 1.0 * x; for e in v; v[1] = 9.0; for d in v; v[2] = 1.0; s += d * e; end; end)),
+        written_by_name = (14.0, :(a::vector[2, k] = lr_pair(x); j = 1; for e in a[j]; a[1, 2] = 9.0; s += e; end)),
         # A row of a matrix is a copy, also in an array of matrices.
         written_numbers = (7.0, :(a::real[2, k] = rep_array(0.0, 2, k); for i in 1:3; a[1, i] = x[i]; end; for m in a[1]; a[1, 2] = 9.0; s += m; end)),
         written_index = (7.0, :(a::vector[2, k] = lr_pair(x); idx::int[2]; idx[1] = 1; idx[2] = 2; for m in a[idx[1]]; idx[1] = 2; s += m; end)),
@@ -96,6 +109,36 @@ they took its length from the first dimension (todo 0p3gu8j).
         assigned_in_tuple = (14.0, :(w = 0.0; for e in x; (e, w) = (2.0 * e, 1.0); s += e; end)),
         written_part = (5.0, :(a::matrix[2, k, k] = lr_mats(x); for m in a[1, 1]; a[1, 1, 2] = 1.0; s += m; end; s -= 2.0)),
         written = (10.0, :(a::vector[2, k] = lr_pair(x); for e in a; a[2, 1] = 9.0; s += e[1]; end)),
+        # A new vector in the place of the entry is another one: the loop goes on through the old one.
+        stored_entry = (7.0, :(a::vector[2, k] = lr_pair(x); for m in a[1]; a[1] = 3.0 * x; s += m; end)),
+        stored_by_name = (7.0, :(a::vector[2, k] = lr_pair(x); j = 1; for m in a[j]; a[1] = 3.0 * x; s += m; end)),
+        stored_update = (7.0, :(a::vector[2, k] = lr_pair(x); for m in a[1]; a[1] += x; s += m; end)),
+        stored_numbered = (17.0, :(a::vector[2, k] = lr_pair(x); for (i, m) in enumerate(a[1]); a[1] = 3.0 * x; s += i * m; end)),
+        stored_matrix = (49.0, :(a::matrix[2, k, k] = lr_mats(x); for m in a[1]; a[1] = 3.0 * x * x'; s += m; end)),
+        filled_entry = (19.0, :(a::vector[2, k] = lr_pair(x); for m in a[1]; a[1] .= 3.0 * x; s += m; end)),
+        stored_other = (14.0, :(a::vector[2, k] = lr_pair(x); for m in a[1]; a[2] = 3.0 * x; a[1, 2] = 9.0; s += m; end)),
+        stored_later = (6.0, :(a::vector[2, k] = lr_pair(x); for e in a; a[2] = 5.0 * x; s += e[1]; end)),
+        # The index tells that the body stores and writes another entry.
+        stored_before = (7.0, :(a::vector[2, k] = lr_pair(x); i = 2; for m in a[i - 1]; a[i] = m * x; a[i, 1] = 2.0; s += m; end)),
+        stored_after = (14.0, :(a::vector[2, k] = lr_pair(x); for i in 1:1, m in a[i + 1]; a[i] = m * x; a[i, 1] = 2.0; s += m; end)),
+        # A loop over a matrix goes through its numbers, column by column.
+        numbers = (112.0, :(M = lr_table(x); for m in M; s = 2.0 * s + m; end)),
+        numbers_computed = (49.0, :(for m in x * x'; s += m; end)),
+        numbers_computed_numbered = (329.0, :(for (i, m) in enumerate(x * x'); s += i * m; end)),
+        numbers_computed_collected = (98.0, :(s += sum([2.0 * m for m in x * x']))),
+        numbers_transposed = (95.0, :(M = lr_table(x); i = 0; for m in (M')'; i += 1; s += i * m; end)),
+        numbers_written = (28.0, :(M = lr_table(x); for m in M; M[1, 3] = 11.0; s += m; end)),
+        numbers_numbered = (95.0, :(M = lr_table(x); for (i, m) in enumerate(M); s += i * m; end)),
+        numbers_zipped = (57.0, :(M = lr_table(x); v = append_row(x, x); for (d, m) in zip(v, M); s += d * m; end)),
+        numbers_joint = (19.0, :(M = lr_table(x); for m in M, i in 1:2; s += i * m; if s > 17.0; break; end; end)),
+        numbers_entry = (112.0, :(a::matrix[2, 2, k]; a[1] = lr_table(x); a[2] = 2.0 * a[1]; for m in a[1]; s = 2.0 * s + m; end)),
+        numbers_entry_written = (21.0, :(a::matrix[2, 2, k]; a[1] = lr_table(x); a[2] = 2.0 * a[1]; for m in a[1]; a[1, 2, 3] = 9.0; s += m; end)),
+        numbers_of_array = (112.0, :(a::real[2, k]; for i in 1:2, j in 1:3; a[i, j] = i * x[j]; end; for m in a; s = 2.0 * s + m; end)),
+        numbers_of_integers = (37.0, :(a::int[2, 2]; a[1, 1] = 1; a[2, 1] = 3; a[1, 2] = 5; a[2, 2] = 7; for m in a; s = 2.0 * s + m; end)),
+        numbers_table = (1704.0, :(M = lr_table(x); t = [2.0 * m for m in M]; s = 100.0 * t[2, 3] + 10.0 * t[1, 2] + t[1, 3] + 2.0 * t[2, 2] + 20.0 * rows(t))),
+        numbers_table_numbered = (42.0, :(M = lr_table(x); t = [i + m for (i, m) in enumerate(M)]; s = sum(t))),
+        numbers_table_position = (354.0, :(M = lr_table(x); t = [1.0 * i for (i, m) in enumerate(M)]; s = 100.0 * t[1, 2] + 10.0 * t[1, 3] + 2.0 * t[2, 1])),
+        table_in_order = (123456.0, :(n = 0.0; next = z -> (n += 1.0; n); t = [next(i) for i in 1:2, j in 1:3]; for j in 1:3, i in 1:2; s = 10.0 * s + t[i, j]; end)),
         size_only = (14.0, :(v = 1.0 * x; for i in 1:num_elements(v); v[i] = 2.0 * v[i]; s += v[i]; end)),
     )
     # `r` is the row `[3, 4, 5]`, and a row times the column `x` is their outer product.
@@ -163,6 +206,7 @@ end
     calls = [:($(Symbol(:lr_joint_, name))(x)) for name in keys(L.JOINT)]
     @testset "$name" for (name, (want, _), stan) in zip(keys(L.JOINT), L.JOINT, L.values_of(calls))
         @test getproperty(L, Symbol(:lr_joint_, name))(L.X) ≈ want
+        @test getproperty(L, Symbol(:lr_joint_, name))(L.SVector(L.X...)) ≈ want
         @test stan ≈ want
     end
     @test_throws "the loop body assigns its loop variable `i`" L.values_of([:(lr_last_variable(x))])
@@ -174,13 +218,27 @@ end
     calls = [:($(Symbol(:lr_source_, name))(x)) for name in keys(L.SOURCES)]
     @testset "$name" for (name, (want, _), stan) in zip(keys(L.SOURCES), L.SOURCES, L.values_of(calls))
         @test getproperty(L, Symbol(:lr_source_, name))(L.X) ≈ want
+        # `lr_first!` of a static vector is an error in Julia.
+        name === :called || @test getproperty(L, Symbol(:lr_source_, name))(L.SVector(L.X...)) ≈ want
         @test stan ≈ want
     end
     @test L.values_of([:(lr_inlined(x)), :(lr_uses_default(x)), :(lr_default_source(x)), :(lr_written_by_call(x)), :(lr_count_rng(x))]) ≈ [14.0, 3.0, 7.0, 14.0, 0.0]
+    # Both a new vector in the place of the entry and a write into it: no variable stands for that.
+    Core.eval(L, :(@deffun @juliacompat lr_mixed(x::vector[k])::real = begin a::vector[2, k] = lr_pair(x); s = 0.0; for m in a[1]; a[1, 2] = 9.0; a[1] = 3.0 * x; s += m; end; s end))
+    @test L.lr_mixed(L.X) ≈ 14.0
+    @test_throws "Give the loop a variable of its own" L.lr_mixed(L.SVector(L.X...))
+    @test_throws "`a` is read before a call or in a loop" L.values_of([:(lr_mixed(x))])
+    # A computed matrix is computed once, before the loop.
+    Core.eval(L, :(@deffun lr_product(x::vector[k])::real = begin s = 0.0; for m in x * x'; s += m; end; s end))
+    product = Core.eval(L, :(@slic (; K=3, obs=0.2) begin x::vector[K] ~ normal(0.0, 1.0); obs ~ normal(x[1], 1.0); v = lr_product(x) end))
+    @test count("(x * (x'))", stan_code(product)) == 1
     draws = L.values_of([:(lr_draw_rng(x)), :(lr_zipped_rng(x)), :(lr_collected_rng(x)), :(lr_squared_rng(x)), :(lr_numbered_rng(x)), :(lr_table_rng(x))])
     @test draws[1] < 100.0
     @test draws[2] < 100.0
     @test draws[3:6] ≈ [0.0, 0.0, 2.0, 1.0]
+    # A comprehension with a matrix and another generator would have three dimensions.
+    Core.eval(L, :(@deffun lr_three_dimensions(x::vector[k])::real = begin t = [m * i for m in lr_table(x), i in 1:2]; t[1, 1] end))
+    @test_throws "Go through its rows and columns instead" L.values_of([:(lr_three_dimensions(x))])
     # Where nothing changes, no variable is added.
     model = Core.eval(L, :(@slic (; K=3, obs=0.2) begin x::vector[K] ~ normal(0.0, 1.0); obs ~ normal(lr_ordinary(x), 1.0) end))
     code = Base.invokelatest(StanBlocks.stan.stan_code, L.stan_model(model))
@@ -192,6 +250,7 @@ end
     calls = [:($(Symbol(:lr_row_, name))(x)) for name in keys(L.ROWS)]
     @testset "$name" for (name, (want, _), stan) in zip(keys(L.ROWS), L.ROWS, L.values_of(calls))
         @test getproperty(L, Symbol(:lr_row_, name))(L.X) ≈ want
+        @test getproperty(L, Symbol(:lr_row_, name))(L.SVector(L.X...)) ≈ want
         @test stan ≈ want
     end
 end

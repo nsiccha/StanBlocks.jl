@@ -705,6 +705,8 @@ _prepare_model_body(x::SlicModel, info) = begin
     _check_declared_brackets(raw_body)
     raw_body = isempty(missing_vars) ? raw_body : _expand_missing_stmts(raw_body, missing_vars; info)
     raw_body = isempty(series) ? raw_body : _missing_series_prelude(raw_body, series; info)
+    mentioned = _syntax_names(_without_closures(raw_body))
+    raw_body = _outer_targets(raw_body, Set{Symbol}(n for n in keys(data(x)) if n in mentioned))
     body = canonical(raw_body)
     _reject_model_control_flow(body)
     info, body
@@ -1031,7 +1033,7 @@ _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = beg
                 pending = get(meta(info), :_pending_rebinds, nothing)
                 pending === nothing || delete!(pending, x)
             end
-            return value
+            return _with_later_values(value; info)
         end
     end
     if !callee

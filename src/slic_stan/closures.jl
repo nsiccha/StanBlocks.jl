@@ -66,6 +66,56 @@ _closure_scope_captures(body, bound; info) = begin
     captures
 end
 
+# The names that a closure assigns outside itself (`outer(w) = v`, functions.jl `_outer_targets`).
+# A closure in it can also assign the names of this one.
+_outer_names(body, arguments=()) = begin
+    own = Set{Symbol}(arguments)
+    _collect_locals!(body, own)
+    filter!(n -> !(n in own), _outer_names!(Set{Any}(), body))
+end
+# The names that a closure's body assigns or writes into and doesn't bind itself.
+_changes_outside(body, arguments) = begin
+    own = Set{Symbol}(arguments)
+    _collect_locals!(body, own)
+    acc = _changed_names!(_no_changes(), body)
+    setdiff!(union!(acc.assigned, acc.written), own)
+end
+# Those of them that it writes into.
+_written_outside(body, arguments) = begin
+    own = Set{Symbol}(arguments)
+    _collect_locals!(body, own)
+    setdiff!(_changed_names!(_no_changes(), body).written, own)
+end
+_outer_names!(names, x) = names
+_outer_names!(names, x::Expr) = begin
+    x.head === :outer && return push!(names, only(x.args))
+    foreach(a -> _outer_names!(names, a), x.args)
+    names
+end
+# Where the closure is called, `outer(w)` stands as the variable that the closure captured. A
+# Stan function that receives the closure has only the value of it, as a parameter.
+_outer_assignments(x; info) = x
+_outer_assignments(x::Expr; info) = begin
+    x.head === :-> && return x
+    if x.head === :(::) && Meta.isexpr(x.args[1], :outer)
+        # A declaration without a value, `w::vector[k]`, gives `w` a new array.
+        own = _inline_local_name(:new, _next_inline_id(info))
+        return Expr(:block, Expr(:(::), own, x.args[2]), Expr(:(=), _outer_assignments(x.args[1]; info), own))
+    end
+    x.head === :outer || return Expr(x.head, map(a -> _outer_assignments(a; info), x.args)...)
+    v = only(x.args)
+    name = v isa StanExpr ? expr(v) : v
+    v isa StanExpr || (v = v in keys(info) ? info[v] : missing)
+    v isa StanExpr && name isa Symbol && !_is_captured(v) || _outer_refusal(name, _ONLY_WHERE_DEFINED)
+    _is_model_decl_scope(info) && !_is_inline_local_name(name) &&
+        _outer_refusal(name, "A variable of a model gets its value only once")
+    something(_variable_key(v; info), name)
+end
+const _ONLY_WHERE_DEFINED = "Stan can only do that where the closure is called in the function that defines it"
+_outer_refusal(name, why) = error(
+    "A closure assigns `$name`, which is a variable of the function or model around it. $why. Use another name in the ",
+    "closure if it is meant to be a variable of its own, or give the new value back as the closure's result.")
+
 # In the body of an inlined function an argument stands as its value (`_subst_syms`). A closure
 # there takes that value as a capture, as it takes a variable of that name, so a function that
 # receives the closure gets it. Literals, functions and type tokens need no parameter.
@@ -98,9 +148,12 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
         "closure: lambda body must be an Expr (a `:block`), got `$(typeof(body))`. Make sure `canonical(::Expr)` is preserving `:->` args raw."
     )
     arg_names, vararg_name = _parse_lambda_lhs(lhs)
+    body = _copy_assigned_args(body, arg_names)
 
     bound = Set{Symbol}(arg_names)
     vararg_name !== nothing && push!(bound, vararg_name)
+    # A variable that the function assigns only after the closure (`_with_later_values`).
+    later = Symbol[n for n in _outer_names(body, bound) if n isa Symbol && !(n in keys(info))]
     captures = _closure_scope_captures(body, bound; info)
     body = _capture_spliced!(captures, body, bound)
 
@@ -114,6 +167,7 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
         kwargs     = (),
         source     = source,
         id         = id,
+        later      = later,
         # Snapshot the model's module so the lifted-closure `fundef` path
         # (phase 2-deeper, used when a closure flows directly to a Stan
         # builtin like `ode_rk45`) can resolve user-module names while
@@ -175,6 +229,50 @@ _map_captures(g, f::StanExpr2{<:types.closure}) = begin
 end
 _map_capture(g, name, v) = always_inline(v) ? anon_expr(name, v) : g(_capture_id(name, v), v)
 _map_capture(g, name, f::StanExpr2{<:types.closure}) = _map_captures(g, f)
+
+# `g = v -> begin out = 2.0 * v; out end; out = g(x)`: in Julia `g` assigns the function's `out`,
+# which has no value yet where `g` is written. Until it gets one, only `g` can read what it
+# assigns, so a call before that has a variable of its own (`_own_later_names`). Where the
+# function's code reads `g` afterwards, `g` captures `out` as any other variable. A function
+# that receives `g` has no such variable.
+_with_later_values(f; info) = f
+_with_later_values(f::StanExpr2{<:types.closure}; info) = begin
+    cl = type(f).info.value
+    later = get(cl, :later, Symbol[])
+    found = filter(in(keys(info)), later)
+    captured = [name => _with_later_values(v; info) for (name, v) in pairs(cl.captures)]
+    isempty(found) && all(((name, v),) -> v === cl.captures[name], captured) && return f
+    captures = OrderedDict{Symbol,Any}(captured)
+    foreach(n -> captures[n] = info[n], found)
+    _closure_stan_expr(merge(cl, (; captures, later=setdiff(later, found))))
+end
+# Whether a body can read `name` before it assigns or declares it.
+_reads_first(body, name) = begin
+    for s in _block_statements(body)
+        s isa LineNumberNode && continue
+        Meta.isexpr(s, :(::), 2) && s.args[1] === name && return false
+        any(b -> _reads_first(b, name), _closure_bodies!([], s, name)) && return true
+        use = _liveness(canonical(_without_closures(s)), name)
+        use === :none || return use === :read
+    end
+    false
+end
+# The closures in a statement that can read `name`, each with `outer(name)` as the plain name.
+_closure_bodies!(found, x, name) = found
+_closure_bodies!(found, x::Expr, name) = begin
+    x.head in (:quote, :inert) && return found
+    if x.head === :->
+        name in _syntax_names(x.args[1]) || push!(found, _own_later_names(x.args[2], (name,)))
+    else
+        foreach(a -> _closure_bodies!(found, a, name), x.args)
+    end
+    found
+end
+_without_closures(x) = x
+_without_closures(x::Expr) = x.head === :-> ? 0 : Expr(x.head, map(_without_closures, x.args)...)
+_own_later_names(x, later) = x
+_own_later_names(x::Expr, later) = isempty(later) || x.head === :-> ? x :
+    x.head === :outer && only(x.args) in later ? only(x.args) : Expr(x.head, map(a -> _own_later_names(a, later), x.args)...)
 
 # The closures among a definition's arguments, in order, a vararg pack's included.
 _closure_arguments!(acc, x) = acc
@@ -360,7 +458,10 @@ _fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:typ
     _attach_trace_context!(info, context)
     info[:__mod__] = cl.mod
 
-    body_with_return = ensure_xreturn(cl.body)
+    body = _own_later_names(cl.body, get(cl, :later, ()))
+    foreach(n -> _outer_refusal(n, "Stan can't do that in a closure that a function such as a solver calls"),
+        _changes_outside(body, cl.arg_names))
+    body_with_return = ensure_xreturn(body)
     body_block = forward!(canonical(body_with_return); info)
     rv_type = type(info[RV_NAME])
 

@@ -168,3 +168,57 @@ end
     @test occursin("// Scales `values::vector[dims(values)[1]]` (length `n::int`) by `k::real`.\n", documented)
     @test stanc_compiles(Documented.model)
 end
+
+# `(a, b)` as an argument stopped with a MethodError of an internal function (todo 16bzriu).
+@testitem "slic: an argument that takes a tuple apart is refused with what to write instead" tags=[:slic, :deffun, :bridgestan] begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun, instantiate, stan_model
+    import BridgeStan
+    refusal(definition) = try
+        macroexpand(@__MODULE__, definition)
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+    for definition in (
+            :(@deffun @juliacompat apart((a, b)) = begin sum(a) * b end), :(@deffun apart((a, b))::real = begin sum(a) * b end),
+            :(@deffun @inline apart(x, (a, b)) = begin sum(a) * b end), :(@deffun apart((a, b) = (1.0, 2.0)) = begin a * b end),
+            :(@deffun @juliacompat apart((a::vector[n], b::real)) = begin sum(a) * b end))
+        @test occursin("@deffun `apart`: the argument", refusal(definition))
+        @test occursin("read its entries in the body: `a = t[1]; b = t[2]`", refusal(definition))
+    end
+    @test occursin("body: `a = t.a; b = t.b`", refusal(:(@deffun @juliacompat apart((; a, b::real)) = begin sum(a) * b end)))
+    @test occursin("body: `a = t[1]; b = t[2:end]`", refusal(:(@deffun @juliacompat apart((a, b...)) = begin sum(a) * b end)))
+    # What the message says to write.
+    @deffun @juliacompat apart(t) = begin a = t[1]; b = t[2]; sum(a) * b end
+    @test apart(([1.0, 2.0], 3.0)) == 9.0
+    p = instantiate(stan_model(@slic (; K=2, obs=0.2) begin
+        x::vector[K] ~ normal(0.0, 1.0)
+        obs ~ normal(x[1], 1.0)
+        v = apart((x, 3.0))
+    end))
+    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+    draw = BridgeStan.param_constrain(p.model, [1.0, 2.0]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
+    @test only(draw[names .== "v"]) == 9.0
+end
+
+# The Julia method is kept under its argument types, which can be written as an expression.
+@testitem "slic: a @juliacompat function takes an argument type that is an expression" tags=[:slic, :deffun, :regression] begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun
+    module Things
+        struct Thing end
+    end
+    @deffun @juliacompat begin
+        typed_function(f::typeof(sin), a::real)::real = begin f(a) end
+        typed_thing(t::Things.Thing, a::real)::real = begin 2.0 * a end
+        typed_module(f::Base.Function, a::real)::real = begin f(a) end
+        typed_union(t::Union{Nothing,Int}, a::real)::real = begin 3.0 * a end
+        typed_type(t::Type{Float64}, a::real)::real = begin 4.0 * a end
+    end
+    @test typed_function(sin, 1.0) == sin(1.0)
+    @test typed_thing(Things.Thing(), 1.0) == 2.0
+    @test typed_module(cos, 1.0) == cos(1.0)
+    @test typed_union(nothing, 1.0) == 3.0
+    @test typed_type(Float64, 1.0) == 4.0
+end

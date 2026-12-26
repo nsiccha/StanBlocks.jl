@@ -266,7 +266,17 @@ function _fundef_by_head end
 _head_types(@nospecialize(H)) = H isa Union ? Base.uniontypes(H) : Any[H]
 tracetype(x::CanonicalExpr) = tracetype_by_head(getfield(x, :head), x)
 tracetype_by_head(_, x::CanonicalExpr) = StanType(types.anything)
-_tracetype(x::CanonicalExpr, context) = _tracetype_by_head(getfield(x, :head), x, context)
+_tracetype(x::CanonicalExpr, context) = begin
+    seen = _noted_changes(context)
+    try
+        _tracetype_by_head(getfield(x, :head), x, context)
+    finally
+        _forget_changes!(context, seen)
+    end
+end
+# The statements of a function that is called change nothing of the caller's (`_Change`).
+_noted_changes(context) = context === nothing ? 0 : length(context.changes)
+_forget_changes!(context, seen) = context === nothing ? nothing : resize!(context.changes, seen)
 _tracetype_by_head(_, x::CanonicalExpr, context) = tracetype(x)
 
 """
@@ -988,6 +998,9 @@ end
         _julia_called(scope, f, args, kwargs)
     end
 end
+# The same call in the recorded source. ReactiveKernels takes the type of its result from here,
+# and the value from the source that `StanBlocksReactiveKernelsExt` gives.
+@inline _julia_source_call(tag::Val, scope::_JuliaRowScope, args::Vararg{Any,N}) where {N} = _julia_held_call(tag, scope, args...)
 # The same for a callee that is a value. ReactiveKernels reads the compiled code of a function
 # with keywords, where it translates no branch, so the questions stand in functions whose
 # source `StanBlocksReactiveKernelsExt` gives.
@@ -1021,7 +1034,8 @@ _julia_held_kind(@nospecialize(f), @nospecialize(types)) = begin
     needs = choice isa DataType && choice <: _JuliaChosen ? choice.parameters[3] : :unknown
     needs === :held || return needs === :row ? :row : :plain
     held = Core.Compiler.return_type(_julia_held, Tuple{typeof(f),types...})
-    held === Core.Compiler.return_type(f, Tuple{types...}) ? :plain : held <: _JuliaRow ? :row : :unsure
+    held === Core.Compiler.return_type(f, Tuple{types...}) ? :plain : held <: _JuliaRow ? :row :
+        held <: AbstractArray{<:_JuliaRow} ? :rows : :unsure
 end
 const _JULIA_HELD_UNSURE = "the result of a function called here holds row vectors, " *
     "and its type is not declared; declare it"
@@ -1407,10 +1421,25 @@ const _JULIA_SOURCE_REFUSED = "an array of more than four dimensions is indexed 
 # round begins. A list made of a row is a vector, as in Stan.
 _julia_loop_entries(x) = x
 _julia_loop_entries(x::LinearAlgebra.AdjOrTransAbsVec) = Base.vec(x)
-_julia_loop_entries(x::AbstractArray{<:Number,3}) = (x[i, :, :] for i in axes(x, 1))
-_julia_loop_entries(x::AbstractArray{<:Number,4}) = (x[i, :, :, :] for i in axes(x, 1))
-_julia_loop_entries(x::AbstractArray{<:AbstractArray,2}) = (x[i, :] for i in axes(x, 1))
-_julia_loop_entries(x::AbstractArray{<:AbstractArray,3}) = (x[i, :, :] for i in axes(x, 1))
+const _JuliaEntryArray = Union{AbstractArray{<:Number,3},AbstractArray{<:Number,4},
+    AbstractArray{<:AbstractArray,2},AbstractArray{<:AbstractArray,3}}
+_julia_loop_entries(x::_JuliaEntryArray) = (_julia_loop_entry(x, i) for i in axes(x, 1))
+_julia_loop_entry(x, i) = x[i]
+_julia_loop_entry(x::_JuliaEntryArray, i) = x[i, ntuple(_ -> Colon(), Val(ndims(x) - 1))...]
+# The same where the body writes into `x`. A write gives a static array a new value, which
+# `x` does not have, so each round reads its entry from the variable (`now`), or from the
+# entry `now[I...]` of an array of static vectors, where `x` is `now[I...]` before the loop.
+_julia_rounds(x, I...) = ((x, i, I) for i in eachindex(x))
+_julia_rounds(x::_JuliaEntryArray, I...) = ((x, i, I) for i in axes(x, 1))
+_julia_round((x, i, I), now) = _julia_loop_entry(x, i)
+_julia_round((_, i, _)::Tuple{Any,Any,Tuple{}}, now) = _julia_loop_entry(now, i)
+_julia_round((_, i, I)::Tuple{Union{StaticArrays.SArray,LinearAlgebra.AdjOrTrans{<:Any,<:StaticArrays.SArray}},Any,Tuple{Integer,Vararg{Integer}}},
+    now::AbstractArray{<:AbstractArray}) = _julia_loop_entry(now[I...], i)
+# A static entry has no memory of its own, which the loop could go on through.
+const _LOOP_MIXED = "a loop goes through the entry `a[i]` of an array of vectors, and its body both stores " *
+    "a new vector in an entry and writes into one, and both can be `a[i]`. Give the loop a variable of its own: `v = a[i]`, then `for m in v`"
+_julia_unmixed(x) = x
+_julia_unmixed(x::Union{StaticArrays.SArray,LinearAlgebra.AdjOrTrans{<:Any,<:StaticArrays.SArray}}) = throw(ArgumentError(_LOOP_MIXED))
 # The copy an assignment makes in Stan (`_deffun_julia_source_copies`). The vectors in an
 # array are not copied themselves: ReactiveKernels refuses more bodies then.
 _julia_source_copy(x) = x
@@ -1469,6 +1498,9 @@ _julia_source_entries(kind::Val, x, gives...) =
 _julia_source_loops(K, T, gives) = !(T <: Union{Number,AbstractVector}) &&
     (K <: Union{Val{:array},Val{:numbers},Val{:unsure}} || T <: AbstractArray && ndims(T) > 2 ||
         any(_julia_source_gives_array, gives))
+# How many rounds a loop over the entry `x` of such an array has.
+_julia_source_rounds(x::AbstractVector) = length(x)
+_julia_source_rounds(x) = throw(ArgumentError(_JULIA_SOURCE_LOOP))
 # The dimensions of an array the recorded source can have allocated, also in a tuple. The
 # index that reads it from there counts as one more, which a named tuple can have as well.
 _julia_source_dims(T) = 0
@@ -2223,11 +2255,12 @@ _deffun_julia_own_entries(value::AbstractArray{<:_JuliaCompound}, others::Vararg
     _deffun_julia_owned_copy(value)
 _deffun_julia_own_entries(value::Union{Tuple,NamedTuple}, others::Vararg{Any,N}) where {N} =
     _deffun_julia_own_parts(_deffun_julia_own_entries, value, others...)
-# `a[i]` as what a loop goes through: the entry of an array of arrays is the array's own.
+# `a[i]` as what a loop goes through: the entry of an array of arrays, or of a tuple, is its own.
 _deffun_julia_own_source(value, others::Vararg{Any,N}) where {N} =
     any(o -> _deffun_julia_holds(o, value), others) ? value : _deffun_julia_own_entries(value, others...)
 _deffun_julia_holds(array, value) = false
 _deffun_julia_holds(array::AbstractArray{<:AbstractArray}, value::AbstractArray) = any(entry -> entry === value, array)
+_deffun_julia_holds(parts::Union{Tuple,NamedTuple}, value) = any(part -> part === value || _deffun_julia_holds(part, value), parts)
 # What a struct or a dictionary holds is not looked at: an array computed from one is
 # taken to share its memory.
 _deffun_julia_shares(a, b) =
@@ -2273,6 +2306,9 @@ macro _julia_source(definition)
         $f, Tuple{$(types...)}, $(QuoteNode(names)), $(QuoteNode(body)), $(QuoteNode(__module__))))
     esc(_slic_definition_expr(__module__, Expr(:block, definition, registration)))
 end
+
+# The recorded source of such a loop (`_LOOP_MIXED`) has no memory that it could go on through.
+@_julia_source _julia_source_mixed(x) = throw(ArgumentError(_LOOP_MIXED))
 
 @_julia_source _julia_fmin(x::Number, y::Number) = isnan(x) ? y : isnan(y) ? x : min(x, y)
 @_julia_source _julia_fmax(x::Number, y::Number) = isnan(x) ? y : isnan(y) ? x : max(x, y)
@@ -2339,23 +2375,33 @@ end
 # One SLIC overload may map to one Julia dispatch signature.
 # Re-evaluating the same definition is allowed; a
 # distinct SLIC signature collapsing onto the same Julia signature errors.
-const _deffun_julia_signatures = IdDict{Any,Dict{Any,Any}}()
-
-_register_deffun_julia_signature!(f, julia_key, slic_key) = _with_slic_definitions() do
-    registered = get(_deffun_julia_signatures, f, nothing)
-    if isnothing(registered)
-        isempty(methods(f)) || return false
-        registered = Dict{Any,Any}()
-        _deffun_julia_signatures[f] = registered
-    end
-    if haskey(registered, julia_key)
-        registered[julia_key] == slic_key || error(
+# Each definition says its own as a method, which is saved with a precompiled package. A list
+# in memory was not, so a new definition of such a function kept the old Julia method (todo
+# 1d1mmdb).
+_julia_slic_signature(f, julia_key) = nothing
+# A key holds an argument type as text (`"typeof(sin)"`), which a type parameter can't be.
+_julia_signature_key(key) = Val(_julia_key_symbols(key))
+_julia_key_symbols(x) = x
+_julia_key_symbols(x::AbstractString) = Symbol(x)
+_julia_key_symbols(x::Tuple) = map(_julia_key_symbols, x)
+# Whether a definition in `mod` defines the Julia method of the signature `sig`. A function that
+# only has methods written in plain Julia keeps those, and another package keeps its method
+# with the same signature: Julia doesn't let a package replace it while it is precompiled.
+_defines_julia_method(f, julia_key, slic_key, sig, mod) = begin
+    key = _julia_signature_key(julia_key)
+    known = Base.invokelatest(_julia_slic_signature, f, key)
+    others(m) = Base.moduleroot(m) !== Base.moduleroot(mod)
+    if known === nothing
+        found = methods(f)
+        isempty(found) && return true
+        return Base.invokelatest(_julia_declares, f) && !any(m -> others(m.module) && m.sig == sig, found)
+    elseif known != slic_key
+        others(which(_julia_slic_signature, Tuple{typeof(f),typeof(key)}).module) && return false
+        error(
             "@deffun Julia emission collision for `$(nameof(f))`: SLIC signatures ",
-            "$(registered[julia_key]) and $slic_key both map to $julia_key. ",
+            "$known and $slic_key both map to $julia_key. ",
             "Remove `@juliacompat` from one definition or make its Julia dispatch distinguishable."
         )
-    else
-        registered[julia_key] = slic_key
     end
     true
 end
@@ -2644,6 +2690,19 @@ begin
     # deconstruction (`make_deconstruct`) and the `@lhs` base path.
     ensure_xlhs(::Integer; kwargs...) = Symbol("_")
 
+    # An argument has one name. Julia also takes `(a, b)`, for a tuple that it takes apart.
+    _check_argument_name(f) = a -> begin
+        Meta.isexpr(a, :parameters) && return foreach(_check_argument_name(f), a.args)
+        named = Meta.isexpr(a, :kw) ? a.args[1] : a
+        named = Meta.isexpr(named, :(::), 2) ? named.args[1] : named
+        Meta.isexpr(named, :tuple) || return nothing
+        entry(p) = p isa Expr && p.head in (:(::), :kw) ? entry(p.args[1]) : p
+        read(i, p) = Meta.isexpr(p, :parameters) ? ["$(entry(q)) = t.$(entry(q))" for q in p.args] :
+            Meta.isexpr(p, :...) ? ["$(entry(only(p.args))) = t[$i:end]"] : ["$(entry(p)) = t[$i]"]
+        reads = join(reduce(vcat, (read(i, p) for (i, p) in enumerate(named.args)); init=String[]), "; ")
+        error("@deffun `$f`: the argument `$named` takes a tuple apart, which an argument list cannot do. ",
+            "Give the argument a name, for example `t`, and read its entries in the body: `$reads`.")
+    end
     # Hygienic binding of author-chosen names (arguments, signature
     # dimensions) in the tracing methods `@deffun` and `@defsig` emit. Those
     # methods are evaluated in the author's module and keep their own locals
@@ -2881,7 +2940,14 @@ begin
     end
     _udf_rebinds!(acc, x, names) = acc
     _udf_rebinds!(acc, x::Expr, names) = begin
-        x.head === :-> && return acc   # a closure binds its own names
+        if x.head === :->
+            # A closure binds its own names, but can assign those around it (`_outer_targets`).
+            own = _syntax_names(x.args[1])
+            union!(acc.rebound, filter(in(names), _outer_names(x.args[2], own)))
+            union!(acc.alone, filter(in(names), acc.rebound))
+            union!(acc.written, filter(in(names), _written_outside(x.args[2], own)))
+            return acc
+        end
         if x.head === :for
             foreach(a -> _udf_rebinds!(acc, a, names), x.args[2:end])
             return acc
@@ -2935,15 +3001,110 @@ begin
             "@deffun ($fname): the loop body assigns its loop variable `$v`, which Stan " *
             "keeps read-only. Bind a local instead (`j = $v + 1`) and use that.")
         acc = _udf_rebinds!(_udf_new_rebinds(args), body, args)
-        isempty(acc.written) || return (body,
-            "@deffun ($fname): the body writes into its argument `$(minimum(acc.written))` " *
+        written = filter(a -> _writes_argument(body, a), acc.written)
+        isempty(written) || return (body,
+            "@deffun ($fname): the body writes into its argument `$(minimum(written))` " *
             "(an indexed or broadcast `.=` write). Stan passes arguments read-only, and in " *
             "Julia the write would change the caller's array. Copy it into a local first " *
-            "(`$(minimum(acc.written))_copy = $(minimum(acc.written))`) and write into the copy.")
-        isempty(acc.rebound) && return (body, nothing)
-        local_of = Dict(a => Symbol(a, "__local") for a in acc.rebound)
-        copies = Any[Expr(:(=), local_of[a], a) for a in args if a in acc.rebound]
-        (Expr(:block, copies..., _subst_syms(body, local_of).args...), nothing)
+            "(`$(minimum(written))_copy = $(minimum(written))`) and write into the copy.")
+        (_copy_assigned_args(body, args, acc.rebound), nothing)
+    end
+    # Whether a body can write into the caller's array: not after a statement of its own that
+    # assigns the argument, as in `p = 0.5 * p; p[2] = q`.
+    _writes_argument(body, a) = begin
+        stmts = _block_statements(body)
+        assigns(s) = s isa Expr && _udf_assign_head(s.head) && !startswith(string(s.head), ".") &&
+            a in _loop_names(_udf_assign_target(s))
+        k = findfirst(assigns, stmts)
+        k === nothing && return any(s -> a in _udf_rebinds!(_udf_new_rebinds((a,)), s, (a,)).written, stmts)
+        _written_early(stmts[1:k], a)
+    end
+    # Whether these statements write into `a`. A closure does where it is called, not where it is
+    # defined: `writers` holds the names of those that do.
+    _written_early(stmts, a) = begin
+        writers = Set{Symbol}()
+        any(stmts) do s
+            writes = a in _udf_rebinds!(_udf_new_rebinds((a,)), s, (a,)).written || !isdisjoint(_syntax_names(s), writers)
+            defines = Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol && Meta.isexpr(s.args[2], :->)
+            writes && defines && push!(writers, s.args[1])
+            writes && !defines
+        end
+    end
+    # An argument that the body assigns (`v = …`, `v += …`) is another variable than the
+    # caller's from then on, so the body works with a copy of it. The copy stands before the
+    # first statement that assigns the argument, or before a closure above that reads it, since
+    # the closure reads the new value later. What the body writes into the argument before is
+    # written into the caller's.
+    _copy_assigned_args(body, args; inlined=true) =
+        _copy_assigned_args(body, args, _udf_rebinds!(_udf_new_rebinds(args), body, args).rebound; inlined)
+    _copy_assigned_args(body, args, assigned; inlined=true) = begin
+        isempty(assigned) && return body
+        stmts = _block_statements(body)
+        for a in args
+            a in assigned || continue
+            uses(s) = _udf_rebinds!(_udf_new_rebinds((a,)), s, (a,))
+            first_assigned = something(findfirst(s -> a in uses(s).rebound, stmts), 1)
+            k = something(findfirst(s -> _closure_mentions(s, a), stmts[1:first_assigned-1]), first_assigned)
+            inlined && _written_early(stmts[k:first_assigned-1], a) && error(
+                "A function writes into its argument `$a` and assigns it later, and a closure above reads it. ",
+                "Stan has one variable for the caller's array and the new one. Give the new one another name.")
+            own = Symbol(a, "__local")
+            stmts = Any[stmts[1:k-1]..., Expr(:(=), own, a), (_subst_syms(s, Dict(a => own)) for s in stmts[k:end])...]
+        end
+        Expr(:block, stmts...)
+    end
+
+    _closure_mentions(x, name) = false
+    _closure_mentions(x::Expr, name) = x.head in (:quote, :inert) ? false :
+        x.head === :-> ? !(name in _syntax_names(x.args[1])) && name in _syntax_names(x.args[2]) :
+        any(a -> _closure_mentions(a, name), x.args)
+
+    # In Julia a closure that assigns a name of the scope around it changes that variable. Stan
+    # gave the closure a variable of its own there (todo 14esqx0). Such a target `w` is marked
+    # here as `outer(w)`, and `_outer_assignments` (closures.jl) assigns the variable where the
+    # closure is called. `visible` holds the names of the scopes around `x`, and `outside` those
+    # of them that lie outside the closure `x` stands in.
+    _outer_targets(x, visible) = _outer_targets(x, union(visible, _scope_names!(Set{Symbol}(), x)), Set{Symbol}())
+    _outer_targets(x, visible, outside) = x
+    _outer_targets(x::Expr, visible, outside) = begin
+        x.head in (:quote, :inert, :macrocall) && return x
+        recur(a) = _outer_targets(a, visible, outside)
+        inside(a, own, outside) = _outer_targets(a, union(visible, own, _scope_names!(Set{Symbol}(), a)), setdiff(outside, own))
+        if x.head === :->
+            own = _syntax_names(x.args[1])
+            return Expr(:->, x.args[1], inside(x.args[2], own, visible))
+        elseif x.head === :do && Meta.isexpr(x.args[1], :call) && x.args[1].args[1] === :plate
+            # The block of a plate is no closure. What it assigns belongs to the cell.
+            block = x.args[2]
+            return Expr(:do, recur(x.args[1]), Expr(:->, block.args[1], inside(block.args[2], _syntax_names(block.args[1]), Set{Symbol}())))
+        elseif x.head === :for || x.head === :generator
+            specs = x.head === :for ? _block_statements(x.args[1]) : x.args[2:end]
+            own = Set{Symbol}(n for s in specs if Meta.isexpr(s, :(=), 2) for n in _loop_names(s.args[1]))
+            head(s) = Meta.isexpr(s, :(=), 2) ? Expr(:(=), s.args[1], recur(s.args[2])) : s
+            x.head === :generator && return Expr(:generator, inside(x.args[1], own, outside), map(head, specs)...)
+            return Expr(:for, Meta.isexpr(x.args[1], :block) ? Expr(:block, map(head, specs)...) : head(x.args[1]),
+                inside(x.args[2], own, outside))
+        elseif x.head === :while
+            return Expr(:while, recur(x.args[1]), inside(x.args[2], Set{Symbol}(), outside))
+        elseif x.head === :(=)
+            mark(t) = t isa Symbol && t in outside ? Expr(:outer, t) :
+                Meta.isexpr(t, :(::), 2) && t.args[1] in outside ? Expr(:outer, t.args[1]) : t
+            t = x.args[1]
+            return Expr(:(=), Meta.isexpr(t, :tuple) ? Expr(:tuple, map(mark, t.args)...) : mark(t), map(recur, x.args[2:end])...)
+        elseif x.head === :(::) && length(x.args) == 2 && x.args[1] in outside
+            return Expr(:(::), Expr(:outer, x.args[1]), x.args[2])
+        end
+        Expr(x.head, map(recur, x.args)...)
+    end
+    # What is assigned in a scope itself. Loops, comprehensions and closures have their own.
+    _scope_names!(names, x) = names
+    _scope_names!(names, x::Expr) = begin
+        x.head in (:for, :while, :generator, :->, :quote, :inert, :macrocall) && return names
+        x.head === :(=) && union!(names, _loop_names(x.args[1]))
+        x.head === :(::) && length(x.args) == 2 && union!(names, _loop_names(x.args[1]))
+        x.head === :call && x.args[1] === :~ && length(x.args) == 3 && union!(names, _loop_names(x.args[2]))
+        foreach(a -> _scope_names!(names, a), x.args)
+        names
     end
 
     # A loop variable is a new variable in Julia, whatever has its name outside. The emitted
@@ -2982,8 +3143,8 @@ begin
     # The names a binding `i`, `i::int` or `(i, e)` gives. A write into `a[i]` gives none.
     _loop_names(x) = Symbol[]
     _loop_names(x::Symbol) = x === :_ ? Symbol[] : Symbol[x]
-    _loop_names(x::Expr) = x.head === :tuple ? reduce(vcat, map(_loop_names, x.args); init=Symbol[]) :
-        x.head === :(::) && length(x.args) == 2 ? _loop_names(x.args[1]) : Symbol[]
+    _loop_names(x::Expr) = x.head in (:tuple, :parameters) ? reduce(vcat, map(_loop_names, x.args); init=Symbol[]) :
+        x.head === :(::) && length(x.args) == 2 || x.head === :outer ? _loop_names(x.args[1]) : Symbol[]
     # `specs` are the iterations `i = 1:n` of one loop, from the outer to the inner. A later
     # one reads the variables of those before it, and so does the body.
     _own_iterations(specs, body, bound, taken) = begin
@@ -3067,31 +3228,48 @@ begin
     # Julia evaluates what a loop goes through once, before the loop. The emitted Stan reads an
     # entry of it in every round (`e = f(y)[i]`), so it saw what the body had changed (todo
     # 1s4msap). Such a source is marked here, and gets a local where it is traced
-    # (`_loop_source`). An array that is only written by index stays as it is: Julia sees that.
+    # (`_loop_source`). A variable and an entry `a[i]` are held there if they are replaced, also by
+    # a function or closure that the body calls (`_trace_held`).
     _held_sources(x) = x
     _held_sources(x::Expr) = begin
         x.head in (:quote, :inert, :macrocall) && return x
         args = Any[_held_sources(a) for a in x.args]
-        x.head === :for || return Expr(x.head, args...)
-        changed = _changed_names!((; assigned=Set{Symbol}(), written=Set{Symbol}()), args[2])
-        specs = [Meta.isexpr(s, :(=), 2) ? Expr(:(=), s.args[1], _held_source(s.args[2], changed)) : s
-            for s in _block_statements(args[1])]
-        Expr(:for, Meta.isexpr(args[1], :block) ? Expr(:block, specs...) : only(specs), args[2])
+        x.head in (:for, :generator) || return Expr(x.head, args...)
+        body = x.head === :for ? args[2] : args[1]
+        changed = _changed_names!(_no_changes(), body)
+        held(s) = Meta.isexpr(s, :(=), 2) ? Expr(:(=), s.args[1], _held_source(s.args[2], changed)) : s
+        x.head === :generator && return Expr(:generator, body, map(held, args[2:end])...)
+        Expr(:for, Meta.isexpr(args[1], :block) ? Expr(:block, map(held, _block_statements(args[1]))...) : held(args[1]), body)
     end
-    _held_source(x, changed) = x in changed.assigned ? Expr(:call, _loop_source, x, true) : x
+    _held_source(x, changed) = x
     _held_source(x::Expr, changed) = begin
         if x.head === :call && x.args[1] in (:enumerate, :zip, :(:))
             return Expr(:call, x.args[1], Any[_held_source(a, changed) for a in x.args[2:end]]...)
         end
         reads = _value_reads!(Set{Symbol}(), x)
-        any(in(union(changed.assigned, changed.written)), reads) || return x
-        array = x
-        if x.head === :ref && isdisjoint(reads, (:end, :begin))
-            array = x.args[1]
-            x = Expr(:ref, array, Any[_held_source(a, changed) for a in x.args[2:end]]...)
-        end
-        assigned = x.head === :call || any(in(changed.assigned), _value_reads!(Set{Symbol}(), array))
-        Expr(:call, _loop_source, x, assigned)
+        any(in(union(changed.assigned, changed.written)), reads) ? Expr(:call, _loop_source, x, x.head === :call) : x
+    end
+    # What a loop's body does with the entry `a[i]` that the loop goes through: `stored`, a new
+    # vector in its place (`a[1] = v`), after which Julia goes on through the old one, and
+    # `written`, a write into the entry (`a[1, 2] = 9.0`, `a[1][2] = 9.0`, `a[1] .= v`).
+    _entry_changes(changed, source) = begin
+        a, index = source.args[1], source.args[2:end]
+        stores = filter(((root, J, _),) -> root === a && !_deffun_julia_other_entry(index, J, changed.assigned), changed.stores)
+        stored(s) = s[3] && length(s[2]) <= length(index)
+        (; stored=any(stored, stores), written=!all(stored, stores))
+    end
+    # Two entries are others for certain where their indices tell: `1` and `2`, or `i` and
+    # `i - 1` where the body doesn't assign `i`.
+    _deffun_julia_other_entry(I, J, assigned) = any(zip(I, J)) do (i, j)
+        (a, m), (b, n) = _index_offset(i), _index_offset(j)
+        a == b && m != n && isdisjoint(_syntax_names(a), assigned)
+    end
+    _index_offset(x) = (x, 0)
+    _index_offset(x::Integer) = (nothing, x)
+    _index_offset(x::Expr) = begin
+        x.head === :call && length(x.args) == 3 && x.args[1] in (:+, :-) && x.args[3] isa Integer || return (x, 0)
+        a, m = _index_offset(x.args[2])
+        a, x.args[1] === :+ ? m + x.args[3] : m - x.args[3]
     end
     # The names whose value an expression reads. The size of a variable stays the same.
     _value_reads!(names, x) = names
@@ -3102,19 +3280,28 @@ begin
         foreach(a -> _value_reads!(names, a), x.args)
         names
     end
+    # The names that statements assign (`v = x`), and write into by an index, a dotted
+    # assignment or a function `f!`. `stores` holds each write by an index: the array, the index,
+    # and whether that entry gets a new value or its content is written.
+    _no_changes() = (; assigned=Set{Symbol}(), written=Set{Symbol}(), stores=Any[])
     _changed_names!(acc, x) = acc
     _changed_names!(acc, x::Expr) = begin
         x.head in (:->, :quote, :inert) && return acc
         if x.head === :for
             _changed_names!(acc, x.args[2])
             return acc
+        elseif x.head === :(::) && Meta.isexpr(x.args[1], :outer)
+            push!(acc.assigned, only(x.args[1].args))
         elseif _udf_assign_head(x.head) && !isempty(x.args)
             target = _udf_assign_target(x)
-            union!(startswith(string(x.head), ".") ? acc.written : acc.assigned, _loop_names(target))
+            dotted = startswith(string(x.head), ".")
+            union!(dotted ? acc.written : acc.assigned, _loop_names(target))
             for a in (Meta.isexpr(target, :tuple) ? target.args : (target,))
                 # `v[i]`, `a[i][j]` and `p.a[i]`
                 root = _deffun_julia_owner(a)
                 a isa Expr && root isa Symbol && push!(acc.written, root)
+                root isa Symbol && (a isa Expr && a.head !== :(::) || dotted) || continue
+                push!(acc.stores, (root, _entry_steps(a), !dotted))
             end
         elseif x.head === :call && x.args[1] isa Symbol && endswith(string(x.args[1]), "!")
             # A function `f!` writes into its arguments.
@@ -3122,6 +3309,25 @@ begin
         end
         foreach(a -> _changed_names!(acc, a), x.args)
         acc
+    end
+    # The indices and fields from a variable to what `a[i][j]` or `p.a[i]` names.
+    _entry_steps(x) = Any[]
+    _entry_steps(x::Expr) = x.head === :ref ? Any[_entry_steps(x.args[1])..., x.args[2:end]...] :
+        x.head === :. ? Any[_entry_steps(x.args[1])..., x.args[2] isa Symbol ? QuoteNode(x.args[2]) : x.args[2]] : Any[]
+    # What a loop's body changes, also through the local `functions` that it names.
+    _loop_changes(body, functions) = begin
+        acc, left = _changed_names!(_no_changes(), body), collect(Any, functions)
+        reads = _syntax_names(body)
+        while true
+            i = findfirst(f -> f[1] in reads, left)
+            i === nothing && return acc
+            _, params, inner = popat!(left, i)
+            own = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
+            made = _changed_names!(_no_changes(), inner)
+            foreach(k -> union!(acc[k], setdiff(made[k], own)), (:assigned, :written))
+            append!(acc.stores, filter(s -> !(s[1] in own), made.stores))
+            union!(reads, _syntax_names(inner))
+        end
     end
     # The defaults that a call can leave out, group by group, with the sizes they read (`n` of
     # an `x::vector[n]` before them) taken from the argument and with loop variables of their
@@ -3142,6 +3348,7 @@ begin
                 value = s.default
                 if value !== missing
                     around = union(before, keys(sizes))
+                    value = _outer_targets(value, around)
                     value = _own_loop_names(value, copy(around), union!(_syntax_names(value), around))
                     value = _held_sources(value)
                     written = Set{Symbol}()
@@ -3426,8 +3633,9 @@ begin
         )
         if f isa Symbol && !(f in locals)
             tag = :($Val{$(QuoteNode(f))}())
-            scope = :($stan._JuliaCallScope{$def_mod,$rows}())
-            called = isnothing(static) ? :jcall : _deffun_julia_may_hold(f, def_mod) ? :_julia_held_call :
+            held = _deffun_julia_may_hold(f, def_mod)
+            scope = :($stan._JuliaCallScope{$def_mod,$(rows || held)}())
+            called = isnothing(static) ? (held ? :_julia_source_call : :jcall) : held ? :_julia_held_call :
                 f in (:map, :jmap) && !isempty(positional) && _deffun_julia_passes(positional[1], locals, def_mod) ? :_julia_held_map : :jcall
             Expr(:call, :($stan.$called), params..., tag, scope, positional...)
         elseif !isnothing(static) && !Meta.isexpr(f, :curly)
@@ -3508,6 +3716,7 @@ begin
         :($stan.$f($base, $Val{$d}(), $Val{$n}()))
     end
     _deffun_julia_mentions_bound(x) = x === :end || x === :begin
+    _deffun_julia_has_bound(x) = _deffun_julia_mentions_bound(x) || x isa Expr && any(_deffun_julia_has_bound, x.args)
     _deffun_julia_mentions_bound(x::Expr) = x.head !== :ref && any(_deffun_julia_mentions_bound, x.args)
     # `_julia_index`: a row read of a matrix, or a slice of a row, is a row.
     _deffun_julia_read_kind(base, static) = begin
@@ -3903,6 +4112,8 @@ begin
         elseif x.head === :->
             return Expr(:->, x.args[1], inside(x.args[2],
                 Symbol[n for n in map(_julia_arg_name, Meta.isexpr(x.args[1], :tuple) ? x.args[1].args : (x.args[1],)) if n isa Symbol], true))
+        elseif x.head === :for && !isnothing((live = _deffun_julia_source_live_loop(x, names);))
+            return recur(live)
         elseif x.head in (:let, :for)
             header, inner, checks, here = Any[], (; names..., plain=false, summed=false), Any[], Symbol[]
             for s in _block_statements(x.args[1])
@@ -3975,6 +4186,52 @@ begin
         end
         Expr(x.head, map(recur, x.args)...)
     end
+    # A loop over the entry `a[i]` of an array of vectors, whose body writes into `a`, or
+    # `nothing` for any other. The recorded source holds `a` as a matrix, where `a[i]` is a new
+    # vector, so each round reads its number from `a`, as in Julia and Stan (todo 1q36p6t).
+    _deffun_julia_source_live_loop(x, names) = begin
+        changed = _changed_names!(_no_changes(), x.args[2])
+        isempty(changed.written) && return nothing
+        specs = _block_statements(x.args[1])
+        held, entry, mixed = Any[], Any[], Any[]
+        live(target, source) = begin
+            if Meta.isexpr(source, :call) && source.args[1] === :enumerate && Meta.isexpr(target, :tuple, 2) && length(source.args) == 2
+                t, c = live(target.args[2], source.args[2])
+                return Expr(:tuple, target.args[1], t), Expr(:call, :enumerate, c)
+            elseif Meta.isexpr(source, :call) && source.args[1] === :zip && Meta.isexpr(target, :tuple, length(source.args) - 1)
+                parts = map(live, target.args, source.args[2:end])
+                return Expr(:tuple, map(first, parts)...), Expr(:call, :zip, map(last, parts)...)
+            end
+            copied = Meta.isexpr(source, :call, 2) && source == :($stan._julia_source_copy($(source.args[2])))
+            a = copied ? source.args[2] : source
+            Meta.isexpr(a, :ref) && a.args[1] isa Symbol && a.args[1] in changed.written && !(a.args[1] in changed.assigned) &&
+                all(i -> _deffun_julia_index_class(i, names) in (:one, nothing), a.args[2:end]) && _deffun_julia_source_kind(a.args[1], names) === :array ||
+                return target, source
+            entry_of = _entry_changes(changed, a)
+            entry_of.stored && !entry_of.written && return target, source
+            entry_of.stored && (push!(mixed, _deffun_julia_source_call(:_julia_source_mixed, a)); return target, source)
+            index = map(a.args[2:end]) do i
+                isdisjoint(_syntax_names(i), union(changed.assigned, changed.written)) && return i
+                push!(held, :($(gensym(:index)) = $i))
+                last(held).args[1]
+            end
+            at = gensym(:at)
+            push!(entry, :($target = $(Expr(:ref, a.args[1], index..., at))))
+            at, :(1:$(_deffun_julia_source_call(:_julia_source_rounds, a)))
+        end
+        for (i, s) in enumerate(specs)
+            Meta.isexpr(s, :(=), 2) || continue
+            target, source = live(s.args...)
+            isempty(mixed) || return _loop_over(specs[1:i-1], Expr(:block, first(mixed)))
+            isempty(entry) && continue
+            # What comes before and after it in `for i in 1:n, m in a[i], ...` are loops of their
+            # own. A `break` in such a loop is written out already (`_joint_loops`).
+            loop = Expr(:block, held..., _loop_over([:($target = $source)], Expr(:block, entry..., _loop_over(specs[i+1:end], x.args[2]))))
+            return _loop_over(specs[1:i-1], loop)
+        end
+        nothing
+    end
+    _loop_over(specs, body) = isempty(specs) ? body : Expr(:for, length(specs) == 1 ? only(specs) : Expr(:block, specs...), body)
     # `yes` of the first type in `cases` that `base` has, and `other` for none of them.
     _deffun_julia_source_cases(base, other, cases...) =
         foldr(((T, yes), no) -> Expr(:if, _deffun_julia_source_isa(base, T), yes, no), cases; init=other)
@@ -4561,6 +4818,12 @@ begin
             _deffun_julia_source_call(:_julia_base_kind, root, _deffun_julia_kind_value(kind)) : :matrix
     end
     _deffun_julia_source_call(f, args...) = Expr(:call, GlobalRef(StanBlocks, f), args...)
+    # Whether something is declared an array of row vectors.
+    _deffun_julia_lists_rows(x) = false
+    _deffun_julia_lists_rows(x::Expr) = begin
+        ct, dims = Meta.isexpr(x, :(::)) ? _deffun_julia_local_type(x.args[end]) : (nothing, ())
+        ct === :row_vector && length(dims) > 1 || any(_deffun_julia_lists_rows, x.args)
+    end
     # The names declared as one row vector, and as arrays of vectors.
     _deffun_julia_vectors!(row_vectors, vectors, x, all=false) = nothing
     _deffun_julia_vectors!(row_vectors, vectors, x::Expr, all=false) = begin
@@ -4786,6 +5049,8 @@ begin
     # holds every name the body binds or declares; `static.captured` holds the
     # written locals a closure reads, which are written in place.
     # `rows`: whether its calls hold a Stan row vector as a row (`_JuliaRowScope`).
+    _deffun_julia_calls(x) = false
+    _deffun_julia_calls(x::Expr) = x.head === :call || any(_deffun_julia_calls, x.args)
     _deffun_julia_transform(x, locals, def_mod, fname, promote_args, static=nothing, rows=!isnothing(static)) = x
     _deffun_julia_transform(x::Expr, locals, def_mod, fname, promote_args, static=nothing, rows=!isnothing(static)) = begin
         recur(a) = _deffun_julia_transform(a, locals, def_mod, fname, promote_args, static, rows)
@@ -4810,11 +5075,15 @@ begin
         # each bracket leads to is read, written, and stored again where it was.
         written(target) = !isnothing(static) && Meta.isexpr(target, :ref) &&
             holds(_deffun_julia_write_root(target)) && all(_deffun_julia_plain_args, _deffun_julia_brackets(target))
-        write_into(store, target) = begin
+        # `first` runs before all of that: Julia evaluates `v` in `a[i][j] = v` before `a[i]` and
+        # `j`. Only with an `end` in the last bracket, it needs `a[i]` before `v`.
+        write_into(store, target, first=()) = begin
             brackets = _deffun_julia_brackets(target)
             stmts, places, base = Any[], Any[], _deffun_julia_write_root(target)
             kind = _deffun_julia_read_kind(target, static)
+            before = any(_deffun_julia_has_bound, last(brackets)) ? length(brackets) : 1
             for (level, indices) in enumerate(brackets)
+                level == before && append!(stmts, first)
                 temps = [gensym(:index) for _ in indices]
                 for (d, (t, i)) in enumerate(zip(temps, indices))
                     push!(stmts, :($t = $(recur(_deffun_julia_index(i, base, d, length(indices))))))
@@ -4826,7 +5095,9 @@ begin
                 base = entry
             end
             base, temps, _ = pop!(places)
-            write = store(stmts, base, temps, :($stan._julia_index($kind, $base, $(temps...))))
+            # Julia reads the variable `i` once more to store in `a[i] += v`, after `v`.
+            again = Any[:($t = $(recur(i))) for (t, i) in zip(temps, last(brackets)) if i isa Symbol && i in locals]
+            write = store(stmts, base, temps, :($stan._julia_index($kind, $base, $(temps...))), again)
             for (outer, indices, entry) in reverse(places)
                 write = :($stan._deffun_julia_restore!!($outer, $entry, $write, $(indices...)))
             end
@@ -4857,6 +5128,12 @@ begin
             return :($stan.$(x.args[2])($(recur(x.args[1])), $(others...)))
         elseif x.head === :__deffun_julia_entries__
             return :($stan._julia_loop_entries($(recur(only(x.args)))))
+        elseif x.head === :__deffun_julia_rounds__
+            return :($stan._julia_rounds($(map(recur, x.args)...)))
+        elseif x.head === :__deffun_julia_mixed__
+            return :($stan._julia_unmixed($(recur(only(x.args)))))
+        elseif x.head === :__deffun_julia_round__
+            return :($stan._julia_round($(x.args[1]), $(recur(x.args[2]))))
         elseif x.head === :__deffun_julia_own_entry__
             others = map(n -> Expr(:if, Expr(:isdefined, n), n, nothing), x.args[3:end])
             return :($stan._deffun_julia_own_entry($(x.args[1]), $(recur(x.args[2])), $(others...)))
@@ -4869,7 +5146,10 @@ begin
         elseif (x.head === :(=) || !isnothing(update_op)) && written(x.args[1])
             value = gensym(:value)
             rhs = recur(x.args[2])
-            stmts = write_into(x.args[1]) do stmts, base, temps, old
+            isnothing(update_op) && return Expr(:block, write_into(x.args[1], (:($value = $rhs),)) do stmts, base, temps, old, again
+                :($stan._deffun_julia_setindex!!($base, $value, $(temps...)))
+            end..., value)
+            stmts = write_into(x.args[1]) do stmts, base, temps, old, again
                 # Julia's own lowering of `a[i] op= v`: `op` as the definition
                 # module binds it, and `a[i]` as the right-hand side would read it.
                 if update_op in (:+, :-)
@@ -4877,7 +5157,8 @@ begin
                     push!(stmts, :($before = $old), :($change = $rhs))
                     old, rhs = :($stan._deffun_julia_orient($before, $change)), change
                 end
-                push!(stmts, :($value = $(isnothing(update_op) ? rhs : Expr(:call, update_op, old, rhs))))
+                push!(stmts, :($value = $(Expr(:call, update_op, old, rhs))))
+                _deffun_julia_calls(x.args[2]) && append!(stmts, again)
                 :($stan._deffun_julia_setindex!!($base, $value, $(temps...)))
             end
             return Expr(:block, stmts..., value)
@@ -4885,7 +5166,7 @@ begin
             return stored(x.args[1], :($stan._deffun_julia_dotassign!!($(x.args[1]), $(recur(x.args[2])))))
         elseif x.head === :.= && written(x.args[1])
             src = recur(x.args[2])
-            return Expr(:block, write_into((stmts, base, temps, old) ->
+            return Expr(:block, write_into((stmts, base, temps, old, again) ->
                 :($stan._deffun_julia_dotsetindex!!($base, $src, $(temps...))), x.args[1])...)
         elseif !isnothing(static) && x.head === :.= && Meta.isexpr(x.args[1], :.)
             return :($stan._deffun_julia_dotfill!($(recur(x.args[1])), $(recur(x.args[2]))))
@@ -5062,6 +5343,10 @@ begin
     # The local whose memory a write into `p.a[i]` changes.
     _deffun_julia_owner(x) = Meta.isexpr(x, :ref) || Meta.isexpr(x, :.) && !Meta.isexpr(x.args[2], :tuple) ?
         _deffun_julia_owner(x.args[1]) : x
+    # The variable whose field `p.a` is.
+    _deffun_julia_field_owner(x) = nothing
+    _deffun_julia_field_owner(x::Expr) = Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode ?
+        (x.args[1] isa Symbol ? x.args[1] : _deffun_julia_field_owner(x.args[1])) : nothing
     # The indices of `out[i][j]`, one bracket at a time.
     _deffun_julia_brackets(x) = Meta.isexpr(x, :ref) ? Any[_deffun_julia_brackets(x.args[1])..., x.args[2:end]] : Any[]
     _deffun_julia_entry_writes!(out, x, numeric) = out
@@ -5090,17 +5375,24 @@ begin
     # The fill of a destination method is its own memory already
     # (`_julia_into_owned`), but `rep_array(x, n)` of a vector holds `x` there too.
     # `reads` holds what each local function can hand back from outside.
-    _deffun_julia_mark_owned(x, written, entries, reads) = x
-    _deffun_julia_mark_owned(x::Expr, written, entries, reads) = begin
-        recur(a) = _deffun_julia_mark_owned(a, written, entries, reads)
-        x.head === :for && return _deffun_julia_rounds(_deffun_julia_entries(_deffun_julia_own_sources(x, written, reads) do c, names
-                Expr(:__deffun_julia_own__, c, c.head === :ref ? :_deffun_julia_own_source : :_deffun_julia_own_entries, names...)
-            end, 1), recur(x.args[2])) do target, source, body, refused
-            names = _deffun_julia_value_names!(Symbol[], source, reads)
-            any(in(written), names) || !refused && any(in(written), _deffun_julia_targets(target)) || return nothing
-            # `let` binds the names once, so a closure that reads one does not box it.
-            entry = Expr(:(=), target, Expr(:__deffun_julia_own__, target, :_deffun_julia_own, names...))
-            Expr(:block, Expr(:let, entry, body))
+    _deffun_julia_mark_owned(x, written, entries, reads, functions) = x
+    _deffun_julia_mark_owned(x::Expr, written, entries, reads, functions) = begin
+        recur(a) = _deffun_julia_mark_owned(a, written, entries, reads, functions)
+        if x.head === :for
+            changed = _loop_changes(x.args[2], functions)
+            return _deffun_julia_rounds(_deffun_julia_entries(_deffun_julia_own_sources(x, written, reads) do c, names
+                    Expr(:__deffun_julia_own__, c, c.head === :ref ? :_deffun_julia_own_source : :_deffun_julia_own_entries, names...)
+                end, 1), recur(x.args[2])) do s, body, refused
+                target, source = s.args
+                names = _deffun_julia_value_names!(Symbol[], source, reads)
+                entry = Any[]
+                s = Expr(:(=), _deffun_julia_live_rounds!(entry, target, source, changed)...)
+                if any(in(written), names) || !refused && any(in(written), _deffun_julia_targets(target))
+                    push!(entry, Expr(:(=), target, Expr(:__deffun_julia_own__, target, :_deffun_julia_own, names...)))
+                end
+                # `let` binds the names once, so a closure that reads one does not box it.
+                isempty(entry) ? nothing : (s, Expr(:block, foldr((e, b) -> Expr(:let, e, b), entry; init=body)))
+            end
         end
         x.head === :generator && return Expr(:generator, recur(x.args[1]), _deffun_julia_entries(x, 2).args[2:end]...)
         x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where)) || return Expr(x.head, map(recur, x.args)...)
@@ -5127,6 +5419,38 @@ begin
         shared = (!isempty(names) || length(targets) > 1) && any(in(written), Iterators.flatten((targets, names)))
         Expr(:(=), lhs, shared ? Expr(:__deffun_julia_own__, recur(rhs), :_deffun_julia_own, names...) : recur(rhs))
     end
+    # A loop that writes into the array it goes through (`changed`), so that a static array is
+    # read anew in each round (`_julia_rounds`): the loop's new target and source, with the
+    # assignments that begin a round added to `entry`.
+    _deffun_julia_live_rounds!(entry, target, source, changed) = begin
+        again(t, c) = _deffun_julia_live_rounds!(entry, t, c, changed)
+        if Meta.isexpr(source, :call) && Meta.isexpr(target, :tuple)
+            if source.args[1] === :enumerate && length(source.args) == length(target.args) == 2
+                t, c = again(target.args[2], source.args[2])
+                return Expr(:tuple, target.args[1], t), Expr(:call, :enumerate, c)
+            elseif source.args[1] === :zip && length(source.args) == length(target.args) + 1
+                parts = map(again, target.args, source.args[2:end])
+                return Expr(:tuple, map(first, parts)...), Expr(:call, :zip, map(last, parts)...)
+            end
+        end
+        Meta.isexpr(source, :__deffun_julia_entries__) || return (target, source)
+        array = only(source.args)
+        now = Meta.isexpr(array, :__deffun_julia_own__) && array.args[2] === :_deffun_julia_own_source ? array.args[1] : array
+        root, index = now isa Symbol ? (now, ()) : Meta.isexpr(now, :ref) ? (now.args[1], now.args[2:end]) : (_deffun_julia_field_owner(now), ())
+        root in changed.written && !(root in changed.assigned) || return (target, source)
+        entry_of = Meta.isexpr(now, :ref) ? _entry_changes(changed, now) : (; stored=false, written=false)
+        entry_of.stored && !entry_of.written && return (target, source)
+        entry_of.stored && (array = Expr(:__deffun_julia_mixed__, array))
+        reads = _syntax_names(Expr(:tuple, index...))
+        if !isdisjoint(reads, (:end, :begin))
+            # `end` means something only inside `a[end]`, which is read anew in each round.
+            isdisjoint(reads, union(changed.assigned, changed.written, (:(:),))) || return (target, source)
+            root, index = now, ()
+        end
+        at = Symbol(_loop_names(target)..., :__at)
+        push!(entry, Expr(:(=), target, Expr(:__deffun_julia_round__, at, Meta.isexpr(now, :.) ? now : root)))
+        at, Expr(:__deffun_julia_rounds__, array, index...)
+    end
     # A loop or a generator (`from` is where its bindings start) that goes through the
     # entries of each container, also inside `enumerate` and `zip` (`_julia_loop_entries`).
     _deffun_julia_entries(x, from) = begin
@@ -5139,12 +5463,12 @@ begin
     end
     # What a loop goes through is a value, as in Stan, also where it is an array that the body
     # writes (`to_vector(v)`, `v'`) or holds one (`a[1:2]`). `own(source, names)` copies it.
-    # Only a name and the entry `a[i]` of an array of vectors stay the array itself.
+    # Only a name, the entry `a[i]` of an array of vectors and a field `p.a` stay the array itself.
     _deffun_julia_own_sources(own, x, written, reads) = begin
         source(c) = c
         source(c::Expr) = begin
             c.head === :call && c.args[1] in (:enumerate, :zip) && return Expr(:call, c.args[1], map(source, c.args[2:end])...)
-            _deffun_julia_range(c) && return c
+            (_deffun_julia_range(c) || _deffun_julia_field_owner(c) !== nothing) && return c
             names = _deffun_julia_value_names!(Symbol[], c, reads)
             any(in(written), names) ? own(c, names) : c
         end
@@ -5153,8 +5477,8 @@ begin
         Expr(:for, bound(x.args[1]), x.args[2:end]...)
     end
     # A loop whose variable is a copy of the entry it goes through, as in Stan, where
-    # `copied(target, source, body, refused)` gives the body with that copy, and `nothing`
-    # where the body writes neither into the variable nor into an array it can share. A range
+    # `copied(spec, body, refused)` gives `target = source` and the body with that copy, or
+    # `nothing` where the body writes neither into the variable nor into an array it can share. A range
     # gives numbers. Stan refuses (`refused`) a write into the variable of `for v in a`
     # alone, and Julia then keeps its own meaning (`_copy_rebound_args`).
     _deffun_julia_rounds(copied, x, body, first=true) = begin
@@ -5163,9 +5487,9 @@ begin
             Meta.isexpr(s, :(=)) && !_deffun_julia_range(s.args[2]) || continue
             # What comes after it in `for v in a, i in 1:n` belongs to one round of `v`.
             rest = i == length(specs) ? body :
-                Expr(:block, _deffun_julia_rounds(copied, Expr(:for, Expr(:block, specs[i+1:end]...), body), body, false))
-            inner = copied(s.args[1], s.args[2], rest, first && length(specs) == 1 && s.args[1] isa Symbol)
-            isnothing(inner) || return Expr(:for, i == 1 ? s : Expr(:block, specs[1:i]...), inner)
+                Expr(:block, _deffun_julia_rounds(copied, _loop_over(specs[i+1:end], body), body, false))
+            loop = copied(s, rest, first && length(specs) == 1 && s.args[1] isa Symbol)
+            isnothing(loop) || return Expr(:for, i == 1 ? loop[1] : Expr(:block, specs[1:i-1]..., loop[1]), loop[2])
         end
         Expr(:for, x.args[1], body)
     end
@@ -5194,10 +5518,15 @@ begin
     # The names from outside that the value of each local function can share. Another
     # local function it calls is one of them, and stands for what that one reads. So is
     # the function that a second name (`h = g`) stands for.
-    _deffun_julia_function_reads(x) = begin
+    # Each local function as its name, its parameters and its body.
+    _deffun_julia_local_functions(x) = begin
         functions, reads = _deffun_julia_named_functions!(Any[], x), Dict{Symbol,Vector{Symbol}}()
         foreach(f -> (reads[f[1]] = Symbol[]), functions)
         while _deffun_julia_second_names!(functions, reads, x) end
+        functions, reads
+    end
+    _deffun_julia_function_reads(x) = begin
+        functions, reads = _deffun_julia_local_functions(x)
         for (name, params, body) in functions
             inside = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
             union!(reads[name], setdiff(_deffun_julia_value_names!(Symbol[], body, reads), inside))
@@ -5235,11 +5564,12 @@ begin
         recur(a) = _deffun_julia_source_copies(a, facts)
         x.head === :for && return _deffun_julia_rounds(_deffun_julia_own_sources(x, facts.written, facts.reads) do c, names
                 :($stan._julia_source_copy($c))
-            end, recur(x.args[2])) do target, source, body, refused
+            end, recur(x.args[2])) do s, body, refused
+            target, source = s.args
             names = _deffun_julia_value_names!(Symbol[], source, facts.reads)
             any(n -> n in facts.written && !(n in facts.plain), names) ||
                 !refused && any(in(facts.written), _deffun_julia_targets(target)) || return nothing
-            Expr(:block, Expr(:(=), target, :($stan._julia_source_copy($target))), body.args...)
+            (s, Expr(:block, Expr(:(=), target, :($stan._julia_source_copy($target))), body.args...))
         end
         x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
         x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where, :ref)) || return Expr(x.head, map(recur, x.args)...)
@@ -5297,7 +5627,7 @@ begin
         _deffun_julia_written_function(f) && return true
         name = _syntax_name(f)
         name === :jcall || return f isa Symbol && f !== :(:) || name in (
-            :_deffun_julia_validate, :_julia_source_stored, :_julia_row_entries, :_julia_row, :_julia_external)
+            :_deffun_julia_validate, :_julia_source_call, :_julia_source_stored, :_julia_row_entries, :_julia_row, :_julia_external)
         at = findfirst(a -> Meta.isexpr(a, :call, 1) && Meta.isexpr(a.args[1], :curly, 2) && a.args[1].args[1] === Val, x.args)
         isnothing(at) && return true
         tag = x.args[at].args[1].args[2].value
@@ -5562,7 +5892,7 @@ begin
         entries = _deffun_julia_entry_writes!(Set{Symbol}(), body, declared.numeric)
         static = (; sizes=Dict{Symbol,Symbol}(), locals=union(locals, keys(counts)), row_result=false, held=true,
             captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), body)), declared...)
-        body = _deffun_julia_mark_owned(body, written, entries, _deffun_julia_function_reads(body))
+        body = _deffun_julia_mark_owned(body, written, entries, _deffun_julia_function_reads(body), first(_deffun_julia_local_functions(body)))
         body = _deffun_julia_mark_rebinds(body, Dict{Symbol,Int}(n => 0 for n in names), 0, static.captured)
         _deffun_julia_transform(body, locals, def_mod, f, Any[names...], static)
     catch e
@@ -5818,9 +6148,9 @@ begin
         either_keywords = either_names(mapped_kw)
         size_preamble = Any[:($(sizes[dim]) = $stan._julia_static_dim($name, $Val{$i}()))
             for (dim, (name, i)) in dim_origin if haskey(sizes, dim)]
-        reads = _deffun_julia_function_reads(julia_source_body)
+        reads, functions = _deffun_julia_function_reads(julia_source_body), first(_deffun_julia_local_functions(julia_source_body))
         # The arguments are bound on entry, at the body's own level.
-        marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(b, written, entries, reads), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
+        marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(b, written, entries, reads, functions), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
         static_body(b, static=static; either=either_keywords) = begin
             given = [name => gensym(name) for name in either]
             Expr(:block, source, row_entries..., Iterators.flatten((:($g = $n), :($n = $stan._julia_row_entries($n))) for (n, g) in given)...,
@@ -5917,9 +6247,11 @@ begin
         of_function(callee) = (:($stan.$callee), Expr(:(::), :($typeof($f))))
         # An argument can have the function's name.
         itself = f in arg_names ? GlobalRef(def_mod, f) : f
+        # An array of rows is read as a matrix is, and hands on rows.
+        lists_rows = any(_deffun_julia_lists_rows, (flat_args..., recorded))
         holds = !row_result &&
             (rv_center in (:row_vector, :any_vector) || isnothing(rv_center) || rv_center === :anything && isempty(rv_dims) || !(rv_center isa Symbol)) &&
-            (rv_center in (:row_vector, :any_vector) || any(r -> !(_deffun_julia_orientation(r, names) in (:number, (isempty(either_keywords) ? (:column,) : ())..., :matrix)),
+            (rv_center in (:row_vector, :any_vector) || any(r -> !(_deffun_julia_orientation(r, names) in (:number, (isempty(either_keywords) ? (:column,) : ())..., (lists_rows ? () : (:matrix,))...)),
                 _deffun_julia_results!(Any[], marked_source)))
         held_def = nothing
         if holds
@@ -6026,16 +6358,18 @@ begin
                 static_body(_deffun_julia_mark_results(dest_source, true))))
         end
         source_registration = nothing
+        types = map(first.(mapped_pos)) do arg
+            Meta.isexpr(arg, :(::)) ? arg.args[2] : Any
+        end
         if positional_only
-            types = map(first.(mapped_pos)) do arg
-                Meta.isexpr(arg, :(::)) ? arg.args[2] : Any
-            end
             source_registration = :($stan._register_deffun_julia_source!(
                 $f, Tuple{$(types...)}, $(QuoteNode(Tuple(arg_names))),
                 $(QuoteNode(source_body)), $(QuoteNode(def_mod)), $(QuoteNode(assumptions))))
         end
         quote
-            if $stan._register_deffun_julia_signature!($f, $(QuoteNode(julia_key)), $(QuoteNode(slic_key)))
+            if $stan._defines_julia_method($f, $(QuoteNode(julia_key)), $(QuoteNode(slic_key)),
+                    Tuple{$typeof($f),$(types...)}, $(QuoteNode(def_mod)))
+                $stan._julia_slic_signature(::$typeof($f), ::$typeof($(_julia_signature_key(julia_key)))) = $(QuoteNode(slic_key))
                 $held_def
                 $taken_def
                 $places_def
@@ -6215,6 +6549,7 @@ begin
         fcall = Expr(:call, fcall.args[1], Any[_joint_loops(a) for a in fcall.args[2:end]]...)
         f, all_args... = fcall.args
         _check_declared_brackets(x)
+        foreach(_check_argument_name(f), all_args)
         julia_surface = emit_julia && is_juliacompat && !is_stanonly ?
             _deffun_julia_expr(fcall, rv, body; source, def_mod, peers) : nothing
 
@@ -6516,8 +6851,12 @@ begin
             _reject_udf_forms!(body, f)
             # An inlined UDF (`@inline`, or a `!` name) runs in its caller's scope,
             # where writing into an argument writes the caller's variable, as meant.
-            body, stan_refusal = is_inline ? (body, nothing) : _copy_rebound_args(body, arg_names, f)
             around = Set{Symbol}(n for n in (arg_names..., (d for at in arg_types for d in at.args[2:end])...) if n isa Symbol)
+            body, inline_body_ast = _outer_targets(body, around), _outer_targets(inline_body_ast, around)
+            body, stan_refusal = is_inline ? (body, nothing) : _copy_rebound_args(body, arg_names, f)
+            # Only a function `f!` is meant to assign the caller's variable.
+            endswith(string(f), "!") || (inline_body_ast = _copy_assigned_args(inline_body_ast,
+                [arg_names; [s.name for s in (_omitted_specs..., something(_shim_kwarg_specs, ())...)]]; inlined=is_inline))
             in_use = union!(_syntax_names(inline_body_ast), _syntax_names(body), around)
             body = _own_loop_names(body, copy(around), in_use)
             body = _held_sources(body)
@@ -6719,7 +7058,14 @@ fundef_by_head(_, x::CanonicalExpr) = nothing
 # A descriptor can inspect this capability without running an author function.
 # Exact call signatures keep mixed Stan-only / Julia-compatible overloads apart.
 _descriptor_julia_by_head(_, ::CanonicalExpr) = nothing
-_fundef(x::CanonicalExpr, context) = _fundef_by_head(getfield(x, :head), x, context)
+_fundef(x::CanonicalExpr, context) = begin
+    seen = _noted_changes(context)
+    try
+        _fundef_by_head(getfield(x, :head), x, context)
+    finally
+        _forget_changes!(context, seen)
+    end
+end
 _fundef_by_head(_, x::CanonicalExpr, context) = fundef(x)
 
 # --- Provenance markers for `@deffun`-registered names ------------------------

@@ -4,6 +4,82 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.143
+
+- **A closure that assigns a variable of the function around it changes that variable in Stan
+  code too**, as in Julia. In `s = 1.0; g = i -> begin s = i; s end; e = g(5.0)`, Stan gave the
+  closure a variable of its own, so `s` was still 1 afterwards, without a message. **Check
+  functions with such a closure: their density can change.**
+  - Stan can't do this for a closure that is passed to a function that isn't `@inline`, called as
+    `g.(x)` or given to a solver. This stops with a message that names the variable, also where
+    the closure updates it (`s += z`) or writes into it (`w[1] = z`). A closure in an `@slic` body
+    can't assign a variable of the model either, since that gets its value only once.
+  - A name that the function assigns only after the closure, as in
+    `g = v -> begin out = 2.0 * v; out end; out = g(x)`, is one variable from then on.
+  - A loop or a comprehension goes on through the old array, where a function or closure called in
+    it gives the variable a new one. A range such as `1:g(1.0)` is evaluated once.
+  - A closure or an `@inline` function that assigns one of its own arguments, as in `v += 2.0`,
+    no longer changes the caller's variable.
+  - A body with a `begin` block inside a `begin` block works like one without. Where nobody read
+    the value of such a call, its statements were left out, without a message. A call that ends
+    with an assignment, a loop or an `if` statement can't be an argument and stops with a message.
+- **A `return` before the end of a closure or an `@inline` function stops with a message.** In
+  `if v > 1.0; return 2.0 * v; end`, it left the function that made the call in Stan code, without
+  a message: 10 instead of 11 in one example. Give a variable its value in the `if` statement, and
+  write that variable as the last line. Where the call is all that a function returns, as in
+  `f(v) = g(v)`, such a `return` works as before.
+- **Stan code evaluates an expression from left to right where a call changes a variable**, as
+  Julia does. `s + g(5.0)` read the `s` that `g` had already changed. This includes keyword
+  arguments, an argument that a closure or `@inline` function reads after such a call, and the
+  arguments beside a default that makes such a call, as in `f(g, v, e = g(1.0)) = …`.
+  - Such a call in `&&`, `||` or `a ? b : c` stops with a message: write an `if` statement instead.
+  - Stan has only one array for each variable. Where a call or the body of a loop can both write
+    into an array and put a new one in its place, as in `w[1] = i; w = 2.0 * w`, code that reads
+    the old one after that stops with a message. Give the new array another name. The code works
+    where the new array comes first in any case, as in `w = 2.0 * w; w[1] = i`, but not where it
+    comes in an `if` statement or a loop.
+  - The same holds for an argument: `g(w)` stops where `g` writes into its argument, itself or
+    through a closure or a function `f!`, and something in it puts a new array in the place of `w`.
+- **`w[i] = g(9.0)`, where `g` assigns `i`, writes to the new `i` in the Julia method too.** That
+  is what plain Julia and Stan code do. `a[i][j] = g(9.0)`, `a[i][j] += g(9.0)` and `a[i] .= g(9.0)`
+  read `i` and `j` in the order of plain Julia, in both.
+- A function can write into its argument after a statement that assigns it, as in
+  `p = 0.5 * p; p[2] = q`. From then on it is the function's own variable. Stan code stopped with
+  a message. It still does where the assignment is in a loop or an `if` statement.
+- **A new definition of a `@deffun @juliacompat` function of a precompiled package replaces its
+  Julia method.** It changed only the Stan code, without a message. A function that only has
+  methods written in plain Julia keeps them. The method of another package also stays where yours
+  has the same signature in Julia but other types in Stan, such as `vector` and `any_vector`. A
+  package that defines a function of another package anew with the same types can't be
+  precompiled, as in plain Julia.
+- **A loop over a static vector (StaticArrays) sees what its body writes into the vector**, as
+  with an ordinary vector: `for e in v; v[2] = 9.0; … end` gave 7 instead of 14 in one example.
+- **If the body puts a new vector in the place of the entry that a loop goes through, the loop goes
+  on through the old one in Stan code**, as in Julia: `for m in a[1]; a[1] = 3.0 * x; … end` gave
+  19 instead of 7 in one example. If the body can also write into the old one, the loop stops with
+  a message, unless the indices tell that it is another entry, as `a[i]` beside `a[i - 1]`.
+- **A loop over a field of a named tuple sees what its body writes into it**, in the Julia method
+  and in Stan code: `for e in p.a; p.a[2] = 0.0; … end` gave 7 instead of 5 in one example. So does
+  a loop over an entry of a tuple (`p[1]`), or over `p.a[1]` where `p.a` is an array of vectors.
+- **A tuple made from its own old fields has the right values in Stan code.** In
+  `p = (; a = 3.0 * x, b = 0.25 * p.a)`, Stan computed `b` from the new `a`, without a message, and
+  `p = (; a = p.b, b = p.a)` gave both fields the old `b`. **Check functions with such a tuple: their
+  density can change.**
+- **`for m in M` goes through all numbers of a matrix in Stan code**, column by column as in Julia,
+  and `[f(m) for m in M]` has the shape of `M`. Both stopped with an index error. A computed
+  matrix, as in `for m in x * x'`, is computed once. In a comprehension with two variables, the
+  first one now changes fastest, as in Julia.
+- **An array of row vectors from a function without a declared result keeps its rows in the Julia
+  method.** `sum(h(x)[2] .* x')` gave 147 instead of 63 in one example, without a message, and
+  `h(x)[2] * x` stopped with a `MethodError`.
+- **ReactiveKernels: a row that a function without declared types gives stays a row.**
+  `sum(h(M[1]) .* M[2])` gave 42 instead of 22 in NumPy code, without a message. Some functions
+  of this kind stopped with "Tuple field type cannot be Union{}".
+- **ReactiveKernels: a loop over the entry `a[1]` of an array of vectors sees what its body writes
+  into `a`**: 10 instead of 3 in one example.
+- An argument written as `(a, b)`, as in `f((a, b)) = …`, stops with a message that says what to
+  write instead. It was a `MethodError` of an internal function.
+
 ## v0.2.142
 
 - **`break` in a loop with several variables leaves the whole loop in Stan code too**, as in
