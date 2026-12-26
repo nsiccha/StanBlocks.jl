@@ -1399,9 +1399,20 @@ _julia_source_row(::Val, J, value) = value
 _julia_source_row(::Val{:matrix}, J, value::AbstractVector) = _julia_index_matrix_row(J, value)
 _julia_source_row(::Val{:value}, J::_JuliaSpan, value::AbstractVector{<:Real}) = _julia_row(value)
 _julia_source_row(::Val{:value}, J::_JuliaSpan, value::AbstractVector{<:Integer}) = value
-const _JULIA_SOURCE_REFUSED = "an array of more than four dimensions is indexed with fewer indices, " *
-    "and its type is not declared; declare it, or write all indices"
-@noinline _julia_source_refused(x) = throw(ArgumentError(_JULIA_SOURCE_REFUSED))
+# When the number of trailing dimensions is known only at the indexing site,
+# the recorded body and the source provider both write the same explicit slice.
+function _julia_source_place(op, rank, base, args)
+    indices = op === :ref ? args : args[2:end]
+    place = Expr(:ref, base, indices..., fill(:(:), max(rank - length(indices), 0))...)
+    op === :ref && return place
+    # Keep the write a statement for translators. An assignment yields its value,
+    # an update the new entries and a broadcast fill the updated array.
+    result = op === :(=) ? first(args) : op === :.= ? base : place
+    Expr(:block, Expr(op, place, first(args)), result)
+end
+@generated function _julia_source_slice(::Val{op}, base::AbstractArray{T,D}, args...) where {op,T,D}
+    _julia_source_place(op, D, :base, [:(args[$i]) for i in eachindex(args)])
+end
 # What `for v in x` goes through. An array of matrices, or of more dimensions, is one
 # Julia array, which would give its numbers. Stan gives its entries, each read when its
 # round begins. A list made of a row is a vector, as in Stan.
@@ -3738,8 +3749,8 @@ begin
     # array of vectors is `out[2]`. `names.ranks` maps the names whose number of dimensions
     # is known (`_deffun_julia_source_ranks`): their places get the missing `:`. For any
     # other base the type decides, which ReactiveKernels knows while it translates. So
-    # each form stays a written index, with its `end` and its range, and only the one
-    # that applies is translated.
+    # only the form that applies is translated. Where several dimensions are
+    # missing, `_julia_source_slice` writes the index once its rank is known.
     # With `names.rows` it also holds Stan's row vectors as rows, as the Julia method does
     # (`_julia_row`). Those the body declares (`names.row_vectors`) are stored as plain
     # vectors, which an indexed write needs, and are rows wherever they are used.
@@ -3760,7 +3771,7 @@ begin
         entries(a) = names.rows ? _deffun_julia_source_call(:_julia_row_entries, a) : a
         place(a) = Meta.isexpr(a, :ref) && length(a.args) >= 2 && _deffun_julia_plain_args(a.args[2:end]) &&
             _deffun_julia_value_base(a.args[1], names)
-        whole(base, indices, n) = Expr(:ref, base, indices..., fill(:(:), max(n - length(indices), 0))...)
+        whole(base, indices, n) = _julia_source_place(:ref, n, base, indices)
         known(a) = get(names.ranks, a.args[1], 0) >= length(a.args) - 1
         unknown(a) = place(a) && !known(a)
         # An argument without a type that this takes for a matrix, from `least` dimensions on.
@@ -3773,7 +3784,15 @@ begin
         select(use, base, indices, kind) = begin
             n = length(indices)
             form(rank) = use(whole(base, indices, rank), kind)
-            n > 3 && return form(n)
+            # With no missing dimension or just one, the result can be a row.
+            # With more, leave the number of colons to the type of this particular base.
+            outer = _deffun_julia_outer_indices(Expr(:ref, base, indices...), names; linear=false)
+            rhs = x.head === :ref ? () : (startswith(string(x.head), '.') ? recur(x.args[2]) : stored(flat(x.args[2])),)
+            many = _deffun_julia_source_call(:_julia_source_slice, :($Val{$(QuoteNode(x.head))}()), base, rhs..., outer...)
+            arrays = _deffun_julia_source_cases(base, form(n),
+                (AbstractArray{<:Any,d} => form(d) for d in max(3, n):n+1)..., AbstractArray => many)
+            # The special vector and matrix cases below take at most three indices.
+            n > 3 && return arrays
             # More indices than the array has go on into its entries, and an array of
             # matrices has their rows.
             entry(k, m) = use(Expr(:ref, whole(base, indices[1:k], k), indices[k+1:end]..., fill(:(:), m - n + k)...),
@@ -3783,10 +3802,7 @@ begin
             vectors = n == 1 ? (AbstractVector => form(1),) :
                 n == 2 ? (AbstractVector{<:AbstractMatrix} => entry(1, 2), AbstractVector{<:AbstractArray} => entry(1, 1),
                     AbstractVector => form(2)) : (AbstractVector => entry(1, 2),)
-            _deffun_julia_source_cases(base, form(n), vectors...,
-                AbstractMatrix => n == 3 ? entry(2, 1) : row(2),
-                AbstractArray{<:Any,3} => form(3), AbstractArray{<:Any,4} => form(4),
-                AbstractArray => _deffun_julia_source_call(:_julia_source_refused, base))
+            _deffun_julia_source_cases(base, arrays, vectors..., AbstractMatrix => n == 3 ? entry(2, 1) : row(2))
         end
         # The names a `let`, a loop, a comprehension or a closure binds are others inside it.
         inside(a, bound, closure=false) = begin
@@ -4511,9 +4527,9 @@ begin
         i.head in (:vect, :comprehension) ? :several :
         i.head === :call && i.args[1] in (:+, :-, :*, :÷, :%, :min, :max, :div, :rem, :mod) ? :one : nothing
     # The indices of `form` as they are outside of its brackets, where `end` has no meaning.
-    _deffun_julia_outer_indices(form, names) = begin
-        base, n = form.args[1], length(form.args) - 1
-        outer(i, d) = i === :end ? (n == 1 ? :($(Base.length)($base)) : :($(Base.size)($base, $d))) : i === :begin ? 1 :
+    _deffun_julia_outer_indices(form, names; linear=length(form.args) == 2) = begin
+        base = form.args[1]
+        outer(i, d) = i === :end ? (linear ? :($(Base.length)($base)) : :($(Base.size)($base, $d))) : i === :begin ? 1 :
             i isa Expr && i.head !== :ref ? Expr(i.head, map(a -> outer(a, d), i.args)...) : i
         Any[i === :(:) ? :($(Base.Colon)()) : outer(i, d) for (d, i) in enumerate(form.args[2:end])]
     end

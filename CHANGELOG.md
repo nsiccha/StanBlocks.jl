@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.144
+
+- **Partial indexing in translated `@juliacompat` functions keeps every remaining
+  dimension**, even for an array with more than four dimensions and no declared
+  rank. For example, on a five-dimensional array, `a[i, j, k, l]` reads or writes
+  the whole slice `a[i, j, k, l, :]`, as in the Julia method. ReactiveKernels
+  previously received too few indices or a refusal. Regenerate translated code
+  to pick up the fix.
+
 ## v0.2.143
 
 - **Every nonempty directory on `PATH` now counts toward the compiled library's
