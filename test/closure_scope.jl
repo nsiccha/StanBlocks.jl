@@ -10,7 +10,7 @@ function stand before the whole expression in Stan, so `s + g(5.0)` read the `s`
 changed.
 
 What a call changes shows only where it is traced, so an argument, a keyword or the source of a
-loop or comprehension is held after that (the second reading of 0.2.145).
+loop or comprehension is held after that.
 """
 @testmodule ClosureScope begin
     using StanBlocks
