@@ -5625,7 +5625,10 @@ begin
         known = _local_places(body, merge(known, Dict{Symbol,Set{Any}}(n => Set{Any}((0,)) for n in inside)), def_mod)
         written, places, i = Set{Symbol}(), Set{Any}(), 0
         _deffun_julia_bindings!(Dict{Symbol,Int}(), written, body)
-        foreach(a -> push!(written, _deffun_julia_owner(a)), _handed_over!(Any[], body, known, def_mod))
+        for a in _handed_over!(Any[], body, known, def_mod)
+            root = _deffun_julia_owner(a)
+            root isa Symbol && push!(written, root)
+        end
         for p in params
             named = Meta.isexpr(p, :parameters)
             named || (i += 1)
@@ -6331,12 +6334,13 @@ begin
         # tag passed through a walk (`walk(system, x...) = step(system, x...)`)
         # is that case. Each untyped positional argument therefore gets its
         # own static parameter, and a vararg tail `Vararg{Any,N}`, which Julia
-        # always specializes; dispatch is unchanged.
+        # always specializes; dispatch is unchanged. Beside keywords Julia knows a tail only
+        # as `x...`: it hands one that is declared as a `Vararg` to the body as one tuple.
         static_params = Symbol[]
         specialized(arg) = if arg isa Symbol
             push!(static_params, gensym(:T))
             Expr(:(::), arg, static_params[end])
-        elseif Meta.isexpr(arg, :(...)) && arg.args[1] isa Symbol
+        elseif Meta.isexpr(arg, :(...)) && arg.args[1] isa Symbol && isnothing(params)
             push!(static_params, gensym(:N))
             Expr(:(::), arg.args[1], :($Vararg{$Any,$(static_params[end])}))
         else

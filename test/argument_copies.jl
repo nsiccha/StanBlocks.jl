@@ -16,6 +16,9 @@ too (todo 1n39cpj).
         @inline ac_two(a, b) = begin a[1] = 5.0; b[1] end
         @inline ac_corner(m, z) = begin m[1, 1] = z; z end
         ac_store!(v, z) = begin v[1] = z; z end
+        # The Julia method handed `vs` on as one more tuple.
+        @inline ac_tail(h, vs...; e = h(1.0)) = begin e + sum(+(vs...)) end
+        @inline ac_calls(h, v) = begin h(1.0) + sum(v) end
     end
     # `x = [1, 2]`. Without the copy, `x[1]` was 5 afterwards.
     const CASES = (
@@ -43,6 +46,9 @@ too (todo 1n39cpj).
         # The Julia method holds such a vector as a static one, which a function can write into too.
         literal = (55.0, :(begin w = [x[1], x[2]]; e = ac_put(w, 5.0); w[1] + 10.0 * (e - 2.0) end)),
         literal_bang = (55.0, :(begin w = [x[1], x[2]]; e = ac_store!(w, 5.0); w[1] + 10.0 * e end)),
+        tail = (8.0, :(begin ac_tail(z -> 2.0 * z, x, x) end)),
+        tail_given = (11.0, :(begin ac_tail(z -> 2.0 * z, x, x; e = 5.0) end)),
+        called = (5.0, :(begin ac_calls(z -> 2.0 * z, x) end)),
         literal_closure = (55.0, :(begin w = [x[1], x[2]]; p = (v, z) -> begin v[1] = z; z end; e = p(w, 5.0); w[1] + 10.0 * e end)),
     )
     for (name, (_, call)) in pairs(CASES)

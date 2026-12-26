@@ -14,6 +14,9 @@ breaking digit).
   tuple. Stan code was right. **Check results that a Julia method of such a function gave.**
 - `w = [x[1], x[2]]` can go to a function that writes into it, also with static arrays. Its write
   was lost, or stopped with an `ArgumentError`.
+- In the Julia method of a function with a variable number of arguments and a keyword, such as
+  `f(h, vs...; e = 2.0)`, `g(vs...)` passes these arguments on one by one, as in Stan. They
+  were passed on as one tuple.
 
 ## v0.2.147
 
