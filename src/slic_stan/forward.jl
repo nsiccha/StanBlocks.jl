@@ -503,7 +503,7 @@ end
 # `0osud4e`): one that `@deffun` defines. A function of another package under that name, such
 # as `Statistics.mean`, is none.
 _own_deffun(sym::Symbol, mod::Module) = begin
-    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_builtin_name(sym) && _uses_name(mod, sym) || return nothing
+    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_known_name(sym) && _uses_name(mod, sym) || return nothing
     mv = getproperty(mod, sym)
     mv isa Function && mv !== getproperty(builtin, sym) && (udf_backed(mv) || _has_inline_body(mv)) ? mv : nothing
 end
@@ -788,6 +788,9 @@ end
 # (e.g. `accumulate!`), which would mask user-defined SLIC UDFs that share
 # Base's name. Restrict to bindings actually owned by the `builtin` module.
 _is_builtin_name(x::Symbol) = isdefined(builtin, x) && Base.which(builtin, x) === builtin
+# Those and the functions of Base that Stan code can call by the same name (`exp`, `sum`): the
+# lowering to Julia has rules for some of them too, which are not for one's own function.
+_is_known_name(x::Symbol) = _is_builtin_name(x) || isdefined(builtin, x) && !endswith(string(x), "!")
 # Guardrail against the silent `@deffun`/`@builtin_module` drift. A bare-symbol
 # `@deffun name(...)` registered inside StanBlocks's own builtin context emits
 # its dispatch stub (`function name end`) into the *StanBlocks* module — which
