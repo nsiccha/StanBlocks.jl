@@ -164,6 +164,7 @@ _retry_shadowed_builtin_call(sym, resolved, rv; info) = begin
     rv2
 end
 # The function the author's module defines under the name of the builtin `bv`, if any.
+_own_function(f::Function, bv; info) = _own_function(nameof(f), bv; info)
 _own_function(sym, bv; info) = begin
     sym isa Symbol && bv isa Function && _is_builtin_name(sym) || return nothing
     bv === getproperty(builtin, sym) || return nothing
@@ -454,6 +455,19 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
     elseif length(x.args) > n_pos
         error("@inline: call to $(head(x)) has $(length(x.args)) args but the UDF takes exactly $n_pos.")
     end
+    # What reads an argument: the body and each default that this call leaves out.
+    defaults = get(meta, :defaults, ())
+    readers = Any[meta.body, last.(defaults)...,
+        (d for (n, d) in get(meta, :kwargs, ()) if d !== missing && !haskey(x.kwargs, n))...]
+    once(name, value) = _drawn_once(name, value, readers, x; info)
+    for name in (arg_names..., (meta.vararg_name === nothing ? () : (meta.vararg_name,))...)
+        subst[name] = once(name, subst[name])
+    end
+    # An omitted positional argument with a default, evaluated as Julia does: from left to
+    # right, before the keywords.
+    for (name, default) in defaults
+        subst[name] = once(name, _trace_default(name, default, subst, x, meta; info))
+    end
     # Kwargs (kwarg-shim case): bind each declared kwarg name to either the
     # call-site value or the registered default. A kwarg declared without a
     # default (sentinel `missing`) is required — omitting it at the call site
@@ -470,7 +484,7 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
             )
         end
         for (kn, default_expr) in kwarg_meta
-            subst[kn] = if haskey(callsite_kw, kn)
+            subst[kn] = once(kn, if haskey(callsite_kw, kn)
                 callsite_kw[kn]
             elseif default_expr === missing
                 # Required kwarg (declared without a default) omitted at the
@@ -480,21 +494,35 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
                     "was not provided (it has no default). Pass `$kn=…` at the call site."
                 )
             else
-                forward!(canonical(default_expr); info)
-            end
+                _trace_default(kn, default_expr, subst, x, meta; info)
+            end)
         end
     elseif !isempty(x.kwargs)
         error("@inline call to `$(head(x))` got unexpected kwargs: $(collect(keys(x.kwargs))).")
     end
     stmts = inline_unwrap_block(meta.body, head(x))
     isempty(stmts) && error("@inline UDF $(head(x)): empty body.")
+    # What a call leaves out is filled by a body that calls the function itself. An argument may
+    # have the name of the function, so that body doesn't use the name.
+    haskey(meta, :itself) && (subst[_ITSELF] = meta.itself)
+    _trace_inlined(stmts, subst, meta, "the body of `$(head(x))`"; info)
+end
+const _ITSELF = Symbol("#itself#")
+# A default reads the arguments before it, which `subst` holds, and what its module defines.
+# It used to read the variables of the caller, so `f(s; y = sum(s))` took the caller's `s`.
+_trace_default(name, default, subst, x, meta; info) = begin
+    stmts = inline_unwrap_block(default, head(x))
+    isempty(stmts) && error("@deffun: the default of `$name` in `$(head(x))` is an empty block.")
+    _trace_inlined(stmts, subst, meta, "the default of `$name` in `$(head(x))`"; info, default=true)
+end
+_trace_inlined(stmts, subst, meta, reader; info, default=false) = begin
     # Collect names introduced inside the body so each call site gets fresh
     # locals that can't collide with the caller's vars or with sibling
     # expansions of the same UDF.
     locals = Set{Symbol}()
     for s in stmts; _collect_locals!(s, locals); end
-    arg_set = Set{Symbol}(arg_names)
-    meta.vararg_name !== nothing && push!(arg_set, meta.vararg_name)
+    subst = copy(subst)
+    arg_set = Set{Symbol}(keys(subst))
     rename = Dict{Symbol,Symbol}()
     if !isempty(locals)
         id = _next_inline_id(info)
@@ -512,8 +540,77 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
         subst[k] = v
     end
     names = merge!(Dict{Symbol,Any}(rename), subst)
+    haskey(meta, :captures) || _definition_names!(names, stmts, reader, default; info)
     rewritten = [_subst_syms(s, names, meta.vararg_name) for s in stmts]
     _do_retrace_inline_body(rewritten; info)
+end
+
+# An argument stands as its expression wherever it is read, so a random draw that is read more
+# than once would be another one each time. Julia draws once. Such an argument gets a variable.
+_drawn_once(name, value, readers, x; info) = begin
+    _draws_random(value) && sum(r -> _read_count(name, r), readers; init=0) > 1 || return value
+    value isa AbstractVector && return map(enumerate(value)) do (i, v)
+        _draws_random(v) ? _bind_draw(Symbol(name, :_, i), v, x; info) : v
+    end
+    _bind_draw(name, value, x; info)
+end
+_bind_draw(name, value, x; info) = begin
+    pending = _get_inline_pending(info)
+    pending === nothing && error(
+        "`$(head(x))` reads its argument `$name` more than once, and that is a random draw here. ",
+        "Assign the draw to a variable and pass that, so that it is drawn once.")
+    own = _inline_local_name(name, _next_inline_id(info))
+    _emit!(pending, :($own = $value); info)
+    forward!(own; info)
+end
+# Whether an expression draws, not whether it reads a variable that was drawn (`_reads_draw`).
+_draws_random(x) = false
+_draws_random(x::StanExpr) = _draws_random(expr(x))
+_draws_random(xs::Union{Tuple,NamedTuple,AbstractVector}) = any(_draws_random, xs)
+_draws_random(x::CanonicalExpr) = _is_draw(x) || any(_draws_random, x.args)
+
+# A name that an inlined body or default doesn't bind belongs to the module that defines the
+# function. The lookup would find a variable of the caller first, and in a closure one of the
+# function that receives it, so such a name is resolved here. A value doesn't hide a function
+# that is called (`_forward_callee`), so outside closures a call needs that only where the
+# caller's name can be called. A default reads nothing else. An `@inline` body may still read a
+# variable of the caller that its module doesn't know.
+_definition_names!(names, stmts, reader, default; info) = begin
+    reads, calls, held = Set{Symbol}(), Set{Symbol}(), Set{Symbol}()
+    bound = Set{Symbol}(keys(names))
+    foreach(s -> _free_names!(reads, calls, s, bound, held), stmts)
+    for k in union(reads, calls)
+        (Base.isoperator(k) || k in (:end, :begin) || k in _SYNTAX_CALLEES && !(k in reads)) && continue
+        seen = k in reads ? _caller_binds(k, info) : k in keys(info) && !_uncallable_value(info[k])
+        seen || k in held || default && k in reads || continue
+        value = _definition_value(k, default || !seen; info)
+        value === nothing && !default && seen && continue
+        value === nothing && error(
+            reader, " reads `", k, "`, which is neither an argument", default ? " before it" : "",
+            " nor defined in ", get_module(info), ".",
+            seen ? " A default cannot read a variable of the caller. Pass the value as an argument." : "")
+        names[k] = value
+    end
+    names
+end
+# Calls that the lowering knows by their name.
+const _SYNTAX_CALLEES = (:enumerate, :zip, :reject, :fatal_error, :print, :getindex, :laplace_marginal)
+_caller_binds(name, info) = begin
+    name in keys(info) && return true
+    _plate_promoted_reference(name, info) === nothing || return true
+    scope = _parameter_scope(info)
+    scope !== nothing && haskey(scope.definitions, name)
+end
+_definition_value(name, main; info) = begin
+    _is_builtin_name(name) && return getproperty(builtin, name)
+    mod = get_module(info)
+    for m in (main ? (mod, Main) : (mod,))
+        isdefined(m, name) || continue
+        value = getproperty(m, name)
+        _resolve_module_value(value) === nothing && error(_unresolved_module_binding_error(name, m, value))
+        return value
+    end
+    nothing
 end
 
 # Inline bodies and omitted keyword defaults belong to the defining module.
@@ -8622,7 +8719,15 @@ forward!(x::WhileExpr; info) = begin
     @assert length(x.args) == 2
     cond, body = x.args
     @assert _is_block_canonical(body)
-    cond = forward!(cond; info)
+    traced, first = _with_trace_state(info, :inline_pending, Any[]) do
+        forward!(cond; info), something(_get_inline_pending(info), ())
+    end
+    # Statements that the condition needs first have to run before each round, not once before
+    # the loop: `while true; if !cond break end; … end`.
+    isempty(first) || return forward!(remake(x, true, remake(body,
+        CanonicalExpr(:if, CanonicalExpr(:!, cond), CanonicalExpr(:block, CanonicalExpr(:break))),
+        body.args...)); info)
+    cond = traced
     body = _with_loop_scope(() -> forward!(body; info), info)
     # An inlined helper's `while` at model scope: the locals it writes settle on
     # one qualifier, the condition's included (todo 13n9w1n).

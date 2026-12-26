@@ -670,6 +670,8 @@ end
 # that make such a call (snag `nameof-method-fo-c3c7fab3`).
 struct kwcall{N} <: Function end
 Base.show(io::IO, ::kwcall) = print(io, "kwcall")
+# A call with keywords draws where the function it stands for does.
+_is_draw(x::CanonicalExpr{kwcall{N}}) where {N} = length(x.args) > N && _is_rng_callee(getvalue(x.args[N+1]))
 
 struct StanFunction3
     docstring::AbstractString
@@ -2923,6 +2925,138 @@ begin
         local_of = Dict(a => Symbol(a, "__local") for a in acc.rebound)
         copies = Any[Expr(:(=), local_of[a], a) for a in args if a in acc.rebound]
         (Expr(:block, copies..., _subst_syms(body, local_of).args...), nothing)
+    end
+
+    # A loop variable is a new variable in Julia, whatever has its name outside. The emitted
+    # Stan has one variable for each name, so the loop wrote into the outer one, or stanc
+    # refused the name (todo 0xf4r4r). Such a loop variable gets a name of its own here, in
+    # loops and in comprehensions. `bound` holds the names bound where `x` stands: arguments,
+    # loop variables around it and what was assigned before. `taken` holds all names in use.
+    _own_loop_names(x, bound, taken) = x
+    _own_loop_names(x::Expr, bound, taken) = begin
+        if x.head in (:quote, :inert)
+            return x
+        elseif x.head === :block
+            return Expr(:block, Any[_own_loop_names(a, bound, taken) for a in x.args]...)
+        elseif x.head === :for
+            around = copy(bound)
+            head, body = _own_iterations(_block_statements(x.args[1]), Any[x.args[2]], around, taken)
+            return Expr(:for, length(head) == 1 ? only(head) : Expr(:block, head...), only(body))
+        elseif x.head === :generator
+            around = copy(bound)
+            head, value = _own_iterations(x.args[2:end], Any[x.args[1]], around, taken)
+            return Expr(:generator, only(value), head...)
+        elseif x.head === :while
+            around = copy(bound)
+            return Expr(:while, Any[_own_loop_names(a, around, taken) for a in x.args]...)
+        elseif x.head === :->
+            # A closure binds its own arguments, which its loops can hide too.
+            return Expr(:->, x.args[1], _own_loop_names(x.args[2], union(bound, _loop_names(x.args[1])), taken))
+        elseif x.head === :(::) && length(x.args) == 2
+            foreach(n -> push!(bound, n), _loop_names(x.args[1]))
+            return x
+        end
+        y = Expr(x.head, Any[_own_loop_names(a, bound, taken) for a in x.args]...)
+        _udf_assign_head(x.head) && !isempty(x.args) && union!(bound, _loop_names(_udf_assign_target(x)))
+        y
+    end
+    # The names a binding `i`, `i::int` or `(i, e)` gives. A write into `a[i]` gives none.
+    _loop_names(x) = Symbol[]
+    _loop_names(x::Symbol) = x === :_ ? Symbol[] : Symbol[x]
+    _loop_names(x::Expr) = x.head === :tuple ? reduce(vcat, map(_loop_names, x.args); init=Symbol[]) :
+        x.head === :(::) && length(x.args) == 2 ? _loop_names(x.args[1]) : Symbol[]
+    # `specs` are the iterations `i = 1:n` of one loop, from the outer to the inner. A later
+    # one reads the variables of those before it, and so does the body.
+    _own_iterations(specs, body, bound, taken) = begin
+        head, names = Any[], Dict{Symbol,Symbol}()
+        for (k, s) in enumerate(specs)
+            if !(Meta.isexpr(s, :(=)) && length(s.args) == 2)
+                push!(head, _subst_loop_names(s, names))
+                continue
+            end
+            source = _own_loop_names(_subst_loop_names(s.args[2], names), bound, taken)
+            for n in _loop_names(s.args[1])
+                delete!(names, n)
+                n in bound || (push!(bound, n); continue)
+                own = names[n] = _own_loop_name(n, taken)
+                push!(taken, own); push!(bound, own)
+            end
+            push!(head, Expr(:(=), _subst_loop_names(s.args[1], names), source))
+        end
+        head, Any[_own_loop_names(_subst_loop_names(b, names), bound, taken) for b in body]
+    end
+    # The defaults that a call can leave out, group by group, with the sizes they read (`n` of
+    # an `x::vector[n]` before them) taken from the argument and with loop variables of their
+    # own. A size that two arguments share is that of the first.
+    _inline_defaults(groups, arg_names, arg_types, is_token) = begin
+        sizes, before = Dict{Symbol,Any}(), Set{Symbol}()
+        arguments = Set{Any}(Iterators.flatten((arg_names, (s.name for specs in groups for s in specs))))
+        bind!(name, type, tok) = begin
+            name isa Symbol && push!(before, name)
+            tok && return
+            for (i, d) in enumerate(type.args[2:end])
+                d isa Symbol && d !== :_ && !(d in arguments) && get!(sizes, d, :($_inline_formal_dim($name, $i)))
+            end
+        end
+        foreach(bind!, arg_names, arg_types, is_token)
+        map(groups) do specs
+            map(collect(Any, specs)) do s
+                value = s.default
+                if value !== missing
+                    around = union(before, keys(sizes))
+                    value = _own_loop_names(value, copy(around), union!(_syntax_names(value), around))
+                    written = Set{Symbol}()
+                    _collect_locals!(value, written)
+                    value = _subst_syms(value, filter(((d, _),) -> !(d in written), sizes))
+                end
+                formal = ensure_xtyped(s.formal)
+                bind!(s.name, ensure_xref(formal.args[2]), false)
+                (s.name, value)
+            end
+        end
+    end
+    _own_loop_name(n, taken) = begin
+        k = 1
+        while (own = Symbol(n, "__loop", k == 1 ? "" : k)) in taken; k += 1; end
+        own
+    end
+    # Renames what the body reads. A closure's own argument of that name is another variable,
+    # and so is that of a loop inside, which `_own_loop_names` renames itself afterwards.
+    _subst_loop_names(x, names) = isempty(names) ? x : _subst_loop_names!(x, names)
+    _subst_loop_names!(x, names) = x
+    _subst_loop_names!(x::Symbol, names) = get(names, x, x)
+    _subst_loop_names!(x::Expr, names) = begin
+        recur(a) = _subst_loop_names!(a, names)
+        without(hidden) = filter(((n, _),) -> !(n in hidden), names)
+        if x.head === :->
+            inner = without(_loop_names(x.args[1]))
+            return Expr(:->, x.args[1], _subst_loop_names(x.args[2], inner))
+        elseif x.head in (:for, :generator)
+            specs = x.head === :for ? _block_statements(x.args[1]) : x.args[2:end]
+            inner, head = names, Any[]
+            for s in specs
+                Meta.isexpr(s, :(=)) && length(s.args) == 2 || (push!(head, _subst_loop_names(s, inner)); continue)
+                source = _subst_loop_names(s.args[2], inner)
+                hidden = _loop_names(s.args[1])
+                inner = filter(((n, _),) -> !(n in hidden), inner)
+                push!(head, Expr(:(=), s.args[1], source))
+            end
+            return x.head === :for ?
+                Expr(:for, length(head) == 1 ? only(head) : Expr(:block, head...), _subst_loop_names(x.args[2], inner)) :
+                Expr(:generator, _subst_loop_names(x.args[1], inner), head...)
+        elseif x.head === :kw
+            return Expr(:kw, x.args[1], recur(x.args[2]))
+        elseif x.head === :parameters
+            return Expr(:parameters, Any[a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : recur(a) for a in x.args]...)
+        elseif x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode
+            return Expr(:., recur(x.args[1]), x.args[2])
+        elseif x.head === :tuple && any(a -> Meta.isexpr(a, :(=)), x.args)
+            # The labels of a named tuple.
+            return Expr(:tuple, Any[Meta.isexpr(a, :(=)) ? Expr(:(=), a.args[1], recur(a.args[2])) : recur(a) for a in x.args]...)
+        elseif x.head in (:quote, :inert)
+            return x
+        end
+        Expr(x.head, map(recur, x.args)...)
     end
 
     deffun(x::LineNumberNode; kwargs...) = x
@@ -5244,6 +5378,17 @@ begin
         x.head in (:function, :(=)) && Meta.isexpr(_deffun_julia_signature_call(x.args[1]), :call) || any(_deffun_julia_defines, x.args)
     _deffun_julia_signature_call(x) = Meta.isexpr(x, (:where, :(::))) ? _deffun_julia_signature_call(x.args[1]) : x
 
+    # The sizes (`n` of `x::vector[n]`) that the default of argument `i` reads, each with the
+    # assignment that takes it from the first argument before it that has it.
+    _deffun_julia_sizes_read(value, names, mapped, i) = begin
+        read, found = _syntax_names(value), OrderedDict{Symbol,Expr}()
+        for (name, item) in zip(names[1:i-1], mapped), (k, dim) in enumerate(item[4])
+            dim isa Symbol && dim in read && !(dim in names) && dim !== :_ && !(name in (nothing, :_)) || continue
+            get!(found, dim, :($dim = $Base.size($stan._julia_row_entries($name), $k)))
+        end
+        found
+    end
+
     # The value of a default, with the steps that the body of a function of `args` gets; `rows`
     # are those declared `row_vector`. It is `nothing` where a body cannot have one.
     _deffun_julia_default(value, args, rows, def_mod, f) = _deffun_julia_defines(value) ? nothing : try
@@ -5269,6 +5414,7 @@ begin
         ismissing(body) && return nothing
         f = fcall.args[1]
         f isa Symbol || return nothing
+        body = _plain_callees(body, def_mod)
         _deffun_julia_excluded_definition(f) && return nothing
         all_args = Any[fcall.args[2:end]...]
         any(_is_type_token, all_args) && return nothing
@@ -5312,14 +5458,21 @@ begin
             isempty(given) ? value : Expr(:let, Expr(:block, given...), Expr(:block, value))
         end
         annotation(a) = Meta.isexpr(a, :kw) ? annotation(a.args[1]) : a.args[end]
+        # A default can also read a size that an argument before it gives, as the body does:
+        # `n` of `x::vector[n]`. The first argument that has it decides.
         default_value(value, i) = begin
+            sized = _deffun_julia_sizes_read(value, map(_julia_arg_name, flat_args), mapped, i)
+            isempty(sized) ? sized_default(value, i, Symbol[]) : Expr(:let, Expr(:block, Base.values(sized)...),
+                Expr(:block, sized_default(value, i, collect(keys(sized)))))
+        end
+        sized_default(value, i, dims) = begin
             read = intersect(_syntax_names(value), map(_julia_arg_name, flat_args[1:i-1]))
             isempty(read) && return value
             written = as_written(value, read, i)
             typed = mapped[i][2][1] === :exact
             typed && written === value && Meta.isexpr(value, (:vect, :hcat, :vcat, :ref)) && return value
             held = filter(in(read), row_args)
-            lowered = _deffun_julia_default(value, flat_args[1:i-1], Set{Symbol}(held), def_mod, f)
+            lowered = _deffun_julia_default(value, Any[flat_args[1:i-1]..., dims...], Set{Symbol}(held), def_mod, f)
             isnothing(lowered) && return written
             isempty(held) || (lowered = Expr(:let, Expr(:block, (:($n = $stan._julia_row($stan._julia_row_entries($n))) for n in held)...),
                 Expr(:block, lowered)))
@@ -5362,7 +5515,13 @@ begin
         if !isnothing(params)
             push!(julia_call_args, Expr(:parameters, map(specialized_keyword, first.(mapped_kw))...))
         end
-        append!(julia_call_args, map(specialized, first.(mapped_pos)))
+        # Julia evaluates such a default itself where a call from outside leaves it out.
+        with_sizes(args) = map(enumerate(args)) do (i, a)
+            Meta.isexpr(a, :kw) || return a
+            sized = _deffun_julia_sizes_read(a.args[2], map(_julia_arg_name, flat_args), mapped, i)
+            isempty(sized) ? a : Expr(:kw, a.args[1], Expr(:let, Expr(:block, Base.values(sized)...), Expr(:block, a.args[2])))
+        end
+        append!(julia_call_args, map(specialized, with_sizes(first.(mapped_pos))))
         with_params(call) = isempty(static_params) ? call : Expr(:where, call, static_params...)
         julia_call = with_params(Expr(:call, f, julia_call_args...))
 
@@ -5607,7 +5766,7 @@ begin
             held_body = static_body(_deffun_julia_mark_results(julia_source_body, true), (; static..., held=true))
             julia_body = Expr(:block, source,
                 :($stan._julia_external($(Expr(:call, :($stan._julia_held), options..., itself, handed...)))))
-            julia_call = signature(held_args, f)
+            julia_call = signature(with_sizes(held_args), f)
             held_def = Expr(:(=), signature(given_args, of_function(:_julia_held)...), Expr(:block, source, held_body))
         end
         either_positions = Tuple(findall(takes_either, mapped_pos))
@@ -5851,7 +6010,7 @@ begin
         (; fun_sizes, fun_checks, hidden_size_names, fun_size_alias_names, fun_size_candidates)
     end
 
-    deffun(x::Expr; docstring="", source=LineNumberNode(0, :none), is_lhs=false, is_lpxf=false, is_inline=false, is_juliacompat=false, is_stanonly=false, emit_julia=true, _shim_kwarg_specs=nothing, def_mod=nothing, peers=_deffun_julia_peers(x, def_mod, is_juliacompat)) = if x.head == :block
+    deffun(x::Expr; docstring="", source=LineNumberNode(0, :none), is_lhs=false, is_lpxf=false, is_inline=false, is_juliacompat=false, is_stanonly=false, emit_julia=true, _shim_kwarg_specs=nothing, _omitted_specs=(), def_mod=nothing, peers=_deffun_julia_peers(x, def_mod, is_juliacompat)) = if x.head == :block
         seen_lpxf_bases = Set{Symbol}()
         for arg in x.args
             _is_expr(arg) || continue
@@ -5877,7 +6036,7 @@ begin
         new_is_inline = is_inline || _is_at_inline_macrocall(x)
         new_is_juliacompat = is_juliacompat || _is_juliacompat_macrocall(x)
         new_is_stanonly = is_stanonly || _is_stanonly_macrocall(x)
-        deffun(_deffun_marker_body(x); docstring, source=inner_source, is_lhs=new_is_lhs, is_lpxf=new_is_lpxf, is_inline=new_is_inline, is_juliacompat=new_is_juliacompat, is_stanonly=new_is_stanonly, emit_julia, _shim_kwarg_specs, def_mod, peers)
+        deffun(_deffun_marker_body(x); docstring, source=inner_source, is_lhs=new_is_lhs, is_lpxf=new_is_lpxf, is_inline=new_is_inline, is_juliacompat=new_is_juliacompat, is_stanonly=new_is_stanonly, emit_julia, _shim_kwarg_specs, _omitted_specs, def_mod, peers)
     elseif x.head == :macrocall
         _is_doc_macrocall(x) || error(
             "@deffun: unexpected macrocall head `$(x.args[1])` (expected `@doc` / `@inline` / `@juliacompat` / `@stanonly` / `@lpxf` / `@lhs`). ",
@@ -5925,7 +6084,7 @@ begin
                     # Optional kwarg with a default: `sigma=1.0` / `sigma::real=1.0`.
                     nt = p.args[1]
                     kw_name = Meta.isexpr(nt, :(::)) ? nt.args[1] : nt
-                    push!(kwarg_specs, (name=kw_name, default=p.args[2]))
+                    push!(kwarg_specs, (name=kw_name, default=p.args[2], formal=nt))
                 elseif _is_symbol(p) || Meta.isexpr(p, :(::))
                     # Required kwarg with no default: `sigma` / `sigma::real`.
                     # The sentinel `missing` in the `default` slot marks it as
@@ -5934,7 +6093,7 @@ begin
                     # A real default is always an AST node (Symbol/Expr/literal),
                     # so the *value* `missing` can never collide with one.
                     kw_name = Meta.isexpr(p, :(::)) ? p.args[1] : p
-                    push!(kwarg_specs, (name=kw_name, default=missing))
+                    push!(kwarg_specs, (name=kw_name, default=missing, formal=p))
                 else
                     error(
                         "@deffun: unrecognised keyword argument `$p`. ",
@@ -5967,7 +6126,7 @@ begin
             shim_sig = _returning(shim_call, rv)
             shim_body = Expr(:block, source,
                 Expr(:call, keyword_method, (s.name for s in kwarg_specs)...,
-                    f, positional_names...))
+                    _ITSELF, positional_names...))
             shim_def = Expr(:(=), shim_sig, shim_body)
             inline_shim = Expr(:macrocall, Symbol("@inline"), source, shim_def)
 
@@ -5996,32 +6155,33 @@ begin
             n = length(all_args)
             stripped = [Meta.isexpr(a, :kw) ? a.args[1] : a for a in all_args]
             arg_names_only = [_name_of(s) for s in stripped]
+            # The shim of a function with keywords calls its `kwcall` method, which has all of
+            # them, and so do the trampolines here.
+            full_body = _shim_kwarg_specs === nothing ?
+                Expr(:block, source, Expr(:call, _ITSELF, arg_names_only...)) : body
             defs = []
             # Trampolines: `f(x, ...)` for each k in [first_default-1, n-1].
             for k in (first_default - 1):(n - 1)
                 tramp_args = stripped[1:k]
-                full_call_args = Any[arg_names_only[1:k]...]
-                for i in (k+1):n
-                    push!(full_call_args, all_args[i].args[2])
-                end
+                omitted = [(name=arg_names_only[i], default=all_args[i].args[2], formal=stripped[i]) for i in (k+1):n]
                 tramp_call = Expr(:call, f, tramp_args...)
                 tramp_sig = _returning(tramp_call, rv)
                 # `@deffun` expects bodies to be `begin ... end` blocks.
-                tramp_body = Expr(:block, source, Expr(:call, f, full_call_args...))
-                tramp_def = Expr(:(=), tramp_sig, tramp_body)
+                tramp_def = Expr(:(=), tramp_sig, full_body)
                 # `@inline` so the trampoline doesn't emit a Stan function;
                 # the call to `f` with defaults filled goes straight through.
-                push!(defs, Expr(:macrocall, Symbol("@inline"), source, tramp_def))
+                push!(defs, (Expr(:macrocall, Symbol("@inline"), source, tramp_def), omitted))
             end
             # The full method, with defaults stripped to plain args.
             full_call = Expr(:call, f, stripped...)
             full_sig = _returning(full_call, rv)
-            push!(defs, Expr(:(=), full_sig, body))
+            push!(defs, (Expr(:(=), full_sig, body), ()))
             return Expr(:block,
                 Expr(:function, f),
                 isnothing(julia_surface) ? nothing : julia_surface,
                 [
-                    deffun(d; docstring, source, is_lhs, is_lpxf, is_inline, is_juliacompat, is_stanonly, emit_julia=false, def_mod) for d in defs
+                    deffun(d; docstring, source, is_lhs, is_lpxf, is_inline, is_juliacompat, is_stanonly, emit_julia=false,
+                        _shim_kwarg_specs, _omitted_specs=omitted, def_mod) for (d, omitted) in defs
                 ]...,
             )
         end
@@ -6175,7 +6335,8 @@ begin
         inline_body_ast = original_body
         if !ismissing(original_body) && Meta.isexpr(original_body, :block)
             _size_binds = Any[]
-            _seen_dims = Set{Symbol}()
+            # A name of an argument that the call leaves out is no size.
+            _seen_dims = Set{Symbol}(s.name for s in (_omitted_specs..., something(_shim_kwarg_specs, ())...))
             for (an, at, tok) in zip(arg_names, arg_types, is_token)
                 tok && continue
                 for (i, dn) in enumerate(at.args[2:end])
@@ -6193,6 +6354,10 @@ begin
             # An inlined UDF (`@inline`, or a `!` name) runs in its caller's scope,
             # where writing into an argument writes the caller's variable, as meant.
             body, stan_refusal = is_inline ? (body, nothing) : _copy_rebound_args(body, arg_names, f)
+            around = Set{Symbol}(n for n in (arg_names..., (d for at in arg_types for d in at.args[2:end])...) if n isa Symbol)
+            in_use = union!(_syntax_names(inline_body_ast), _syntax_names(body), around)
+            body = _own_loop_names(body, copy(around), in_use)
+            inline_body_ast = _own_loop_names(inline_body_ast, copy(around), in_use)
             # `void` UDFs run for side effects only — don't wrap the trailing
             # expression in a `return`, and force the inferred return type.
             if rv != :void
@@ -6268,6 +6433,9 @@ begin
             # signature so the call-site lookup picks the right method.
             arg_names_tuple = Expr(:tuple, [QuoteNode(n) for n in arg_names]...)
             vararg_qn = isnothing(vararg) ? :(nothing) : QuoteNode(vararg.args[1])
+            omitted, keywords = _inline_defaults((_omitted_specs, something(_shim_kwarg_specs, ())),
+                arg_names, arg_types, is_token)
+            default_meta = Expr(:tuple, (Expr(:tuple, QuoteNode(n), QuoteNode(d)) for (n, d) in omitted)...)
             kwarg_meta = if _shim_kwarg_specs === nothing
                 :(())
             else
@@ -6277,16 +6445,18 @@ begin
                 # the sentinel `missing` (not an AST) here; `expand_inline!`
                 # errors if such a kwarg is omitted at the call site.
                 Expr(:tuple, [
-                    Expr(:tuple, QuoteNode(s.name), QuoteNode(s.default))
-                    for s in _shim_kwarg_specs
+                    Expr(:tuple, QuoteNode(n), QuoteNode(d))
+                    for (n, d) in keywords
                 ]...)
             end
             push!(stmts, :($stan.inline_body_by_head($hexpr, $xexpr) = (
                 arg_names = $arg_names_tuple,
                 vararg_name = $vararg_qn,
                 body = $(QuoteNode(inline_body_ast)),
+                defaults = $default_meta,
                 kwargs = $kwarg_meta,
                 source = $source,
+                itself = $head(x),
                 mod = $(isnothing(def_mod) ? :($parentmodule(typeof($head(x)))) : def_mod),
             )))
         else

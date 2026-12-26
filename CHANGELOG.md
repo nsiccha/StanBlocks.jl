@@ -4,6 +4,41 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.141
+
+- **The default of an argument no longer reads the variables of the caller in Stan code.** With
+  `f(s::vector[n]; y = 2.0 * sum(s))::real = begin y + sum(s) end`, a call `f(x)` from a function
+  with a variable `s` computed `y` from that `s`: 63 instead of 9, without a message. If the
+  caller had no `s`, it stopped. The same happened to every other name in a default, also to a
+  positional one that reads an omitted argument before it (`f(s, a = sum(s), b = 10.0 * a)`).
+  **Check models that call such functions: their density can change.**
+  - A default now reads the arguments before it, keywords included, and their sizes:
+    `f(x::vector[n]; total = sum(x), mean = total / n)`. The Julia method knows the sizes too.
+    It stopped, or read a constant `n` of the module.
+  - Every other name is looked up in the module that defines the function. A name that isn't
+    there stops with a message, and so does a number of the module, as in a body.
+- **A name in an `@inline` function that its module defines is that of the module**, also where the
+  caller has a variable of that name. A function that relied on the variable has to take it as an
+  argument now. An example is `x * beta`, because `beta` is also a function of Stan.
+- **A closure in a default or in an `@inline` function can read the arguments of that function**,
+  as in `f(s, h = z -> z * sum(s))`. stanc refused the code. A name in it that the module defines
+  is that of the module, and no longer that of the function that receives the closure. And a
+  closure can call a function such as `sum` where the caller has a variable of that name.
+- **An argument that is a random draw is drawn once**, as in Julia. If an `@inline` function or a
+  default read `u` twice, `f(normal_rng(0, 1))` drew twice. A call of an `_rng` function with
+  keywords is a generated quantity now, like one without.
+- **An `@inline` function with several statements works in the condition of a `while` loop.** The
+  statements ran once before the loop instead of before each round, so the loop could run for
+  ever or not at all.
+- **Defaults of positional arguments and keyword arguments work together in Stan code**:
+  `f(s, a = 1.0; b = 2.0)` stopped, or took a `b` of the caller.
+- **A loop variable in a `@deffun` body is a new variable in Stan code too**, as in Julia.
+  `e = 5.0; for e in x …; end` overwrote the outer `e`, or stanc refused the code. This holds for
+  comprehensions as well.
+- **A `@deffun` function can have the name of a piece of Julia's syntax**: `kw`, `call`, `ref`,
+  `block`, `vect` and others. Calls of them stopped, and `vect(x)` came out as `[x]'` without a
+  message.
+
 ## v0.2.140
 
 - **A row vector stays one in the Julia method of a `@juliacompat` function** where it

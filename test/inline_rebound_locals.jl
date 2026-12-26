@@ -123,6 +123,14 @@ emitted `while(true)`, and `continue` threw while printing.
             end
             acc
         end)),
+        # The condition calls a helper with a statement of its own, which runs before each round.
+        h_while_step = (b -> 3b, 3.0, :(h_while_step(x::vector[n], b::real)::real = begin
+            acc = 0.0
+            while next_step(acc, b) < b + 3.0
+                acc += x[1]
+            end
+            acc * b
+        end)),
         # A fresh binding in the body and a loop-carried pair.
         h_while_carried = (b -> 4b, 4.0, :(h_while_carried(x::vector[n], b::real)::real = begin
             s = 0.0
@@ -376,6 +384,10 @@ emitted `while(true)`, and `continue` threw while printing.
     module Plain
         using StanBlocks
         import ..HELPERS
+        @deffun @inline next_step(acc::real, b::real)::real = begin
+            step = acc + 0.5
+            step + b
+        end
         for (_, _, def) in HELPERS
             Core.eval(@__MODULE__, :(@deffun $def))
         end
@@ -383,6 +395,10 @@ emitted `while(true)`, and `continue` threw while printing.
     module Inline
         using StanBlocks
         import ..HELPERS
+        @deffun @inline next_step(acc::real, b::real)::real = begin
+            step = acc + 0.5
+            step + b
+        end
         for (_, _, def) in HELPERS
             Core.eval(@__MODULE__, :(@deffun @inline $def))
         end
@@ -526,7 +542,7 @@ end
     # `if` ran in transformed parameters only, and the likelihood read the
     # accumulator's first value.
     plate = stan_code(INLINE.all_plate)
-    @test count("while(", stan_block(plate, "model")) == 9
+    @test count("while(", stan_block(plate, "model")) == 10
     @test !occursin("while(", stan_block(plate, "transformed parameters"))
     @test !occursin("if(", stan_block(plate, "transformed parameters"))
 end

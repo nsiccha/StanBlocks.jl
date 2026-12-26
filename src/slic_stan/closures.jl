@@ -51,9 +51,13 @@ _closure_scope_captures(body, bound; info) = begin
     bound = copy(bound)
     _collect_locals!(body, bound)
     free = setdiff!(_syntax_names(body), bound)
+    reads = Set{Symbol}()
+    _free_names!(reads, Set{Symbol}(), body, bound)
     captures = OrderedDict{Symbol,Any}()
     for k in keys(info)
         k in free || continue
+        # A value doesn't hide the function that the closure calls (`_forward_callee`).
+        k in reads || !_uncallable_value(info[k]) || continue
         # Read `k` as any other reference to it would: inside a plate cell a
         # cell-local name is its element of the promoted carrier, not the whole
         # carrier its binding holds (`_plate_promoted_reference`).
@@ -61,6 +65,24 @@ _closure_scope_captures(body, bound; info) = begin
     end
     captures
 end
+
+# In the body of an inlined function an argument stands as its value (`_subst_syms`). A closure
+# there takes that value as a capture, as it takes a variable of that name, so a function that
+# receives the closure gets it. Literals, functions and type tokens need no parameter.
+_capture_spliced!(captures, body, bound) = begin
+    taken = union!(_syntax_names(body), bound, keys(captures))
+    names = Dict{Any,Symbol}()
+    splice(x) = x
+    splice(x::Expr) = Expr(x.head, map(splice, x.args)...)
+    splice(x::StanExpr) = _needs_capture(x) ? get!(names, _template_key(x)) do
+        name = _fresh_name!(expr(x) isa Symbol ? expr(x) : :arg, taken)
+        captures[name] = x
+        name
+    end : x
+    splice(body)
+end
+_needs_capture(x::StanExpr) = !always_inline(x) && !(expr(x) isa Number)
+_needs_capture(x::StanExpr2{<:types.closure}) = true
 
 # Trace-time entry point for `(x) -> body`. Snapshots free vars in `body`
 # that resolve in the current `info` scope and packages them with the raw
@@ -80,6 +102,7 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
     bound = Set{Symbol}(arg_names)
     vararg_name !== nothing && push!(bound, vararg_name)
     captures = _closure_scope_captures(body, bound; info)
+    body = _capture_spliced!(captures, body, bound)
 
     id = _next_closure_id(info)
     source = something(_get_lnn(info), LineNumberNode(0, :none))
@@ -382,16 +405,64 @@ const _SLIC_RESERVED_MACROS = (
     Symbol("@plate"), Symbol("@scan"),
 )
 
-slic_macroexpand(mod::Module, x) = x
-slic_macroexpand(mod::Module, x::Expr) = if x.head === :macrocall
+# A call `f(x)` becomes an expression with `f` as its head, which is where a body's syntax
+# has its own names. A function of one of these names was taken for syntax: `vect(x)` came
+# out as `[x]'`. Such a callee is written with its module here, where that is known. A
+# name the body binds itself stays as it is.
+const _SYNTAX_HEADS = (
+    :kw, :vect, :braces, :call, :ref, :block, :parameters, :comprehension, :macrocall, :nt, :ternary,
+    :plate_loop, :scan_block, :scan_setup_plate, :scan_slice_step, :scan_lag_read,
+)
+_own_callees(mod::Module, x) = Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) ? x : _own_callees(mod, x, _bound_names!(Set{Symbol}(), x))
+_own_callees(mod, x, bound) = x
+_own_callees(mod, x::Expr, bound) = begin
+    recur(a) = _own_callees(mod, a, bound)
+    x.head in (:quote, :inert) && return x
+    # The function that is defined here keeps its name.
+    if _is_definition(x)
+        inner = _bound_names!(_binding_names!(copy(bound), x.args[1]), x.args[2])
+        return Expr(x.head, _own_signature(mod, x.args[1], inner), _own_callees(mod, x.args[2], inner))
+    end
+    args = Any[recur(a) for a in x.args]
+    (x.head === :call || _is_dotted_call(x)) && args[1] isa Symbol && args[1] in _SYNTAX_HEADS && !(args[1] in bound) && (args[1] = GlobalRef(mod, args[1]))
+    Expr(x.head, args...)
+end
+_is_definition(x) = x.head in (:(=), :function) && length(x.args) == 2 && _is_signature(x.args[1])
+_is_signature(x) = Meta.isexpr(x, :call) || Meta.isexpr(x, (:(::), :where)) && _is_signature(x.args[1])
+_own_signature(mod, x, bound) = Meta.isexpr(x, :call) ? Expr(:call, x.args[1], (_own_callees(mod, a, bound) for a in x.args[2:end])...) :
+    Meta.isexpr(x, (:(::), :where)) ? Expr(x.head, _own_signature(mod, x.args[1], bound), x.args[2:end]...) : _own_callees(mod, x, bound)
+# The names that assignments, loops and closures in `x` bind. A definition in it has its own.
+_bound_names!(names, x) = names
+_bound_names!(names, x::Expr) = begin
+    _is_definition(x) && return names
+    x.head in (:(=), :function, :->) && !isempty(x.args) && _binding_names!(names, x.args[1])
+    foreach(a -> _bound_names!(names, a), x.args)
+    names
+end
+_binding_names!(names, x) = names
+_binding_names!(names, x::Symbol) = push!(names, x)
+_binding_names!(names, x::Expr) = begin
+    x.head === :call ? foreach(a -> _binding_names!(names, a), x.args[2:end]) :
+    x.head in (:(::), :where, :kw, :(=)) ? length(x.args) == 1 || _binding_names!(names, x.args[1]) :
+    x.head in (:tuple, :parameters, :..., :block) && foreach(a -> _binding_names!(names, a), x.args)
+    names
+end
+# The Julia method of a function calls it by its name again.
+_plain_callees(x, mod) = x
+_plain_callees(x::GlobalRef, mod) = x.mod === mod && x.name in _SYNTAX_HEADS ? x.name : x
+_plain_callees(x::Expr, mod) = Expr(x.head, Any[_plain_callees(a, mod) for a in x.args]...)
+
+slic_macroexpand(mod::Module, x) = _own_callees(mod, _slic_macroexpand(mod, x))
+_slic_macroexpand(mod::Module, x) = x
+_slic_macroexpand(mod::Module, x::Expr) = if x.head === :macrocall
     head = x.args[1]
     if _syntax_name(head) in _SLIC_RESERVED_MACROS
-        Expr(:macrocall, head, x.args[2], (slic_macroexpand(mod, a) for a in x.args[3:end])...)
+        Expr(:macrocall, head, x.args[2], (_slic_macroexpand(mod, a) for a in x.args[3:end])...)
     else
-        slic_macroexpand(mod, macroexpand(mod, x; recursive=false))
+        _slic_macroexpand(mod, macroexpand(mod, x; recursive=false))
     end
 else
-    Expr(x.head, (slic_macroexpand(mod, a) for a in x.args)...)
+    Expr(x.head, (_slic_macroexpand(mod, a) for a in x.args)...)
 end
 
 # `reject` and `print` are the natural home for Julia-style string
