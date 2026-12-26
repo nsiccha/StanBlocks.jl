@@ -19,6 +19,28 @@ where `s` has another size than `n`. Stan code took any `n` without a message (t
         sz_assigned(s::vector[n], n::int)::real = begin n = n + 1; n * sum(s) end
         sz_result(s::vector[n], n::int)::vector[n] = begin w::vector[n] = 2.0 * s; w end
         sz_keyword(s::vector[n]; n::int = 2)::real = begin n * sum(s) end
+        # An array without entries has no other size in Stan.
+        sz_array(a::real[p, n], p::int, n::int)::real = begin
+            s = 0.0
+            for i in 1:p; for j in 1:n; s += a[i, j]; end; end
+            s + 10.0 * n
+        end
+        sz_empty(x::vector[k])::real = begin a::real[0, k]; sz_array(a, 0, k) end
+        sz_entries(x::vector[k], n::int)::real = begin
+            a::real[2, k]
+            for j in 1:k; a[1, j] = x[j]; a[2, j] = 2.0 * x[j]; end
+            sz_array(a, 2, n)
+        end
+    end
+    # A Julia method can't take an array of vectors.
+    @deffun begin
+        sz_vectors(a::vector[p, n], p::int, n::int)::real = begin
+            s = 0.0
+            for i in 1:p; s += sum(a[i]); end
+            s + 10.0 * n
+        end
+        sz_no_vectors(x::vector[k])::real = begin a::vector[0, k]; sz_vectors(a, 0, k) end
+        sz_two_vectors(x::vector[k], n::int)::real = begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; sz_vectors(a, 2, n) end
     end
     # The value, or the argument that has another size.
     const CASES = (
@@ -42,6 +64,12 @@ where `s` has another size than `n`. Stan code took any `n` without a message (t
         result_other = ("`s` dim 1", :(sum(sz_result(x, 1)))),
         keyword = (6.0, :(sz_keyword(x))),
         keyword_other = ("`s` dim 1", :(sz_keyword(x; n = 1))),
+        empty = (20.0, :(sz_empty(x))),
+        entries = (29.0, :(sz_entries(x, 2))),
+        entries_other = ("`a` dim 2", :(sz_entries(x, 1))),
+        vectors_empty = (20.0, :(sz_no_vectors(x))),
+        vectors = (29.0, :(sz_two_vectors(x, 2))),
+        vectors_other = ("`a` dim 2", :(sz_two_vectors(x, 1))),
     )
     in_julia(call) = Core.eval(@__MODULE__, :(let x = X; $call end))
     # The generated quantity `v_i` of case `i` alone: a `reject` ends the whole draw.
@@ -61,11 +89,12 @@ end
 @testitem "slic: a size that is also an argument is checked in Stan code" tags=[:slic, :deffun, :juliacompat, :bridgestan] setup=[ArgumentSizes] begin
     A = ArgumentSizes
     @testset "$name" for (i, (name, (want, call))) in enumerate(pairs(A.CASES))
+        in_julia = !startswith(string(name), "vectors")
         if want isa Real
-            @test A.in_julia(call) ≈ want
+            in_julia && @test A.in_julia(call) ≈ want
             @test A.in_stan(i) ≈ want
         else
-            @test_throws DimensionMismatch A.in_julia(call)
+            in_julia && @test_throws DimensionMismatch A.in_julia(call)
             @test_throws want A.in_stan(i)
         end
     end

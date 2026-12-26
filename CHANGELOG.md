@@ -11,9 +11,17 @@ breaking digit).
   message: 4 instead of 2.5 in one example. **Check models that call an `@inline` function with a
   loop: their density can change.** `e = 2.0 * s; s = s + z` works too, and so does
   `for i in 1:n` with a count `n` that depends on a parameter. stanc refused both.
+  - The same holds for an array of the model that such a function writes into. In
+    `e = w[1] * z; w[1] = w[1] + d; e`, `e` read the new `w[1]`, also where another call writes it.
+    `w[1] += d` works on such an array.
+  - Some of these functions need a value in two blocks of the Stan program at once, for example one
+    that data and a held-out observation both read. Such a function stops with a message that names
+    the variable. The same goes for a distribution that reads an array before its last change:
+    `y ~ normal(sum(w), 1.0)` and then a call that writes into `w`.
 - **Stan code checks a size that is also an argument**, as in `f(s::vector[n], n::int)` or with a
   default `n = 3`. It took any `n` without a message, where the Julia method stops. A program
-  that passed a wrong size now stops with a message that names the argument and both sizes.
+  that passed a wrong size now stops with a message that names the argument and both sizes. The
+  sizes of an `@inline` function aren't checked.
 - **In the Julia method, a column goes to the method that Stan takes**, also when one of the methods
   is for a `row_vector`. With `h(r::row_vector[n])` beside `h(v::anything[n])`, `h(x)` with a column
   `x` called the first one, without a message. A call from plain Julia with an ordinary vector still
