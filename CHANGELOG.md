@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.146
+
+- **A function that you define under the name of a Stan function, such as `square`, is the one that
+  your `@deffun` and `@slic` code calls**, as in Julia. Stan's was called before, or stanc refused
+  the program: after `square(v::vector[k])::vector[k] = begin 3.0 * v end`, `square(x)` was Stan's
+  square, without a message. **Check models with such a function: their density can change.**
+  - Stan's function is still called where yours doesn't take the arguments: `square(2.0)` is 4 in
+    this example. A call in another module, and one that StanBlocks writes itself, mean Stan's.
+  - A function that is defined before yours keeps calling Stan's. A warning names it. Define yours
+    first.
+  - `h = square`, `square.(x)` and a function in the same `@deffun` block mean yours too. A variable
+    with that name stays a variable.
+  - In the Stan program, your function has a name of its own where Stan doesn't allow it.
+
 ## v0.2.145
 
 - **An `@inline` function in a model reads its variables where it does in Julia.** With data `d` and
