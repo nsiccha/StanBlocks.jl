@@ -555,7 +555,7 @@ _own_names(x, mod) = Set{Symbol}()
 _own_names(x::Expr, mod::Module) = begin
     names = Set{Symbol}()
     Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) || _defined_names!(names, x)
-    filter!(f -> _is_builtin_name(f) && !(_uses_name(mod, f) && getproperty(mod, f) === getproperty(builtin, f)), names)
+    filter!(f -> _is_known_name(f) && !(_uses_name(mod, f) && getproperty(mod, f) === getproperty(builtin, f)), names)
 end
 _defined_names!(names, x) = names
 _defined_names!(names, x::Expr) = begin
