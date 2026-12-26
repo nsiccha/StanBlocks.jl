@@ -3,6 +3,7 @@ import { tabsMarkdownPlugin } from 'vitepress-plugin-tabs'
 import { mathjaxPlugin } from './mathjax-plugin.ts'
 import { juliaReplTransformer } from './julia-repl-transformer.ts'
 import { stanLanguage } from './stan-language.ts'
+import vegaHead from './vega-head.mts' // written by docs/make.jl
 const mathjax = mathjaxPlugin()
 await mathjax.init
 
@@ -21,6 +22,7 @@ export default defineConfig({
   head: [
     ...versionsHead,
     ['script', { src: `${baseTemp.base}siteinfo.js` }],
+    ...vegaHead(baseTemp.base),
     // REPLACE_ME_DOCUMENTER_VITEPRESS_NOINDEX
   ],
   markdown: {

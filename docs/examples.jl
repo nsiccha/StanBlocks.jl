@@ -1,6 +1,6 @@
 module DocsExamples
 using StanBlocks, Distributions, LogDensityProblems, AlgebraOfVega
-import HTMXObjects # Loads AlgebraOfVega's captioned, theme-aware HTML extension.
+using DocsFits: fit_figure
 using BridgeStan, Markdown, SHA, TOML, Statistics, Printf
 
 const ROOT = dirname(@__DIR__)
@@ -15,7 +15,6 @@ const MODELS = Dict{String,Module}(map(EXAMPLES) do name
     name => mod
 end)
 const RESULTS = Dict{String,Any}()
-const FIGURES = Dict{String,String}()
 const RECEIPTS = Dict{String,Dict{String,Any}}()
 const BLUE = "#2a78d6"
 const ORANGE = "#eb6834"
@@ -165,7 +164,7 @@ function figure(name)
         points = data(data_rows) * mapping(:distance => "Distance (ft)", :observed => "Success proportion") * visual(Scatter; color=ORANGE)
         line = data(data_rows) * mapping(:distance => "Distance (ft)", :prediction => "Success proportion") * visual(Lines; color=BLUE)
         interval = data(data_rows) * mapping(:distance => "Distance (ft)", :lo => "Success proportion", :hi) * visual(Rangebars; color=BLUE)
-        spec = (interval + line + points) * config(width=560, height=300)
+        spec = (interval + line + points) * config(width=500, height=300)
         caption = "Observed success proportions (orange), posterior median success probability (blue), and central 95% intervals for replicate proportions at the observed attempt counts. Systematic deviations assess the angle-only assumption."
     elseif name == "pooling"
         p=pooling()
@@ -174,21 +173,20 @@ function figure(name)
         interval = data(rows) * mapping(:school => "School", :lower => "Treatment effect (points)", :upper) * visual(Rangebars; color=BLUE)
         estimates = data(rows) * mapping(:school => "School", :estimate => "Treatment effect (points)") * visual(Scatter; color=BLUE)
         observations = data(rows) * mapping(:school => "School", :observed => "Treatment effect (points)") * visual(Scatter; color=ORANGE)
-        spec = (interval + estimates + observations) * config(width=560, height=300)
+        spec = (interval + estimates + observations) * config(width=500, height=300)
         caption = "Observed effects (orange) and conditional posterior means with central 95% intervals (blue). The population mean and standard deviation are fixed inputs; these intervals exclude uncertainty in those inputs."
     elseif name == "epidemic"
         e=epidemic()
         rows = [(day=e.mod.sir_data.times[i], infectious=e.trajectory[i,2], incidence=e.incidence[i]) for i in eachindex(e.incidence)]
         prevalence = data(rows) * mapping(:day => "Time (days)", :infectious => "People") * visual(Lines; color=BLUE)
         incidence = data(rows) * mapping(:day => "Time (days)", :incidence => "People") * visual(Lines; color=ORANGE)
-        spec = (prevalence + incidence) * config(width=560, height=300)
+        spec = (prevalence + incidence) * config(width=500, height=300)
         step=first(diff(e.mod.sir_data.times))
         caption = "Infectious prevalence at each time (blue) and new infections during the preceding $(step)-day interval (orange). This is one trajectory conditional on a seeded draw of the rates from their stated priors; it is not a fit or an uncertainty band."
     else
         error("Unknown figure $name")
     end
-    FIGURES[name] = to_html(spec, caption; plot_id="stanblocks-$name", source=:vendor, base="../vendor", runtime=:linked)
-    nothing
+    fit_figure(spec; caption)
 end
 
 function reproduce(name)
@@ -214,11 +212,6 @@ function reproduce(name)
 end
 
 function publish_assets(public)
-    mkpath(joinpath(public,"figures"))
-    for (name, html) in FIGURES
-        write(joinpath(public,"figures","$name.html"),html)
-    end
-    cp(vega_vendor_dir(), joinpath(public,"vendor"); force=true)
     for name in keys(MODELS)
         source=joinpath(ROOT,"research",name)
         target=joinpath(public,"research",name)

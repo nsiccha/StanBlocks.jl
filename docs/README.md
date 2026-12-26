@@ -20,8 +20,9 @@ reader path, in navigation order.
 | Reference | `reference/execution.md` | Look up exported inspection, execution, descriptor and error APIs. |
 
 Build with `julia --project=docs docs/make.jl`. The build executes examples,
-checks exported docstrings, runs the documentation lint, and generates figure
-assets under `docs/build/`. Fits are not run by the documentation build. The
+checks exported docstrings, runs the lint that our documentation sites share
+(`docs/lint.jl`, which fetches it from DocsFits), and writes the site to
+`docs/build/`. Fits are not run by the documentation build. The
 golf example reads a content-keyed summary and receipt from `research/golf/`;
 its generator and regeneration instructions live there.
 

@@ -8,8 +8,8 @@ import {
 import { enhanceAppWithTabs } from 'vitepress-plugin-tabs/client'
 import '@nolebase/vitepress-plugin-enhanced-readabilities/client/style.css'
 import 'virtual:mathjax-styles.css'
-import ScientificFigure from '../components/ScientificFigure.vue'
-import VersionPicker from '../components/VersionPicker.vue'
+import VersionPicker from '../../components/VersionPicker.vue'
+import { setupVegaFigures } from './docsfits-figure' // copied by docs/make.jl
 import './style.css'
 import './docstrings.css'
 
@@ -21,9 +21,9 @@ export default {
       'nav-screen-content-after': () => h(NolebaseEnhancedReadabilitiesScreenMenu),
     })
   },
-  enhanceApp({ app }) {
+  enhanceApp({ app, router }) {
     enhanceAppWithTabs(app)
-    app.component('ScientificFigure', ScientificFigure)
+    setupVegaFigures(router)
     app.component('VersionPicker', VersionPicker)
   },
 } satisfies Theme
