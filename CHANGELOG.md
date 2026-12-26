@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.143
+
+- **Every nonempty directory on `PATH` now counts toward the compiled library's
+  cache key.** StanBlocks used to skip directories containing only commands such
+  as `rg` or `rm`. Two copies of `rg` used by `make/local` could produce different
+  compiler flags and still select the same library. Sessions that differ only by
+  missing or empty directories with absolute paths still share a build.
+  **Each Stan program will compile once more** to avoid reusing an incorrect library.
+
 ## v0.2.142
 
 - **`break` in a loop with several variables leaves the whole loop in Stan code too**, as in

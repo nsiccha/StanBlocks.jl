@@ -193,9 +193,10 @@ gradients at points Stan evaluates are BridgeStan's own.
   when unset. It is keyed by source, ordered `make_args`, source basename,
   build root, BridgeStan version/location, CPU/compiler identities, build
   configuration, and the state of every toolchain path the build names. `PATH`
-  counts without the folders that hold nothing a build could run: those that
-  are missing or empty, or hold only an `rm` or the helpers some coding agents
-  put there. The number of parallel jobs (`-j`) does not count. Of the programs
+  counts in order, including repeated entries. An absolute entry that is missing,
+  is an empty directory or is a file is skipped. Even a directory containing
+  only `rg` counts, since `make/local` can run it to set a compiler flag.
+  The number of parallel jobs (`-j`) does not count. Of the programs
   found through `PATH`, only the C++ compilers count by content.
   Every call resolves this identity, including identical-source calls after an
   earlier program was loaded. Published libraries are never overwritten.

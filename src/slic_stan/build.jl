@@ -212,7 +212,7 @@ end
 
 # Keep the content digest, not the build context: environment variables, path
 # resolution and directory stamps must still be checked on every lookup. Whether a
-# folder of PATH holds a program is kept the same way.
+# folder of PATH is empty is kept the same way.
 const _build_file_digests = Dict{String,Tuple{Base.Filesystem.StatStruct,String}}()
 const _idle_folders = Dict{String,Tuple{Base.Filesystem.StatStruct,Bool}}()
 const _build_file_digests_lock = ReentrantLock()
@@ -389,29 +389,23 @@ catch err
     instead
 end
 
-# Programs no build runs, which other tools put in a folder of their own at the front
-# of PATH for each account or session: guards against deletions, and agents' helpers.
-const _NOT_BUILD_PROGRAMS = ("rm", "rg", "apply_patch", "applypatch", "codex-linux-sandbox",
-    "codex-execve-wrapper", ".lock")
-
-# Whether an entry of PATH holds nothing that a build could run.
+# Even a single file can supply a command to make/local, whatever its name.
+# A wrapper can use its own location, so identical files need not be equivalent.
 _idle_folder(folder) = lock(_build_file_digests_lock) do
     state = stat(folder)
     isdir(state) || return true
-    _while_unchanged(() -> all(in(_NOT_BUILD_PROGRAMS), readdir(folder; sort=false)), _idle_folders, folder, state)
+    _while_unchanged(() -> isempty(readdir(folder; sort=false)), _idle_folders, folder, state)
 end
 
-# PATH without the entries that hold nothing a build could run. Sessions often differ
-# only in those, and with the plain text in the key each would compile every model
-# anew. The rest keeps its order and its repeats: nothing here knows which programs
-# make, the shell, the compiler or a script of the user looks up, or how.
+# Preserve order and repeats for wrappers that search the rest of PATH. Keep
+# the entries as a list: no directories left is distinct from one empty entry
+# (the current directory), and both differ from an unset PATH.
 function _search_path(text)
     separator = Sys.iswindows() ? ';' : ':'
     # A relative entry depends on who reads it, and one out of reach can hold anything.
-    kept = filter(split(text, separator)) do folder
+    filter(split(text, separator)) do folder
         !isabspath(folder) || !_if_reachable(_idle_folder, String(folder), false)
     end
-    isempty(kept) ? text : join(kept, separator)
 end
 
 # Make flags without those that only set how many jobs run at once.
@@ -499,16 +493,19 @@ end
 # path is recorded resolved, and each outermost one is stamped once.
 function _toolchain_paths(home, make_args, environment; dependencies=String[])
     assignments = Pair{String,String}[]
+    function record(name, value)
+        (value === nothing || name in _BUILD_UNSTAMPED_VARIABLES) && return
+        push!(assignments, name => value)
+    end
     for arg in make_args
         parts = split(arg, '='; limit=2)
-        length(parts) == 2 && push!(assignments, String(parts[1]) => String(parts[2]))
+        length(parts) == 2 && record(parts...)
     end
     for (name, value) in environment
-        value === nothing || push!(assignments, name => value)
+        record(name, value)
     end
     paths = Pair{String,String}[]
     for (name, value) in assignments
-        name in _BUILD_UNSTAMPED_VARIABLES && continue
         path = _toolchain_path(home, value)
         path === nothing || push!(paths, name => path)
     end
@@ -565,7 +562,8 @@ function _native_build_context(home, make_args; stanc_args=String[], dependencie
     end
     make_args = _without_job_flags(make_args)
     files = ("Makefile", joinpath("make", "local"), _STANC_TARGET)
-    context = (; format=2, bridgestan=string(pkgversion(BridgeStan)), home,
+    # Older keys could hide a tool even behind a seemingly plain PATH.
+    context = (; format=3, bridgestan=string(pkgversion(BridgeStan)), home,
        platform=string(Sys.MACHINE, '/', Sys.KERNEL), make_args,
        cpu=(; target=Sys.CPU_NAME, models=sort!(unique(info.model for info in Sys.cpu_info()))),
        environment,
