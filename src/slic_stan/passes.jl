@@ -652,7 +652,8 @@ _transform_bindings!(bindings, x::AssignmentExpr{<:StanExpr}; info) = begin
     key = _base_lhs_symbol(lhs)
     base = get(vars(info), key, lhs)
     q = expr(lhs) isa Symbol ? qual(lhs) : qual(base)
-    q == :parameter && push!(bindings, (key, type(base), rhs))
+    # A fill `w[n] = z` goes to the block of the integer `n` too.
+    q == :parameter && push!(bindings, (key, type(base), expr(lhs) isa Symbol ? rhs : (lhs, rhs)))
 end
 _transform_bindings!(bindings, x::DeclExpr; info) = begin
     key = _decl_lhs_symbol(x)
@@ -715,11 +716,14 @@ _scratch_bound!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) =
 # to its block (forward.jl `_split_locals`), and a loop's head goes with every write in the loop.
 _split_bindings!(bindings, x; info) = begin
     parameter(k) = k in keys(info) && info[k] isa StanExpr && qual(info[k]) == :parameter
+    # What an inlined body writes into: its own variables and the arrays of the model.
+    filled(k) = _is_inline_local_name(k) || k in _trace_field(info, :rewritten, ()) && parameter(k) && _decl_role(info[k]) == :fill
+    again = _written_again(x)
     _visit_split!(Any[x], _Write[]) do s, targets, after, kind
-        written = Tuple(info[t] for t in targets if _is_inline_local_name(t) && parameter(t))
+        written = Tuple(info[t] for t in targets if filled(t) && parameter(t))
         reads, read = (s, written...), _read_entries(s)
-        for k in _read_locals(s)
-            _changes_later(k, read, after) > 0 && parameter(k) && push!(bindings, (k, type(info[k]), reads))
+        for k in Set{Symbol}(n for (n, _) in read if filled(n))
+            _changes_later(k, read, after, again) > 0 && parameter(k) && push!(bindings, (k, type(info[k]), reads))
         end
         kind === :statement || foreach(t -> push!(bindings, (expr(t), type(t), kind === :head ? s : reads)), written)
     end

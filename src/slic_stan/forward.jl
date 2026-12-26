@@ -384,8 +384,9 @@ _raised(name::Symbol, value::StanExpr; info) = begin
     raised = _trace_field(info, :raised, (;))
     # The whole model raises a variable by its name in Stan code (`_split_model`).
     isempty(raised) && return value
-    key = haskey(raised, name) && _is_inline_local_name(name) || !(info isa Union{StanModel,SubModel}) ? name : _plate_global_name(info, name)
-    q, held_out = get(raised, key, (:undefined, false))
+    # In a submodel some names already are the full one, such as that of an array an inlined body fills.
+    key = info isa Union{StanModel,SubModel} ? _plate_global_name(info, name) : name
+    q, held_out = get(() -> get(raised, name, (:undefined, false)), raised, key)
     q === :undefined ? value : remake(value; qual=_promote_qual(qual(value), q), cv=cv(value) || held_out)
 end
 _without_changes(trace, names; info) = begin
@@ -834,10 +835,16 @@ _assert_builtin_registered(name::Symbol, def_mod::Module) = begin
         "` to the `@builtin_module [ … ]` list."
     )
 end
-expand_inline!(x::CanonicalExpr, meta; info) =
-    _with_inline_module(info, get(meta, :mod, nothing)) do scoped_info
+expand_inline!(x::CanonicalExpr, meta; info) = begin
+    pending, rewritten = _get_inline_pending(info), _trace_field(info, :rewritten)
+    place = pending === nothing ? 0 : length(pending)
+    rv = _with_inline_module(info, get(meta, :mod, nothing)) do scoped_info
         _expand_inline!(x, meta; info=scoped_info)
     end
+    pending === nothing || rewritten === nothing ||
+        union!(rewritten, (w.name for i in place+1:length(pending) for w in _written_entries(pending[i])))
+    rv
+end
 _expand_inline!(x::CanonicalExpr, meta; info) = begin
     arg_names = collect(meta.arg_names)
     n_pos = length(arg_names)
@@ -6412,6 +6419,7 @@ _split_locals(stmts; info) = begin
     isempty(names) && return later
     place(x) = (qual(x), cv(x))
     joined(a, b) = (_promote_qual(a[1], b[1]), a[2] || b[2])
+    again = _written_again(stmts)
     of(stan, default) = (k = _variable_key(info, stan); k === nothing ? default : place(info[k]))
     raise!(n, to) = (later[n] = joined(to, get(later, n, to)))
     visit(x, targets, after, kind) = begin
@@ -6425,7 +6433,7 @@ _split_locals(stmts; info) = begin
         for (stan, n) in names
             here = place(info[n])
             stan in targets && first(decided) === :parameter && here != joined(here, decided) && raise!(n, joined(here, decided))
-            split = stan in targets ? kind === :whole || _binds_elsewhere(x, stan, here; info) : _changes_later(stan, read, after) > 0
+            split = stan in targets ? kind === :whole || _binds_elsewhere(x, stan, here; info) : _changes_later(stan, read, after, again) > 0
             split && here != to && raise!(n, joined(here, to))
         end
     end
@@ -6437,9 +6445,13 @@ _variable_block(x) = (qual(x), cv(x))
 # model can have moved an array that an inlined body fills, and what no likelihood reads goes to
 # generated quantities. `raised`: variables that get a later block, by their name in Stan code.
 # `pinned`: those that stay in the block of the likelihood.
-_split_model(x, stay; info) = begin
+_split_model(x; info) = begin
     raised, pinned = Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}()
-    changed = Set{Symbol}(w.name for w in _written_entries(x))
+    # Each entry of a scan, a plate or another loop of the model gets one value. What an inlined body
+    # writes into, or an update like `w[1] += d`, can have had one before.
+    rewritten = _trace_field(info, :rewritten, ())
+    changed = Set{Symbol}(w.name for w in _written_entries(x) if w.update || w.name in rewritten)
+    again = _written_again(x)
     # Each block's copy of a loop computes such a variable again.
     setdiff!(changed, _scratch_bound!(Set{Symbol}(), x))
     rounds = _loop_variables!(Set{Symbol}(), x)
@@ -6467,14 +6479,15 @@ _split_model(x, stay; info) = begin
                 here === :quantities ? push!(pinned, n) : foreach(t -> raised[t] = (here, false), written)
             end
             (to === :data || here === :quantities) && continue
-            split = n in written ? kind === :whole : _changes_later(n, read, after) >= (to === :likelihood ? 3 : 2)
+            split = n in written ? kind === :whole : _changes_later(n, read, after, again) >= 2
             split || continue
             to === :likelihood && error(
                 "`", _plain_local(n), "` changes after ", _statement_name(s), " has read it. Stan code makes all changes of a variable ",
                 "before that, so the statement would read the last value. Give the changed value another name.")
             late = Symbol[t for t in written if home(t) === :quantities]
-            # What is drawn in generated quantities stays there.
-            if to === :quantities && !(late ⊆ stay) || lqual(info[n]) === :affects_likelihood && to === :quantities
+            # What no likelihood reads goes to generated quantities with the reader. What one reads
+            # stays where it is, and the reader comes there.
+            if to === :quantities && lqual(info[n]) === :affects_likelihood
                 union!(pinned, late)
             else
                 raised[n] = (_promote_qual(to, first(get(raised, n, (to, false)))), false)
@@ -6491,7 +6504,7 @@ _check_changed_sizes(x, changed; info) = nothing
 _check_changed_sizes(x::StanExpr, changed; info) = _check_changed_sizes(expr(x), changed; info)
 _check_changed_sizes(x::DocumentExpr, changed; info) = _check_changed_sizes(x.args[2], changed; info)
 _check_changed_sizes(x::BlockExpr, changed; info) = foreach(s -> _check_changed_sizes(s, changed; info), x.args)
-_check_changed_sizes(x::Union{AssignmentExpr,DeclExpr}, changed; info) = begin
+_check_changed_sizes(x::Union{AssignmentExpr,DeclExpr,SamplingExpr}, changed; info) = begin
     target = x.args[1]
     target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr} || return
     for (n, _) in _read_entries(stan_size(target))
@@ -6536,7 +6549,7 @@ _statement_name(x::SamplingExpr) = string("`", _stan_snippet(x.args[1]), " ~ …
 # One write to a variable after its binding: the index, `nothing` for the whole variable, and the
 # variables of the loops around it that bring the read before it into a later round. `update`: the
 # entry had a value before.
-# `bounds`: the first and the last round of each loop inside the statement, where they are numbers.
+# `bounds`: the loops inside the statement, each with its first and last round where they are numbers.
 struct _Write
     name::Symbol
     index::Union{Nothing,Tuple}
@@ -6571,8 +6584,8 @@ _loop_bounds(x) = ()
 _loop_bounds(x::StanExpr) = _loop_bounds(expr(x))
 _loop_bounds(x::CanonicalExpr) = begin
     range = x.args[end] isa StanExpr ? expr(x.args[end]) : x.args[end]
-    range isa CanonicalExpr && length(range.args) == 2 && head(range) in (:(:), Colon()) || return ()
-    Tuple(n => map(_index_value, Tuple(range.args)) for n in _round_names(x))
+    known = range isa CanonicalExpr && length(range.args) == 2 && head(range) in (:(:), Colon())
+    Tuple(n => (known ? map(_index_value, Tuple(range.args)) : (nothing, nothing)) for n in _round_names(x))
 end
 _outside(r, i, bounds) = r isa Integer && any(((n, (from, to)),) -> n === i && (from isa Integer && r < from || to isa Integer && r > to), bounds)
 # The index of `a[i][j]` as `(i, j)`.
@@ -6580,9 +6593,20 @@ _entry_index(x) = nothing
 _entry_index(x::StanExpr) = _entry_index(expr(x))
 _entry_index(x::CanonicalExpr) = nothing
 _entry_index(x::CanonicalExpr{typeof(getindex)}) = (something(_entry_index(x.args[1]), ())..., map(_index_value, Tuple(x.args[2:end]))...)
+# An index that is computed: its text, and the variable in `i + 1`, `i - 1` or `4 - i`.
+struct _Index
+    text::String
+    of::Union{Nothing,Symbol}
+end
 _index_value(x) = x
 _index_value(x::StanExpr) = _index_value(expr(x))
-_index_value(x::CanonicalExpr) = string(x)
+_index_value(x::CanonicalExpr) = begin
+    args = map(_index_value, Tuple(x.args))
+    shifted = head(x) in (+, -, :+, :-) && length(args) == 2 && count(a -> a isa Integer, args) == 1 && count(a -> a isa Symbol, args) == 1
+    _Index(string(x), shifted ? only(a for a in args if a isa Symbol) : nothing)
+end
+# Whether each value of the variable `v` gives another index.
+_tells_apart(i, v) = i === v || i isa _Index && i.of === v
 # What an expression reads, each as the name and the index. The size of a variable stays the same.
 _read_entries(x) = _read_entries!(Set{Tuple{Symbol,Union{Nothing,Tuple}}}(), x)
 _read_entries!(acc, x) = acc
@@ -6607,19 +6631,43 @@ _read_indices!(acc, x::StanExpr) = _read_indices!(acc, expr(x))
 _read_indices!(acc, x::CanonicalExpr{typeof(getindex)}) = (_read_indices!(acc, x.args[1]); _read_entries!(acc, x.args[2:end]))
 # Whether a later write gives one of the reads of `name` another value: 3, perhaps: 2, or only if a
 # loop that fills an array round by round reads an entry before it has a value: 1. 0: none does.
-_changes_later(name, read, after) = maximum((_reached_by(w, index) for (n, index) in read if n === name for w in after if w.name === name); init=0)
-_reached_by(w, index) = begin
+# `again`: the writes to entries that can have had a value (`_written_again`).
+_changes_later(name, read, after, again) =
+    maximum((_reached_by(w, index, again) for (n, index) in read if n === name for w in after if w.name === name); init=0)
+_reached_by(w, index, again) = begin
+    index === nothing && w.index === nothing && return 3
     # An entry that a loop fills round by round has its value before a round reads it.
-    moves = !w.update && w.index !== nothing && any(i -> any(v -> i === v || i isa String && occursin(string(v), i), w.loops), w.index)
-    (index === nothing || w.index === nothing) && return moves ? 1 : 3
+    fills = !w.update && w.index !== nothing && !((w.name, w.index) in again) && any(v -> any(i -> _tells_apart(i, v), w.index), w.loops)
+    (index === nothing || w.index === nothing) && return fills ? 1 : 3
     same = true
     for (r, i) in zip(index, w.index)
         (r isa Integer && i isa Integer && r != i || _outside(r, i, w.bounds)) && return 0
-        r == i && i in w.loops && return 0
+        r == i && any(v -> _tells_apart(i, v), w.loops) && return 0
         same &= r == i
     end
-    moves ? 1 : same ? 3 : 2
+    fills ? 1 : same ? 3 : 2
 end
+# The writes, each as the name and the index, to an entry that can have a value by then. An array
+# that is only declared has none, and a loop gives each entry one if its index tells the rounds apart.
+_written_again(x) = begin
+    empty, seen, again = _only_declared!(Set{Symbol}(), x), _Write[], Set{Tuple{Symbol,Any}}()
+    for w in _written_entries(x)
+        first_value = w.name in empty && w.index !== nothing &&
+            all(((v, _),) -> any(i -> _tells_apart(i, v), w.index), w.bounds) && !any(e -> _may_meet(e, w), seen)
+        first_value || push!(again, (w.name, w.index))
+        push!(seen, w)
+    end
+    again
+end
+_may_meet(e, w) = e.name === w.name && (e.index === nothing || !any(zip(e.index, w.index)) do (a, b)
+    a isa Integer && b isa Integer && a != b || _outside(a, b, w.bounds) || _outside(b, a, e.bounds)
+end)
+_only_declared!(acc, x) = acc
+_only_declared!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _only_declared!(acc, a), xs); acc)
+_only_declared!(acc, x::StanExpr) = _only_declared!(acc, expr(x))
+_only_declared!(acc, x::CanonicalExpr) = _only_declared!(acc, x.args)
+_only_declared!(acc, x::AssignmentExpr) = acc
+_only_declared!(acc, x::DeclExpr) = push!(acc, _base_lhs_symbol(x.args[1]))
 # A binding that stays in the block of its first value although a fill (`w[1] = z`) has a later one.
 _binds_elsewhere(x, stan, here; info) = false
 _binds_elsewhere(x::StanExpr, stan, here; info) = _binds_elsewhere(expr(x), stan, here; info)
@@ -8285,25 +8333,43 @@ _observed_scan_shadow(label, setup, body, t::Symbol, is_data; info) = begin
             haskey(plates, s) && step === plates[s].idx && (step = plates[s].steps)
             ((n, i) for i in setup_steps(step))
         end
-        defined = Set(k for s in pending for k in coordinates(fill_key(s), s))
-        filled = Set{Any}()
-        while !isempty(pending)
-            i = findfirst(pending) do s
-                all(read_keys!(Set{Any}(), _stmt_rhs(s))) do key
-                    all(coordinates(key, s)) do k
-                        in_setup && first(k) in carried && !(k in defined) && error(
-                            label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
-                        !(k in defined) || k in filled
-                    end
+        producer = Dict{Any,Int}()
+        for (i, s) in enumerate(pending), k in coordinates(fill_key(s), s)
+            producer[k] = i
+        end
+        # Visit each right-hand side once. Reads of several coordinates of
+        # one draw give just one edge, since we build the edges reader by reader.
+        readers = [Int[] for _ in pending]
+        remaining = zeros(Int, length(pending))
+        ready = BinaryMinHeap{Int}()
+        for (i, s) in enumerate(pending)
+            for key in read_keys!(Set{Any}(), _stmt_rhs(s)), k in coordinates(key, s)
+                j = get(producer, k, 0)
+                if j == 0
+                    in_setup && first(k) in carried && error(
+                        label, ": `", first(k), "[", last(k), "]` is read before it is filled by the scan.")
+                    continue  # e.g. a lag filled on an earlier iteration
                 end
+                !isempty(readers[j]) && last(readers[j]) == i && continue
+                push!(readers[j], i)
+                remaining[i] += 1
             end
-            i === nothing && error(
+            iszero(remaining[i]) && push!(ready, i)
+        end
+        # Keep the first ready statement in source order, even when an
+        # earlier statement just became ready. This preserves seeded draws.
+        for _ in eachindex(pending)
+            isempty(ready) && error(
                 label, ": the observation of `", join(sort!(String.(collect(carried))), "`, `"),
-                "` reads its own current value (through `", pending[1],
+                "` reads its own current value (through `", pending[findfirst(>(0), remaining)],
                 "`) — a scan observes each element given earlier ones only.")
-            s = popat!(pending, i)
+            i = pop!(ready)
+            s = pending[i]
             emit(s, mrw === nothing ? (shadow(s),) : (shadow(s), mrw.completed(s)...))
-            union!(filled, coordinates(fill_key(s), s))
+            for j in readers[i]
+                remaining[j] -= 1
+                iszero(remaining[j]) && push!(ready, j)
+            end
         end
         out
     end

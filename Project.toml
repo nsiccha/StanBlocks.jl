@@ -5,6 +5,7 @@ version = "0.2.147"
 
 [deps]
 BridgeStan = "c88b6f0a-829e-4b0b-94b7-f06ab5908f5a"
+DataStructures = "864edb3b-99cc-5e75-8d2d-829cb0a9cfe8"
 FileWatching = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
@@ -37,6 +38,7 @@ StanBlocksSymbolicsExt = "Symbolics"
 
 [compat]
 BridgeStan = "2.9"
+DataStructures = "0.18, 0.19"
 Enzyme = "0.13"
 JSON = "1"
 LogDensityProblems = "2.1"
