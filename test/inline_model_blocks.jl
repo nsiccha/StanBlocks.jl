@@ -130,6 +130,10 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_refill!(w, d, z) = begin t = 0.0; for i in 1:2; w[i] = 5.0 * d * i; t += sum(w) * z; end; t end
         @inline ia_counter!(w, d, z) = begin t = 0.0; n = 0; for i in 1:2; n += 1; w[n] = 5.0 * d * i; t += w[n] * z; end; t end
         ia_apply(f, x::real)::real = begin f(x) end
+        # A count that a loop changes lives in Stan's model block, after the change of `w`.
+        @inline ia_counted(w, d) = begin n = 2; for i in 1:2; n = 1; end; 2.0 * d + w[n] end
+        @inline ia_caught_count(w, z) = begin n = 2; for i in 1:2; n = 1; end; ia_apply(x -> x * w[n], z) end
+        @inline ia_kept!(w, v, d, z) = begin t = 1.5; if z > 0.25; t += sum(v) * z; w[1] = 3.0 * w[2]; end; v[2] = 1.5; s = d + w[1]; s + t end
         @inline ia_caught(d, z) = begin s = 1.0 * d; r = ia_apply(x -> x * s, z); s = s + d; r + s end
         @inline ia_late(d, z) = begin w::vector[2]; ia_start!(w, d); ia_read!(w, d, z) end
         @inline ia_size(d, z) = begin w::vector[2]; ia_start!(w, d); t = rep_vector(z, length(w)); w[1] = 0.0; dot_product(t, w) end
@@ -153,6 +157,10 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         counter_again = (:(ia_start!(w, d); a = ia_counter!(w, d, m)), :(a + w[1]), (; a=[7.5], w=[2.5, 5.0])),
         caught = (:(a = ia_caught(d, m)), :a, (; a=[1.5])),
         caught_entry = (:(ia_start!(w, d); a = ia_apply(x -> x * w[1], m); ia_set!(w, 9.0 * d)), :a, (; a=[0.5], w=[4.5, 1.0])),
+        counted = (:(ia_start!(w, d); a = ia_counted(w, d); ia_set!(w, 3.0 * m)), :a, (; a=[1.5], w=[3.0, 1.0])),
+        caught_count = (:(ia_start!(w, d); a = ia_caught_count(w, m); ia_set!(w, 3.0 * d)), :a, (; a=[0.5], w=[1.5, 1.0])),
+        # Only `v` is observed, and `a` needs its values before and after the change.
+        kept = (:(ia_start!(v, d); ia_start!(w, d); a = ia_kept!(w, v, d, m)), :(sum(v)), (; a=[6.5], v=[0.5, 1.5], w=[3.0, 1.0])),
         late = (:(a = ia_late(d, m)), :a, (; a=[0.5])),
         size = (:(a = ia_size(d, m)), :a, (; a=[1.0])),
     )
@@ -187,7 +195,7 @@ end
         @test isempty(found) || found ≈ values
     end
     read = (; fill = 1.5, loop = 2.0, read = 0.5, read_loop = 1.5, sum = 2.5, branch = 81.5, two = 2.0, two_loop = 4.0, two_unread = 1.0,
-        refill = 11.0, counter = 7.5, counter_again = 10.0, caught = 1.5, caught_entry = 0.5, late = 0.5, size = 1.0)
+        refill = 11.0, counter = 7.5, counter_again = 10.0, caught = 1.5, caught_entry = 0.5, counted = 1.5, caught_count = 0.5, kept = 2.0, late = 0.5, size = 1.0)
     @test density ≈ -0.5 - 0.5 * sum(v -> (0.2 - v)^2, values(read))
 end
 

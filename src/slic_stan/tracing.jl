@@ -252,6 +252,8 @@ _stan_model(x::SlicModel; info, raised=Dict{Symbol,Tuple{Symbol,Bool}}(), pinned
             known = split.pinned ⊆ pinned && all(((n, to),) -> get(raised, n, nothing) == to, split.raised)
             known && error("Stan code can't compute ", join(("`" * _plain_local(n) * "`" for n in sort!(collect(union(keys(split.raised), split.pinned)))), ", "),
                 " in one block of the model with everything that reads a value before it changes. Give the changed value another name.")
+            # With what stays before the likelihood, another variable may have to stay there as well.
+            split.pinned ⊆ pinned || foreach(d -> filter!(((_, (to, _)),) -> to !== :quantities, d), (raised, split.raised))
             return _stan_model(x; info=StanModel(meta(info).name), raised=merge(raised, split.raised), pinned=union(pinned, split.pinned))
         end
         info = remake(info; _model_local_transforms=_model_local_transforms(lowered; info))

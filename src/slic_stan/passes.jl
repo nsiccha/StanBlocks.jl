@@ -722,7 +722,7 @@ _split_bindings!(bindings, x; info) = begin
     _visit_split!(Any[x], _Write[]) do s, targets, after, kind
         written = Tuple(info[t] for t in targets if filled(t) && parameter(t))
         reads, read = (s, written...), _read_entries(s)
-        for k in _read_locals(s)
+        for k in Set{Symbol}(n for (n, _) in read if filled(n))
             _changes_later(k, read, after, again) > 0 && parameter(k) && push!(bindings, (k, type(info[k]), reads))
         end
         kind === :statement || foreach(t -> push!(bindings, (expr(t), type(t), kind === :head ? s : reads)), written)
