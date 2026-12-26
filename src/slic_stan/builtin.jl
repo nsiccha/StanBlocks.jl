@@ -5429,6 +5429,7 @@ end
         (real[m,n], int, int[o]) => real[o]
         (real[m,n], int[o], int[p]) => real[o, p]
         (vector[m], int[n]) => vector[n]
+        (row_vector[m], int[n]) => row_vector[n]
         (any_vector[m], int) => real
         (vector[m,n], int) => vector[n]
         (any_vector[m,n], int, int) => real

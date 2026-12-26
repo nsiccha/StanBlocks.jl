@@ -25,10 +25,11 @@ end
 # recorded, and a row it gives as a plain vector is one again. A function with keywords has no
 # recorded source, so its compiled code is read.
 const HELD_CALLS = (StanBlocks._julia_held_call, StanBlocks._julia_source_call, StanBlocks._julia_held_apply,
-    StanBlocks._julia_held_broadcast, StanBlocks._julia_held_map)
+    StanBlocks._julia_held_broadcast, StanBlocks._julia_held_map, StanBlocks._julia_source_picked)
 function held_source(f, argument_types)
     types = argument_types.parameters
     names = Tuple(Symbol(:argument_, i) for i in eachindex(types))
+    f === StanBlocks._julia_source_picked && return picked_source(only(types[1].parameters), types[2:end])
     f === StanBlocks._julia_held_broadcast && return TraceableSource(names, :(_julia_broadcast($(names...))), StanBlocks)
     call = :(jcall($(names...)))
     f === StanBlocks._julia_held_map && return TraceableSource(names, call, StanBlocks)
@@ -41,10 +42,35 @@ function held_source(f, argument_types)
     # the result is a row, so nothing of `jcall` is needed.
     recorded && callee isa Function &&
         (call = Expr(:call, GlobalRef(types[2].parameters[1], only(types[1].parameters)), names[3:end]...))
+    # A method that Julia's dispatch would not take is called by its source.
+    if callee isa Function
+        given = called ? 3 : 2
+        isnothing(StanBlocks._julia_picked_method(callee, types[given:end])) ||
+            (call = :(_julia_source_picked($(Val(callee)), $(names[given:end]...))))
+    end
     # An array of rows is a matrix here, which a recorded source reads as such an array. Compiled
     # code doesn't.
     refused = kind === :unsure || kind === :rows && !recorded
     TraceableSource(names, kind === :row ? :(_julia_row($call)) : refused ? :(_julia_held_unsure()) : call, StanBlocks)
+end
+
+function picked_source(f, types)
+    method = StanBlocks._julia_picked_method(f, types)
+    source = isnothing(method) ? nothing : recorded_source(method, Tuple{typeof(f),types...})
+    callee = gensym(:callee)
+    isnothing(source) && return TraceableSource((callee, (Symbol(:argument_, i) for i in eachindex(types))...),
+        :(_julia_source_unpicked()), StanBlocks)
+    rows = Set{Symbol}(name for (name, T) in zip(source.argument_names, types) if StanBlocks._julia_is_row_type(T))
+    TraceableSource((callee, source.argument_names...), row_sized(source.body, rows), source.mod)
+end
+# The sizes `n` in `a::any_vector[n]` are those of the entries where `a` is a row.
+const SIZE_READS = (:($Base.size), :($StanBlocks._deffun_julia_check_dim))
+row_sized(x, rows) = x
+row_sized(x::Expr, rows) = begin
+    isempty(rows) && return x
+    args = Any[row_sized(a, rows) for a in x.args]
+    x.head === :call && args[1] in SIZE_READS && args[2] in rows && (args[2] = :($StanBlocks._julia_row_entries($(args[2]))))
+    Expr(x.head, args...)
 end
 
 function deffun_source(f, argument_types::Type{<:Tuple})
@@ -55,16 +81,19 @@ function deffun_source(f, argument_types::Type{<:Tuple})
         elseif f in HELD_CALLS
             return held_source(f, argument_types)
         end
-        method = which(f, argument_types)
-        source = StanBlocks._deffun_julia_source(method.sig)
-        isnothing(source) && return nothing
-        original, names, body, mod, assumptions = source
-        original === method || return nothing
-        # Methods defined since then can have changed what the source relies on.
-        changed = StanBlocks._deffun_julia_outdated(assumptions, mod, argument_types)
-        isnothing(changed) || (body = :($(StanBlocks._julia_source_outdated)($(Val(changed)))))
-        TraceableSource(names, body, mod)
+        recorded_source(which(f, argument_types), argument_types)
     end
+end
+
+function recorded_source(method, argument_types)
+    source = StanBlocks._deffun_julia_source(method.sig)
+    isnothing(source) && return nothing
+    original, names, body, mod, assumptions = source
+    original === method || return nothing
+    # Methods defined since then can have changed what the source relies on.
+    changed = StanBlocks._deffun_julia_outdated(assumptions, mod, argument_types)
+    isnothing(changed) || (body = :($(StanBlocks._julia_source_outdated)($(Val(changed)))))
+    TraceableSource(names, body, mod)
 end
 
 function __init__()

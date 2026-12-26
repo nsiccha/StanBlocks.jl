@@ -131,21 +131,13 @@ end
 _trace_held(trace, values; info, own=(), until=nothing, seen=(_, changes) -> changes, hold=(_, v, changes) -> _held_before(v, changes; info)) = begin
     pending, noted = _get_inline_pending(info), _trace_field(info, :changes)
     (pending === nothing || noted === nothing || isempty(values)) && return trace(values)
-    start, place = length(noted), length(pending)
-    # In a model every binding is a variable of it.
-    names = _is_model_decl_scope(info) ? Set{Symbol}(keys(info)) : nothing
-    claimed = _claimed_names(info)
-    saved = map(copy, claimed)
+    start = length(noted)
+    undo! = _undo_trace(info, own)
     traced = trace(values)
     length(noted) == start && return traced
     changes = [seen(k, noted[start+1:(until === nothing ? end : until(k))]) for k in eachindex(values)]
     any(k -> _reads_changed(values[k], changes[k]), eachindex(values)) || return traced
-    resize!(noted, start)
-    resize!(pending, place)
-    foreach((s, before) -> union!(empty!(s), before), claimed, saved)
-    for n in (names === nothing ? own : setdiff(keys(info), names))
-        n in keys(info) && pop!(info, n)
-    end
+    undo!()
     trace(Any[hold(k, values[k], changes[k]) for k in eachindex(values)])
 end
 # `value`, or a variable that holds it from before the changes. An array that is only written
@@ -328,6 +320,58 @@ _close_changes!(seen; info) = begin
 end
 # What `trace()` changes, without its own variables `names`. Nobody outside can tell which entry
 # an index means that reads one of those.
+# A function that undoes what is traced after this: the notes, the statements and the bindings.
+_undo_trace(info, own) = begin
+    pending, noted = _get_inline_pending(info), _trace_field(info, :changes)
+    start, place = length(noted), length(pending)
+    # In a model every binding is a variable of it.
+    names = _is_model_decl_scope(info) ? Set{Symbol}(keys(info)) : nothing
+    claimed = _claimed_names(info)
+    saved = map(copy, claimed)
+    function ()
+        resize!(noted, start)
+        resize!(pending, place)
+        foreach((s, before) -> union!(empty!(s), before), claimed, saved)
+        for n in (names === nothing ? own : setdiff(keys(info), names))
+            n in keys(info) && pop!(info, n)
+        end
+    end
+end
+# In a model, a variable of an inlined body goes to one Stan block with all its writes, the block
+# of its last value. A statement that reads it before a later write can belong to another block,
+# and blocks run one after the other: in `for i in 1:n; t += s; s += d; end; t += z` with a
+# parameter `z`, `t += s` read the last `s`. Such a variable gets the later of the two blocks from
+# its first value on, and the body is traced once more with that.
+_trace_unsplit(trace, own; info) = begin
+    pending, raised = _get_inline_pending(info), _trace_field(info, :raised)
+    (pending === nothing || raised === nothing || isempty(own) || !_is_model_decl_scope(info)) && return trace()
+    context, place, undo! = _trace_context(info), length(pending), _undo_trace(info, own)
+    # The same names again, also for the variables of the bodies inlined in this one.
+    counter = context.inline_counter
+    kept = map(f -> copy(getfield(context, f)), (; reassigned=:reassigned, branch_locals=:branch_locals, held_arrays=:held_arrays))
+    while true
+        traced = trace()
+        later = _split_locals(view(pending, place+1:length(pending)); info)
+        isempty(later) && return traced
+        for (n, to) in later
+            get(raised, n, nothing) == to && error(
+                "Stan code can't compute `", replace(String(n), r"__il_\d+$" => ""), "` in one block of the model with everything that reads ",
+                "it before it changes. Give the changed value another name.")
+        end
+        merge!(raised, later)
+        undo!()
+        context.inline_counter = counter
+        for (f, before) in pairs(kept)
+            setfield!(context, f, copy(before))
+        end
+    end
+end
+# A value that is stored in the variable `name`, in the block that `name` was given.
+_raised(name, value; info) = value
+_raised(name::Symbol, value::StanExpr; info) = begin
+    q, held_out = get(_trace_field(info, :raised, (;)), name, (:undefined, false))
+    q === :undefined ? value : remake(value; qual=_promote_qual(qual(value), q), cv=cv(value) || held_out)
+end
 _without_changes(trace, names; info) = begin
     noted = _trace_field(info, :changes)
     noted === nothing && return trace()
@@ -887,7 +931,9 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
             foreach((n, v) -> n in made.assigned || (names[n] = v), kept, held)
             rewritten = [_outer_assignments(_subst_syms(s, names, meta.vararg_name); info) for s in stmts]
             _with_trace_state(info, :assigned_arguments, assigned) do
-                _do_retrace_inline_body(rewritten; info, noted=empty!(noted), returned)
+                _trace_unsplit(values(rename); info) do
+                    _do_retrace_inline_body(rewritten; info, noted=empty!(noted), returned)
+                end
             end
         end
     end
@@ -1417,8 +1463,10 @@ _returns(x) = false
 _returns(x::Expr) = x.head === :return || !(x.head in (:->, :function, :quote)) && any(_returns, x.args)
 # A block inside a block, as in `z -> begin begin … end end`, has no scope of its own.
 _unfolded_block(x) = Any[x]
-_unfolded_block(x::Expr) = x.head === :block ?
-    Any[s for a in x.args if !(a isa LineNumberNode) for s in _unfolded_block(a)] : Any[x]
+_unfolded_block(x::Expr) =
+    x.head === :block ? Any[s for a in x.args if !(a isa LineNumberNode) for s in _unfolded_block(a)] :
+    x.head in (:for, :while, :if, :elseif) ? Any[Expr(x.head, x.args[1], map(_unfolded_body, x.args[2:end])...)] : Any[x]
+_unfolded_body(x) = Meta.isexpr(x, :block) ? Expr(:block, _unfolded_block(x)...) : only(_unfolded_block(x))
 
 # Walk the un-canonicalised body collecting names introduced as new bindings
 # (LHS of `=`, `for` indices, `::`-decls, tuple destructuring). Indexed LHSes
@@ -2636,7 +2684,7 @@ _maybe_mark_reassigned!(::Any, rhs; info) = nothing
 # depends on it, so every local the body writes depends on it too. In `acc = 0.0;
 # while acc < b; acc += 1.0; end` no update reads the parameter `b`, yet `acc`
 # is parameter-dependent after the loop. The locals take the condition's
-# qualifier as well.
+# qualifier as well. A `for` loop passes its range, for a count that depends on a parameter.
 _settle_loop_rebinds!(body, cond=nothing; info) = begin
     conds = Any[]
     cond isa StanExpr && push!(conds, cond)
@@ -2742,6 +2790,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
     @assert name ∉ keys(info)
+    rhs = _raised(name, rhs; info)
     # A model-scope `name = rhs` is emitted in transformed data / transformed
     # parameters / generated quantities, never in the parameters block. Keep
     # that declaration provenance on the binding itself: its qualifier alone
@@ -2857,9 +2906,10 @@ forward!(x::AssignmentExpr; info) = begin
         !(local_key in keys(info)) && _is_hoisted(local_key; info)
     # Julia evaluates `v` in `a[i][j] = v` before `a`, `i` and `j`. A declaration comes first.
     fwd = if lhs_raw isa DeclExpr
-        _trace_stan_expr(remake(x, forward!(lhs_raw; info), forward!(x.args[2]; info)), info)
+        _trace_stan_expr(remake(x, forward!(lhs_raw; info), _raised(local_key, forward!(x.args[2]; info); info)), info)
     else
         value, target = _forward_in_order((x.args[2], lhs_raw); info)
+        value = _raised(local_key, value; info)
         _trace_stan_expr(remake(x, target, _whole_tuple(value, target; info)), info)
     end
     lhs, rhs = expr(fwd).args
@@ -6298,6 +6348,104 @@ _loop_scratch_name(x::DocumentExpr) = _loop_scratch_name(x.args[2])
 _loop_scratch_name(x::StanExpr{<:CanonicalExprV{:(=)}}) = _loop_scratch_name(expr(x))
 _loop_scratch_name(x::AssignmentExpr) = (b = _loop_scratch_binding(x.args[1]); b === nothing ? nothing : expr(b))
 _loop_scratch_wrap(x, names) = _loop_scratch_name(x) in names ? CanonicalExpr(_loop_scratch, x) : x
+# Which variables of inlined bodies are read in another block than theirs before a later write, each
+# with the later of the two blocks. In a loop every write but the binding comes later as well.
+_split_locals(stmts; info) = begin
+    names = Dict{Symbol,Symbol}()
+    for stan in _updated_locals!(Set{Symbol}(), stmts)
+        n = _variable_key(info, stan)
+        n === nothing || (names[stan] = n)
+    end
+    later = Dict{Symbol,Tuple{Symbol,Bool}}()
+    isempty(names) && return later
+    place(x) = (qual(x), cv(x))
+    joined(a, b) = (_promote_qual(a[1], b[1]), a[2] || b[2])
+    of(stan, default) = (k = _variable_key(info, stan); k === nothing ? default : place(info[k]))
+    raise!(n, to) = (later[n] = joined(to, get(later, n, to)))
+    visit(x, targets, after, kind) = begin
+        own_place = x isa StanExpr ? place(x) : (:undefined, false)
+        to = isempty(targets) ? own_place : mapreduce(t -> of(t, own_place), joined, targets)
+        first(to) === :undefined && return
+        read = _read_locals(x)
+        for (stan, n) in names
+            here = place(info[n])
+            split = stan in targets ? kind === :whole || _binds_elsewhere(x, stan, here; info) : stan in after && stan in read
+            split && here != to && raise!(n, joined(here, to))
+        end
+    end
+    _visit_split!(visit, stmts, Set{Symbol}())
+    later
+end
+_variable_block(x) = (qual(x), cv(x))
+# A binding that stays in the block of its first value although a fill (`w[1] = z`) has a later one.
+_binds_elsewhere(x, stan, here; info) = false
+_binds_elsewhere(x::StanExpr, stan, here; info) = _binds_elsewhere(expr(x), stan, here; info)
+_binds_elsewhere(x::AssignmentExpr{<:StanExpr{Symbol}}, stan, here; info) =
+    !_is_reassigned(stan; info) && _variable_block(x.args[1]) != here
+_visit_split!(visit, stmts, after, readers=nothing) = begin
+    after = copy(after)
+    for s in Iterators.reverse(stmts)
+        _visit_split_one!(visit, s, after, readers)
+        _updated_locals!(after, s)
+    end
+end
+_visit_split_one!(visit, x, after, readers) = _visit_split_one!(visit, x isa StanExpr ? expr(x) : x, x, after, readers)
+_visit_split_one!(visit, _, x, after, readers) = begin
+    targets = _inline_loop_writes(x)
+    readers === nothing || _note_readers!(readers, x, targets)
+    visit(x, targets, after, :statement)
+end
+_visit_split_one!(visit, ::Union{Nothing,LineNumberNode}, x, after, readers) = nothing
+_visit_split_one!(visit, s::BlockExpr, x, after, readers) = _visit_split!(visit, s.args, after, readers)
+_visit_split_one!(visit, s::DocumentExpr, x, after, readers) = _visit_split_one!(visit, s.args[2], after, readers)
+# An `if` and a `while` go to one block as a whole.
+_visit_split_one!(visit, s::Union{IfExpr,WhileExpr}, x, after, readers) = begin
+    targets = _inline_loop_writes(x)
+    readers === nothing || _note_readers!(readers, x, targets)
+    visit(x, targets, s isa WhileExpr ? _updated_locals!(copy(after), x) : after, :whole)
+end
+# A `for` loop is copied into each block that it has statements for, also with the bindings that
+# those statements read.
+_visit_split_one!(visit, s::ForExpr, x, after, readers) = begin
+    head, body = s.args
+    inside = _updated_locals!(copy(after), body)
+    targets = _inline_loop_writes(body)
+    readers === nothing || _note_readers!(readers, x, targets)
+    _has_loop_exit(body) && return visit(x, targets, inside, :whole)
+    visit(head, targets, inside, :head)
+    _visit_split!(visit, body.args, inside, something(readers, Dict{Symbol,Any}()))
+end
+_visit_split_one!(visit, s::CanonicalExpr{typeof(_loop_scratch)}, x, after, readers) = begin
+    names = _loop_scratch_names(s)
+    found = readers === nothing ? Any[] : unique!(Any[t for n in names for t in get(readers, n, ())])
+    readers === nothing || _note_readers!(readers, x, found)
+    for t in found
+        visit(only(s.args), (t,), after, :statement)
+    end
+end
+_note_readers!(readers, x, targets) = for n in _read_locals(x)
+    union!(get!(() -> Any[], readers, n), targets)
+end
+_read_locals(x) = _read_locals!(Set{Symbol}(), x)
+_read_locals!(acc, x) = acc
+_read_locals!(acc, x::Symbol) = (_is_inline_local_name(x) && push!(acc, x); acc)
+_read_locals!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _read_locals!(acc, a), x); acc)
+_read_locals!(acc, x::StanExpr) = (_read_locals!(acc, expr(x)); _read_locals!(acc, type(x)))
+_read_locals!(acc, x::StanType) = (_read_locals!(acc, stan_size(x)); _read_locals!(acc, Tuple(values(constraints(x))));
+    _read_locals!(acc, Tuple(values(get(info(x), :arg_types, ())))))
+_read_locals!(acc, x::CanonicalExpr) = (_read_locals!(acc, x.args); _read_locals!(acc, Tuple(values(x.kwargs))))
+# The variables of inlined bodies that `x` writes to after their binding, at any depth.
+_updated_locals!(acc, x) = acc
+_updated_locals!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _updated_locals!(acc, a), xs); acc)
+_updated_locals!(acc, x::StanExpr) = _updated_locals!(acc, expr(x))
+_updated_locals!(acc, x::CanonicalExpr) = _updated_locals!(acc, x.args)
+_updated_locals!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
+    target = x.args[1]
+    fresh = x isa AssignmentExpr && (target isa Symbol || target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr})
+    k = _base_lhs_symbol(target)
+    !fresh && k isa Symbol && _is_inline_local_name(k) && push!(acc, k)
+    acc
+end
 # The names one scratch statement writes, which `_loop_select` keeps it for.
 _loop_scratch_names(x::CanonicalExpr{typeof(_loop_scratch)}) = let s = only(x.args), n = _loop_scratch_name(s)
     n === nothing ? something(_scratch_writes(s), ()) : (n,)
@@ -9198,7 +9346,7 @@ _forward_index_for!(x, idx, idx_range, body; info) = begin
     body = _with_compiler_loop(info) do
         _with_loop_scope(() -> forward!(body; info), info)
     end
-    body = _settle_loop_rebinds!(body; info)
+    body = _settle_loop_rebinds!(body, idx_range; info)
     # A helper `for` loop at model scope is copied into each block that needs
     # some of its statements (passes.jl `_loop_select`); an early exit would
     # have to run in every copy. A `while` loop is emitted whole.

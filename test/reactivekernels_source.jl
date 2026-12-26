@@ -399,6 +399,48 @@ instead of 22 for the first of these, and others were refused (todo 0c8qbh6).
 end
 
 """
+A row and a column go to the method that Stan takes for them, where Julia's own dispatch would
+take another one (todo 1511rit). `n` of `any_vector[n]` is the number of a row's entries there.
+"""
+@testitem "ReactiveKernels source picks the method for a row or a column as Stan does" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    @deffun @juliacompat begin
+        grid_of(x::vector[k])::matrix[k, k] = begin
+            L::matrix[k, k]
+            for i in 1:k, j in 1:k
+                L[i, j] = 2.0 * (i - 1) + j
+            end
+            L
+        end
+        way(r::row_vector[n])::real = begin 1.0 end
+        way(v::anything[n])::real = begin 2.0 end
+        beside(a::any_vector[n], r::row_vector[n])::real = begin 1.0 end
+        beside(a::any_vector[n], r::anything[n])::real = begin 2.0 end
+        scaled(r::row_vector[n]) = begin 1.0 * r end
+        scaled(v::anything[n]) = begin 2.0 * v end
+        shape(L::matrix[m, n])::real = begin 1.0 end
+        shape(v::anything[n])::real = begin 2.0 end
+        counted(a::any_vector[n])::real = begin 1.0 * n + sum(a) end
+        counted(a::matrix[m, n])::real = begin 100.0 * m + 10.0 * n end
+        counted_row(r::row_vector[n])::real = begin 1.0 * n + sum(r) end
+        counted_row(a::anything[n])::real = begin 10.0 * n + sum(a) end
+        looped(a::anything[n], b::any_vector[n])::real = begin v = 1.0 * a; s = 0.0; for i in 1:n; s += v[i] * b[i]; end; s end
+        looped(a::matrix[n, n], b::any_vector[n])::real = begin 7.0 end
+    end
+    check_recorded_values([
+        :pick_column => (2.0, :(begin way(x) end)),
+        :pick_row => (1.0, :(begin L = grid_of(x); way(L[1]) end)),
+        :pick_row_beside => (2.0, :(begin L = grid_of(x); beside(L[1], x) end)),
+        :pick_column_beside => (1.0, :(begin L = grid_of(x); beside(x, L[1]) end)),
+        :pick_value => (10.0, :(begin sum(scaled(x) .* x) end)),
+        :pick_row_value => (5.0, :(begin L = grid_of(x); scaled(L[1]) * x end)),
+        :pick_matrix => (221.0, :(begin L = grid_of(x); shape(L) + 10.0 * shape(L[1]) + 100.0 * shape(x) end)),
+        :pick_size => (505.0, :(begin L = grid_of(x); counted(L[1]) + 100.0 * counted(x) end)),
+        :pick_row_size => (2305.0, :(begin L = grid_of(x); counted_row(L[1]) + 100.0 * counted_row(x) end)),
+        :pick_loop => (5505.0, :(begin L = grid_of(x); looped(L[1], x) + 100.0 * looped(x, L[1]) + 1000.0 * looped(L[1], L[1]) end)),
+    ]; host=true)
+end
+
+"""
 ReactiveKernels reads a recorded body as Julia, where `M[2]` of a matrix is one number.
 The recorded source therefore writes every index as Stan means it: fewer indices than
 dimensions select a row or an entry of the array, in reads and in writes.
@@ -1052,6 +1094,10 @@ question that has no translation.
         keyword_given(f, x::vector[n]; a = 2.0)::real = begin a * f(x) end
         keyword_function(x::vector[n]; f = keyword_sum)::real = begin 3.0 * f(x) end
         keyword_row(x::vector[n]; a = 2.0)::real = begin a * (keyword_double(rep_row_vector(1.0, n)) * x) end
+        keyword_product(x::vector[n]; a = 2.0)::real = begin v = a * x; sum(v * a) end
+        keyword_quotient(x::vector[n]; v = x / 2.0)::real = begin sum(v) end
+        keyword_negative(x::vector[n]; v = -x)::real = begin sum(v) end
+        keyword_matrix(x::vector[n]; a = 2.0)::real = begin M = rep_matrix(a, n, n); sum(M * x) end
     end
     check_recorded_values([
         :with_keyword => (6.0, :(begin keyword_scaled(x) end)),
@@ -1062,12 +1108,26 @@ question that has no translation.
         :keyword_calls_given => (6.0, :(begin keyword_given(keyword_sum, x) end)),
         :keyword_is_function => (9.0, :(begin keyword_function(x) end)),
         :keyword_calls_row => (12.0, :(begin keyword_row(x) end)),
+        :keyword_multiplies => (12.0, :(begin keyword_product(x) end)),
+        :keyword_divides => (1.5, :(begin keyword_quotient(x) end)),
+        :keyword_negates => (-3.0, :(begin keyword_negative(x) end)),
+        :keyword_multiplies_matrix => (12.0, :(begin keyword_matrix(x) end)),
     ])
     @kernel keyword_in_cpp(x::Vector{Float64}) = begin
         result = keyword_calling(x)
         return result
     end
     @test occursin("double kernel(", string(cpp_source(keyword_in_cpp; want=:result)))
+    # C++ has no tuple that holds an array, so an operator takes its arguments by name.
+    for f in (:keyword_product, :keyword_quotient, :keyword_negative, :keyword_matrix)
+        name = Symbol(f, :_in_cpp)
+        @eval @kernel $name(x::Vector{Float64}) = begin
+            result = $f(x)
+            return result
+        end
+        source = string(Base.invokelatest(cpp_source, getglobal(@__MODULE__, name); want=:result))
+        @test occursin("double kernel(", source)
+    end
 end
 
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."

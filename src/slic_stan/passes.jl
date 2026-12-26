@@ -472,6 +472,13 @@ backward!(x::StanExpr{<:ForExpr}; info) = begin
     info[idx] = StanExpr(idx, StanType(types.int; qual=:data))   # :data — see forward!(::ForExpr)
     body = _backward_loop_body!(body; info)
     pop!(info, idx)
+    # What a likelihood reads and the loop writes depends on how often the loop runs.
+    range = head.args[2]
+    if range isa StanExpr && qual(range) == :parameter && any(_inline_loop_writes(body)) do k
+            k in keys(info) && lqual(info[k]) == :affects_likelihood
+        end
+        head = remake(head, idx, backward!(range; info))
+    end
     StanExpr(remake(fe, head, body), type(x))
 end
 _backward_loop_body!(body; info, updated=_reassigned_updates(body; info)) = begin
@@ -704,6 +711,19 @@ _scratch_bound!(acc, x::CanonicalExpr) = _scratch_bound!(acc, x.args)
 _scratch_bound!(acc, x::StanExpr) = _scratch_bound!(acc, expr(x))
 _scratch_bound!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) =
     _scratch_bound!(union!(acc, _loop_scratch_names(x)), x.args)
+# A statement that reads a variable of an inlined body before a later write takes the variable along
+# to its block (forward.jl `_split_locals`), and a loop's head goes with every write in the loop.
+_split_bindings!(bindings, x; info) = begin
+    parameter(k) = k in keys(info) && info[k] isa StanExpr && qual(info[k]) == :parameter
+    _visit_split!(Any[x], Set{Symbol}()) do s, targets, after, kind
+        written = Tuple(info[t] for t in targets if parameter(t))
+        reads = (s, written...)
+        for k in _read_locals(s)
+            k in after && parameter(k) && push!(bindings, (k, type(info[k]), reads))
+        end
+        kind === :statement || foreach(t -> push!(bindings, (expr(t), type(t), kind === :head ? s : reads)), written)
+    end
+end
 _model_local_transforms(x; info) = begin
     bindings = Tuple{Symbol,StanType,Any}[]
     _transform_bindings!(bindings, x; info)
@@ -716,6 +736,7 @@ _model_local_transforms(x; info) = begin
         append!(bindings, rebound)
     end
     isempty(names) && return names
+    _split_bindings!(bindings, x; info)
     previous = -1
     while previous != length(names)
         previous = length(names)

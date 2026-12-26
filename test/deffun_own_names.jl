@@ -50,9 +50,10 @@ end
 end
 
 @testitem "slic: a function can have the name of a piece of syntax" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnNames] begin
-    # `parameters`, `row` and `matrix` are missing here: they fail for other reasons. The first
-    # is a word of the Stan language, which stanc doesn't take as the name of a function.
-    names = (:kw, :vect, :braces, :call, :ref, :block, :comprehension, :macrocall, :nt, :ternary)
+    # The last ones are words of the Stan language, which stanc doesn't take as the name of a
+    # function: Stan code gives it another one (todo 0rlb15d).
+    names = (:kw, :vect, :braces, :call, :ref, :block, :comprehension, :macrocall, :nt, :ternary,
+        :parameters, :data, :model, :transformed, :generated, :functions, :quantities, :target, :array)
     for name in names
         Core.eval(ownnames, :(@deffun @juliacompat $name(r) = begin 2.0 * r end))
         Core.eval(ownnames, :(@deffun @juliacompat $(Symbol(:oc_, name))(x::vector[k])::real = begin sum($name(x)) + $name(x[1]) end))
