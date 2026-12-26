@@ -960,6 +960,8 @@ question that has no translation.
         keyword_scaled(x::vector[n]; a = 2.0)::real = begin a * sum(x) end
         keyword_calling(x::vector[n]; a = 2.0)::real = begin a * keyword_sum(x) end
         keyword_undeclared(x::vector[n]; a = 2.0)::real = begin a * sum(keyword_double(x)) end
+        keyword_dotted(x::vector[n]; a = 2.0)::real = begin a * sum(keyword_double.(x)) end
+        keyword_mapped(x::vector[n]; a = 2.0)::real = begin a * sum(jmap(keyword_double, x)) end
         keyword_given(f, x::vector[n]; a = 2.0)::real = begin a * f(x) end
         keyword_function(x::vector[n]; f = keyword_sum)::real = begin 3.0 * f(x) end
         keyword_row(x::vector[n]; a = 2.0)::real = begin a * (keyword_double(rep_row_vector(1.0, n)) * x) end
@@ -968,6 +970,8 @@ question that has no translation.
         :with_keyword => (6.0, :(begin keyword_scaled(x) end)),
         :keyword_calls => (6.0, :(begin keyword_calling(x) end)),
         :keyword_calls_undeclared => (12.0, :(begin keyword_undeclared(x) end)),
+        :keyword_calls_dotted => (12.0, :(begin keyword_dotted(x) end)),
+        :keyword_calls_mapped => (12.0, :(begin keyword_mapped(x) end)),
         :keyword_calls_given => (6.0, :(begin keyword_given(keyword_sum, x) end)),
         :keyword_is_function => (9.0, :(begin keyword_function(x) end)),
         :keyword_calls_row => (12.0, :(begin keyword_row(x) end)),

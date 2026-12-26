@@ -11,10 +11,37 @@ breaking digit).
   that a function returned, or is a row of a declared array of matrices with two array dimensions.
   It became a plain vector: `sum(h(M[1]) .* M[2])` gave 42 instead of 22 for
   `M = [1 2; 3 4]` and `h(r) = begin 2.0 * r end`, and `h(M[1]) * x` stopped. If you call
-  such a function yourself, you still get plain vectors. Two limits: declare an array of
-  matrices that a function returned (`A::matrix[2, k, k] = f(x)`) before you read a row of
-  one, and a method written in plain Julia, without `@deffun`, is not used by other
-  `@juliacompat` functions where the `@deffun` one it replaces or refines can return a row.
+  such a function yourself, you still get plain vectors. Four limits:
+  - Declare an array of matrices that a function returned (`A::matrix[2, k, k] = f(x)`)
+    before you read a row of one.
+  - A row of a `real[m, n]` array that a function without a declared result gives counts as a
+    row vector in Julia. If you pass it to a function with several methods, one of them for
+    `real[n]`, declare it first (`b::real[n] = g(a)`). Otherwise another method can be used, or
+    the call stops.
+  - A method written in plain Julia, without `@deffun`, is not used by other `@juliacompat`
+    functions where the `@deffun` one it replaces or refines can take or return a row.
+  - A function written in plain Julia gets such a row as a `transpose`, as it got `M[1]` before.
+- **A row vector goes to the method that Stan takes.** The Julia method took it for a
+  matrix. With `f(x::matrix[m, n])::real = begin sum(x) end` beside `f(x::row_vector[n])::real
+  = begin 2.0 * sum(x) end` or an `f(x)` without a declared argument, `f(M[2])` gave 7
+  instead of 14. The same holds for a call that leaves out an argument with a default. A plain
+  vector passed beside a row counts as a column. If it is a row, declare the argument that
+  holds it as `row_vector[n]`, or use `to_row_vector`.
+- **A row vector passed to an `any_vector[n]` or `anything[n]` argument stays a row in the Julia
+  method**, as in Stan. A call with a row of a matrix stopped, and a keyword argument got a
+  plain vector where the row came from another function: `sum(x .* s)` gave 10 instead of 18.
+- **A default that reads another argument follows the rules of the body in the Julia method.**
+  Plain Julia evaluated it: `f(x::vector[n]; a = exp(x))` stopped, and `r = M[2]` gave one number
+  of `M` instead of its second row. Where Stan and Julia differ, a default now follows Stan, as
+  a body does: `P = inv(M)` and `P::Matrix{Float64} = inv(M)` invert each entry and not the
+  matrix, and `t = x` copies `x`.
+  Plain Julia still evaluates the default of a positional argument that you leave out in a
+  call of your own. It also evaluates one that a body refuses, that defines a named function or
+  has a `do` block, or whose value would not have the Julia type of its argument
+  (`a::Float64 = M[1]`). In these a row is a plain vector, also `M[1]`. An index beyond the rows
+  of a matrix stops inside a longer default (`a::Float64 = 2.0 * M[3]`). ReactiveKernels
+  refuses a default in C++ where it refuses the same line in the body of a function with
+  keywords: `v = 2.0 * x`, but not `v = 2.0 .* x`.
 - **The argument of a closure is its own in the Julia method**, also when the function has an
   argument of the same name. `g = x -> x[2] * v; g(M)` in a function of `x::vector[k]` read
   one number of `M` instead of its second row.

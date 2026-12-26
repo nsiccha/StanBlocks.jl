@@ -21,17 +21,21 @@ function allocation_source(f, argument_types)
 end
 
 # A function with keywords has no recorded source, so its compiled code is read. It calls
-# other `@juliacompat` functions by `_julia_held_call` and `_julia_held_apply`, which choose
-# between two methods of one function when they are compiled. Here they call the function
-# itself, whose source is recorded, and a row it gives as a plain vector is one again.
+# other `@juliacompat` functions by the functions below, which choose between the methods of
+# one when they are compiled. Here they call the function itself, whose source is recorded,
+# and a row it gives as a plain vector is one again.
+const HELD_CALLS = (StanBlocks._julia_held_call, StanBlocks._julia_held_apply,
+    StanBlocks._julia_held_broadcast, StanBlocks._julia_held_map)
 function held_source(f, argument_types)
     types = argument_types.parameters
-    first_argument = f === StanBlocks._julia_held_call ? 3 : 2
-    callee = f === StanBlocks._julia_held_call ? StanBlocks._jcall_callee(types[2].instance, types[1].instance) :
-        types[1] <: Function && isdefined(types[1], :instance) ? types[1].instance : nothing
-    kind = callee isa Function ? StanBlocks._julia_held_kind(callee, types[first_argument:end]) : :plain
     names = Tuple(Symbol(:argument_, i) for i in eachindex(types))
+    f === StanBlocks._julia_held_broadcast && return TraceableSource(names, :(_julia_broadcast($(names...))), StanBlocks)
     call = :(jcall($(names...)))
+    f === StanBlocks._julia_held_map && return TraceableSource(names, call, StanBlocks)
+    called = f === StanBlocks._julia_held_call
+    callee = called ? StanBlocks._jcall_callee(types[2].instance, types[1].instance) :
+        types[1] <: Function && isdefined(types[1], :instance) ? types[1].instance : nothing
+    kind = callee isa Function ? StanBlocks._julia_held_kind(callee, types[(called ? 3 : 2):end]) : :plain
     TraceableSource(names, kind === :row ? :(_julia_row($call)) : kind === :unsure ? :(_julia_held_unsure()) : call, StanBlocks)
 end
 
@@ -40,7 +44,7 @@ function deffun_source(f, argument_types::Type{<:Tuple})
         hasmethod(f, argument_types) || return nothing
         if f === StanBlocks._deffun_julia_alloc || f === StanBlocks._deffun_julia_alloc_type
             return allocation_source(f, argument_types)
-        elseif f === StanBlocks._julia_held_call || f === StanBlocks._julia_held_apply
+        elseif f in HELD_CALLS
             return held_source(f, argument_types)
         end
         method = which(f, argument_types)
