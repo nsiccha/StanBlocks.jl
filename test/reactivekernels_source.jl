@@ -1098,6 +1098,7 @@ question that has no translation.
         keyword_quotient(x::vector[n]; v = x / 2.0)::real = begin sum(v) end
         keyword_negative(x::vector[n]; v = -x)::real = begin sum(v) end
         keyword_matrix(x::vector[n]; a = 2.0)::real = begin M = rep_matrix(a, n, n); sum(M * x) end
+        keyword_own(x::vector[n]; v = keyword_double(x))::real = begin sum(v) end
     end
     check_recorded_values([
         :with_keyword => (6.0, :(begin keyword_scaled(x) end)),
@@ -1112,14 +1113,15 @@ question that has no translation.
         :keyword_divides => (1.5, :(begin keyword_quotient(x) end)),
         :keyword_negates => (-3.0, :(begin keyword_negative(x) end)),
         :keyword_multiplies_matrix => (12.0, :(begin keyword_matrix(x) end)),
+        :keyword_default_calls => (6.0, :(begin keyword_own(x) end)),
     ])
     @kernel keyword_in_cpp(x::Vector{Float64}) = begin
         result = keyword_calling(x)
         return result
     end
     @test occursin("double kernel(", string(cpp_source(keyword_in_cpp; want=:result)))
-    # C++ has no tuple that holds an array, so an operator takes its arguments by name.
-    for f in (:keyword_product, :keyword_quotient, :keyword_negative, :keyword_matrix)
+    # C++ has no tuple that holds an array, so an operator or one's own function takes its arguments by name.
+    for f in (:keyword_product, :keyword_quotient, :keyword_negative, :keyword_matrix, :keyword_undeclared, :keyword_own)
         name = Symbol(f, :_in_cpp)
         @eval @kernel $name(x::Vector{Float64}) = begin
             result = $f(x)

@@ -39,8 +39,9 @@ function held_source(f, argument_types)
         types[1] <: Function && isdefined(types[1], :instance) ? types[1].instance : nothing
     kind = callee isa Function ? StanBlocks._julia_held_kind(callee, types[(called ? 3 : 2):end]) : :plain
     # `types[1]` is `Val{name}` and `types[2]` has the module of the call. The kind says whether
-    # the result is a row, so nothing of `jcall` is needed.
-    recorded && callee isa Function &&
+    # the result is a row, so nothing of `jcall` is needed. That one hands its arguments on as a
+    # tuple, for which ReactiveKernels has no C++ where it holds an array.
+    called && callee isa Function &&
         (call = Expr(:call, GlobalRef(types[2].parameters[1], only(types[1].parameters)), names[3:end]...))
     # A method that Julia's dispatch would not take is called by its source.
     if callee isa Function

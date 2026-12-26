@@ -26,9 +26,9 @@ breaking digit).
 - `r[1:n]`, `r[idx]` and `r[:]` of a `row_vector` work in Stan code and give a `row_vector`.
 - A function can have the name of a word of the Stan language, such as `parameters` or `data`. It
   gets another name in the Stan program. stanc refused the program before.
-- **ReactiveKernels: `2.0 * x`, `x / 2.0`, `-x` and `M * x` in a function with keyword arguments
-  work in C++**, also as the default of an argument. It stopped with "tuples containing arrays
-  require reference-preserving storage".
+- **ReactiveKernels: `2.0 * x`, `x / 2.0`, `-x`, `M * x` and a call of your own function that gives
+  an array work in C++ in a function with keyword arguments**, also as the default of an argument.
+  They stopped with "tuples containing arrays require reference-preserving storage".
 - **Julia 1.14: StanBlocks can write models with real numbers.** `stan_code` stopped with a
   `MethodError` on the prerelease. Functions on static arrays that call each other allocate no
   memory there again.
