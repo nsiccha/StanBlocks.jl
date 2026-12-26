@@ -190,11 +190,9 @@ end
         foreach(name -> program("a", name), ("make", "c++", "g++", "clang++"))
         program("b", "bash")
         program("c", "helper")
-        program("guard", "rm")
-        foreach(name -> program("agent", name), ("rg", "apply_patch", "applypatch", "codex-linux-sandbox", ".lock"))
         plain = key("a", "b")
-        # A folder that is empty, missing or holds only such helpers, or an entry that is a file.
-        @test all(==(plain), (key("empty", "a", "b"), key("guard", "agent", "a", "b"), key("a", "guard", "b"),
+        # A folder that is empty or missing, or an entry that is a file.
+        @test all(==(plain), (key("empty", "a", "b"), key("a", "empty", "b"),
             key(; PATH="$dir/missing:$dir/a:$dir/a/make:$dir/b")))
         # Any other entry counts, and so do order and repeats: a wrapper such as distcc
         # cuts PATH after its own folder, so even two folders without a common name matter.
@@ -202,12 +200,20 @@ end
         for entry in ("$dir/$('x'^300)", "", "own", "~/bin")
             @test key(; PATH="$dir/a:$entry:$dir/b") != plain
         end
-        @test key(; PATH="") != key("empty")
+        idle = key("empty")
+        @test idle == key(; PATH="$dir/missing")
+        @test allunique([idle, key(; PATH=""), key(; PATH=nothing)])
+        # A wrapper can use its own location even with identical bytes and no #! line.
+        for name in ("rm", "rg", "apply_patch", "applypatch", "codex-linux-sandbox", "codex-execve-wrapper", ".lock")
+            for place in ("first-$name", "second-$name")
+                program(place, name, raw"echo $0")
+            end
+            @test allunique([plain, key("first-$name", "a", "b"), key("second-$name", "a", "b")])
+        end
         # A folder counts as soon as it holds a program, whatever its name.
-        Sys.islinux() && program("empty", String([0x63, 0xe9]))
-        program("guard", "ld")
-        @test key("guard", "a", "b") != plain
-        Sys.islinux() && @test key("empty", "a", "b") != plain
+        program("empty", Sys.islinux() ? String([0x63, 0xe9]) : "ld")
+        @test key("empty", "a", "b") != plain
+        @test key("empty") != idle
         # The number of parallel jobs builds the same library; other flags may not.
         for flags in ("-j4", "-j 8", "j", "--jobs=2", " -j8 --jobserver-auth=3,4", "-l 2.5")
             @test key("a", "b"; MAKEFLAGS=flags) == plain
@@ -234,6 +240,44 @@ end
         program("tree", "local")
         @test tree(; BS_ROOT=folder("tree")) == named.env
         @test tree(; make_args=["BS_ROOT=$dir/tree"]) != named.arg
+    end
+end
+
+@testitem "artifact identity: make/local can run a program from a session's PATH" tags=[:slic, :regression] begin
+    using StanBlocks
+    # Stand in for the compiler by recording the flags in the published file.
+    # This exercises both the cache hit and the make invocation on a miss.
+    Sys.iswindows() || mktempdir() do dir
+        home = mkdir(joinpath(dir, "bridgestan"))
+        write(joinpath(home, "Makefile"), raw"""
+            include make/local
+            %_model.so: %.stan ; @echo '$(CPPFLAGS)' > "$@" && cat "$@" >> build.log
+            """)
+        write(joinpath(mkdir(joinpath(home, "make")), "local"),
+            raw"CPPFLAGS += -DLEVEL=$(shell rg -c x input)" * "\n")
+        write(joinpath(home, "input"), "x\n")
+        function tools(level)
+            bin = mkdir(joinpath(dir, "tools-$level"))
+            rg = joinpath(bin, "rg")
+            write(rg, "#!/bin/sh\necho $level\n")
+            chmod(rg, 0o755)
+            bin
+        end
+        one, two = tools(1), tools(2)
+        empty = mkdir(joinpath(dir, "empty"))
+        path = ENV["PATH"]
+        build(folders...) = withenv("PATH" => join((folders..., path), ':'),
+                "BRIDGESTAN" => home, "STANBLOCKS_BUILD_DIR" => joinpath(dir, "build"),
+                "CPPFLAGS" => nothing, "MAKEFLAGS" => nothing, "GNUMAKEFLAGS" => nothing) do
+            StanBlocks._artifact_library("model {}"; make_args=String[])
+        end
+        first = build(one)
+        second = build(two)
+        @test first != second
+        @test readchomp(first) == "-DLEVEL=1"
+        @test readchomp(second) == "-DLEVEL=2"
+        @test build(empty, one, joinpath(dir, "missing")) == first
+        @test readlines(joinpath(home, "build.log")) == ["-DLEVEL=1", "-DLEVEL=2"]
     end
 end
 
