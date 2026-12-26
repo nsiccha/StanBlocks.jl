@@ -100,3 +100,92 @@ end
     @test stanc_compiles(model)
     @test occursin("int n = ", split(split(string(stan_code(model)), "transformed data {")[2], "parameters {")[1])
 end
+
+"""
+An array of the model gets its block from everything that fills it, also from later statements of
+the model. So each block is known only once the whole model is traced, and a statement that an
+earlier part of the model read in another block is traced again (todo 02gfp2x).
+"""
+@testmodule InlineModelArrays begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun, instantiate, stan_model, stan_code, maybecv
+    import BridgeStan
+    # `d` is data and `z` a parameter.
+    @deffun begin
+        @inline ia_set!(v, x) = begin v[1] = x; v end
+        @inline ia_start!(w, d) = begin w[1] = d; w[2] = 2.0 * d; w end
+        @inline ia_fill!(v, d) = begin s = 1.0 * d; v[2] = s; s += d; v[1] = s; v end
+        @inline ia_loop!(v, d) = begin s = 1.0 * d; for i in 1:2; v[i] = s; s += d; end; v end
+        @inline ia_read!(w, d, z) = begin e = w[1] * z; w[1] = w[1] + d; e end
+        @inline ia_read_loop!(w, d, z) = begin t = 0.0; for i in 1:2; t += w[1] * z; w[1] = w[1] + d; end; t end
+        @inline ia_sum!(w, z) = begin e = sum(w); w[1] = z; e + w[1] end
+        @inline ia_branch!(w, z) = begin e = sum(w); if z > 0.5; w[1] = 7.0; end; e + 10.0 * sum(w) end
+        @inline ia_two!(w, v, z) = begin s = 1.0 * z; v[1] = s; s = s + z; w[1] = s; w end
+        @inline ia_two_loop!(w, v, d, z) = begin s = 1.0 * d; for i in 1:2; v[i] = s; s += z; w[i] = s; end; w end
+        @inline ia_late(d, z) = begin w::vector[2]; ia_start!(w, d); ia_read!(w, d, z) end
+        @inline ia_size(d, z) = begin w::vector[2]; ia_start!(w, d); t = rep_vector(z, length(w)); w[1] = 0.0; dot_product(t, w) end
+        @inline ia_held!(v, h, z) = begin s = 1.0 * z; v[1] = s * h; s = s + z; s end
+        @inline ia_sized(z) = begin n = 1; t = n * z; n = 3; w = rep_vector(t, n); sum(w[1:n]) end
+    end
+    # The statements about the arrays `v` and `w`, what a likelihood reads, and the values at `d = 0.5` and `m = 1`.
+    const CASES = (;
+        fill = (:(ia_set!(v, d); ia_fill!(v, d); ia_set!(v, m)), :(sum(v)), (; v=[1.0, 0.5])),
+        loop = (:(ia_loop!(v, d); ia_set!(v, m)), :(sum(v)), (; v=[1.0, 1.0])),
+        read = (:(ia_start!(w, d); a = ia_read!(w, d, m)), :a, (; a=[0.5], w=[1.0, 1.0])),
+        read_loop = (:(ia_start!(w, d); a = ia_read_loop!(w, d, m)), :a, (; a=[1.5], w=[1.5, 1.0])),
+        sum = (:(ia_start!(w, d); a = ia_sum!(w, m)), :a, (; a=[2.5], w=[1.0, 1.0])),
+        branch = (:(ia_start!(w, d); a = ia_branch!(w, m)), :a, (; a=[81.5], w=[7.0, 1.0])),
+        # No likelihood reads `v`.
+        two = (:(ia_start!(v, d); ia_start!(w, d); ia_two!(w, v, m)), :(w[1]), (; v=[1.0, 1.0], w=[2.0, 1.0])),
+        two_loop = (:(ia_two_loop!(w, v, d, m)), :(sum(w)), (; v=[0.5, 1.5], w=[1.5, 2.5])),
+        two_unread = (:(ia_two_loop!(w, v, d, m)), :m, (; v=[0.5, 1.5], w=[1.5, 2.5])),
+        late = (:(a = ia_late(d, m)), :a, (; a=[0.5])),
+        size = (:(a = ia_size(d, m)), :a, (; a=[1.0])),
+    )
+    renamed(x, i) = x
+    renamed(x::Symbol, i) = x in (:v, :w, :a) ? Symbol(x, :_, i) : x
+    renamed(x::Expr, i) = Expr(x.head, (renamed(a, i) for a in x.args)...)
+    uses(x, name) = x === name || x isa Expr && any(a -> uses(a, name), x.args)
+    statements(i, (steps, _, _)) = [(:($(renamed(n, i))::vector[2]) for n in (:v, :w) if uses(steps, n))...; (Meta.isexpr(steps, :block) ? renamed(steps, i).args : [renamed(steps, i)])]
+    # All cases in one model, each with its own observation.
+    draws() = begin
+        body = Any[]
+        for (i, case) in enumerate(values(CASES))
+            append!(body, statements(i, case))
+            push!(body, :($(Symbol(:y, i)) ~ normal($(renamed(case[2], i)), 1.0)))
+        end
+        ys = [Expr(:kw, Symbol(:y, i), 0.2) for i in eachindex(values(CASES))]
+        p = Base.invokelatest(() -> instantiate(stan_model(Core.eval(@__MODULE__, :(@slic (; d = 0.5, $(ys...)) begin m ~ normal(0.0, 1.0); $(body...) end)))))
+        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+        draw = BridgeStan.param_constrain(p.model, [1.0]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
+        value(i, n) = draw[[startswith(name, "$(n)_$i.") || name == "$(n)_$i" for name in names]]
+        value, BridgeStan.log_density(p.model, [1.0]; propto=true)
+    end
+    code(data, body...) = string(Base.invokelatest(stan_code, Core.eval(@__MODULE__, :(@slic (; $data...) begin m ~ normal(0.0, 1.0); $(body...) end))))
+end
+
+@testitem "slic: an array of the model is read before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    value, density = A.draws()
+    @testset "$name $n" for (i, (name, (_, _, want))) in enumerate(pairs(A.CASES)), (n, values) in pairs(want)
+        found = value(i, n)
+        # Stan code gives no values of transformed data.
+        @test isempty(found) || found ≈ values
+    end
+    read = (; fill = 1.5, loop = 2.0, read = 0.5, read_loop = 1.5, sum = 2.5, branch = 81.5, two = 2.0, two_loop = 4.0, two_unread = 1.0, late = 0.5, size = 1.0)
+    @test density ≈ -0.5 - 0.5 * sum(v -> (0.2 - v)^2, values(read))
+end
+
+@testitem "slic: a value that changes before Stan code can read it is refused" tags=[:slic, :deffun, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    # The likelihood of `y` stays in the model, or the model is refused.
+    @test_throws "Stan code can't compute `s` both for a held-out value and for the rest of the model" A.code(
+        (; h = A.maybecv(:h, 0.5), y = 0.2), :(v::vector[1]), :(a = ia_held!(v, h, m)), :(y ~ normal(a, 1.0)))
+    @test occursin("y ~ normal(", A.code((; h = 0.5, y = 0.2), :(v::vector[1]), :(a = ia_held!(v, h, m)), :(y ~ normal(a, 1.0))))
+    # A likelihood comes after all changes of `w`.
+    @test_throws "`w` changes after `y ~ …` has read it" A.code(
+        (; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(sum(w), 1.0)), :(ia_set!(w, m)))
+    # Another entry is no change of what it read.
+    @test occursin("y ~ normal(", A.code((; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(w[2], 1.0)), :(ia_set!(w, m))))
+    @test_throws "`n` is in the size of `w`" A.code((; y = 0.2), :(a = ia_sized(m)), :(y ~ normal(a, 1.0)))
+end

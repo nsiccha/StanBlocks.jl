@@ -42,6 +42,7 @@ was a column where the function has `r::row_vector[n]` (todo 0p55uhn).
         cm_of_nothing(x::vector[n], a = 2.0)::real = begin a * sum(x) end
         cm_of_function(x::vector[n], f = exp, y = f(x[1]))::real = begin y + sum(x) end
         cm_of_keyword(M::matrix[m, n], r = M[2]; c = r[1])::real = begin c + sum(r) end
+        cm_of_sizes(M::matrix[m, n], k = m, l = n)::real = begin k + 10.0 * l + sum(M) end
     end
     const CASES = (
         column = (2.0, :(cm_which(x))),
@@ -105,7 +106,7 @@ end
     M, x = [1.0 2.0; 3.0 4.0], C.X
     cases = ((C.cm_of_row, (M,), 7.0), (C.cm_of_result, (x, x), 10.0), (C.cm_of_size, (x,), 6.0), (C.cm_of_vector, (M,), 10.0),
         (C.cm_of_two, (x,), 34.0), (C.cm_of_two, (x, 5.0), 56.0), (C.cm_of_nothing, (x,), 6.0), (C.cm_of_function, (x,), exp(1.0) + 3.0),
-        (C.cm_of_keyword, (M,), 10.0))
+        (C.cm_of_keyword, (M,), 10.0), (C.cm_of_sizes, (M,), 32.0), (C.cm_of_sizes, (M, 1), 31.0))
     static(a) = a isa Matrix ? C.SMatrix{2,2}(a) : a isa Vector ? C.SVector{2}(a) : a
     @testset "$f$(length(args))" for (f, args, want) in cases
         @test f(args...) ≈ want

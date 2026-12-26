@@ -5,8 +5,6 @@ always took the one with the default (todo 1ghkck3).
 """
 @testmodule DefaultMethods begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model
-    import BridgeStan
     const X = [1.0, 2.0, 4.0]
     @deffun @juliacompat begin
         # The same arguments: the later method counts.
@@ -50,23 +48,12 @@ always took the one with the default (todo 1ghkck3).
     for (name, (_, call)) in pairs(CASES)
         Core.eval(@__MODULE__, :(@deffun @juliacompat $(Symbol(:dm_call_, name))(x::vector[k])::real = begin $call end))
     end
-    # The generated quantities `v_i`, one for each case.
-    stan_values() = begin
-        model = Core.eval(@__MODULE__, :(@slic (; K=3, obs=0.2) begin
-            x::vector[K] ~ normal(0.0, 1.0)
-            obs ~ normal(x[1], 1.0)
-            $([:($(Symbol(:v_, i)) = $(Symbol(:dm_call_, name))(x)) for (i, name) in enumerate(keys(CASES))]...)
-        end))
-        p = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        [only(draw[names .== "v_$i"]) for i in eachindex(collect(keys(CASES)))]
-    end
 end
 
-@testitem "slic: a call without a default takes the method that Julia takes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[DefaultMethods] begin
+@testitem "slic: a call without a default takes the method that Julia takes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[DefaultMethods, DeffunDraws] begin
     D = DefaultMethods
-    @testset "$name" for (name, (want, _), stan) in zip(keys(D.CASES), D.CASES, D.stan_values())
+    calls = [:($(Symbol(:dm_call_, name))(x)) for name in keys(D.CASES)]
+    @testset "$name" for (name, (want, _), stan) in zip(keys(D.CASES), D.CASES, DeffunDraws.ordered(D, D.X, calls))
         @test getproperty(D, Symbol(:dm_call_, name))(D.X) ≈ want
         @test stan ≈ want
     end

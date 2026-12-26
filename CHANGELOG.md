@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.146
+## v0.2.147
 
 - **A function that you define under the name of a Stan function, such as `square`, is the one that
   your `@deffun` and `@slic` code calls**, as in Julia. Stan's was called before, or stanc refused
@@ -18,16 +18,24 @@ breaking digit).
     with that name stays a variable.
   - In the Stan program, your function has a name of its own where Stan doesn't allow it.
 
-## v0.2.145
+## v0.2.146
 
 - **An `@inline` function in a model reads its variables where it does in Julia.** With data `d` and
   a parameter `z`, `for i in 1:2; t += s; s += d; end; t += z` added the last `s` twice, without a
   message: 4 instead of 2.5 in one example. **Check models that call an `@inline` function with a
   loop: their density can change.** `e = 2.0 * s; s = s + z` works too, and so does
   `for i in 1:n` with a count `n` that depends on a parameter. stanc refused both.
+  - The same holds for an array of the model that such a function writes into. In
+    `e = w[1] * z; w[1] = w[1] + d; e`, `e` read the new `w[1]`, also where another call writes it.
+    `w[1] += d` works on such an array.
+  - Some of these functions need a value in two blocks of the Stan program at once, for example one
+    that data and a held-out observation both read. Such a function stops with a message that names
+    the variable. The same goes for a distribution that reads an array before its last change:
+    `y ~ normal(sum(w), 1.0)` and then a call that writes into `w`.
 - **Stan code checks a size that is also an argument**, as in `f(s::vector[n], n::int)` or with a
   default `n = 3`. It took any `n` without a message, where the Julia method stops. A program
-  that passed a wrong size now stops with a message that names the argument and both sizes.
+  that passed a wrong size now stops with a message that names the argument and both sizes. The
+  sizes of an `@inline` function aren't checked.
 - **In the Julia method, a column goes to the method that Stan takes**, also when one of the methods
   is for a `row_vector`. With `h(r::row_vector[n])` beside `h(v::anything[n])`, `h(x)` with a column
   `x` called the first one, without a message. A call from plain Julia with an ordinary vector still
@@ -40,14 +48,14 @@ breaking digit).
 - `r[1:n]`, `r[idx]` and `r[:]` of a `row_vector` work in Stan code and give a `row_vector`.
 - A function can have the name of a word of the Stan language, such as `parameters` or `data`. It
   gets another name in the Stan program. stanc refused the program before.
-- **ReactiveKernels: `2.0 * x`, `x / 2.0`, `-x` and `M * x` in a function with keyword arguments
-  work in C++**, also as the default of an argument. It stopped with "tuples containing arrays
-  require reference-preserving storage".
+- **ReactiveKernels: `2.0 * x`, `x / 2.0`, `-x`, `M * x` and a call of your own function that gives
+  an array work in C++ in a function with keyword arguments**, also as the default of an argument.
+  They stopped with "tuples containing arrays require reference-preserving storage".
 - **Julia 1.14: StanBlocks can write models with real numbers.** `stan_code` stopped with a
   `MethodError` on the prerelease. Functions on static arrays that call each other allocate no
   memory there again.
 
-## v0.2.144
+## v0.2.145
 
 - **A closure that assigns a variable of the function around it changes that variable in Stan
   code too**, as in Julia. In `s = 1.0; g = i -> begin s = i; s end; e = g(5.0)`, Stan gave the
@@ -122,6 +130,15 @@ breaking digit).
   into `a`**: 10 instead of 3 in one example.
 - An argument written as `(a, b)`, as in `f((a, b)) = …`, stops with a message that says what to
   write instead. It was a `MethodError` of an internal function.
+
+## v0.2.144
+
+- **Partial indexing in translated `@juliacompat` functions keeps every remaining
+  dimension**, even for an array with more than four dimensions and no declared
+  rank. For example, on a five-dimensional array, `a[i, j, k, l]` reads or writes
+  the whole slice `a[i, j, k, l, :]`, as in the Julia method. ReactiveKernels
+  previously received too few indices or a refusal. Regenerate translated code
+  to pick up the fix.
 
 ## v0.2.143
 
