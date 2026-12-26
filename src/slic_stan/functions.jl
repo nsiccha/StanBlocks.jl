@@ -6056,7 +6056,8 @@ begin
         read, found = _syntax_names(value), OrderedDict{Symbol,Expr}()
         for (name, item) in zip(names[1:i-1], mapped), (k, dim) in enumerate(item[4])
             dim isa Symbol && dim in read && !(dim in names) && dim !== :_ && !(name in (nothing, :_)) || continue
-            get!(found, dim, :($dim = $Base.size($stan._julia_row_entries($name), $k)))
+            entries = length(item[4]) == 1 ? :($stan._julia_row_entries($name)) : name
+            get!(found, dim, :($dim = $Base.size($entries, $k)))
         end
         found
     end
@@ -6651,7 +6652,10 @@ begin
                 if is_argument
                     fun_size_alias_names[Symbol(access)] = dim_name
                     size = _stan_identifier(dim_name)
-                    push!(fun_checks, string("if (", access, " != ", size, ") reject(\"", f, ": dim mismatch — `", arg_name,
+                    # `dims` of an array without entries ends there, and Stan has no other size to compare.
+                    ct, nd = center_type(actuals[arg_index]), stan_ndim(actuals[arg_index])
+                    holds = join((string(_container_size_access(_stan_identifier(arg_name), ct, nd, j), " > 0 && ") for j in 1:min(i - 1, _array_ndim(ct, nd))))
+                    push!(fun_checks, string("if (", holds, access, " != ", size, ") reject(\"", f, ": dim mismatch — `", arg_name,
                         "` dim ", i, " (= \", ", access, ", \") does not match the argument `", dim_name, "` (= \", ", size, ", \").\");"))
                     continue
                 end
@@ -7540,6 +7544,8 @@ end
 # dimension, or a sized token's tuple field. Stan has no 1-element tuple type, so a
 # 1-dim token is passed as a plain `int`. `@deffun` binds its signature sizes to
 # the same text, which is how a size inferred here is recognised as that binding.
+# The dimensions of an array type that are those of the array itself, not of its vectors or matrices.
+_array_ndim(ct, nd) = nd - (ct <: types.matrix ? 2 : ct <: Union{types.vector,types.row_vector} ? 1 : 0)
 _container_size_access(name, ct, nd, i) = string("dims(", name, ")[", stan_dim_index(ct, nd, i), "]")
 _token_size_access(name, nd, i) = nd == 1 ? string(name) : string(name, ".", i)
 anon_expr(key, x::StanExpr) = StanExpr(key, StanType(center_type(x), ([
