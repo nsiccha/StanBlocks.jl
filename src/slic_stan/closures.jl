@@ -189,6 +189,11 @@ _closure_stan_expr(record) = StanExpr(record, StanType(
 # A closure reads the variables that it captures (`_split_model`).
 _read_entries!(acc, x::StanExpr2{<:types.closure}) = _read_entries!(acc, Tuple(values(type(x).info.value.captures)))
 _uses_model_local(x::StanExpr2{<:types.closure}, names) = _uses_model_local(Tuple(values(type(x).info.value.captures)), names)
+_places_written(f::StanExpr2{<:types.closure}) = begin
+    (; body, arg_names) = type(f).info.value
+    written = _body_changes(body).written
+    isdisjoint(written, arg_names) ? () : (0,), setdiff(written, arg_names)
+end
 
 # A call whose head is a closure StanExpr: pull the record off the head's
 # StanType and feed `expand_inline!` directly. Same machinery as

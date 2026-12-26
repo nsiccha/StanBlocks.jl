@@ -14,10 +14,15 @@ breaking digit).
   - The same holds for an array of the model that such a function writes into. In
     `e = w[1] * z; w[1] = w[1] + d; e`, `e` read the new `w[1]`, also where another call writes it.
     `w[1] += d` works on such an array, and so does `n += 1; w[n] = d` with a count `n`.
+  - In a loop of the model, a value computed from such an array is no longer moved before the loop:
+    in `@plate for i in 1:3; set!(w, u[i]); h[i] = w[1] * m; end`, every `h[i]` read the `w` from
+    before the first round.
   - Some of these functions need a value in two blocks of the Stan program at once, for example one
     that data and a held-out observation both read. Such a function stops with a message that names
     the variable. The same goes for a distribution that reads an array before its last change:
-    `y ~ normal(sum(w), 1.0)` and then a call that writes into `w`.
+    `y ~ normal(sum(w), 1.0)` and then a call that writes into `w`, or
+    `y[i] ~ normal(add!(w, d, z), 1.0)` in a loop, where every `y[i]` got the last value. Store it
+    first: `e[i] = add!(w, d, z); y[i] ~ normal(e[i], 1.0)`.
 - **Stan code checks a size that is also an argument**, as in `f(s::vector[n], n::int)` or with a
   default `n = 3`. It took any `n` without a message, where the Julia method stops. A program
   that passed a wrong size now stops with a message that names the argument and both sizes. The

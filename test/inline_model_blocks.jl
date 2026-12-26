@@ -135,6 +135,8 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_caught_count(w, z) = begin n = 2; for i in 1:2; n = 1; end; ia_apply(x -> x * w[n], z) end
         @inline ia_kept!(w, v, d, z) = begin t = 1.5; if z > 0.25; t += sum(v) * z; w[1] = 3.0 * w[2]; end; v[2] = 1.5; s = d + w[1]; s + t end
         @inline ia_caught(d, z) = begin s = 1.0 * d; r = ia_apply(x -> x * s, z); s = s + d; r + s end
+        @inline ia_ints!(n, k) = begin n[1] = k; n[2] = k + 1; n end
+        @inline ia_next!(n, x) = begin e = n[1] * x; n[1] = n[1] + 1; e end
         @inline ia_late(d, z) = begin w::vector[2]; ia_start!(w, d); ia_read!(w, d, z) end
         @inline ia_size(d, z) = begin w::vector[2]; ia_start!(w, d); t = rep_vector(z, length(w)); w[1] = 0.0; dot_product(t, w) end
         @inline ia_held!(v, h, z) = begin s = 1.0 * z; v[1] = s * h; s = s + z; s end
@@ -199,6 +201,34 @@ end
     @test density ≈ -0.5 - 0.5 * sum(v -> (0.2 - v)^2, values(read))
 end
 
+@testitem "slic: a loop and a variable with a declared type read an array before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    import StanBlocks.stan: instantiate, stan_model
+    import BridgeStan
+    A = InlineModelArrays
+    # It has a variable `w` of its own, which nothing changes.
+    Core.eval(A, :(SAME_NAME = @slic begin w = 1.0 * f; return w[1] * q end))
+    model = Core.eval(A, :(@slic (; d = 0.5, u = [2.0, 2.0, 3.0], x = [1.0, 2.0], j = 1, y = [0.1, 0.3, 0.2], yh = [0.1, 0.3, 0.2], ys = [0.2, 0.2]) begin
+        m ~ normal(0.0, 1.0)
+        w::vector[2] = d * x; a = w[1] * m; ia_set!(w, 9.0 * d)
+        s ~ SAME_NAME(; f = u, q = m)
+        # The size `k` is read before `n` changes.
+        n::int[2]; ia_ints!(n, j); k::int = n[1] * 2; r = ia_next!(n, 2.0)
+        b::vector[k] = rep_vector(m, k)
+        # Each round changes `v` and `t`, so nothing that reads them moves out of the loop.
+        v::vector[2]; ia_start!(v, d); @plate for i in 1:3; ia_set!(v, u[i]); h[i] = v[1] * m; end
+        yh ~ normal(h, 1.0)
+        t::vector[2]; ia_start!(t, d); @plate for i in 1:3; e[i] = ia_read!(t, d, m); y[i] ~ normal(e[i], 1.0); end
+        ys[1] ~ normal(a + w[1] + s, 1.0)
+        ys[2] ~ normal(sum(b) + r + n[1], 1.0)
+    end))
+    p = Base.invokelatest(() -> instantiate(stan_model(model)))
+    apart(y, means) = -0.5 * sum(abs2, y .- means)
+    y = [0.1, 0.3, 0.2]
+    # At `m = 1`: a = 0.5, w[1] = 4.5, s = 2; b = [1, 1], r = 2, n[1] = 2.
+    @test BridgeStan.log_density(p.model, [1.0]; propto=true) ≈
+        -0.5 + apart(y, [2.0, 2.0, 3.0]) + apart(y, [0.5, 1.0, 1.5]) + apart([0.2, 0.2], [7.0, 6.0])
+end
+
 @testitem "slic: a value that changes before Stan code can read it is refused" tags=[:slic, :deffun, :regression] setup=[InlineModelArrays] begin
     A = InlineModelArrays
     # The likelihood of `y` stays in the model, or the model is refused.
@@ -210,6 +240,10 @@ end
         (; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(sum(w), 1.0)), :(ia_set!(w, m)))
     @test_throws "`w` changes after `y ~ …` has read it" A.code(
         (; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(sum(w[1:2]), 1.0)), :(ia_set!(w, m)))
+    in_loop = quote
+        @plate for i in 1:3; y[i] ~ normal(ia_read!(w, d, m), 1.0); end
+    end
+    @test_throws "Store what it reads in an array of the model first" A.code((; d = 0.5, y = [0.1, 0.3, 0.2]), :(w::vector[2]), :(ia_start!(w, d)), in_loop)
     # Another entry is no change of what it read.
     @test occursin("y ~ normal(", A.code((; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(w[2], 1.0)), :(ia_set!(w, m))))
     @test_throws "`n` is in the size of `w`" A.code((; y = 0.2), :(a = ia_sized(m)), :(y ~ normal(a, 1.0)))

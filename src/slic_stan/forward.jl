@@ -378,15 +378,15 @@ _trace_unsplit(trace, own; info) = begin
     end
 end
 _plain_local(n) = replace(String(n), r"__il_\d+$" => "")
-# A value that is stored in the variable `name`, in the block that `name` was given.
+# A value that is stored in the variable `name` of Stan code, in the block that `name` was given.
 _raised(name, value; info) = value
+# A submodel's body binds `w`, which Stan code calls `a_w`.
+_bound_name(name; info) = info isa Union{StanModel,SubModel} ? _plate_global_name(info, name) : name
 _raised(name::Symbol, value::StanExpr; info) = begin
     raised = _trace_field(info, :raised, (;))
     # The whole model raises a variable by its name in Stan code (`_split_model`).
     isempty(raised) && return value
-    # In a submodel some names already are the full one, such as that of an array an inlined body fills.
-    key = info isa Union{StanModel,SubModel} ? _plate_global_name(info, name) : name
-    q, held_out = get(() -> get(raised, name, (:undefined, false)), raised, key)
+    q, held_out = get(raised, name, (:undefined, false))
     q === :undefined ? value : remake(value; qual=_promote_qual(qual(value), q), cv=cv(value) || held_out)
 end
 _without_changes(trace, names; info) = begin
@@ -569,6 +569,9 @@ end
 # "Head-first dispatch tables" in functions.jl).
 inline_body(::Any) = nothing
 function inline_body_by_head end
+# One method for each argument that the body of an `@inline` function writes into, with its place in
+# the third argument's type (`_argument_writes`).
+function _inline_writes end
 inline_body(x::CanonicalExpr) = begin
     meta = inline_body_by_head(getfield(x, :head), x)
     isnothing(meta) || _ordinary_method_wins(x) ? nothing : meta
@@ -2818,7 +2821,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
     @assert name ∉ keys(info)
-    rhs = _raised(name, rhs; info)
+    rhs = _raised(_bound_name(name; info), rhs; info)
     # A model-scope `name = rhs` is emitted in transformed data / transformed
     # parameters / generated quantities, never in the parameters block. Keep
     # that declaration provenance on the binding itself: its qualifier alone
@@ -2934,10 +2937,10 @@ forward!(x::AssignmentExpr; info) = begin
         !(local_key in keys(info)) && _is_hoisted(local_key; info)
     # Julia evaluates `v` in `a[i][j] = v` before `a`, `i` and `j`. A declaration comes first.
     fwd = if lhs_raw isa DeclExpr
-        _trace_stan_expr(remake(x, forward!(lhs_raw; info), _raised(local_key, forward!(x.args[2]; info); info)), info)
+        _trace_stan_expr(remake(x, forward!(lhs_raw; info), _raised(_bound_name(local_key; info), forward!(x.args[2]; info); info)), info)
     else
         value, target = _forward_in_order((x.args[2], lhs_raw); info)
-        value = _raised(local_key, value; info)
+        value = _raised(_base_lhs_symbol(target), value; info)
         _trace_stan_expr(remake(x, target, _whole_tuple(value, target; info)), info)
     end
     lhs, rhs = expr(fwd).args
@@ -5872,6 +5875,38 @@ _plate_probe_hoistable(e; info) = _with_trace_state(info, :inline_pending, Any[]
     _plate_hoistable_center(center_type(v))
 end
 
+# The arrays that the calls in `x` write into, as `set!(w, u[i])` with an `@inline` function `set!`.
+# What reads one of them can differ in every round.
+_call_writes!(names, x; info) = names
+_call_writes!(names, x::Expr; info) = begin
+    x.head in (:quote, :inert) && return names
+    if x.head === :call && x.args[1] isa Union{Symbol,GlobalRef}
+        (places, captured), args = _argument_writes(x.args[1]; info), x.args[2:end]
+        union!(names, captured)
+        simple = !any(a -> Meta.isexpr(a, (:..., :kw, :parameters)), args) && !(0 in places)
+        for (i, a) in enumerate(args)
+            simple ? i in places && (r = _deffun_julia_owner(a)) isa Symbol && push!(names, r) :
+                isempty(places) || union!(names, _syntax_names(a, true))
+        end
+    end
+    foreach(a -> _call_writes!(names, a; info), x.args)
+    names
+end
+# The places of the arguments that `f` writes into, 0 for any of them, and the variables that a
+# closure captured and writes into.
+_argument_writes(f; info) = begin
+    g = f isa Symbol && _is_builtin_name(f) ? nothing : try
+        _forward_head(f, info)
+    catch
+        # A closure that the cell binds itself. The call in the cell gives the message for any other.
+        return (0,), ()
+    end
+    _places_written(g)
+end
+_places_written(f) = (), ()
+_places_written(f::Function) = (Tuple(Base.unwrap_unionall(m.sig).parameters[4].parameters[1]
+    for m in methods(_inline_writes, Tuple{typeof(f),CanonicalExpr,Val})), ())
+
 # Emits each lifted binding into `info` + `pending` (so it lands before the loop
 # in the enclosing block) and returns the rewritten `(body_stmts, ret_expr)`.
 # Runs BEFORE `_plate_discover`, so a lifted name is already in `info` when
@@ -5883,6 +5918,10 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
     for s in body_stmts
         r = _lhs_root(_stmt_lhs(s))
         r === nothing || push!(varying, r)
+    end
+    for s in (body_stmts..., ret_expr)
+        union!(varying, _body_changes(s).written)
+        _call_writes!(varying, s; info)
     end
     emit_hoist!(s) = _emit!(pending, s; info)
 
@@ -6434,7 +6473,9 @@ _split_model(x; info) = begin
         written = filter(known, targets)
         isempty(written) && _declared_name(s) !== nothing && return
         # A likelihood comes after all variables, and so does what is drawn or computed at the end.
-        blocks = isempty(written) ? distribution_blocks(s; info) : ()
+        # In a loop that is `kind`, where `s` computes what it reads.
+        final = kind isa Symbol ? s : kind
+        blocks = isempty(written) ? distribution_blocks(final; info) : ()
         to = !isempty(written) ? maximum(home, written) : isempty(blocks) ? :data : :likelihood
         read = _read_entries(s)
         decided = any(c -> qual(c) === :parameter, _decisions(s, kind))
@@ -6451,8 +6492,9 @@ _split_model(x; info) = begin
             split = n in written ? kind === :whole : _changes_later(n, read, after, again) >= 2
             split || continue
             to === :likelihood && error(
-                "`", _plain_local(n), "` changes after ", _statement_name(s), " has read it. Stan code makes all changes of a variable ",
-                "before that, so the statement would read the last value. Give the changed value another name.")
+                "`", _plain_local(n), "` changes after ", _statement_name(final), " has read it. Stan code makes all changes of a variable ",
+                "before that, so the statement would read the last value. ", final === s ? "Give the changed value another name." :
+                "Store what it reads in an array of the model first, as in `e[i] = …`.")
             late = Symbol[t for t in written if home(t) === :quantities]
             # What no likelihood reads goes to generated quantities with the reader. What one reads
             # stays where it is, and the reader comes there.
@@ -6488,7 +6530,7 @@ _loop_variables!(acc, x::StanExpr) = _loop_variables!(acc, expr(x))
 _loop_variables!(acc, x::CanonicalExpr) = _loop_variables!(acc, x.args)
 _loop_variables!(acc, x::ForExpr) = _loop_variables!(union!(acc, _round_names(x.args[1])), x.args[2])
 # What says whether and how often a branch or a loop runs, also in those inside it.
-_decisions(x, kind) = kind === :statement ? Any[] : kind === :head ? _loop_range!(Any[], x) : _decisions!(Any[], x)
+_decisions(x, kind) = kind === :head ? _loop_range!(Any[], x) : kind === :whole ? _decisions!(Any[], x) : Any[]
 _decisions!(acc, x) = acc
 _decisions!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _decisions!(acc, a), xs); acc)
 _decisions!(acc, x::StanExpr) = _decisions!(acc, expr(x))
@@ -6502,6 +6544,8 @@ _binding_homes!(acc, x; info) = acc
 _binding_homes!(acc, xs::Union{Tuple,AbstractVector}; info) = (foreach(a -> _binding_homes!(acc, a; info), xs); acc)
 _binding_homes!(acc, x::StanExpr; info) = _binding_homes!(acc, expr(x); info)
 _binding_homes!(acc, x::CanonicalExpr; info) = _binding_homes!(acc, x.args; info)
+# `w::vector[n] = v` goes where its variable does (`distribution_blocks`).
+_binding_homes!(acc, x::StanExpr{<:CanonicalExprV{:(=)}}; info) = acc
 _binding_homes!(acc, x::AssignmentExpr; info) = begin
     target = x.args[1]
     target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr} && (acc[_base_lhs_symbol(target)] = _assignment_qual(x; info))
@@ -6658,7 +6702,7 @@ _round_names(x::CanonicalExpr) = isempty(x.args) ? () : _round_names(x.args[1])
 _visit_split_one!(visit, x, after, readers) = _visit_split_one!(visit, x isa StanExpr ? expr(x) : x, x, after, readers)
 _visit_split_one!(visit, _, x, after, readers) = begin
     targets = _loop_writes(x)
-    readers === nothing || _note_readers!(readers, x, targets)
+    readers === nothing || _note_readers!(readers, x, _is_sampling(x) ? (x,) : targets)
     visit(x, targets, after, :statement)
 end
 _visit_split_one!(visit, ::Union{Nothing,LineNumberNode}, x, after, readers) = nothing
@@ -6683,15 +6727,21 @@ _visit_split_one!(visit, s::ForExpr, x, after, readers) = begin
 end
 _visit_split_one!(visit, s::CanonicalExpr{typeof(_loop_scratch)}, x, after, readers) = begin
     names = _loop_scratch_names(s)
-    found = readers === nothing ? Any[] : unique!(Any[t for n in names for t in get(readers, n, ())])
+    found = readers === nothing ? Any[] : _add_new!(Any[], (t for n in names for t in get(readers, n, ())))
     readers === nothing || _note_readers!(readers, x, found)
     for t in found
-        visit(only(s.args), (t,), after, :statement)
+        t isa Symbol ? visit(only(s.args), (t,), after, :statement) : visit(only(s.args), (), after, t)
     end
 end
+# The variables, and the statements `y[i] ~ …`, that a value of the round goes into.
 _note_readers!(readers, x, targets) = for n in _read_locals(x)
-    union!(get!(() -> Any[], readers, n), targets)
+    _add_new!(get!(() -> Any[], readers, n), targets)
 end
+_add_new!(acc, xs) = (foreach(x -> any(y -> y === x, acc) || push!(acc, x), xs); acc)
+_is_sampling(x) = false
+_is_sampling(x::StanExpr) = _is_sampling(expr(x))
+_is_sampling(x::DocumentExpr) = _is_sampling(x.args[2])
+_is_sampling(x::SamplingExpr) = true
 _read_locals(x) = Set{Symbol}(n for (n, _) in _read_entries(x) if _is_inline_local_name(n))
 # The variables of inlined bodies that `x` writes to after their binding, at any depth.
 _updated_locals(x) = Set{Symbol}(w.name for w in _written_entries(x) if _is_inline_local_name(w.name))

@@ -3327,6 +3327,24 @@ begin
     # assignment or a function `f!`. `stores` holds each write by an index: the array, the index,
     # and whether that entry gets a new value or its content is written.
     _no_changes() = (; assigned=Set{Symbol}(), written=Set{Symbol}(), stores=Any[])
+    # The places of the arguments that an inlined body writes into, 0 for a keyword or a variable
+    # number of arguments. It can hand one on to another function that does.
+    _inline_places(body, arguments, def_mod) = begin
+        written, own = _handed_on!(_body_changes(body).written, body, def_mod), Set{Symbol}()
+        _collect_locals!(body, own)
+        Set{Int}(something(findfirst(==(n), arguments), 0) for n in written if n in arguments || !(n in own))
+    end
+    _handed_on!(names, x, def_mod) = names
+    _handed_on!(names, x::Expr, def_mod) = begin
+        x.head in (:quote, :inert) && return names
+        x.head === :call && _can_write(x.args[1], def_mod) &&
+            union!(names, Iterators.filter(n -> n isa Symbol, map(_deffun_julia_owner, x.args[2:end])))
+        foreach(a -> _handed_on!(names, a, def_mod), x.args)
+        names
+    end
+    _can_write(f, def_mod) = false
+    _can_write(f::Symbol, def_mod) = !Base.isoperator(f) && !_is_builtin_name(f) && !isdefined(Base, f) &&
+        (isnothing(def_mod) || !Base.isbindingresolved(def_mod, f) || !isdefined(def_mod, f) || _has_inline_body(getglobal(def_mod, f)))
     _changed_names!(acc, x) = acc
     _changed_names!(acc, x::Expr) = begin
         x.head in (:->, :quote, :inert) && return acc
@@ -7171,6 +7189,9 @@ begin
                 itself = $head(x),
                 mod = $(isnothing(def_mod) ? :($parentmodule(typeof($head(x)))) : def_mod),
             )))
+            for place in _inline_places(inline_body_ast, arg_names, def_mod)
+                push!(stmts, :($stan._inline_writes($hexpr, $xexpr, ::$(Val{place})) = nothing))
+            end
         else
             push!(stmts, quote
                 $stan.tracetype_by_head($hexpr, $xexpr) = $stan._tracetype(x, nothing)
