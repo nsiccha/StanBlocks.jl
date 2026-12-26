@@ -24,24 +24,30 @@ breaking digit).
 - **A row vector goes to the method that Stan takes.** The Julia method took it for a
   matrix. With `f(x::matrix[m, n])::real = begin sum(x) end` beside `f(x::row_vector[n])::real
   = begin 2.0 * sum(x) end` or an `f(x)` without a declared argument, `f(M[2])` gave 7
-  instead of 14. The same holds for a call that leaves out an argument with a default. A plain
-  vector passed beside a row counts as a column. If it is a row, declare the argument that
-  holds it as `row_vector[n]`, or use `to_row_vector`.
+  instead of 14. The same holds for a call that leaves out an argument with a default. Two
+  calls can give another value than before:
+  - A plain vector passed beside a row counts as a column, and no longer goes to a method for
+    two row vectors if another one takes a column. If it is a row, declare the argument that
+    holds it as `row_vector[n]`, or use `to_row_vector`.
+  - Where one method takes a matrix and another a `vector[n]` or `real[n]`, a row goes to the
+    second one. Stan refuses such a call.
 - **A row vector passed to an `any_vector[n]` or `anything[n]` argument stays a row in the Julia
   method**, as in Stan. A call with a row of a matrix stopped, and a keyword argument got a
   plain vector where the row came from another function: `sum(x .* s)` gave 10 instead of 18.
 - **A default that reads another argument follows the rules of the body in the Julia method.**
   Plain Julia evaluated it: `f(x::vector[n]; a = exp(x))` stopped, and `r = M[2]` gave one number
-  of `M` instead of its second row. Where Stan and Julia differ, a default now follows Stan, as
-  a body does: `P = inv(M)` and `P::Matrix{Float64} = inv(M)` invert each entry and not the
-  matrix, and `t = x` copies `x`.
-  Plain Julia still evaluates the default of a positional argument that you leave out in a
-  call of your own. It also evaluates one that a body refuses, that defines a named function or
-  has a `do` block, or whose value would not have the Julia type of its argument
-  (`a::Float64 = M[1]`). In these a row is a plain vector, also `M[1]`. An index beyond the rows
-  of a matrix stops inside a longer default (`a::Float64 = 2.0 * M[3]`). ReactiveKernels
-  refuses a default in C++ where it refuses the same line in the body of a function with
-  keywords: `v = 2.0 * x`, but not `v = 2.0 .* x`.
+  of `M` instead of its second row. Other defaults change with it, to what they are in a body:
+  `P = inv(M)` and `P::Matrix{Float64} = inv(M)` invert each entry and not the matrix, a list
+  (`v = [x[1], 2.0]`) is a static vector, and an assignment inside a default copies. An index
+  beyond the rows of a matrix can stop, as in `a::Float64 = 2.0 * M[3]`. Two kinds of defaults
+  are still plain Julia:
+  - The default of a positional argument that you leave out in a call of your own.
+  - A default that a body refuses, that defines a named function or has a `do` block, or whose
+    value would not have the Julia type of its argument (`a::Float64 = M[1]`). A row is a plain
+    vector in these, also one that you pass yourself. The last kind can be evaluated twice.
+- **ReactiveKernels refuses defaults like `v = 2.0 * x` or `v = g(x)` in C++**, which it
+  translated before, where `v` is an array. It refuses the same line in the body of a function
+  with keywords. `v = 2.0 .* x` translates, and JAX takes all of them.
 - **The argument of a closure is its own in the Julia method**, also when the function has an
   argument of the same name. `g = x -> x[2] * v; g(M)` in a function of `x::vector[k]` read
   one number of `M` instead of its second row.
