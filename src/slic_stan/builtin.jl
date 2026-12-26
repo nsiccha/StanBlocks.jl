@@ -6231,7 +6231,9 @@ _fundef_by_head(::typeof(jbroadcasted), x::CanonicalExpr{typeof(jbroadcasted)}, 
     info[:n] = n_expr
     _attach_trace_context!(info, context)
     info[:__mod__] = parentmodule(typeof(jbroadcasted))
-    n_decl = string("int n = dims(", argnames[inf.ai], ")[1];")
+    # A row has its length as the second dimension.
+    iterated = type(inf.dargs[inf.ai])
+    n_decl = string("int n = ", _container_size_access(argnames[inf.ai], center_type(iterated), stan_ndim(iterated), 1), ";")
     StanFunction3(
         "", StanType(inf.container, (n_expr,)), _jb_parent(inf.f), args,
         [n_decl, forward!(canonical(ensure_xreturn(body_ast)); info)],

@@ -32,7 +32,10 @@ keep dense arrays, as do the sources the ReactiveKernels provider below hands
 to JAX.
 
 Keyword arguments follow Julia's syntax: `f(x; scale)` requires one and
-`f(x; scale=1.0)` gives a default. A keyword or positional argument may be a
+`f(x; scale=1.0)` gives a default. A default can read the arguments before it and
+their sizes: `f(x::vector[n]; total=sum(x), mean=total / n)`. Every other name in it
+is looked up in the module that defines the function, never among the variables of
+the caller. A keyword or positional argument may be a
 function: a named one such as `square`, or a closure such as `v -> s * v`. It is
 resolved while the model is translated. The emitted program holds a copy of the
 receiving function for each function passed to it, and the values a closure

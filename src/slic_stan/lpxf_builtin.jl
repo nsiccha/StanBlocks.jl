@@ -137,7 +137,7 @@ _has_inline_body(f) = any(methods(inline_body_by_head, Tuple{typeof(f),Canonical
 end
 _names_family(x; info) = _family_value_token(x) !== nothing
 _names_family(x::StanExpr2{<:types.func}; info) = true
-_names_family(x::Union{Symbol,GlobalRef}; info) = begin
+_names_family(x::Union{Symbol,GlobalRef,Function}; info) = begin
     f = _forward_family_slot(x, info)
     f isa StanExpr2{<:types.func} || _family_value_token(f) !== nothing
 end

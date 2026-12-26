@@ -4,6 +4,69 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.142
+
+- **`break` in a loop with several variables leaves the whole loop in Stan code too**, as in
+  Julia. In `for j in 1:2, i in 1:3 … break … end` it left only the loop over `i`: 9 instead of 3
+  in one example, without a message. If the body also wrote into the array that such a loop
+  goes through, the Julia method did the same. **Check functions with such a `break`: their
+  value can change.** Loops written inside each other stay as they are.
+- **Each round of such a loop starts with new values of its variables**, also where the body
+  assigns one, as in `for e in x, i in 1:2; …; e = 0.0; end`. Stan kept the assigned value for the
+  rest of the inner loop, or stanc refused the code.
+- **What a loop goes through is evaluated once in Stan code**, as in Julia, where the body changes
+  it: `for e in v; v = 2.0 * v; … end`, `for e in f(y); y[1] = 9.0; … end` or
+  `for i in 1:n; n = 1; … end`. It was evaluated again in every round: 21 instead of 7 in one
+  example, without a message.
+  A write by index into the array itself is still seen by later rounds, as in Julia, also in a
+  loop over the entry `a[1]` of an array of vectors. Every other expression gives a value in
+  both versions: in `for e in to_vector(v); v[2] = 9.0; … end`, and over `v'` or `a[1:2]`, the
+  Julia method no longer sees such a write.
+- **A loop or comprehension that goes through a random draw draws once.** In
+  `[e - e for e in f_rng(x)]`, Stan code drew again each time that `e` was read.
+- **`f.(r)` and `jbroadcasted(f, r, …)` go through all entries of a row vector in Stan code.**
+  With a function of your own, they took the first entry only: 9 instead of 24 in one example,
+  without a message. Built-in functions such as `exp.(r)` were right.
+- **A call that leaves out a default takes the method that Julia takes.** With
+  `f(a::row_vector[n])` beside `f(a::any_vector[n], b = 2.0)`, Stan code always took the method
+  with the default, without a message. Now the more special method counts, and of two methods
+  with the same arguments the later one. **Check functions that have such a pair.**
+
+## v0.2.141
+
+- **The default of an argument no longer reads the variables of the caller in Stan code.** With
+  `f(s::vector[n]; y = 2.0 * sum(s))::real = begin y + sum(s) end`, a call `f(x)` from a function
+  with a variable `s` computed `y` from that `s`: 63 instead of 9, without a message. If the
+  caller had no `s`, it stopped. The same happened to every other name in a default, also to a
+  positional one that reads an omitted argument before it (`f(s, a = sum(s), b = 10.0 * a)`).
+  **Check models that call such functions: their density can change.**
+  - A default now reads the arguments before it, keywords included, and their sizes:
+    `f(x::vector[n]; total = sum(x), mean = total / n)`. The Julia method knows the sizes too.
+    It stopped, or read a constant `n` of the module.
+  - Every other name is looked up in the module that defines the function. A name that isn't
+    there stops with a message, and so does a number of the module, as in a body.
+- **A name in an `@inline` function that its module defines is that of the module**, also where the
+  caller has a variable of that name. A function that relied on the variable has to take it as an
+  argument now. An example is `x * beta`, because `beta` is also a function of Stan.
+- **A closure in a default or in an `@inline` function can read the arguments of that function**,
+  as in `f(s, h = z -> z * sum(s))`. stanc refused the code. A name in it that the module defines
+  is that of the module, and no longer that of the function that receives the closure. And a
+  closure can call a function such as `sum` where the caller has a variable of that name.
+- **An argument that is a random draw is drawn once**, as in Julia. If an `@inline` function or a
+  default read `u` twice, `f(normal_rng(0, 1))` drew twice. A call of an `_rng` function with
+  keywords is a generated quantity now, like one without.
+- **An `@inline` function with several statements works in the condition of a `while` loop.** The
+  statements ran once before the loop instead of before each round, so the loop could run for
+  ever or not at all.
+- **Defaults of positional arguments and keyword arguments work together in Stan code**:
+  `f(s, a = 1.0; b = 2.0)` stopped, or took a `b` of the caller.
+- **A loop variable in a `@deffun` body is a new variable in Stan code too**, as in Julia.
+  `e = 5.0; for e in x …; end` overwrote the outer `e`, or stanc refused the code. This holds for
+  comprehensions as well.
+- **A `@deffun` function can have the name of a piece of Julia's syntax**: `kw`, `call`, `ref`,
+  `block`, `vect` and others. Calls of them stopped, and `vect(x)` came out as `[x]'` without a
+  message.
+
 ## v0.2.140
 
 - **A row vector stays one in the Julia method of a `@juliacompat` function** where it

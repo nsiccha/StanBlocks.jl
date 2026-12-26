@@ -649,7 +649,8 @@ end
         ja_kept=514.0, ja_loops=614.0, ja_result=1010.0, ja_methods=1014.0, ja_filled=8.0, ja_default_method=1010.0,
         ja_listed=1308.0, ja_numbers=9.0, ja_maps=8.0, ja_unambiguous=1.0,
         ja_defaults=1809.0, ja_row_defaults=1110.0, ja_orders=11.0, ja_lists=1308.0, ja_factors=2001.0, ja_factors_too=2001.0,
-        ja_mixes=120.0, ja_mixes_too=12.0)
+        ja_mixes=120.0, ja_mixes_too=12.0,
+        ja_options=1809.0, ja_options_read=1809.0, ja_row_options=1110.0)
     call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
     in_stan = rowpath_stan(rowpaths, keys(values), x)
     @testset "$f" for (f, value) in pairs(values)
@@ -661,9 +662,6 @@ end
     @test call(:ja_sliced, x) == 5.0
     # Stan code of `jbroadcasted` over a row vector takes its first entry alone.
     @test call(:ja_broadcasts, x) == 6.0
-    # In Stan code the default of a keyword argument can read no other argument.
-    @test call(:ja_options, x) == call(:ja_options_read, x) == 1809.0
-    @test call(:ja_row_options, x) == 1110.0
     @test call(:ja_list_options, x) == 1308.0
     @test call(:ja_own_names, x) == 342.0
     @test call(:ja_later, x) == 3210.0

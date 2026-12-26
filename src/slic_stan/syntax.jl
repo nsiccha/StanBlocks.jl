@@ -91,6 +91,61 @@ _syntax_names!(names, x::CanonicalExpr, refs=false) = begin
     names
 end
 
+# The arguments a lambda's left side names: `x`, `(x, y)`, `(xs...)`.
+_lambda_names(x) = Symbol[]
+_lambda_names(x::Symbol) = Symbol[x]
+_lambda_names(x::Expr) = x.head in (:tuple, :..., :(::), :parameters) ?
+    reduce(vcat, map(_lambda_names, x.head === :(::) ? x.args[1:1] : x.args); init=Symbol[]) : Symbol[]
+# The names that raw syntax reads from outside: all but those in `bound` and those that a
+# closure, a loop or a comprehension in it binds. `calls` gets the ones it calls, and `held`
+# those that stand in a closure, which is read where it is called.
+_free_names!(reads, calls, x, bound, held=nothing) = nothing
+_free_names!(reads, calls, x::Symbol, bound, held=nothing) = (x in bound || push!(reads, x); nothing)
+_free_names!(reads, calls, x::Expr, bound, held=nothing) = begin
+    recur(a, bound=bound) = _free_names!(reads, calls, a, bound, held)
+    if x.head in (:quote, :inert)
+    elseif x.head === :kw
+        recur(x.args[2])
+    elseif x.head === :-> && length(x.args) == 2
+        inner = union(bound, _lambda_names(x.args[1]))
+        recur(x.args[2], inner)
+        held === nothing || _free_names!(held, held, x.args[2], inner)
+    elseif x.head === :(::) && length(x.args) == 2
+        # A declared type names no variable. Its sizes can, and so can a computed type.
+        recur(x.args[1])
+        type, sizes = Meta.isexpr(x.args[2], :ref) ? (x.args[2].args[1], x.args[2].args[2:end]) : (x.args[2], ())
+        type isa Symbol || recur(type)
+        foreach(a -> recur(a), sizes)
+    elseif x.head in (:for, :generator)
+        specs = x.head === :generator ? x.args[2:end] : Meta.isexpr(x.args[1], :block) ? x.args[1].args : x.args[1:1]
+        inner = bound
+        for s in specs
+            Meta.isexpr(s, :(=), 2) || (recur(s, inner); continue)
+            recur(s.args[2], inner)
+            inner = union(inner, _lambda_names(s.args[1]))
+        end
+        recur(x.head === :for ? x.args[2] : x.args[1], inner)
+    elseif x.head === :macrocall
+        foreach(a -> recur(a), x.args[3:end])
+    elseif x.head === :. && length(x.args) == 2 && !Meta.isexpr(x.args[2], :tuple)
+        recur(x.args[1])
+    elseif x.head === :tuple
+        foreach(a -> recur(Meta.isexpr(a, :(=), 2) ? a.args[2] : a), x.args)
+    elseif (x.head === :call || x.head === :.) && x.args[1] isa Symbol
+        x.args[1] in bound || push!(calls, x.args[1])
+        foreach(a -> recur(a), x.args[2:end])
+    else
+        foreach(a -> recur(a), x.args)
+    end
+    nothing
+end
+
+# How often syntax can read `name`. What a loop or a closure reads counts twice.
+_read_count(name, x) = 0
+_read_count(name, x::Symbol) = Int(x === name)
+_read_count(name, x::Expr) = (x.head in (:for, :while, :generator, :->) ? 2 : 1) *
+    sum(a -> _read_count(name, a), x.head === :kw ? x.args[2:end] : x.args; init=0)
+
 # Raw syntax with its names replaced through `m`: by another name (a renamed cell or
 # inline local) or by a value (an `@inline` argument). A keyword or named-tuple
 # label names an input, not a binding of this scope, so only its value is replaced;
@@ -102,6 +157,12 @@ _subst_syms(x, m, vararg=nothing, callees=true) = x
 _subst_syms(x::Symbol, m, vararg=nothing, callees=true) = get(m, x, x)
 _subst_syms(x::Expr, m, vararg=nothing, callees=true) = begin
     x.head === :kw && return Expr(:kw, x.args[1], _subst_syms(x.args[2], m, vararg, callees))
+    if x.head === :-> && length(x.args) == 2
+        # A closure's own argument is another variable than one of that name outside.
+        own = _lambda_names(x.args[1])
+        inner = any(k -> haskey(m, k), own) ? filter(((k, _),) -> !(k in own), m) : m
+        return Expr(:->, x.args[1], _subst_syms(x.args[2], inner, vararg in own ? nothing : vararg, callees))
+    end
     called = x.head === :call || Meta.isexpr(x, :., 2) && Meta.isexpr(x.args[2], :tuple)
     args = Any[]
     for (i, a) in enumerate(x.args)
