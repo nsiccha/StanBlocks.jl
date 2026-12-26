@@ -519,8 +519,34 @@ const _SYNTAX_HEADS = (
 _own_callees(mod::Module, x, definitions) = begin
     Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) && return x
     own = definitions ? _own_names(x, mod) : ()
+    definitions && _warn_late_own(mod, x, own)
     _change_callees(x, _bound_names!(Set{Symbol}(), x)) do f
         f in _SYNTAX_HEADS || f in own || _own_deffun(f, mod) !== nothing ? GlobalRef(mod, f) : f
+    end
+end
+# A function that is defined before one's own `square` has Stan's in its body for good, where
+# plain Julia would call one's own. For each module, Stan's functions that its definitions call.
+const _STAN_CALLS = IdDict{Module,Dict{Any,Set{Symbol}}}()
+_warn_late_own(mod, x, own) = begin
+    calls = get!(Dict{Any,Set{Symbol}}, _STAN_CALLS, mod)
+    _note_stan_calls!(calls, mod, x, own)
+    for f in own
+        before = [signature for (signature, called) in calls if f in called]
+        isempty(before) && continue
+        foreach(signature -> delete!(calls[signature], f), before)
+        callers = join(sort!(unique(string("`", only(_signature_name!(Set{Symbol}(), signature)), "`") for signature in before)), ", ")
+        @warn string("`", f, "` is defined after ", callers, ", where a call of `", f, "` means Stan's function. Define `", f,
+            "` first if yours is meant there.") _module = mod _file = nothing _line = nothing
+    end
+end
+_note_stan_calls!(calls, mod, x, own) = nothing
+_note_stan_calls!(calls, mod, x::Expr, own) = begin
+    x.head in (:block, :macrocall) && return foreach(a -> _note_stan_calls!(calls, mod, a, own), x.args)
+    _is_definition(x) && !isempty(_signature_name!(Set{Symbol}(), x.args[1])) || return
+    called = calls[x.args[1]] = Set{Symbol}()
+    _change_callees(x, Set{Symbol}()) do f
+        _is_builtin_name(f) && !(f in own) && _own_deffun(f, mod) === nothing && push!(called, f)
+        f
     end
 end
 # The functions among the definitions in `x` that are the module's own under a name of
