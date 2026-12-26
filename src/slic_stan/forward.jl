@@ -448,7 +448,10 @@ _forward_head(v::SubmodelFn, info) = v
 # as before. A dotted `Mod.name(…)` written in a body is not a `GlobalRef`: it
 # reads the Module binding `Mod`, which a body does not resolve (decision `3bbtrv`).
 # Snag `globalref-submod-4e508e79`, reported by BayesianRegressionModels.
-_forward_head(v::GlobalRef, info) = _forward_head(_globalref_value(v; info, callee=true), info)
+# One's own function is asked first (`_called_own`), so the head is Stan's, also under a name of
+# Base's such as `exp`, where the lookup would find one's own.
+_forward_head(v::GlobalRef, info) = _forward_head(_called_own(v) === nothing ? _globalref_value(v; info, callee=true) :
+    getproperty(builtin, v.name), info)
 # Julia's built-in constants (`pi`, `ℯ`, …) are `Irrational`s that RESOLVE to a
 # scalar real literal (decision `3bbtrv`, `_resolve_module_value`),
 # so the bare constant already works: `pi` emits `3.141592653589793`. Written

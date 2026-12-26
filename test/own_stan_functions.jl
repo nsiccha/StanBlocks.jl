@@ -44,6 +44,7 @@ end
             inv(v::real)::real = begin 10.0 * v end
             hypot(v::real, w::real)::real = begin 11.0 * v end
             exp(v::vector[k])::vector[k] = begin 8.0 * v end
+            expm1(r::row_vector[k])::row_vector[k] = begin 9.0 * r end
             # It calls another own function, of the same block.
             cumulative_sum(v::vector[k])::vector[k] = begin square(v) + v end
         end
@@ -55,6 +56,7 @@ end
         os_keyword = (9.0, :(sum(softmax(x; a = 3.0)))), os_default = (6.0, :(sum(softmax(x)))), os_exp = (24.0, :(sum(exp(x)))),
         os_nested = (12.0, :(sum(cumulative_sum(x)))), os_alias = (9.0, :(begin h = square; sum(h(x)) end)), os_dotted = (5.0, :(sum(square.(x)))),
         os_dotted_own = (30.0, :(sum(inv.(x)))), os_dotted_two = (33.0, :(sum(hypot.(x, 1.0)))),
+        os_not_for_row = (5.0, :(sum(square(x')))), os_for_row = (27.0, :(sum(expm1(x')))), os_not_for_column = (exp(1.0) + exp(2.0) - 2.0, :(sum(expm1(x)))),
         os_variable = (9.0, :(begin square = 2.0; sum(x) + 3.0 * square end)), os_stan = (3.0, :(sum(x)))))
 end
 
@@ -67,6 +69,18 @@ end
     end))
     Core.eval(P, :(@deffun @juliacompat matrix(x::vector[k])::vector[k] = begin 2.0 * x end))
     check_own(P, (; oq_rows = (307.0, :(begin L = square(x); sum(L[2]) + 100.0 * sum(L[1]) end)), oq_matrix = (6.0, :(sum(matrix(x))))))
+end
+
+@testitem "slic: one's own function under a name of Julia's is called in its own block" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+    # To look at `Base.exp` there would keep the module from defining an `exp` of its own.
+    P = fresh_module()
+    Core.eval(P, :(@deffun @juliacompat begin
+        exp(v::vector[k])::vector[k] = begin 8.0 * v end
+        ob_after(v::vector[k])::real = begin sum(exp(v)) end
+        ob_before(v::vector[k])::real = begin sum(reverse(v)) + exp(v[1]) end
+        reverse(v::vector[k])::vector[k] = begin 2.0 * v end
+    end))
+    check_own(P, (; oc_after = (24.0, :(ob_after(x))), oc_before = (6.0 + exp(1.0), :(ob_before(x)))))
 end
 
 @testitem "slic: one's own density under a name of Stan's" tags=[:slic, :bridgestan, :regression] setup=[OwnStanFunctions] begin
