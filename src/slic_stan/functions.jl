@@ -6509,7 +6509,7 @@ begin
         end
         source_registration = nothing
         types = map(first.(mapped_pos)) do arg
-            Meta.isexpr(arg, :(::)) ? arg.args[2] : Any
+            Meta.isexpr(arg, :(::)) ? last(arg.args) : Any
         end
         if positional_only
             source_registration = :($stan._register_deffun_julia_source!(
