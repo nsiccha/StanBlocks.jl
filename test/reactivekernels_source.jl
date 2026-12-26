@@ -1225,6 +1225,41 @@ question that has no translation.
     end
 end
 
+"""
+A function that the author defines under a name of Stan's or Base's is the one that a translated
+body calls, and Stan's where that one doesn't take the arguments (todo 0rlb15d).
+"""
+@testitem "ReactiveKernels source calls one's own function under a name of Stan's" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    using ReactiveKernelsCpp: cpp_source
+    @deffun @juliacompat begin
+        square(v::vector[k])::vector[k] = begin 3.0 * v end
+        exp(v::vector[k])::vector[k] = begin 8.0 * v end
+        reverse(v::vector[k])::vector[k] = begin 2.0 * v end
+        inv(v::real)::real = begin 10.0 * v end
+        cumulative_sum(v::vector[k])::vector[k] = begin square(v) + v end
+        @inline inv_logit(v::vector[k]) = begin 7.0 * v end
+        own_for_cpp(x::vector[k])::real = begin sum(square(x)) + square(x[2]) + sum(exp(x)) + sum(inv.(x)) + sum(cumulative_sum(x)) + sum(inv_logit(x)) end
+    end
+    bodies = [
+        :own_vector => (9.0, :(begin sum(square(x)) end)),
+        :own_beside_stan => (13.0, :(begin sum(square(x)) + square(x[2]) end)),
+        :own_not_for_row => (5.0, :(begin sum(square(x')) end)),
+        :own_of_base => (24.0, :(begin sum(exp(x)) end)),
+        :own_reverse => (42.0, :(begin v = reverse(x); v[1] + 10.0 * v[2] end)),
+        :own_dotted => (30.0, :(begin sum(inv.(x)) end)),
+        :own_in_own => (12.0, :(begin sum(cumulative_sum(x)) end)),
+        :own_inline => (21.0, :(begin sum(inv_logit(x)) end)),
+        :own_as_value => (9.0, :(begin h = square; sum(h(x)) end)),
+    ]
+    check_recorded_values(bodies; host=true)
+    @kernel own_in_cpp(x::Vector{Float64}) = begin
+        result = own_for_cpp(x)
+        return result
+    end
+    @test own_for_cpp(x) == 100.0
+    @test occursin("double kernel(", string(cpp_source(own_in_cpp; want=:result)))
+end
+
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."
 @testitem "ReactiveKernels source reads matrix rows for C++" tags=[:reactivekernels] begin
     using ReactiveKernels, ReactiveKernelsCpp

@@ -228,6 +228,22 @@ end
     gq = stan_block(stan_code(ordered), "generated quantities")
     @test first(findfirst("y_gen[1:p] =", gq)) < first(findfirst("y_gen[3] = normal_rng(y_gen[p]", gq))
 
+    # Once the joint draw supplies both reads, the first statement takes
+    # precedence over the independent draw that was ready from the start.
+    priority = @slic data begin
+        @scan begin
+            y[4] ~ normal(y[1] + y[2], 1)
+            y[1:p] ~ multi_normal(mu, S)
+            y[3] ~ normal(0, 1)
+            for t in 5:T
+                y[t] ~ normal(y[t-1], 1)
+            end
+        end
+    end
+    priority_gq = stan_block(stan_code(priority), "generated quantities")
+    @test first(findfirst("y_gen[1:p] =", priority_gq)) < first(findfirst("y_gen[4] =", priority_gq)) <
+        first(findfirst("y_gen[3] =", priority_gq))
+
     # A setup observation can condition on a state from the same plate or
     # a preceding slice. A residual follows the simulation, a latent stays fixed.
     mixed = @slic data begin
@@ -304,6 +320,14 @@ end
             end
         end
     end
+    unfilled = @slic data begin
+        @scan begin
+            y[1] ~ normal(y[2], 1)
+            for t in 2:T
+                y[t] ~ normal(y[t-1], 1)
+            end
+        end
+    end
     cross = @slic data begin
         @scan begin
             @plate for i in 1:p
@@ -327,6 +351,34 @@ end
     @test_throws "twice" stan_code(overlap)
     @test_throws "reads before the setup" stan_code(lag)
     @test_throws "reads its own current value" stan_code(cycle)
+    @test_throws "`y[2]` is read before it is filled by the scan" stan_code(unfilled)
     @test_throws "setup plate cells are independent" stan_code(cross)
     @test_throws "the recurrence observes `y[t]` twice" stan_code(twice)
+end
+
+@testitem "slic: reversed scan setups visit each dependency once" tags=[:slic, :scan, :regression] setup=[StanBlocksImports] begin
+    # Count reference lookups through the same is_data callback used by the
+    # tracer. This includes the fixed passes over the setup and recurrence.
+    function replay(n, backwards)
+        info = StanBlocks.StanModel()
+        info[:y] = StanBlocks.maybedata(:y, zeros(n + 2))
+        setup = Any[:(y[1] ~ normal(0, 1))]
+        append!(setup, [:(y[$i] ~ normal(y[$(i-1)], 1)) for i in 2:n])
+        backwards && reverse!(setup)
+        body = Any[:(y[t] ~ normal(y[t-1], 1))]
+        visits = Ref(0)
+        is_data(name) = (visits[] += 1; name === :y)
+        expanded = first(StanBlocks._observed_scan_shadow("@scan", setup, body, :t, is_data; info))
+        @test expanded[1:n] == setup
+        expanded[n+1:end], visits[]
+    end
+    counts = map((32, 64)) do n
+        ordered, control = replay(n, false)
+        reversed, visits = replay(n, true)
+        @test reversed == ordered
+        @test length(reversed) == n
+        @test visits == control
+        visits
+    end
+    @test counts[2] <= 2 * counts[1]
 end

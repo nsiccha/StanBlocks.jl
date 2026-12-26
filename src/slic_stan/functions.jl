@@ -807,8 +807,20 @@ const _OWN_MARK = "'own"
 _own_spelling(name::Symbol) = Symbol(name, _OWN_MARK)
 _is_own_spelling(name::Symbol) = endswith(string(name), _OWN_MARK)
 _plain_spelling(name::Symbol) = _is_own_spelling(name) ? Symbol(chopsuffix(string(name), _OWN_MARK)) : name
-_module_binds(mod, name::Symbol) = isdefined(mod, _plain_spelling(name))
-_module_global(mod, name::Symbol) = getglobal(mod, _plain_spelling(name))
+# To ask a module for `Base.exp` gives the name that meaning there for good, and the block of
+# definitions that asks could not define an `exp` of its own any more. So a name that the module
+# hasn't used yet is looked up in the modules that it uses. Julia 1.12 has no such rule.
+@static if VERSION < v"1.12-"
+    _module_of(mod, name::Symbol) = Base.isbindingresolved(mod, name) ? mod : begin
+        used = ccall(:jl_module_usings, Any, (Any,), mod)
+        at = findfirst(m -> Base.isexported(m, name) && isdefined(m, name), used)
+        at === nothing ? nothing : used[at]
+    end
+else
+    _module_of(mod, name::Symbol) = mod
+end
+_module_binds(mod, name::Symbol) = (name = _plain_spelling(name); m = _module_of(mod, name); m !== nothing && isdefined(m, name))
+_module_global(mod, name::Symbol) = (name = _plain_spelling(name); getglobal(something(_module_of(mod, name), mod), name))
 # In a body's own scope another helper's result is a row again when that helper
 # declares a `row_vector` result: its method hands its caller a plain vector, as
 # it hands every caller, and `@juliacompat` defines `_julia_result_kind` for
@@ -1034,11 +1046,16 @@ _julia_stan_scope(::_JuliaCallScope{M,Rows}) where {M,Rows} = _JuliaCallScope{bu
 # The same function where a body writes `square.(x)`: each entry decides which one is called.
 struct _JuliaOwnFunction{T,S} <: Function end
 @inline (::_JuliaOwnFunction{T,S})(args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...)
-@inline _julia_takes(f::F, args::Tuple) where {F} = _julia_mode(_julia_choice(f, args)) !== :given || hasmethod(f, typeof(args))
-_julia_takes_types(@nospecialize(f), @nospecialize(types)) = begin
-    choice = Core.Compiler.return_type(_julia_choice, Tuple{typeof(f),Tuple{types...}})
-    choice isa DataType && choice <: _JuliaChosen && choice.parameters[1] !== :given || hasmethod(f, Tuple{types...})
+# A row and a column are no arguments of each other's methods there, as in Stan (`_julia_row_places`).
+@inline _julia_takes(f::F, args::Tuple) where {F} = begin
+    rows = typeof(map(_julia_array_entries, args)) !== typeof(args)
+    _julia_declares(f) && (rows || _julia_declares_row(f)) || return _julia_mode(_julia_choice(f, args)) !== :given || hasmethod(f, typeof(args))
+    _julia_declared(f, map(_julia_row_argument, args), _julia_row_places) !== nothing ||
+        rows && _julia_declared(f, map(_julia_entry_argument, args), _julia_row_places) !== nothing
 end
+_julia_takes_value(f, args) = _julia_takes(f, args) ? Val(true) : Val(false)
+_julia_takes_types(@nospecialize(f), @nospecialize(types)) =
+    Core.Compiler.return_type(_julia_takes_value, Tuple{typeof(f),Tuple{types...}}) === Val{true}
 @inline _julia_own_broadcast(::T, ::S, args::Vararg{Any,N}) where {T,S,N} = _julia_broadcast(_JuliaOwnFunction{T,S}(), args...)
 # The same call in the recorded source. ReactiveKernels takes the type of its result from here,
 # and the value from the source that `StanBlocksReactiveKernelsExt` gives.
@@ -7930,7 +7947,9 @@ function _emission_names(functions)
         # Native functions, and Julia functions spelled as one (`length` is
         # `num_elements`), must keep Stan's name. Otherwise the first module
         # keeps the old spelling, so unrelated model output remains unchanged.
-        native = Set(mod for (mod, fs) in group if any(_keeps_stan_name, fs))
+        # `exp` of Julia is Stan's, and keeps the name beside one's own `exp` too.
+        meant(f) = (name = Symbol(func_name(f)); _is_known_name(name) && f === getproperty(builtin, name))
+        native = Set(mod for (mod, fs) in group if any(f -> _keeps_stan_name(f) || word && meant(f), fs))
         keep = isempty(native) && !word ? first(keys(group)) : nothing
         i = 2
         for mod in keys(group)
