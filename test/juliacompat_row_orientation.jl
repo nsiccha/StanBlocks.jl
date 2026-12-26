@@ -144,8 +144,7 @@ end
 # A row vector stays one where it passes through a helper without a declared result, an
 # array of row vectors, a closure or an array of matrices (todo `0f44fqx`).
 @testsnippet JuliaCompatRowPaths begin
-    using StanBlocks, BridgeStan
-    import StanBlocks.stan: @deffun, instantiate, stan_model
+    using StanBlocks
     rowpaths = Module(:JuliaCompatRowPaths)
     Core.eval(rowpaths, :(using StanBlocks; import StanBlocks.stan: @deffun))
     Core.eval(rowpaths, quote
@@ -193,18 +192,9 @@ end
     rowpath_values = (jp_untyped=22.0, jp_updated=16.0, jp_branch=1511.0, jp_through=32.0, jp_column=10.0,
         jp_array_entry=15.0, jp_array_local=15.0, jp_array_loop=20.0, jp_array_direct=15.0, jp_closure=11.0,
         jp_closure_result=11.0, jp_matrices=60.0, jp_copy=516.0)
-    # The generated quantity `v_f = f(x)` of each function `f` of `mod`, from compiled Stan.
-    function rowpath_stan(mod, fs, x)
-        model = Core.eval(mod, Expr(:macrocall, Symbol("@slic"), LineNumberNode(@__LINE__, @__FILE__), :((; K=2, obs=0.2)), Expr(:block,
-            :(x::vector[K] ~ normal(0.0, 1.0)), :(obs ~ normal(x[1], 1.0)), [:($(Symbol(:v_, f)) = $f(x)) for f in fs]...)))
-        problem = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(problem.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(problem.model, x; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(problem.model, 1))
-        Dict(f => only(draw[names .== "v_$f"]) for f in fs)
-    end
 end
 
-@testitem "@juliacompat: a row vector stays one through helpers, arrays and closures" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths] begin
+@testitem "@juliacompat: a row vector stays one through helpers, arrays and closures" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths, DeffunDraws] begin
     x = [1.0, 2.0]
     call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
     @testset "$f in Julia" for (f, value) in pairs(rowpath_values)
@@ -222,13 +212,13 @@ end
     @test call(:jp_rows, x) == [[1.0, 2.0], [3.0, 6.0]]
     @test call(:jp_rows, x) isa Vector{Vector{Float64}}
     # Stan gives the same.
-    in_stan = rowpath_stan(rowpaths, keys(rowpath_values), x)
+    in_stan = DeffunDraws.named(rowpaths, x, keys(rowpath_values))
     @testset "$f in Stan" for (f, value) in pairs(rowpath_values)
         @test in_stan[f] ≈ value
     end
 end
 
-@testitem "@juliacompat: a body calls the method Julia finds, with rows" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths] begin
+@testitem "@juliacompat: a body calls the method Julia finds, with rows" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths, DeffunDraws] begin
     using Test: @inferred
     x = [1.0, 2.0]
     Core.eval(rowpaths, quote
@@ -277,7 +267,7 @@ end
     values = (jq_method=610.0, jq_default=40.0, jq_default_row=44.0, jq_passed=40.0, jq_entry=3.0,
         jq_appended=12.0, jq_itself=22.0, jq_closure=32.0)
     call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
-    in_stan = rowpath_stan(rowpaths, keys(values), x)
+    in_stan = DeffunDraws.named(rowpaths, x, keys(values))
     @testset "$f" for (f, value) in pairs(values)
         @test call(f, x) ≈ value
         @test in_stan[f] ≈ value
@@ -328,7 +318,7 @@ end
     @test call(:js_calls, x) == 21.0
 end
 
-@testitem "@juliacompat: a row goes to the method Stan takes" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths] begin
+@testitem "@juliacompat: a row goes to the method Stan takes" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths, DeffunDraws] begin
     x = [1.0, 2.0]
     Core.eval(rowpaths, quote
         @deffun @juliacompat begin
@@ -414,7 +404,7 @@ end
         jt_added=4.5)
     call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
     returns(f, types...) = only(Base.invokelatest(Base.return_types, getproperty(rowpaths, f), types))
-    in_stan = rowpath_stan(rowpaths, keys(values), x)
+    in_stan = DeffunDraws.named(rowpaths, x, keys(values))
     @testset "$f" for (f, value) in pairs(values)
         @test call(f, x) ≈ value
         @test in_stan[f] ≈ value
@@ -498,7 +488,7 @@ end
     end
 end
 
-@testitem "@juliacompat: a row passed to `any_vector` or `anything[n]` stays a row" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths] begin
+@testitem "@juliacompat: a row passed to `any_vector` or `anything[n]` stays a row" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[JuliaCompatRowPaths, DeffunDraws] begin
     x = [1.0, 2.0]
     Core.eval(rowpaths, quote
         const ja_rate = 2.0
@@ -652,7 +642,7 @@ end
         ja_mixes=120.0, ja_mixes_too=12.0,
         ja_options=1809.0, ja_options_read=1809.0, ja_row_options=1110.0)
     call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
-    in_stan = rowpath_stan(rowpaths, keys(values), x)
+    in_stan = DeffunDraws.named(rowpaths, x, keys(values))
     @testset "$f" for (f, value) in pairs(values)
         @test call(f, x) ≈ value
         @test in_stan[f] ≈ value
