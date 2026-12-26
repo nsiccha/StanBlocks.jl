@@ -197,7 +197,7 @@ the enclosing block.
 """
 macro deffun(x)
     expanded = _inherit_source_file(
-        lower_string_interp(slic_macroexpand(__module__, x)), __source__)
+        lower_string_interp(slic_macroexpand(__module__, x; definitions=true)), __source__)
     _slic_definition_expr(__module__, deffun(expanded; source=__source__, def_mod=__module__))
 end
 

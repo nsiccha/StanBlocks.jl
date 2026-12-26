@@ -159,9 +159,17 @@ _own_callees(x, resolved; info) = begin
     for i in passed.slots
         args[i] isa StanExpr2{<:types.func} || continue
         bv = _family_function(args[i])
+        called = passed.args(resolved)
+        # One's own function comes first, and Stan's where that one does not fit.
+        name = x.args[i]
+        if name isa Symbol && bv === _own_deffun(name, get_module(info)) || name isa GlobalRef && bv === _called_own(name)
+            _defines(bv, called, passed.inline; info) && continue
+            args[i] = forward!(getproperty(builtin, name isa Symbol ? name : name.name); info)
+            changed = true
+            continue
+        end
         own = _own_function(x.args[i], bv; info)
         own === nothing && continue
-        called = passed.args(resolved)
         (native_backed(bv) || _defines(bv, called, passed.inline; info)) && continue
         token = forward!(own; info)
         _defines(token, called, passed.inline; info) ||

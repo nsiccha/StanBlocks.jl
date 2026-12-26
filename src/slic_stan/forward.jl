@@ -40,7 +40,7 @@ _globalref_value(x::GlobalRef; info, callee::Bool=false) = begin
     )
     getproperty(x.mod, x.name)
 end
-forward!(x::GlobalRef; info) = forward!(_globalref_value(x; info); info)
+forward!(x::GlobalRef; info) = (own = _called_own(x); forward!(own === nothing ? _globalref_value(x; info) : own; info))
 # `callee=true` is the call-head lookup of `_forward_callee` (tracing.jl): a
 # value binding does not shadow a callable, and no later `~` is demanded.
 _try_symbol_lookup(x::Symbol; info, callee::Bool=false) = begin
@@ -490,6 +490,7 @@ _retry_shadowed_builtin_call(sym, resolved, rv; info) = begin
 end
 # The function the author's module defines under the name of the builtin `bv`, if any.
 _own_function(f::Function, bv; info) = _own_function(nameof(f), bv; info)
+_own_function(f::GlobalRef, bv; info) = _own_function(f.name, bv; info)
 _own_function(sym, bv; info) = begin
     sym isa Symbol && bv isa Function && _is_builtin_name(sym) || return nothing
     bv === getproperty(builtin, sym) || return nothing
@@ -498,6 +499,20 @@ _own_function(sym, bv; info) = begin
     mv = getproperty(mod, sym)
     mv isa Function && mv !== bv ? mv : nothing
 end
+# The same, for a call that means it wherever it takes the arguments, as in Julia (decision
+# `0osud4e`): one that `@deffun` defines. A function of another package under that name, such
+# as `Statistics.mean`, is none.
+_own_deffun(sym::Symbol, mod::Module) = begin
+    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_builtin_name(sym) && _uses_name(mod, sym) || return nothing
+    mv = getproperty(mod, sym)
+    mv isa Function && mv !== getproperty(builtin, sym) && (udf_backed(mv) || _has_inline_body(mv)) ? mv : nothing
+end
+# Whether a module has a meaning for a name. To read `Base.reverse` there gives it that meaning
+# for good, and the module couldn't define a `reverse` of its own any more.
+_uses_name(mod::Module, name::Symbol) = Base.isbindingresolved(mod, name) && isdefined(mod, name)
+# The author's calls name it with its module (`_own_callees`).
+_called_own(f) = nothing
+_called_own(f::GlobalRef) = _own_deffun(f.name, f.mod)
 _neither_fits_error(sym, bv, call; info) = begin
     mod = get_module(info)
     error(
@@ -533,6 +548,16 @@ forward!(x::CanonicalExpr; info) = begin
     kwargs = _forward_call_kwargs(x, resolved_head, before; info)
     resolved = _own_callees(x, CanonicalExpr(resolved_head, args...; kwargs...); info)
     s = _expr_stack(info)
+    first_own = own === nothing && _hof_spec_of(builtin_head) === nothing ? _called_own(sym) : nothing
+    if first_own !== nothing
+        call = CanonicalExpr(forward!(first_own; info), resolved.args...; resolved.kwargs...)
+        isnothing(s) || (s[end] = (call, s[end][2]))
+        rv = expand_inline_or_trace(call; info)
+        if _retried_call_resolves(call, rv; info)
+            _pop_expr!(info)
+            return rv
+        end
+    end
     isnothing(s) || (s[end] = (resolved, s[end][2]))
     returned = _trace_field(info, :returned_call)
     rv = _with_trace_state(info, :returned_call, returned === x ? resolved : returned) do
@@ -9095,6 +9120,9 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     any(_broadcast_call_iterated, fwd) ||
         return forward!(CanonicalExpr(f, fwd...); info)
     _reject_broadcast_call_density(f)
+    # One's own function is called with the entries, and Stan's where it doesn't take one.
+    own = _called_own(f)
+    own === nothing || _takes_entries(own, fwd; info) || (own = nothing; f = f.name)
     # Arguments of different native container kinds expand to their common
     # matrix shape first, as Julia broadcasts them (`fmax.(M, v)`).
     shape = _container_broadcast_shape(fwd)
@@ -9106,13 +9134,18 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # container's shape. In Julia the undotted `exp(M)` is the matrix
     # exponential, so the dotted spelling is the only one both backends read as
     # elementwise (snag `dotted-call-over-fc81a4d9`).
-    _broadcast_call_is_native(f, fwd; info) &&
+    own === nothing && _broadcast_call_is_native(f, fwd; info) &&
         return forward!(CanonicalExpr(f, fwd...); info)
     # Any other `f` (a user `@deffun`, a closure, a builtin without a container
     # overload): the generalised `jbroadcasted` element loop — the same
     # construct scalar-array operator lowering uses — applies `f` per element
     # and infers the output container from its return type.
     _lower_broadcast_call(Val(kind), f, fwd; info)
+end
+_takes_entries(f, fwd; info) = begin
+    call = CanonicalExpr(builtin.jbroadcasted, forward!(f; info), fwd...)
+    passed = _passed_callees(call)
+    _defines(call.args[1], passed.args(call), passed.inline; info)
 end
 # The container a dotted call broadcasts over: `:flat` (a `vector` or a 1-D
 # scalar array, which the element loop indexes alike), `:row_vector`, or

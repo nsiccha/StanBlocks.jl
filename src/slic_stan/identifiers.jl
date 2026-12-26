@@ -14,6 +14,44 @@ const _STAN_RESERVED_IDENTIFIERS = Set(Symbol.(split("""
     return break continue
     """)))
 
+# The functions of Stan that StanBlocks has no name of its own for (`_is_builtin_name`): it takes
+# Julia's, as `exp`, or doesn't know them. `stanc --dump-stan-math-signatures` lists all of Stan's.
+const _STAN_LIBRARY_NAMES = Set(Symbol.(split("""
+    abs acos acosh add algebra_solver algebra_solver_newton arg asin asinh atan atanh
+    beta_neg_binomial_cdf beta_neg_binomial_lccdf beta_neg_binomial_lcdf
+    beta_neg_binomial_lpmf beta_neg_binomial_rng binomial_logit_glm_lpmf block
+    categorical_logit_glm_lpmf ceil cholesky_factor_corr_constrain
+    cholesky_factor_corr_unconstrain cholesky_factor_cov_constrain
+    cholesky_factor_cov_unconstrain choose complex_schur_decompose complex_schur_decompose_t
+    complex_schur_decompose_u conj corr_matrix_constrain corr_matrix_jacobian
+    corr_matrix_unconstrain cos cosh cov_matrix_constrain cov_matrix_jacobian
+    cov_matrix_unconstrain csr_extract csr_extract_u csr_extract_v csr_extract_w
+    csr_to_dense_matrix divide e eigendecompose eigendecompose_sym eigenvalues eigenvectors
+    elt_divide elt_multiply exp exp2 expm1 falling_factorial fft fft2 floor
+    generate_laplace_options get_imag get_real hmm_hidden_state_prob hmm_latent_rng
+    hmm_marginal hypergeometric_1F0 hypergeometric_2F1 hypergeometric_3F2 hypergeometric_pFq
+    int_step integrate_1d integrate_ode integrate_ode_adams integrate_ode_bdf
+    integrate_ode_rk45 inv inv_erfc inv_fft inv_fft2 inv_inc_beta inv_square lambert_wm1
+    ldexp lkj_cov_lpdf lmgamma lmultiply log log10 log1m_inv_logit log1p
+    log_falling_factorial log_inv_logit_diff log_rising_factorial logical_and logical_eq
+    logical_gt logical_gte logical_lt logical_lte logical_negation logical_neq logical_or
+    lower_bound_constrain lower_bound_unconstrain lower_upper_bound_constrain
+    lower_upper_bound_unconstrain machine_precision map_rect max mdivide_left mdivide_right
+    min minus modulus multinomial_logit_lpmf multinomial_logit_rng multiply norm
+    offset_multiplier_constrain offset_multiplier_unconstrain one_hot_array
+    one_hot_int_array one_hot_row_vector ones_array ones_int_array ones_row_vector
+    ones_vector ordered_logistic_glm_lpmf ordered_probit_lpmf ordered_probit_rng pi plus
+    polar pow prod proj qr qr_Q qr_R qr_thin qr_thin_Q qr_thin_R rank rising_factorial round
+    sin singular_values sinh size sqrt sqrt2 std_normal_log_qf std_normal_qf step
+    stochastic_column_constrain stochastic_column_jacobian stochastic_column_unconstrain
+    stochastic_row_constrain stochastic_row_jacobian stochastic_row_unconstrain subtract sum
+    svd svd_U svd_V tan tanh to_complex trace_dot transpose trunc uniform_simplex
+    unit_vector_constrain unit_vector_jacobian unit_vector_unconstrain upper_bound_constrain
+    upper_bound_unconstrain wiener_lccdf_unnorm wiener_lcdf_unnorm yule_simon_cdf
+    yule_simon_lccdf yule_simon_lcdf yule_simon_lpmf yule_simon_rng zeros_array
+    zeros_int_array zeros_row_vector zeros_vector
+    """)))
+
 # Escape the escape namespace too: this is injective without a model-wide
 # allocation table, so names stay stable when data or other bindings change.
 # Logical SLIC names remain in the traced model; only Stan-facing boundaries

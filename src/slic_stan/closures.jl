@@ -514,24 +514,48 @@ const _SYNTAX_HEADS = (
     :kw, :vect, :braces, :call, :ref, :block, :parameters, :comprehension, :macrocall, :nt, :ternary,
     :plate_loop, :scan_block, :scan_setup_plate, :scan_slice_step, :scan_lag_read,
 )
-_own_callees(mod::Module, x) = Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) ? x : _own_callees(mod, x, _bound_names!(Set{Symbol}(), x))
-_own_callees(mod, x, bound) = x
-_own_callees(mod, x::Expr, bound) = begin
-    recur(a) = _own_callees(mod, a, bound)
+# So is a function that `@deffun` defines under a name of Stan's: the author's calls mean it
+# (decision `0osud4e`), and those that the lowering writes by that name mean Stan's.
+_own_callees(mod::Module, x, definitions) = begin
+    Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) && return x
+    own = definitions ? _own_names(x, mod) : ()
+    _change_callees(x, _bound_names!(Set{Symbol}(), x)) do f
+        f in _SYNTAX_HEADS || f in own || _own_deffun(f, mod) !== nothing ? GlobalRef(mod, f) : f
+    end
+end
+# The functions among the definitions in `x` that are the module's own under a name of
+# StanBlocks': not those that add a method to an imported one.
+_own_names(x, mod) = Set{Symbol}()
+_own_names(x::Expr, mod::Module) = begin
+    names = Set{Symbol}()
+    Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) || _defined_names!(names, x)
+    filter!(f -> _is_builtin_name(f) && !(_uses_name(mod, f) && getproperty(mod, f) === getproperty(builtin, f)), names)
+end
+_defined_names!(names, x) = names
+_defined_names!(names, x::Expr) = begin
+    x.head in (:block, :macrocall) && foreach(a -> _defined_names!(names, a), x.args)
+    _is_definition(x) && _signature_name!(names, x.args[1])
+    names
+end
+_signature_name!(names, x) = names
+_signature_name!(names, x::Expr) = x.head === :call ? (x.args[1] isa Symbol ? push!(names, x.args[1]) : names) : _signature_name!(names, x.args[1])
+_change_callees(change, x, bound) = x
+_change_callees(change, x::Expr, bound) = begin
+    recur(a) = _change_callees(change, a, bound)
     x.head in (:quote, :inert) && return x
     # The function that is defined here keeps its name.
     if _is_definition(x)
         inner = _bound_names!(_binding_names!(copy(bound), x.args[1]), x.args[2])
-        return Expr(x.head, _own_signature(mod, x.args[1], inner), _own_callees(mod, x.args[2], inner))
+        return Expr(x.head, _change_signature(change, x.args[1], inner), _change_callees(change, x.args[2], inner))
     end
     args = Any[recur(a) for a in x.args]
-    (x.head === :call || _is_dotted_call(x)) && args[1] isa Symbol && args[1] in _SYNTAX_HEADS && !(args[1] in bound) && (args[1] = GlobalRef(mod, args[1]))
+    (x.head === :call || _is_dotted_call(x)) && args[1] isa Symbol && !(args[1] in bound) && (args[1] = change(args[1]))
     Expr(x.head, args...)
 end
 _is_definition(x) = x.head in (:(=), :function) && length(x.args) == 2 && _is_signature(x.args[1])
 _is_signature(x) = Meta.isexpr(x, :call) || Meta.isexpr(x, (:(::), :where)) && _is_signature(x.args[1])
-_own_signature(mod, x, bound) = Meta.isexpr(x, :call) ? Expr(:call, x.args[1], (_own_callees(mod, a, bound) for a in x.args[2:end])...) :
-    Meta.isexpr(x, (:(::), :where)) ? Expr(x.head, _own_signature(mod, x.args[1], bound), x.args[2:end]...) : _own_callees(mod, x, bound)
+_change_signature(change, x, bound) = Meta.isexpr(x, :call) ? Expr(:call, x.args[1], (_change_callees(change, a, bound) for a in x.args[2:end])...) :
+    Meta.isexpr(x, (:(::), :where)) ? Expr(x.head, _change_signature(change, x.args[1], bound), x.args[2:end]...) : _change_callees(change, x, bound)
 # The names that assignments, loops and closures in `x` bind. A definition in it has its own.
 _bound_names!(names, x) = names
 _bound_names!(names, x::Expr) = begin
@@ -548,12 +572,15 @@ _binding_names!(names, x::Expr) = begin
     x.head in (:tuple, :parameters, :..., :block) && foreach(a -> _binding_names!(names, a), x.args)
     names
 end
-# The Julia method of a function calls it by its name again.
-_plain_callees(x, mod) = x
-_plain_callees(x::GlobalRef, mod) = x.mod === mod && x.name in _SYNTAX_HEADS ? x.name : x
-_plain_callees(x::Expr, mod) = Expr(x.head, Any[_plain_callees(a, mod) for a in x.args]...)
+# The Julia method of a function calls it by its name again, or by the spelling for one's own
+# function under a name of Stan's.
+_plain_callees(x, mod, own) = x
+_plain_callees(x::GlobalRef, mod, own) = x.mod !== mod ? x : x.name in _SYNTAX_HEADS ? x.name :
+    x.name in own || _own_deffun(x.name, mod) !== nothing ? _own_spelling(x.name) : x
+_plain_callees(x::Expr, mod, own) = Expr(x.head, Any[_plain_callees(a, mod, own) for a in x.args]...)
 
-slic_macroexpand(mod::Module, x) = _own_callees(mod, _slic_macroexpand(mod, x))
+# `definitions`: `x` defines functions of the module, which its bodies can call.
+slic_macroexpand(mod::Module, x; definitions=false) = _own_callees(mod, _slic_macroexpand(mod, x), definitions)
 _slic_macroexpand(mod::Module, x) = x
 _slic_macroexpand(mod::Module, x::Expr) = if x.head === :macrocall
     head = x.args[1]

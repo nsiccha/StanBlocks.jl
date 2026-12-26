@@ -1040,8 +1040,11 @@ _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = beg
         parameter = _forward_parameter_reference(x, info)
         parameter === nothing || return parameter
     end
-    _is_builtin_name(x) && return forward!(getproperty(builtin, x); info)
     mod = get_module(info)
+    # A call asks for one's own function once its arguments are known (`forward!`).
+    own = callee ? nothing : _own_deffun(x, mod)
+    own === nothing || return forward!(own; info)
+    _is_builtin_name(x) && return forward!(getproperty(builtin, x); info)
     if isdefined(mod, x)
         Mx = getproperty(mod, x)
         rv = _forward_module_value(Mx, info)
