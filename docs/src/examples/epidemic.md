@@ -105,10 +105,6 @@ the trajectory, including the initial state for the first interval.
 Main.DocsExamples.figure("epidemic")
 ```
 
-```@raw html
-<ScientificFigure src="/figures/epidemic.html" title="epidemic model result" />
-```
-
 The curves refer to different quantities even though both are expressed as
 numbers of people. The blue value is a count at an instant. The orange value
 is a count accumulated during the preceding output interval. Changing the

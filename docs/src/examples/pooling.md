@@ -114,10 +114,6 @@ be compared across schools.
 Main.DocsExamples.figure("pooling")
 ```
 
-```@raw html
-<ScientificFigure src="/figures/pooling.html" title="pooling model result" />
-```
-
 The orange markers represent noisy estimates, while the blue markers represent
 conditional means for latent effects. Their displacement is expected under
 the model and is not evidence that the original estimates were biased. The
