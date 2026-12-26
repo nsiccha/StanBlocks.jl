@@ -474,7 +474,7 @@ backward!(x::StanExpr{<:ForExpr}; info) = begin
     pop!(info, idx)
     # What a likelihood reads and the loop writes depends on how often the loop runs.
     range = head.args[2]
-    if range isa StanExpr && qual(range) == :parameter && any(_inline_loop_writes(body)) do k
+    if range isa StanExpr && qual(range) == :parameter && any(_loop_writes(body)) do k
             k in keys(info) && lqual(info[k]) == :affects_likelihood
         end
         head = remake(head, idx, backward!(range; info))
@@ -715,11 +715,11 @@ _scratch_bound!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) =
 # to its block (forward.jl `_split_locals`), and a loop's head goes with every write in the loop.
 _split_bindings!(bindings, x; info) = begin
     parameter(k) = k in keys(info) && info[k] isa StanExpr && qual(info[k]) == :parameter
-    _visit_split!(Any[x], Set{Symbol}()) do s, targets, after, kind
-        written = Tuple(info[t] for t in targets if parameter(t))
-        reads = (s, written...)
+    _visit_split!(Any[x], _Write[]) do s, targets, after, kind
+        written = Tuple(info[t] for t in targets if _is_inline_local_name(t) && parameter(t))
+        reads, read = (s, written...), _read_entries(s)
         for k in _read_locals(s)
-            k in after && parameter(k) && push!(bindings, (k, type(info[k]), reads))
+            _changes_later(k, read, after) > 0 && parameter(k) && push!(bindings, (k, type(info[k]), reads))
         end
         kind === :statement || foreach(t -> push!(bindings, (expr(t), type(t), kind === :head ? s : reads)), written)
     end
@@ -1177,7 +1177,7 @@ distribution_blocks(x::StanExpr{<:ForExpr}; info) = _qual_blocks(_for_body_qual(
 # condition.
 _while_qual(we::WhileExpr, info) = begin
     cond, body = we.args
-    written = filter!(k -> k in keys(info), _inline_loop_writes(body))
+    written = filter!(k -> k in keys(info), _loop_writes(body))
     isempty(written) && return cond isa StanExpr ? qual(cond) : :data
     foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
 end
@@ -1185,7 +1185,7 @@ distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(e
 # An inlined helper's `if` goes whole to the block of the locals its branches
 # write (forward.jl `_forward_if!`). One that writes none follows its conditions.
 _if_qual(x::IfExpr, info) = begin
-    written = filter!(k -> k in keys(info), _inline_loop_writes(x.args[2:end]))
+    written = filter!(k -> k in keys(info), _loop_writes(x.args[2:end]))
     isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
     q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=:undefined)
     q === :undefined ? :data : q

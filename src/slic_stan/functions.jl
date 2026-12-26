@@ -1470,9 +1470,20 @@ _julia_source_row(::Val, J, value) = value
 _julia_source_row(::Val{:matrix}, J, value::AbstractVector) = _julia_index_matrix_row(J, value)
 _julia_source_row(::Val{:value}, J::_JuliaSpan, value::AbstractVector{<:Real}) = _julia_row(value)
 _julia_source_row(::Val{:value}, J::_JuliaSpan, value::AbstractVector{<:Integer}) = value
-const _JULIA_SOURCE_REFUSED = "an array of more than four dimensions is indexed with fewer indices, " *
-    "and its type is not declared; declare it, or write all indices"
-@noinline _julia_source_refused(x) = throw(ArgumentError(_JULIA_SOURCE_REFUSED))
+# When the number of trailing dimensions is known only at the indexing site,
+# the recorded body and the source provider both write the same explicit slice.
+function _julia_source_place(op, rank, base, args)
+    indices = op === :ref ? args : args[2:end]
+    place = Expr(:ref, base, indices..., fill(:(:), max(rank - length(indices), 0))...)
+    op === :ref && return place
+    # Keep the write a statement for translators. An assignment yields its value,
+    # an update the new entries and a broadcast fill the updated array.
+    result = op === :(=) ? first(args) : op === :.= ? base : place
+    Expr(:block, Expr(op, place, first(args)), result)
+end
+@generated function _julia_source_slice(::Val{op}, base::AbstractArray{T,D}, args...) where {op,T,D}
+    _julia_source_place(op, D, :base, [:(args[$i]) for i in eachindex(args)])
+end
 # What `for v in x` goes through. An array of matrices, or of more dimensions, is one
 # Julia array, which would give its numbers. Stan gives its entries, each read when its
 # round begins. A list made of a row is a vector, as in Stan.
@@ -3858,34 +3869,170 @@ begin
     end
     # The body with names of their own for the variables of separate blocks. Stan has another
     # `A` in each block that declares one, while everything that is known here is kept by
-    # name. That matters for names that are declared with a type somewhere. `seen` are the
-    # names bound so far, and `later` the statements that follow.
+    # name. Only a name declared with a type somewhere can need separating.
     _deffun_julia_apart(body, arguments) = begin
-        typed = setdiff!(_deffun_julia_typed_names!(Set{Symbol}(), body), arguments)
-        isempty(typed) ? body : _deffun_julia_apart(body, (; typed, body), Set{Symbol}(arguments), Any[])
+        typed = Set{Symbol}()
+        nested = Base.IdSet{Expr}()
+        _deffun_julia_scopes!(typed, nested, body)
+        (isempty(nested) || isempty(setdiff!(typed, arguments))) && return body
+        facts = IdDict{Any,Dict{Symbol,_JuliaScopeUse}}()
+        counts = _deffun_julia_scope_uses!(facts, body, typed)
+        whole = (; facts, counts, nested, renamed=Set{Symbol}())
+        _deffun_julia_apart(body, whole, Set{Symbol}(), Dict{Symbol,_JuliaScopeUse}())
+    end
+    # Only paths to inner scopes need a rewrite. In particular, keep a
+    # straight-line body as is, even when it declares a typed variable.
+    _deffun_julia_scopes!(typed, nested, x) = false
+    _deffun_julia_scopes!(typed, nested, x::Expr) = begin
+        Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && push!(typed, x.args[1])
+        found = x.head in (:if, :elseif, :for, :let, :while) || !isnothing(_deffun_julia_closure(x))
+        for a in x.args
+            found |= _deffun_julia_scopes!(typed, nested, a)
+        end
+        found && push!(nested, x)
+        found
+    end
+
+    # A name can be bound somewhere in a statement (important to a closure) without
+    # being assigned on every path before it is read (important to an earlier `if`).
+    struct _JuliaScopeUse
+        count::Int
+        first::Symbol
+        binds::Bool
+    end
+    _deffun_julia_use(uses, name) = get(uses, name, _JuliaScopeUse(0, :none, false))
+    _deffun_julia_then(a, b) = _JuliaScopeUse(a.count + b.count,
+        a.first === :none ? b.first : a.first, a.binds || b.binds)
+    # Summarize the original syntax bottom up. A shared expression has the
+    # same facts at each occurrence, but its later uses depend on its position.
+    _deffun_julia_scope_uses!(facts, x, typed) = get!(facts, x) do
+        uses = Dict{Symbol,_JuliaScopeUse}()
+        x isa Symbol && x in typed && (uses[x] = _JuliaScopeUse(1, :read, false))
+        uses
+    end
+    _deffun_julia_scope_uses!(facts, x::Expr, typed) = begin
+        haskey(facts, x) && return facts[x]
+        uses = Dict{Symbol,_JuliaScopeUse}()
+        if x.head in (:if, :elseif)
+            _deffun_julia_branch_uses!(uses, facts, x, typed)
+            return facts[x] = uses
+        end
+        for a in x.args
+            mergewith!(_deffun_julia_then, uses, _deffun_julia_scope_uses!(facts, a, typed))
+        end
+        facts[x] = uses
+        (isempty(uses) || x.head === :block) && return uses
+        local_scope = x.head in (:for, :while, :let, :generator, :quote, :inert) || !isnothing(_deffun_julia_closure(x))
+        targets = x.head !== :(=) ? () : x.args[1] isa Symbol ? (x.args[1],) :
+            Set(n for n in _deffun_julia_targets(x.args[1]) if n isa Symbol)
+        for (name, u) in uses
+            binds = !local_scope && u.binds
+            use = :read
+            if x.head in (:for, :while)
+                # Even a complete assignment in a loop can be skipped.
+                if !haskey(facts[x.args[1]], name) && _deffun_julia_use(facts[x.args[2]], name).first !== :read
+                    use = :none
+                end
+            elseif Meta.isexpr(x, :(::), 2) && x.args[1] === name
+                binds = true
+                use = :bound
+            elseif name in targets
+                binds = true
+                haskey(facts[x.args[2]], name) || (use = :bound)
+            end
+            uses[name] = _JuliaScopeUse(u.count, use, binds)
+        end
+        uses
+    end
+
+    # Treat a chain of elseif clauses as one list of alternatives. A condition
+    # can read the incoming value. Only a binding in every arm can replace it.
+    _deffun_julia_branch_uses!(uses, facts, x, typed) = begin
+        assigned = Dict{Symbol,Int}()
+        arm(a, condition=false) = begin
+            for (name, u) in _deffun_julia_scope_uses!(facts, a, typed)
+                prev = _deffun_julia_use(uses, name)
+                reads = u.first === :read || (condition && u.first !== :none)
+                !condition && u.first === :bound && (assigned[name] = get(assigned, name, 0) + 1)
+                uses[name] = _JuliaScopeUse(prev.count + u.count, reads ? :read : prev.first, prev.binds || u.binds)
+            end
+        end
+        n = 1  # the final else counts even when it is missing
+        while true
+            arm(x.args[1], true)
+            arm(x.args[2])
+            n += 1
+            length(x.args) == 3 || break
+            x = x.args[3]
+            if !Meta.isexpr(x, :elseif)
+                arm(x)
+                break
+            end
+        end
+        for (name, count) in assigned
+            u = uses[name]
+            count == n && u.first === :none && (uses[name] = _JuliaScopeUse(u.count, :bound, u.binds))
+        end
+    end
+
+    # Scan backwards. Save the next use only where an inner scope needs
+    # lookahead, and only for names in that statement. At the end of a block
+    # the next use comes from the enclosing block.
+    _deffun_julia_later(args, whole, later) = begin
+        after = Dict{Int,Dict{Symbol,_JuliaScopeUse}}()
+        next = Dict{Symbol,_JuliaScopeUse}()
+        for i in reverse(eachindex(args))
+            needed = args[i] in whole.nested
+            needed && (after[i] = Dict{Symbol,_JuliaScopeUse}())
+            for (name, u) in whole.facts[args[i]]
+                tail = get(next, name, _deffun_julia_use(later, name))
+                needed && (after[i][name] = tail)
+                next[name] = _deffun_julia_then(u, tail)
+            end
+        end
+        after
     end
     _deffun_julia_apart(x, whole, seen, later) = x
     _deffun_julia_apart(x::Expr, whole, seen, later) = begin
+        x in whole.nested || return x
         same(a) = _deffun_julia_apart(a, whole, seen, later)
-        # A block of its own. Stan lifts a name out of the branches of an `if` that is read behind it.
-        inside(a, bound=(); lifts=false) = begin
-            outer = union(seen, bound)
-            a = _deffun_julia_apart(a, whole, copy(outer), later)
-            for name in _deffun_julia_block_names!(Set{Symbol}(), a)
-                name in whole.typed && !(name in outer) && _deffun_julia_count(whole.body, name) > _deffun_julia_count(a, name) &&
-                    !(lifts && _deffun_julia_reads_on(later, name)) && (a = _deffun_julia_renamed(a, name, gensym(name)))
+        inside(a, bound=(); lifts=false, captures=false) = begin
+            uses = whole.facts[a]
+            isempty(uses) && return a
+            outer = Set{Symbol}(name for name in keys(uses) if name in seen ||
+                captures && _deffun_julia_use(later, name).binds)
+            union!(outer, bound)
+            block = _deffun_julia_apart(a, whole, copy(outer), later)
+            replacements = Dict{Symbol,Symbol}()
+            # A nested rewrite can remove a binding from this scope.
+            locals = block === a ? (n for (n, u) in uses if u.binds) :
+                _deffun_julia_block_names!(Set{Symbol}(), block)
+            for name in locals
+                haskey(uses, name) && !(name in outer) || continue
+                # A nested block may already have taken some occurrences for itself.
+                uses[name].count < whole.counts[name].count || name in whole.renamed || continue
+                lifts && _deffun_julia_use(later, name).first === :read && continue
+                replacements[name] = gensym(name)
             end
-            a
+            isempty(replacements) ? block : _deffun_julia_renamed(block, replacements, whole.renamed)
         end
         names(specs) = Symbol[n for s in specs for n in _deffun_julia_targets(Meta.isexpr(s, :(=)) ? s.args[1] : s) if n isa Symbol]
         closure = _deffun_julia_closure(x)
         if x.head in (:quote, :inert)
             return x
         elseif x.head === :block
+            after = _deffun_julia_later(x.args, whole, later)
             out = Any[]
             for (i, statement) in enumerate(x.args)
-                push!(out, _deffun_julia_apart(statement, whole, seen, Any[x.args[i+1:end]..., later...]))
-                _deffun_julia_block_names!(seen, out[end])
+                if haskey(after, i)
+                    push!(out, _deffun_julia_apart(statement, whole, seen, after[i]))
+                    _deffun_julia_block_names!(seen, out[end])
+                else
+                    push!(out, statement)
+                    for (name, u) in whole.facts[statement]
+                        u.binds && push!(seen, name)
+                    end
+                end
             end
             return Expr(:block, out...)
         elseif x.head in (:if, :elseif)
@@ -3893,18 +4040,10 @@ begin
         elseif x.head in (:for, :let, :while)
             return Expr(x.head, same(x.args[1]), inside(x.args[2], x.head === :while ? () : names(_block_statements(x.args[1]))))
         elseif !isnothing(closure) && !(x.args[1] isa Symbol && x.head === :(=))
-            # A name that is bound later is the same variable in a closure.
-            bound = foldl(_deffun_julia_block_names!, later; init=Set{Symbol}())
-            foreach(p -> union!(bound, _deffun_julia_parameter_names(p)), closure[2])
-            return Expr(x.head, x.args[1], inside(x.args[2], bound))
+            bound = Symbol[n for p in closure[2] for n in _deffun_julia_parameter_names(p)]
+            return Expr(x.head, x.args[1], inside(x.args[2], bound; captures=true))
         end
         Expr(x.head, map(same, x.args)...)
-    end
-    _deffun_julia_typed_names!(out, x) = out
-    _deffun_julia_typed_names!(out, x::Expr) = begin
-        Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && push!(out, x.args[1])
-        foreach(a -> _deffun_julia_typed_names!(out, a), x.args)
-        out
     end
     # The names a block binds itself, and not in a loop or a closure.
     _deffun_julia_block_names!(out, x) = out
@@ -3915,49 +4054,55 @@ begin
             foreach(a -> _deffun_julia_block_names!(out, a), x.args)
         out
     end
-    _deffun_julia_count(x, name) = Int(x === name)
-    _deffun_julia_count(x::Expr, name) = sum(a -> _deffun_julia_count(a, name), x.args; init=0)
-    # Whether statements read the value that `name` has before them.
-    _deffun_julia_reads_on(statements, name) = _deffun_julia_first_use(Expr(:block, statements...), name) === :read
-    # What `x` does with `name` first: `:read`, `:bound` where it gives it a value in any
-    # case, or `:none`.
-    _deffun_julia_first_use(x, name) = x === name ? :read : :none
-    _deffun_julia_first_use(x::Expr, name) = begin
-        _deffun_julia_count(x, name) == 0 && return :none
-        use(a) = _deffun_julia_first_use(a, name)
-        if x.head === :block
-            i = findfirst(a -> use(a) !== :none, x.args)
-            return isnothing(i) ? :none : use(x.args[i])
-        elseif x.head in (:if, :elseif)
-            use(x.args[1]) === :none || return :read
-            uses = map(use, x.args[2:end])
-            return :read in uses ? :read : length(uses) == 2 && all(==(:bound), uses) ? :bound : :none
-        elseif x.head in (:for, :while)
-            return _deffun_julia_count(x.args[1], name) > 0 || use(x.args[2]) === :read ? :read : :none
-        elseif Meta.isexpr(x, :(::), 2)
-            return x.args[1] === name ? :bound : :read
-        end
-        x.head === :(=) && _deffun_julia_count(x.args[2], name) == 0 && name in _deffun_julia_targets(x.args[1]) ? :bound : :read
+    # Rename all of a block's locals together. A loop or function shadows only
+    # the names it binds. Its other references still see the enclosing block.
+    _deffun_julia_renamed(x, names, changed) = x
+    _deffun_julia_renamed(x::Symbol, names, changed) = begin
+        haskey(names, x) || return x
+        push!(changed, x)
+        names[x]
     end
-    # `x` with `new` for `name`, except where a loop or a function binds that name anew.
-    _deffun_julia_renamed(x, name, new) = x === name ? new : x
-    _deffun_julia_renamed(x::Expr, name, new) = begin
-        same(a) = _deffun_julia_renamed(a, name, new)
-        binds(specs) = any(s -> name in _deffun_julia_targets(Meta.isexpr(s, :(=)) ? s.args[1] : s), specs)
+    _deffun_julia_renamed(x::Expr, names, changed) = begin
+        same(a) = _deffun_julia_renamed(a, names, changed)
         value(s) = Meta.isexpr(s, :(=)) ? Expr(:(=), s.args[1], same(s.args[2])) : s
+        shadow(f, bound) = begin
+            hidden = Pair{Symbol,Symbol}[]
+            for n in bound
+                haskey(names, n) && push!(hidden, n => pop!(names, n))
+            end
+            result = f()
+            foreach(p -> (names[p.first] = p.second), hidden)
+            result
+        end
+        target(s) = Meta.isexpr(s, :(=)) ? s.args[1] : s
+        targets(specs) = (n for s in specs for n in _deffun_julia_targets(target(s)))
+        spec(s) = begin
+            lhs = shadow(() -> same(target(s)), _deffun_julia_targets(target(s)))
+            Meta.isexpr(s, :(=)) ? Expr(:(=), lhs, same(s.args[2])) : lhs
+        end
         closure = _deffun_julia_closure(x)
-        if x.head in (:quote, :inert) || !isnothing(closure) && any(p -> name in _deffun_julia_parameter_names(p), closure[2])
+        if x.head in (:quote, :inert) || isempty(names)
             return x
-        elseif x.head in (:for, :let) && binds(_block_statements(x.args[1]))
-            header = map(value, _block_statements(x.args[1]))
-            return Expr(x.head, length(header) == 1 ? only(header) : Expr(:block, header...), x.args[2])
-        elseif x.head === :generator && binds(mapreduce(a -> Meta.isexpr(a, :filter) ? a.args[2:end] : Any[a], vcat, x.args[2:end]; init=Any[]))
-            return Expr(:generator, x.args[1], map(a -> Meta.isexpr(a, :filter) ? Expr(:filter, a.args[1], map(value, a.args[2:end])...) : value(a),
-                x.args[2:end])...)
+        elseif !isnothing(closure)
+            return shadow((n for p in closure[2] for n in _deffun_julia_parameter_names(p))) do
+                Expr(x.head, map(same, x.args)...)
+            end
+        elseif x.head in (:for, :let)
+            specs = _block_statements(x.args[1])
+            header = map(spec, specs)
+            body = shadow(() -> same(x.args[2]), targets(specs))
+            return Expr(x.head, length(header) == 1 ? only(header) : Expr(:block, header...), body)
+        elseif x.head === :generator
+            iterspecs(a) = Meta.isexpr(a, :filter) ? a.args[2:end] : (a,)
+            bounds = targets(s for a in x.args[2:end] for s in iterspecs(a))
+            iter(a) = Meta.isexpr(a, :filter) ?
+                Expr(:filter, shadow(() -> same(a.args[1]), bounds), map(spec, a.args[2:end])...) : spec(a)
+            return Expr(:generator, shadow(() -> same(x.args[1]), bounds), map(iter, x.args[2:end])...)
         elseif x.head === :kw
             return Expr(:kw, x.args[1], same(x.args[2]))
         elseif x.head === :parameters
-            return Expr(:parameters, map(a -> a === name ? Expr(:kw, name, new) : same(a), x.args)...)
+            # In `(; a)` the label keeps the original occurrence of a.
+            return Expr(:parameters, map(a -> a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : same(a), x.args)...)
         elseif x.head === :tuple
             # `(a = 1, b = 2)` names fields.
             return Expr(:tuple, map(a -> Meta.isexpr(a, :(=)) ? value(a) : same(a), x.args)...)
@@ -4005,8 +4150,8 @@ begin
     # array of vectors is `out[2]`. `names.ranks` maps the names whose number of dimensions
     # is known (`_deffun_julia_source_ranks`): their places get the missing `:`. For any
     # other base the type decides, which ReactiveKernels knows while it translates. So
-    # each form stays a written index, with its `end` and its range, and only the one
-    # that applies is translated.
+    # only the form that applies is translated. Where several dimensions are
+    # missing, `_julia_source_slice` writes the index once its rank is known.
     # With `names.rows` it also holds Stan's row vectors as rows, as the Julia method does
     # (`_julia_row`). Those the body declares (`names.row_vectors`) are stored as plain
     # vectors, which an indexed write needs, and are rows wherever they are used.
@@ -4027,7 +4172,7 @@ begin
         entries(a) = names.rows ? _deffun_julia_source_call(:_julia_row_entries, a) : a
         place(a) = Meta.isexpr(a, :ref) && length(a.args) >= 2 && _deffun_julia_plain_args(a.args[2:end]) &&
             _deffun_julia_value_base(a.args[1], names)
-        whole(base, indices, n) = Expr(:ref, base, indices..., fill(:(:), max(n - length(indices), 0))...)
+        whole(base, indices, n) = _julia_source_place(:ref, n, base, indices)
         known(a) = get(names.ranks, a.args[1], 0) >= length(a.args) - 1
         unknown(a) = place(a) && !known(a)
         # An argument without a type that this takes for a matrix, from `least` dimensions on.
@@ -4040,7 +4185,15 @@ begin
         select(use, base, indices, kind) = begin
             n = length(indices)
             form(rank) = use(whole(base, indices, rank), kind)
-            n > 3 && return form(n)
+            # With no missing dimension or just one, the result can be a row.
+            # With more, leave the number of colons to the type of this particular base.
+            outer = _deffun_julia_outer_indices(Expr(:ref, base, indices...), names; linear=false)
+            rhs = x.head === :ref ? () : (startswith(string(x.head), '.') ? recur(x.args[2]) : stored(flat(x.args[2])),)
+            many = _deffun_julia_source_call(:_julia_source_slice, :($Val{$(QuoteNode(x.head))}()), base, rhs..., outer...)
+            arrays = _deffun_julia_source_cases(base, form(n),
+                (AbstractArray{<:Any,d} => form(d) for d in max(3, n):n+1)..., AbstractArray => many)
+            # The special vector and matrix cases below take at most three indices.
+            n > 3 && return arrays
             # More indices than the array has go on into its entries, and an array of
             # matrices has their rows.
             entry(k, m) = use(Expr(:ref, whole(base, indices[1:k], k), indices[k+1:end]..., fill(:(:), m - n + k)...),
@@ -4050,10 +4203,7 @@ begin
             vectors = n == 1 ? (AbstractVector => form(1),) :
                 n == 2 ? (AbstractVector{<:AbstractMatrix} => entry(1, 2), AbstractVector{<:AbstractArray} => entry(1, 1),
                     AbstractVector => form(2)) : (AbstractVector => entry(1, 2),)
-            _deffun_julia_source_cases(base, form(n), vectors...,
-                AbstractMatrix => n == 3 ? entry(2, 1) : row(2),
-                AbstractArray{<:Any,3} => form(3), AbstractArray{<:Any,4} => form(4),
-                AbstractArray => _deffun_julia_source_call(:_julia_source_refused, base))
+            _deffun_julia_source_cases(base, arrays, vectors..., AbstractMatrix => n == 3 ? entry(2, 1) : row(2))
         end
         # The names a `let`, a loop, a comprehension or a closure binds are others inside it.
         inside(a, bound, closure=false) = begin
@@ -4826,9 +4976,9 @@ begin
         i.head in (:vect, :comprehension) ? :several :
         i.head === :call && i.args[1] in (:+, :-, :*, :÷, :%, :min, :max, :div, :rem, :mod) ? :one : nothing
     # The indices of `form` as they are outside of its brackets, where `end` has no meaning.
-    _deffun_julia_outer_indices(form, names) = begin
-        base, n = form.args[1], length(form.args) - 1
-        outer(i, d) = i === :end ? (n == 1 ? :($(Base.length)($base)) : :($(Base.size)($base, $d))) : i === :begin ? 1 :
+    _deffun_julia_outer_indices(form, names; linear=length(form.args) == 2) = begin
+        base = form.args[1]
+        outer(i, d) = i === :end ? (linear ? :($(Base.length)($base)) : :($(Base.size)($base, $d))) : i === :begin ? 1 :
             i isa Expr && i.head !== :ref ? Expr(i.head, map(a -> outer(a, d), i.args)...) : i
         Any[i === :(:) ? :($(Base.Colon)()) : outer(i, d) for (d, i) in enumerate(form.args[2:end])]
     end
@@ -5938,7 +6088,8 @@ begin
         read, found = _syntax_names(value), OrderedDict{Symbol,Expr}()
         for (name, item) in zip(names[1:i-1], mapped), (k, dim) in enumerate(item[4])
             dim isa Symbol && dim in read && !(dim in names) && dim !== :_ && !(name in (nothing, :_)) || continue
-            get!(found, dim, :($dim = $Base.size($stan._julia_row_entries($name), $k)))
+            entries = length(item[4]) == 1 ? :($stan._julia_row_entries($name)) : name
+            get!(found, dim, :($dim = $Base.size($entries, $k)))
         end
         found
     end
@@ -6533,7 +6684,10 @@ begin
                 if is_argument
                     fun_size_alias_names[Symbol(access)] = dim_name
                     size = _stan_identifier(dim_name)
-                    push!(fun_checks, string("if (", access, " != ", size, ") reject(\"", f, ": dim mismatch — `", arg_name,
+                    # `dims` of an array without entries ends there, and Stan has no other size to compare.
+                    ct, nd = center_type(actuals[arg_index]), stan_ndim(actuals[arg_index])
+                    holds = join((string(_container_size_access(_stan_identifier(arg_name), ct, nd, j), " > 0 && ") for j in 1:min(i - 1, _array_ndim(ct, nd))))
+                    push!(fun_checks, string("if (", holds, access, " != ", size, ") reject(\"", f, ": dim mismatch — `", arg_name,
                         "` dim ", i, " (= \", ", access, ", \") does not match the argument `", dim_name, "` (= \", ", size, ", \").\");"))
                     continue
                 end
@@ -7422,6 +7576,8 @@ end
 # dimension, or a sized token's tuple field. Stan has no 1-element tuple type, so a
 # 1-dim token is passed as a plain `int`. `@deffun` binds its signature sizes to
 # the same text, which is how a size inferred here is recognised as that binding.
+# The dimensions of an array type that are those of the array itself, not of its vectors or matrices.
+_array_ndim(ct, nd) = nd - (ct <: types.matrix ? 2 : ct <: Union{types.vector,types.row_vector} ? 1 : 0)
 _container_size_access(name, ct, nd, i) = string("dims(", name, ")[", stan_dim_index(ct, nd, i), "]")
 _token_size_access(name, nd, i) = nd == 1 ? string(name) : string(name, ".", i)
 anon_expr(key, x::StanExpr) = StanExpr(key, StanType(center_type(x), ([

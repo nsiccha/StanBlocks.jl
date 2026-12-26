@@ -51,7 +51,8 @@ function held_source(f, argument_types)
         types[1] <: Function && isdefined(types[1], :instance) ? types[1].instance : nothing
     kind = callee isa Function ? StanBlocks._julia_held_kind(callee, types[(called ? 3 : 2):end]) : :plain
     # `types[1]` is `Val{name}` and `types[2]` has the module of the call. The kind says whether
-    # the result is a row, so nothing of `jcall` is needed.
+    # the result is a row, so nothing of `jcall` is needed. That one hands its arguments on as a
+    # tuple, for which ReactiveKernels has no C++ where it holds an array.
     recorded && callee isa Function &&
         (call = Expr(:call, GlobalRef(types[2].parameters[1], owned ? only(only(types[1].parameters).parameters) : only(types[1].parameters)), names[3:end]...))
     # A method that Julia's dispatch would not take is called by its source.
@@ -91,11 +92,25 @@ row_sized(x::Expr, rows) = begin
     Expr(x.head, args...)
 end
 
+# The array can be a local or the result of a call. Its type is available here,
+# even when the enclosing function has no declared array argument.
+function slice_source(argument_types)
+    op, base = argument_types.parameters[1:2]
+    applicable(ndims, base) || throw(ArgumentError("indexing an array of unknown rank requires a declared number of dimensions"))
+    names = Tuple(Symbol(:argument_, i) for i in 3:length(argument_types.parameters))
+    # A colon must be written in the brackets, not passed as a callable index.
+    args = [T === Colon ? :(:) : name for (name, T) in zip(names, argument_types.parameters[3:end])]
+    body = StanBlocks._julia_source_place(only(op.parameters), ndims(base), :base, args)
+    TraceableSource((:op, :base, names...), body, StanBlocks)
+end
+
 function deffun_source(f, argument_types::Type{<:Tuple})
     StanBlocks._with_slic_read() do
         hasmethod(f, argument_types) || return nothing
         if f === StanBlocks._deffun_julia_alloc || f === StanBlocks._deffun_julia_alloc_type
             return allocation_source(f, argument_types)
+        elseif f === StanBlocks._julia_source_slice
+            return slice_source(argument_types)
         elseif f in HELD_CALLS
             return held_source(f, argument_types)
         end
