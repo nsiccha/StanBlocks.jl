@@ -18,6 +18,38 @@
        _syncScrollFrame). The ring stays inside the frame, where a clipping
        ancestor cannot cut it off, and follows the text colour in both themes. */
     .aov-plot-area:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    /* So is a plot with a readout, whose arrow keys step through the x values
+       (the runtime's _readoutKey). */
+    [data-aov-readout]:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    /* A plot or data table that scrolls sideways in its frame fades out at
+       each edge it continues past (`data-aov-continues`, kept current by the
+       runtime's _syncFrameEdges as the reader scrolls). A touch screen or an
+       overlay scrollbar draws no scrollbar until the reader scrolls, so a cut
+       figure would otherwise look complete. A mask needs no colour, so it
+       reads on any page background. The focused frame drops it, so its focus
+       ring stays whole; a printout shows everything. */
+    :is(.aov-plot-area, .aov-table-frame)[data-aov-continues="right"] {
+        -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+    }
+    :is(.aov-plot-area, .aov-table-frame)[data-aov-continues="left"] {
+        -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+    }
+    :is(.aov-plot-area, .aov-table-frame)[data-aov-continues="left right"] {
+        -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+    }
+    /* The mask changes nothing outside the frame: paint containment keeps
+       Chromium from moving a translucent element after a masked frame (a
+       caption at `opacity: .85`) into a layer of its own, where its text
+       loses subpixel smoothing. The frame already clips what it holds, so
+       this clips nothing new; a table frame keeps its inline-size
+       containment, and a printout drops both with the mask. */
+    .aov-plot-area[data-aov-continues] { contain: paint; }
+    .aov-table-frame[data-aov-continues] { contain: inline-size paint; }
+    :is(.aov-plot-area, .aov-table-frame)[data-aov-continues]:focus-visible { -webkit-mask-image: none; mask-image: none; }
+    @media print { :is(.aov-plot-area, .aov-table-frame)[data-aov-continues] { -webkit-mask-image: none; mask-image: none; contain: none; } }
     /* cell_charts: a table cell's total and its small chart stay on one line.
        The total sits in a slot as wide as its column's widest total (set by
        the runtime, `_cellAlign`), right-aligned with equal-width digits, so
@@ -145,6 +177,34 @@
         background-color: color-mix(in srgb, currentColor 12%, transparent);
     }
     .aov-download-menu > button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    /* A finger needs a larger target than a mouse. Where the primary pointer
+       is coarse (a phone or a tablet, in its mobile or its desktop view),
+       every control AoV adds to a figure is at least 44 px high, the size
+       Apple's guidelines and WCAG 2.5.5 name: the Ribbons | Intervals and
+       "Show intervals" switches, the frame player's ▶ and slider (its track
+       keeps its look; the slider's height is where a finger lands), the rows
+       of a caption's download menu, a map's reset button, a data table's
+       pager and the "Show data" bar under the figure. That bar is a flex box,
+       so its chevron and label stay centred in the taller bar: the page's
+       disclosure look (HTMXObjects pads it .6rem around a 24 px line, 43.2 px)
+       is otherwise kept. The text a tap opens (Vega's tooltip) is set at
+       14 px, its title at 16 px, beside the 11 px and 13 px a mouse gets. A
+       mouse keeps the compact look. The caption row's own buttons
+       ("⬇ Export ▾") take HTMXObjects' caption look and size. */
+    @media (pointer: coarse) {
+        div.aov-ribbon-view[role="group"] > button,
+        div.aov-intervals > button,
+        button.aov-frame-play,
+        .aov-download-menu > button,
+        button.aov-zoom-reset,
+        .aov-table-pager > button,
+        details.aov-data-preview > summary { min-height: 44px; }
+        details.aov-data-preview > summary { display: flex; align-items: center; }
+        button.aov-frame-play { min-width: 44px; }
+        input.aov-frame-slider { height: 44px; }
+        #vg-tooltip-element { font-size: 14px; }
+        #vg-tooltip-element h2 { font-size: 16px; }
+    }
     .aov-grid-page { width: 100vw; padding: 0.5rem; font-size: 0.5em; }
     /* Dense compact grid (16 cols) and gallery static grid (4 cols).
        Both compose with upstream `.htmxo-grid`, supplying only the
@@ -206,6 +266,9 @@
        button state. */
     .aov-data-preview[data-mode="pretty"] > [data-view="raw"] { display: none; }
     .aov-data-preview[data-mode="raw"]    > [data-view="pretty"] { display: none; }
+    /* A captioned figure with nothing to draw (`with_plot_caption(nothing, …)`):
+       its note stands where the plot would, in the page's muted text colour. */
+    .aov-no-data { margin: 0.75rem 0; color: var(--pico-muted-color, inherit); }
     /* A data table's frame (the runtime's `_frameTables`). A table wider than
        its place scrolls here, and the page keeps its width. The overflow alone
        would still widen a grid or flex column around the figure, whose minimum
