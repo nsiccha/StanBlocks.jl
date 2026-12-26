@@ -186,6 +186,8 @@ end
 _closure_stan_expr(record) = StanExpr(record, StanType(
     types.closure; value=record, qual=maximum(qual, values(record.captures); init=:data)
 ))
+# A closure reads the variables that it captures (`_split_model`).
+_read_entries!(acc, x::StanExpr2{<:types.closure}) = _read_entries!(acc, Tuple(values(type(x).info.value.captures)))
 
 # A call whose head is a closure StanExpr: pull the record off the head's
 # StanType and feed `expand_inline!` directly. Same machinery as

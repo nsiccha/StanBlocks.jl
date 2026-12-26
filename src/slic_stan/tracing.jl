@@ -247,7 +247,7 @@ _stan_model(x::SlicModel; info, raised=Dict{Symbol,Tuple{Symbol,Bool}}(), pinned
         foreach(n -> n in keys(info) && backward!(info[n]; info), pinned)
         lowered = backward!(traced; info)
         # A variable that has to go to another block than its values ask for: once more, with that known.
-        split = _split_model(lowered, pinned; info)
+        split = _split_model(lowered; info)
         if !(isempty(split.raised) && isempty(split.pinned))
             known = split.pinned ⊆ pinned && all(((n, to),) -> get(raised, n, nothing) == to, split.raised)
             known && error("Stan code can't compute ", join(("`" * _plain_local(n) * "`" for n in sort!(collect(union(keys(split.raised), split.pinned)))), ", "),

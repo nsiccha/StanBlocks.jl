@@ -13,7 +13,7 @@ breaking digit).
   `for i in 1:n` with a count `n` that depends on a parameter. stanc refused both.
   - The same holds for an array of the model that such a function writes into. In
     `e = w[1] * z; w[1] = w[1] + d; e`, `e` read the new `w[1]`, also where another call writes it.
-    `w[1] += d` works on such an array.
+    `w[1] += d` works on such an array, and so does `n += 1; w[n] = d` with a count `n`.
   - Some of these functions need a value in two blocks of the Stan program at once, for example one
     that data and a held-out observation both read. Such a function stops with a message that names
     the variable. The same goes for a distribution that reads an array before its last change:

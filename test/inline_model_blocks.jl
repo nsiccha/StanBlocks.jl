@@ -42,7 +42,9 @@ model block, together with all that it reads and all that a loop does `n` times.
     end
     # The entries of an array have no plain Julia version, since `a` is declared for Stan only.
     @deffun @inline im_entries(u, z) = begin a::vector[2, 3]; a[1] = u; a[2] = 2.0 * u; t = 0.0; for i in 1:2; t += a[1][1]; a[1] = a[2]; end; t += z; t end
+    @deffun @inline im_array(w, d, z) = begin w[1] = d; e = w[1] * z; w[1] = w[1] + d; e end
     const INNER = @slic begin return im_split(f, q) end
+    const INNER_ARRAY = @slic begin w::vector[1]; e = im_array(w, f, q); return e end
     const D, U, Z = 0.5, [2.0, 2.0, 3.0], 1.0
     const CASES = (;
         split = 2.5, order = 3.5, nested = 4.0, inner_call = 6.5, through_local = 4.0, updated_local = 18.0, closure = 3.5, copy = 2.5,
@@ -82,9 +84,11 @@ end
     import StanBlocks.stan: instantiate, stan_model
     import BridgeStan
     I = InlineModelBlocks
-    model = Core.eval(I, :(@slic (; d = $(I.D), y = 0.2) begin m ~ normal(0.0, 1.0); v ~ INNER(; f = d, q = m); y ~ normal(v, 1.0) end))
-    p = Base.invokelatest(() -> instantiate(stan_model(model)))
-    @test BridgeStan.log_density(p.model, [I.Z]; propto=true) ≈ -0.5 - 0.5 * (0.2 - 2.5)^2
+    @testset "$inner" for (inner, value) in ((:INNER, 2.5), (:INNER_ARRAY, 0.5))
+        model = Core.eval(I, :(@slic (; d = $(I.D), y = 0.2) begin m ~ normal(0.0, 1.0); v ~ $inner(; f = d, q = m); y ~ normal(v, 1.0) end))
+        p = Base.invokelatest(() -> instantiate(stan_model(model)))
+        @test BridgeStan.log_density(p.model, [I.Z]; propto=true) ≈ -0.5 - 0.5 * (0.2 - value)^2
+    end
 end
 
 @testitem "slic: a count from data alone stays an integer of transformed data" tags=[:slic, :deffun, :stanc] setup=[StanBlocksTestSetup] begin
@@ -122,6 +126,11 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_branch!(w, z) = begin e = sum(w); if z > 0.5; w[1] = 7.0; end; e + 10.0 * sum(w) end
         @inline ia_two!(w, v, z) = begin s = 1.0 * z; v[1] = s; s = s + z; w[1] = s; w end
         @inline ia_two_loop!(w, v, d, z) = begin s = 1.0 * d; for i in 1:2; v[i] = s; s += z; w[i] = s; end; w end
+        # Each round overwrites an entry that has a value.
+        @inline ia_refill!(w, d, z) = begin t = 0.0; for i in 1:2; w[i] = 5.0 * d * i; t += sum(w) * z; end; t end
+        @inline ia_counter!(w, d, z) = begin t = 0.0; n = 0; for i in 1:2; n += 1; w[n] = 5.0 * d * i; t += w[n] * z; end; t end
+        ia_apply(f, x::real)::real = begin f(x) end
+        @inline ia_caught(d, z) = begin s = 1.0 * d; r = ia_apply(x -> x * s, z); s = s + d; r + s end
         @inline ia_late(d, z) = begin w::vector[2]; ia_start!(w, d); ia_read!(w, d, z) end
         @inline ia_size(d, z) = begin w::vector[2]; ia_start!(w, d); t = rep_vector(z, length(w)); w[1] = 0.0; dot_product(t, w) end
         @inline ia_held!(v, h, z) = begin s = 1.0 * z; v[1] = s * h; s = s + z; s end
@@ -139,6 +148,11 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         two = (:(ia_start!(v, d); ia_start!(w, d); ia_two!(w, v, m)), :(w[1]), (; v=[1.0, 1.0], w=[2.0, 1.0])),
         two_loop = (:(ia_two_loop!(w, v, d, m)), :(sum(w)), (; v=[0.5, 1.5], w=[1.5, 2.5])),
         two_unread = (:(ia_two_loop!(w, v, d, m)), :m, (; v=[0.5, 1.5], w=[1.5, 2.5])),
+        refill = (:(ia_start!(w, d); a = ia_refill!(w, d, m)), :a, (; a=[11.0], w=[2.5, 5.0])),
+        counter = (:(a = ia_counter!(w, d, m)), :a, (; a=[7.5], w=[2.5, 5.0])),
+        counter_again = (:(ia_start!(w, d); a = ia_counter!(w, d, m)), :(a + w[1]), (; a=[7.5], w=[2.5, 5.0])),
+        caught = (:(a = ia_caught(d, m)), :a, (; a=[1.5])),
+        caught_entry = (:(ia_start!(w, d); a = ia_apply(x -> x * w[1], m); ia_set!(w, 9.0 * d)), :a, (; a=[0.5], w=[4.5, 1.0])),
         late = (:(a = ia_late(d, m)), :a, (; a=[0.5])),
         size = (:(a = ia_size(d, m)), :a, (; a=[1.0])),
     )
@@ -172,7 +186,8 @@ end
         # Stan code gives no values of transformed data.
         @test isempty(found) || found ≈ values
     end
-    read = (; fill = 1.5, loop = 2.0, read = 0.5, read_loop = 1.5, sum = 2.5, branch = 81.5, two = 2.0, two_loop = 4.0, two_unread = 1.0, late = 0.5, size = 1.0)
+    read = (; fill = 1.5, loop = 2.0, read = 0.5, read_loop = 1.5, sum = 2.5, branch = 81.5, two = 2.0, two_loop = 4.0, two_unread = 1.0,
+        refill = 11.0, counter = 7.5, counter_again = 10.0, caught = 1.5, caught_entry = 0.5, late = 0.5, size = 1.0)
     @test density ≈ -0.5 - 0.5 * sum(v -> (0.2 - v)^2, values(read))
 end
 
@@ -185,7 +200,24 @@ end
     # A likelihood comes after all changes of `w`.
     @test_throws "`w` changes after `y ~ …` has read it" A.code(
         (; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(sum(w), 1.0)), :(ia_set!(w, m)))
+    @test_throws "`w` changes after `y ~ …` has read it" A.code(
+        (; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(sum(w[1:2]), 1.0)), :(ia_set!(w, m)))
     # Another entry is no change of what it read.
     @test occursin("y ~ normal(", A.code((; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(w[2], 1.0)), :(ia_set!(w, m))))
     @test_throws "`n` is in the size of `w`" A.code((; y = 0.2), :(a = ia_sized(m)), :(y ~ normal(a, 1.0)))
+end
+
+@testitem "slic: what changes no value stays in its block" tags=[:slic, :deffun, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    block(code, name, next) = split(split(code, "\n$name {")[2], "\n$next {")[1]
+    # Each entry of a scan gets one value, also where a round reads the one before it.
+    scan = A.code((; u = [2.0, 2.0, 3.0], y = [0.1, 0.3, 0.2]), :(@scan begin
+        x[1] = u[1]; e[1] = m
+        for t in 2:3; e[t] = 0.5 * e[t-1] + x[t-1] * m; x[t] = 0.5 * x[t-1] + u[t]; end
+    end), :(y ~ normal(e + x, 1.0)))
+    @test occursin("] x;", block(scan, "transformed data", "parameters"))
+    # A draw that no likelihood reads is made in generated quantities, with the value that it goes into.
+    draw = A.code((; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(q ~ normal(0.0, 1.0)), :(e = ia_read!(w, d, q)), :(y ~ normal(m, 1.0)))
+    @test !occursin("real q", block(draw, "parameters", "model"))
+    @test occursin("real q = normal_rng(", last(split(draw, "\ngenerated quantities {")))
 end
