@@ -131,6 +131,16 @@ emitted `while(true)`, and `continue` threw while printing.
             end
             acc * b
         end)),
+        # The loop goes through a value that its body assigns.
+        h_for_source = (b -> 3b, 3.0, :(h_for_source(x::vector[n], b::real)::real = begin
+            v = x .* b
+            acc = 0.0
+            for e in v
+                v = 2.0 .* v
+                acc += e
+            end
+            acc
+        end)),
         # A fresh binding in the body and a loop-carried pair.
         h_while_carried = (b -> 4b, 4.0, :(h_while_carried(x::vector[n], b::real)::real = begin
             s = 0.0

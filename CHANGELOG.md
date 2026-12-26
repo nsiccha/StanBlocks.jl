@@ -4,6 +4,34 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.142
+
+- **`break` in a loop with several variables leaves the whole loop in Stan code too**, as in
+  Julia. In `for j in 1:2, i in 1:3 … break … end` it left only the loop over `i`: 9 instead of 3
+  in one example, without a message. If the body also wrote into the array that such a loop
+  goes through, the Julia method did the same. **Check functions with such a `break`: their
+  value can change.** Loops written inside each other stay as they are.
+- **Each round of such a loop starts with new values of its variables**, also where the body
+  assigns one, as in `for e in x, i in 1:2; …; e = 0.0; end`. Stan kept the assigned value for the
+  rest of the inner loop, or stanc refused the code.
+- **What a loop goes through is evaluated once in Stan code**, as in Julia, where the body changes
+  it: `for e in v; v = 2.0 * v; … end`, `for e in f(y); y[1] = 9.0; … end` or
+  `for i in 1:n; n = 1; … end`. It was evaluated again in every round: 21 instead of 7 in one
+  example, without a message.
+  A write by index into the array itself is still seen by later rounds, as in Julia, also in a
+  loop over the entry `a[1]` of an array of vectors. Every other expression gives a value in
+  both versions: in `for e in to_vector(v); v[2] = 9.0; … end`, and over `v'` or `a[1:2]`, the
+  Julia method no longer sees such a write.
+- **A loop or comprehension that goes through a random draw draws once.** In
+  `[e - e for e in f_rng(x)]`, Stan code drew again each time that `e` was read.
+- **`f.(r)` and `jbroadcasted(f, r, …)` go through all entries of a row vector in Stan code.**
+  With a function of your own, they took the first entry only: 9 instead of 24 in one example,
+  without a message. Built-in functions such as `exp.(r)` were right.
+- **A call that leaves out a default takes the method that Julia takes.** With
+  `f(a::row_vector[n])` beside `f(a::any_vector[n], b = 2.0)`, Stan code always took the method
+  with the default, without a message. Now the more special method counts, and of two methods
+  with the same arguments the later one. **Check functions that have such a pair.**
+
 ## v0.2.141
 
 - **The default of an argument no longer reads the variables of the caller in Stan code.** With

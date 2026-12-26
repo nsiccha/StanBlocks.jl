@@ -222,8 +222,27 @@ end
 # "Head-first dispatch tables" in functions.jl).
 inline_body(::Any) = nothing
 function inline_body_by_head end
-inline_body(x::CanonicalExpr) = inline_body_by_head(getfield(x, :head), x)
+inline_body(x::CanonicalExpr) = begin
+    meta = inline_body_by_head(getfield(x, :head), x)
+    isnothing(meta) || _ordinary_method_wins(x) ? nothing : meta
+end
 inline_body_by_head(_, x::CanonicalExpr) = nothing
+# A call that leaves out a default is a method of its own in Julia, `f(a)` beside
+# `f(a, b = 2.0)`, and it is kept in the table above. An ordinary method `f(a)` is kept in
+# another one, so Julia's choice between the two is made here: the more special signature
+# wins, and of two equal ones the later definition (todo 1ghkck3). Only a method with
+# keywords takes a call that gives one.
+_ordinary_method_wins(x::CanonicalExpr) = begin
+    isempty(x.kwargs) || return false
+    h = getfield(x, :head)
+    signature(m) = (s = Base.unwrap_unionall(m.sig); Base.rewrap_unionall(Tuple{s.parameters[2],s.parameters[3]}, m.sig))
+    table(f, rest...) = hasmethod(f, Tuple{typeof(h),typeof(x),rest...}) ? which(f, Tuple{typeof(h),typeof(x),rest...}) : nothing
+    ordinary, inlined = table(_tracetype_by_head, Nothing), table(inline_body_by_head)
+    (isnothing(ordinary) || isnothing(inlined)) && return false
+    Base.unwrap_unionall(ordinary.sig).parameters[2] === Any && return false
+    a, b = signature(ordinary), signature(inlined)
+    a == b ? ordinary.primary_world > inlined.primary_world : Base.morespecific(a, b)
+end
 expand_inline_or_trace(x::CanonicalExpr; info) = begin
     meta = inline_body(x)
     isnothing(meta) || return expand_inline!(x, meta; info)
@@ -563,6 +582,32 @@ _bind_draw(name, value, x; info) = begin
     _emit!(pending, :($own = $value); info)
     forward!(own; info)
 end
+# What a loop or a comprehension goes through is read in every round, so a draw there would be
+# another one each time. Julia draws once, before the first round.
+_one_draw(source; info) = _draws_random(source) ? _hold_source(source; info) : source
+_one_draw(range::StanExpr{<:CanonicalExpr{Colon}}; info) = _draws_random(range) ?
+    _trace_stan_expr(remake(expr(range), map(a -> _one_draw(a; info), expr(range).args)...), info) : range
+_hold_source(source; info) = begin
+    pending = _get_inline_pending(info)
+    pending === nothing && return source
+    own = _inline_local_name(:source, _next_inline_id(info))
+    _emit!(pending, :($own = $source); info)
+    forward!(own; info)
+end
+# What a loop goes through, where its body changes a variable that `x` reads (functions.jl
+# `_held_sources`). The entry `a[i]` of an array of vectors is the array's own, so a write into
+# `a` is seen in later rounds, as for `a` itself. Everything else is a value, and so is `x`
+# where it is a call or the body assigns the variable (`assigned`).
+_loop_source(x, assigned) = x
+forward!(x::CanonicalExpr{typeof(_loop_source)}; info) = begin
+    source = forward!(x.args[1]; info)
+    !x.args[2] && _is_array_entry(source) ? source : _hold_source(source; info)
+end
+_is_array_entry(x) = false
+_is_array_entry(x::StanExpr) = expr(x) isa Symbol || _is_array_entry(expr(x))
+_is_array_entry(x::CanonicalExpr{typeof(getindex)}) = l_ndim(type(x.args[1])) == length(x.args) - 1 &&
+    center_type(type(x.args[1])) <: Union{types.any_vector,types.matrix} &&
+    all(i -> center_type(type(i)) <: types.int && stan_ndim(type(i)) == 0, x.args[2:end]) && _is_array_entry(x.args[1])
 # Whether an expression draws, not whether it reads a variable that was drawn (`_reads_draw`).
 _draws_random(x) = false
 _draws_random(x::StanExpr) = _draws_random(expr(x))
@@ -1645,7 +1690,7 @@ function _destructure_iteration(lhs::TupleExpr, source_raw; info)
             "@deffun `enumerate(c)`: bind exactly two names `(i, xi)` (index and element), got `", lhs, "`."
         )
         iname, ename = names
-        container = _checked_iterable(forward!(source_raw.args[1]; info), "enumerate(c)", "the container `c`")
+        container = _checked_iterable(_one_draw(forward!(source_raw.args[1]; info); info), "enumerate(c)", "the container `c`")
         # `enumerate`'s first slot IS the 1-based position, so it doubles as the
         # loop index; the element name binds to `container[i]`.
         return iname, _value_iter_count(container), Pair{Symbol,Any}[ename => _value_iter_elem(container, iname)]
@@ -1656,7 +1701,7 @@ function _destructure_iteration(lhs::TupleExpr, source_raw; info)
             length(source_raw.args), " containers — they must match."
         )
         containers = [
-            _checked_iterable(forward!(a; info), "zip(…)", string("container ", k))
+            _checked_iterable(_one_draw(forward!(a; info); info), "zip(…)", string("container ", k))
             for (k, a) in enumerate(source_raw.args)
         ]
         vi = _fresh_value_index(info)
@@ -1681,7 +1726,7 @@ function _comprehension_iter(lhs, source_raw; info)
     lhs isa Symbol || error(
         "@deffun array comprehension: the generator must bind a Symbol or `(a, b, …)` tuple, got `", lhs, "`."
     )
-    source = forward!(source_raw; info)
+    source = _one_draw(forward!(source_raw; info); info)
     _is_bounded_colon(source) && return lhs, source, Pair{Symbol,Any}[]
     _is_value_iterable(source) || error(
         "@deffun array comprehension: the generator must use one bounded `lo:hi` range ",
@@ -8630,7 +8675,7 @@ forward!(x::ForExpr; info) = begin
     # index-iteration path below; any other indexable container value-iterates
     # (`for xi in c` → `for _vi in 1:length(c); xi = c[_vi]; <body>`). The range
     # never references `idx`, so forwarding it before binding `idx` is safe.
-    idx_range = forward!(head.args[2]; info)
+    idx_range = _one_draw(forward!(head.args[2]; info); info)
     if !_is_bounded_colon(idx_range)
         _is_value_iterable(idx_range) || error(
             "@deffun `for $idx in <iterable>`: iteration source is neither a bounded ",
