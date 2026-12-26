@@ -5535,11 +5535,17 @@ begin
     end
     # Adds the arrays that calls write into to `written`, and to `entries` where it is an entry or a
     # field that they get. An entry of an array of numbers is a number.
-    _add_handed_over!(written, entries, body, known, numeric, def_mod) = for a in _handed_over!(Any[], body, known, def_mod)
-        root = _deffun_julia_owner(a)
-        root isa Symbol && !(Meta.isexpr(a, :ref) && a.args[1] === root && haskey(numeric, root)) || continue
-        push!(written, root)
-        a isa Expr && push!(entries, root)
+    # The names, which hold an array that can be written in place, as a closure's variables do.
+    _add_handed_over!(written, entries, body, known, numeric, def_mod) = begin
+        names = Set{Symbol}()
+        for a in _handed_over!(Any[], body, known, def_mod)
+            root = _deffun_julia_owner(a)
+            root isa Symbol && !(Meta.isexpr(a, :ref) && a.args[1] === root && haskey(numeric, root)) || continue
+            push!(written, root)
+            push!(names, root)
+            a isa Expr && push!(entries, root)
+        end
+        names
     end
     # Marks the assignments whose value must not share memory with a name it reads
     # (`_deffun_julia_own`): those where the assigned local, or such a name, is
@@ -6065,9 +6071,9 @@ begin
         declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}(), numeric=Dict{Symbol,Int}())
         foreach(a -> _deffun_julia_declared!(declared, a), (args..., body))
         entries = _deffun_julia_entry_writes!(Set{Symbol}(), body, declared.numeric)
-        _add_handed_over!(written, entries, body, _local_places(body, writes, def_mod), declared.numeric, def_mod)
+        handed = _add_handed_over!(written, entries, body, _local_places(body, writes, def_mod), declared.numeric, def_mod)
         static = (; sizes=Dict{Symbol,Symbol}(), locals=union(locals, keys(counts)), row_result=false, held=true,
-            captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), body)), declared...)
+            captured=intersect(written, _deffun_julia_closure_names!(handed, body)), declared...)
         body = _deffun_julia_mark_owned(body, written, entries, _deffun_julia_function_reads(body), first(_deffun_julia_local_functions(body)))
         body = _deffun_julia_mark_rebinds(body, Dict{Symbol,Int}(n => 0 for n in names), 0, static.captured)
         _deffun_julia_transform(body, locals, def_mod, f, Any[names...], static)
@@ -6286,7 +6292,7 @@ begin
         _deffun_julia_declared!(declared, julia_source_body)
         entries = _deffun_julia_entry_writes!(Set{Symbol}(), julia_source_body, declared.numeric)
         called = _local_places(julia_source_body, peers.writes, def_mod)
-        _add_handed_over!(written, entries, julia_source_body, called, declared.numeric, def_mod)
+        handed = _add_handed_over!(written, entries, julia_source_body, called, declared.numeric, def_mod)
         # A size twin needs plain positional arguments; an anonymous one, as
         # in `n_states(::typeof(system))::int = 3`, is fine.
         twin_body = isnothing(params) && rv === :int &&
@@ -6313,7 +6319,7 @@ begin
         rv_center, rv_dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
         row_result = rv_center === :row_vector && length(rv_dims) == 1
         static = (; sizes, locals=union(locals, keys(counts)), row_result, held=false,
-            captured=intersect(written, _deffun_julia_closure_names!(Set{Symbol}(), julia_source_body)),
+            captured=intersect(written, _deffun_julia_closure_names!(handed, julia_source_body)),
             declared...)
         row_entries = Any[:($n = $stan._julia_row_entries($n)) for n in row_args]
         row_holds = Any[:($n = $stan._julia_row($n)) for n in row_args]
