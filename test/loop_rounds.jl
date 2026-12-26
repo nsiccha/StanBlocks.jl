@@ -13,8 +13,6 @@ they took its length from the first dimension (todo 0p3gu8j).
 """
 @testmodule LoopRounds begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model
-    import BridgeStan
     const X = [1.0, 2.0, 4.0]
     @deffun @juliacompat begin
         lr_pair(x::vector[k]) = begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; a end
@@ -144,53 +142,43 @@ they took its length from the first dimension (todo 0p3gu8j).
         lr_last_variable(x::vector[k])::real = begin s = 0.0; for j in 1:2, i in 1:3; i = 1; s += j * x[i]; end; s end
         lr_ordinary(x::vector[k])::real = begin s = 0.0; for j in 1:2, e in x; s += j * e; end; for e in 2.0 * x; s += e; end; s end
     end
-    # The generated quantities `v_i`, one for each call.
-    values_of(calls) = begin
-        model = Core.eval(@__MODULE__, :(@slic (; K=3, obs=0.2) begin
-            x::vector[K] ~ normal(0.0, 1.0)
-            obs ~ normal(x[1], 1.0)
-            $([:($(Symbol(:v_, i)) = $c) for (i, c) in enumerate(calls)]...)
-        end))
-        p = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        [only(draw[names .== "v_$i"]) for i in eachindex(calls)]
-    end
 end
 
-@testitem "slic: a loop with several variables is one loop for break and assignments" tags=[:slic, :bridgestan, :regression] setup=[LoopRounds] begin
+@testitem "slic: a loop with several variables is one loop for break and assignments" tags=[:slic, :bridgestan, :regression] setup=[LoopRounds, DeffunDraws] begin
     L = LoopRounds
     calls = [:($(Symbol(:lr_joint_, name))(x)) for name in keys(L.JOINT)]
-    @testset "$name" for (name, (want, _), stan) in zip(keys(L.JOINT), L.JOINT, L.values_of(calls))
+    @testset "$name" for (name, (want, _), stan) in zip(keys(L.JOINT), L.JOINT, DeffunDraws.ordered(L, L.X, calls))
         @test getproperty(L, Symbol(:lr_joint_, name))(L.X) ≈ want
         @test stan ≈ want
     end
-    @test_throws "the loop body assigns its loop variable `i`" L.values_of([:(lr_last_variable(x))])
+    @test_throws "the loop body assigns its loop variable `i`" DeffunDraws.ordered(L, L.X, [:(lr_last_variable(x))])
 end
 
-@testitem "slic: a loop evaluates what it goes through once" tags=[:slic, :bridgestan, :regression] setup=[LoopRounds] begin
+@testitem "slic: a loop evaluates what it goes through once" tags=[:slic, :bridgestan, :regression] setup=[LoopRounds, DeffunDraws] begin
     using StanBlocks
     L = LoopRounds
     calls = [:($(Symbol(:lr_source_, name))(x)) for name in keys(L.SOURCES)]
-    @testset "$name" for (name, (want, _), stan) in zip(keys(L.SOURCES), L.SOURCES, L.values_of(calls))
+    @testset "$name" for (name, (want, _), stan) in zip(keys(L.SOURCES), L.SOURCES, DeffunDraws.ordered(L, L.X, calls))
         @test getproperty(L, Symbol(:lr_source_, name))(L.X) ≈ want
         @test stan ≈ want
     end
-    @test L.values_of([:(lr_inlined(x)), :(lr_uses_default(x)), :(lr_default_source(x)), :(lr_written_by_call(x)), :(lr_count_rng(x))]) ≈ [14.0, 3.0, 7.0, 14.0, 0.0]
-    draws = L.values_of([:(lr_draw_rng(x)), :(lr_zipped_rng(x)), :(lr_collected_rng(x)), :(lr_squared_rng(x)), :(lr_numbered_rng(x)), :(lr_table_rng(x))])
+    @test DeffunDraws.ordered(L, L.X, [:(lr_inlined(x)), :(lr_uses_default(x)), :(lr_default_source(x)),
+        :(lr_written_by_call(x)), :(lr_count_rng(x))]) ≈ [14.0, 3.0, 7.0, 14.0, 0.0]
+    draws = DeffunDraws.ordered(L, L.X, [:(lr_draw_rng(x)), :(lr_zipped_rng(x)), :(lr_collected_rng(x)),
+        :(lr_squared_rng(x)), :(lr_numbered_rng(x)), :(lr_table_rng(x))])
     @test draws[1] < 100.0
     @test draws[2] < 100.0
     @test draws[3:6] ≈ [0.0, 0.0, 2.0, 1.0]
     # Where nothing changes, no variable is added.
     model = Core.eval(L, :(@slic (; K=3, obs=0.2) begin x::vector[K] ~ normal(0.0, 1.0); obs ~ normal(lr_ordinary(x), 1.0) end))
-    code = Base.invokelatest(StanBlocks.stan.stan_code, L.stan_model(model))
+    code = stan_code(model)
     @test !occursin("__loop", code)
 end
 
-@testitem "slic: an element loop goes through all entries of a row" tags=[:slic, :bridgestan, :regression] setup=[LoopRounds] begin
+@testitem "slic: an element loop goes through all entries of a row" tags=[:slic, :bridgestan, :regression] setup=[LoopRounds, DeffunDraws] begin
     L = LoopRounds
     calls = [:($(Symbol(:lr_row_, name))(x)) for name in keys(L.ROWS)]
-    @testset "$name" for (name, (want, _), stan) in zip(keys(L.ROWS), L.ROWS, L.values_of(calls))
+    @testset "$name" for (name, (want, _), stan) in zip(keys(L.ROWS), L.ROWS, DeffunDraws.ordered(L, L.X, calls))
         @test getproperty(L, Symbol(:lr_row_, name))(L.X) ≈ want
         @test stan ≈ want
     end
