@@ -3591,34 +3591,170 @@ begin
     end
     # The body with names of their own for the variables of separate blocks. Stan has another
     # `A` in each block that declares one, while everything that is known here is kept by
-    # name. That matters for names that are declared with a type somewhere. `seen` are the
-    # names bound so far, and `later` the statements that follow.
+    # name. Only a name declared with a type somewhere can need separating.
     _deffun_julia_apart(body, arguments) = begin
-        typed = setdiff!(_deffun_julia_typed_names!(Set{Symbol}(), body), arguments)
-        isempty(typed) ? body : _deffun_julia_apart(body, (; typed, body), Set{Symbol}(arguments), Any[])
+        typed = Set{Symbol}()
+        nested = Base.IdSet{Expr}()
+        _deffun_julia_scopes!(typed, nested, body)
+        (isempty(nested) || isempty(setdiff!(typed, arguments))) && return body
+        facts = IdDict{Any,Dict{Symbol,_JuliaScopeUse}}()
+        counts = _deffun_julia_scope_uses!(facts, body, typed)
+        whole = (; facts, counts, nested, renamed=Set{Symbol}())
+        _deffun_julia_apart(body, whole, Set{Symbol}(), Dict{Symbol,_JuliaScopeUse}())
+    end
+    # Only paths to inner scopes need a rewrite. In particular, keep a
+    # straight-line body as is, even when it declares a typed variable.
+    _deffun_julia_scopes!(typed, nested, x) = false
+    _deffun_julia_scopes!(typed, nested, x::Expr) = begin
+        Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && push!(typed, x.args[1])
+        found = x.head in (:if, :elseif, :for, :let, :while) || !isnothing(_deffun_julia_closure(x))
+        for a in x.args
+            found |= _deffun_julia_scopes!(typed, nested, a)
+        end
+        found && push!(nested, x)
+        found
+    end
+
+    # A name can be bound somewhere in a statement (important to a closure) without
+    # being assigned on every path before it is read (important to an earlier `if`).
+    struct _JuliaScopeUse
+        count::Int
+        first::Symbol
+        binds::Bool
+    end
+    _deffun_julia_use(uses, name) = get(uses, name, _JuliaScopeUse(0, :none, false))
+    _deffun_julia_then(a, b) = _JuliaScopeUse(a.count + b.count,
+        a.first === :none ? b.first : a.first, a.binds || b.binds)
+    # Summarize the original syntax bottom up. A shared expression has the
+    # same facts at each occurrence, but its later uses depend on its position.
+    _deffun_julia_scope_uses!(facts, x, typed) = get!(facts, x) do
+        uses = Dict{Symbol,_JuliaScopeUse}()
+        x isa Symbol && x in typed && (uses[x] = _JuliaScopeUse(1, :read, false))
+        uses
+    end
+    _deffun_julia_scope_uses!(facts, x::Expr, typed) = begin
+        haskey(facts, x) && return facts[x]
+        uses = Dict{Symbol,_JuliaScopeUse}()
+        if x.head in (:if, :elseif)
+            _deffun_julia_branch_uses!(uses, facts, x, typed)
+            return facts[x] = uses
+        end
+        for a in x.args
+            mergewith!(_deffun_julia_then, uses, _deffun_julia_scope_uses!(facts, a, typed))
+        end
+        facts[x] = uses
+        (isempty(uses) || x.head === :block) && return uses
+        local_scope = x.head in (:for, :while, :let, :generator, :quote, :inert) || !isnothing(_deffun_julia_closure(x))
+        targets = x.head !== :(=) ? () : x.args[1] isa Symbol ? (x.args[1],) :
+            Set(n for n in _deffun_julia_targets(x.args[1]) if n isa Symbol)
+        for (name, u) in uses
+            binds = !local_scope && u.binds
+            use = :read
+            if x.head in (:for, :while)
+                # Even a complete assignment in a loop can be skipped.
+                if !haskey(facts[x.args[1]], name) && _deffun_julia_use(facts[x.args[2]], name).first !== :read
+                    use = :none
+                end
+            elseif Meta.isexpr(x, :(::), 2) && x.args[1] === name
+                binds = true
+                use = :bound
+            elseif name in targets
+                binds = true
+                haskey(facts[x.args[2]], name) || (use = :bound)
+            end
+            uses[name] = _JuliaScopeUse(u.count, use, binds)
+        end
+        uses
+    end
+
+    # Treat a chain of elseif clauses as one list of alternatives. A condition
+    # can read the incoming value. Only a binding in every arm can replace it.
+    _deffun_julia_branch_uses!(uses, facts, x, typed) = begin
+        assigned = Dict{Symbol,Int}()
+        arm(a, condition=false) = begin
+            for (name, u) in _deffun_julia_scope_uses!(facts, a, typed)
+                prev = _deffun_julia_use(uses, name)
+                reads = u.first === :read || (condition && u.first !== :none)
+                !condition && u.first === :bound && (assigned[name] = get(assigned, name, 0) + 1)
+                uses[name] = _JuliaScopeUse(prev.count + u.count, reads ? :read : prev.first, prev.binds || u.binds)
+            end
+        end
+        n = 1  # the final else counts even when it is missing
+        while true
+            arm(x.args[1], true)
+            arm(x.args[2])
+            n += 1
+            length(x.args) == 3 || break
+            x = x.args[3]
+            if !Meta.isexpr(x, :elseif)
+                arm(x)
+                break
+            end
+        end
+        for (name, count) in assigned
+            u = uses[name]
+            count == n && u.first === :none && (uses[name] = _JuliaScopeUse(u.count, :bound, u.binds))
+        end
+    end
+
+    # Scan backwards. Save the next use only where an inner scope needs
+    # lookahead, and only for names in that statement. At the end of a block
+    # the next use comes from the enclosing block.
+    _deffun_julia_later(args, whole, later) = begin
+        after = Dict{Int,Dict{Symbol,_JuliaScopeUse}}()
+        next = Dict{Symbol,_JuliaScopeUse}()
+        for i in reverse(eachindex(args))
+            needed = args[i] in whole.nested
+            needed && (after[i] = Dict{Symbol,_JuliaScopeUse}())
+            for (name, u) in whole.facts[args[i]]
+                tail = get(next, name, _deffun_julia_use(later, name))
+                needed && (after[i][name] = tail)
+                next[name] = _deffun_julia_then(u, tail)
+            end
+        end
+        after
     end
     _deffun_julia_apart(x, whole, seen, later) = x
     _deffun_julia_apart(x::Expr, whole, seen, later) = begin
+        x in whole.nested || return x
         same(a) = _deffun_julia_apart(a, whole, seen, later)
-        # A block of its own. Stan lifts a name out of the branches of an `if` that is read behind it.
-        inside(a, bound=(); lifts=false) = begin
-            outer = union(seen, bound)
-            a = _deffun_julia_apart(a, whole, copy(outer), later)
-            for name in _deffun_julia_block_names!(Set{Symbol}(), a)
-                name in whole.typed && !(name in outer) && _deffun_julia_count(whole.body, name) > _deffun_julia_count(a, name) &&
-                    !(lifts && _deffun_julia_reads_on(later, name)) && (a = _deffun_julia_renamed(a, name, gensym(name)))
+        inside(a, bound=(); lifts=false, captures=false) = begin
+            uses = whole.facts[a]
+            isempty(uses) && return a
+            outer = Set{Symbol}(name for name in keys(uses) if name in seen ||
+                captures && _deffun_julia_use(later, name).binds)
+            union!(outer, bound)
+            block = _deffun_julia_apart(a, whole, copy(outer), later)
+            replacements = Dict{Symbol,Symbol}()
+            # A nested rewrite can remove a binding from this scope.
+            locals = block === a ? (n for (n, u) in uses if u.binds) :
+                _deffun_julia_block_names!(Set{Symbol}(), block)
+            for name in locals
+                haskey(uses, name) && !(name in outer) || continue
+                # A nested block may already have taken some occurrences for itself.
+                uses[name].count < whole.counts[name].count || name in whole.renamed || continue
+                lifts && _deffun_julia_use(later, name).first === :read && continue
+                replacements[name] = gensym(name)
             end
-            a
+            isempty(replacements) ? block : _deffun_julia_renamed(block, replacements, whole.renamed)
         end
         names(specs) = Symbol[n for s in specs for n in _deffun_julia_targets(Meta.isexpr(s, :(=)) ? s.args[1] : s) if n isa Symbol]
         closure = _deffun_julia_closure(x)
         if x.head in (:quote, :inert)
             return x
         elseif x.head === :block
+            after = _deffun_julia_later(x.args, whole, later)
             out = Any[]
             for (i, statement) in enumerate(x.args)
-                push!(out, _deffun_julia_apart(statement, whole, seen, Any[x.args[i+1:end]..., later...]))
-                _deffun_julia_block_names!(seen, out[end])
+                if haskey(after, i)
+                    push!(out, _deffun_julia_apart(statement, whole, seen, after[i]))
+                    _deffun_julia_block_names!(seen, out[end])
+                else
+                    push!(out, statement)
+                    for (name, u) in whole.facts[statement]
+                        u.binds && push!(seen, name)
+                    end
+                end
             end
             return Expr(:block, out...)
         elseif x.head in (:if, :elseif)
@@ -3626,18 +3762,10 @@ begin
         elseif x.head in (:for, :let, :while)
             return Expr(x.head, same(x.args[1]), inside(x.args[2], x.head === :while ? () : names(_block_statements(x.args[1]))))
         elseif !isnothing(closure) && !(x.args[1] isa Symbol && x.head === :(=))
-            # A name that is bound later is the same variable in a closure.
-            bound = foldl(_deffun_julia_block_names!, later; init=Set{Symbol}())
-            foreach(p -> union!(bound, _deffun_julia_parameter_names(p)), closure[2])
-            return Expr(x.head, x.args[1], inside(x.args[2], bound))
+            bound = Symbol[n for p in closure[2] for n in _deffun_julia_parameter_names(p)]
+            return Expr(x.head, x.args[1], inside(x.args[2], bound; captures=true))
         end
         Expr(x.head, map(same, x.args)...)
-    end
-    _deffun_julia_typed_names!(out, x) = out
-    _deffun_julia_typed_names!(out, x::Expr) = begin
-        Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && push!(out, x.args[1])
-        foreach(a -> _deffun_julia_typed_names!(out, a), x.args)
-        out
     end
     # The names a block binds itself, and not in a loop or a closure.
     _deffun_julia_block_names!(out, x) = out
@@ -3648,49 +3776,55 @@ begin
             foreach(a -> _deffun_julia_block_names!(out, a), x.args)
         out
     end
-    _deffun_julia_count(x, name) = Int(x === name)
-    _deffun_julia_count(x::Expr, name) = sum(a -> _deffun_julia_count(a, name), x.args; init=0)
-    # Whether statements read the value that `name` has before them.
-    _deffun_julia_reads_on(statements, name) = _deffun_julia_first_use(Expr(:block, statements...), name) === :read
-    # What `x` does with `name` first: `:read`, `:bound` where it gives it a value in any
-    # case, or `:none`.
-    _deffun_julia_first_use(x, name) = x === name ? :read : :none
-    _deffun_julia_first_use(x::Expr, name) = begin
-        _deffun_julia_count(x, name) == 0 && return :none
-        use(a) = _deffun_julia_first_use(a, name)
-        if x.head === :block
-            i = findfirst(a -> use(a) !== :none, x.args)
-            return isnothing(i) ? :none : use(x.args[i])
-        elseif x.head in (:if, :elseif)
-            use(x.args[1]) === :none || return :read
-            uses = map(use, x.args[2:end])
-            return :read in uses ? :read : length(uses) == 2 && all(==(:bound), uses) ? :bound : :none
-        elseif x.head in (:for, :while)
-            return _deffun_julia_count(x.args[1], name) > 0 || use(x.args[2]) === :read ? :read : :none
-        elseif Meta.isexpr(x, :(::), 2)
-            return x.args[1] === name ? :bound : :read
-        end
-        x.head === :(=) && _deffun_julia_count(x.args[2], name) == 0 && name in _deffun_julia_targets(x.args[1]) ? :bound : :read
+    # Rename all of a block's locals together. A loop or function shadows only
+    # the names it binds. Its other references still see the enclosing block.
+    _deffun_julia_renamed(x, names, changed) = x
+    _deffun_julia_renamed(x::Symbol, names, changed) = begin
+        haskey(names, x) || return x
+        push!(changed, x)
+        names[x]
     end
-    # `x` with `new` for `name`, except where a loop or a function binds that name anew.
-    _deffun_julia_renamed(x, name, new) = x === name ? new : x
-    _deffun_julia_renamed(x::Expr, name, new) = begin
-        same(a) = _deffun_julia_renamed(a, name, new)
-        binds(specs) = any(s -> name in _deffun_julia_targets(Meta.isexpr(s, :(=)) ? s.args[1] : s), specs)
+    _deffun_julia_renamed(x::Expr, names, changed) = begin
+        same(a) = _deffun_julia_renamed(a, names, changed)
         value(s) = Meta.isexpr(s, :(=)) ? Expr(:(=), s.args[1], same(s.args[2])) : s
+        shadow(f, bound) = begin
+            hidden = Pair{Symbol,Symbol}[]
+            for n in bound
+                haskey(names, n) && push!(hidden, n => pop!(names, n))
+            end
+            result = f()
+            foreach(p -> (names[p.first] = p.second), hidden)
+            result
+        end
+        target(s) = Meta.isexpr(s, :(=)) ? s.args[1] : s
+        targets(specs) = (n for s in specs for n in _deffun_julia_targets(target(s)))
+        spec(s) = begin
+            lhs = shadow(() -> same(target(s)), _deffun_julia_targets(target(s)))
+            Meta.isexpr(s, :(=)) ? Expr(:(=), lhs, same(s.args[2])) : lhs
+        end
         closure = _deffun_julia_closure(x)
-        if x.head in (:quote, :inert) || !isnothing(closure) && any(p -> name in _deffun_julia_parameter_names(p), closure[2])
+        if x.head in (:quote, :inert) || isempty(names)
             return x
-        elseif x.head in (:for, :let) && binds(_block_statements(x.args[1]))
-            header = map(value, _block_statements(x.args[1]))
-            return Expr(x.head, length(header) == 1 ? only(header) : Expr(:block, header...), x.args[2])
-        elseif x.head === :generator && binds(mapreduce(a -> Meta.isexpr(a, :filter) ? a.args[2:end] : Any[a], vcat, x.args[2:end]; init=Any[]))
-            return Expr(:generator, x.args[1], map(a -> Meta.isexpr(a, :filter) ? Expr(:filter, a.args[1], map(value, a.args[2:end])...) : value(a),
-                x.args[2:end])...)
+        elseif !isnothing(closure)
+            return shadow((n for p in closure[2] for n in _deffun_julia_parameter_names(p))) do
+                Expr(x.head, map(same, x.args)...)
+            end
+        elseif x.head in (:for, :let)
+            specs = _block_statements(x.args[1])
+            header = map(spec, specs)
+            body = shadow(() -> same(x.args[2]), targets(specs))
+            return Expr(x.head, length(header) == 1 ? only(header) : Expr(:block, header...), body)
+        elseif x.head === :generator
+            iterspecs(a) = Meta.isexpr(a, :filter) ? a.args[2:end] : (a,)
+            bounds = targets(s for a in x.args[2:end] for s in iterspecs(a))
+            iter(a) = Meta.isexpr(a, :filter) ?
+                Expr(:filter, shadow(() -> same(a.args[1]), bounds), map(spec, a.args[2:end])...) : spec(a)
+            return Expr(:generator, shadow(() -> same(x.args[1]), bounds), map(iter, x.args[2:end])...)
         elseif x.head === :kw
             return Expr(:kw, x.args[1], same(x.args[2]))
         elseif x.head === :parameters
-            return Expr(:parameters, map(a -> a === name ? Expr(:kw, name, new) : same(a), x.args)...)
+            # In `(; a)` the label keeps the original occurrence of a.
+            return Expr(:parameters, map(a -> a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : same(a), x.args)...)
         elseif x.head === :tuple
             # `(a = 1, b = 2)` names fields.
             return Expr(:tuple, map(a -> Meta.isexpr(a, :(=)) ? value(a) : same(a), x.args)...)
