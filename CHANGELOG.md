@@ -4,6 +4,17 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.148
+
+- **The Julia method of a `@deffun` function no longer changes its caller's vector** where it copies
+  an argument and hands the copy to a function that writes into it. After `w = x`, an `@inline`
+  function, a closure or a function `f!` that writes into `w` also wrote into `x`, without a
+  message, so the function gave another value than Stan: 55 instead of 51 in one example. The same
+  went for an entry (`a[1] = x`, then `a[1]` given to such a function) and a field of a named
+  tuple. Stan code was right. **Check results that a Julia method of such a function gave.**
+- `w = [x[1], x[2]]` can go to a function that writes into it, also with static arrays. Its write
+  was lost, or stopped with an `ArgumentError`.
+
 ## v0.2.147
 
 - **A function that you define under the name of a Stan function, such as `square`, is the one that

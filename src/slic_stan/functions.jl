@@ -2272,6 +2272,12 @@ end
 _deffun_julia_mutable(x::StaticArrays.SArray) = StaticArrays.MArray(x)
 _deffun_julia_mutable(x::_JuliaStaticRow) = _julia_rewrap(x, StaticArrays.MArray(parent(x)))
 _deffun_julia_mutable(x) = x
+_deffun_julia_mutable(x::Union{Tuple,NamedTuple}) = map(_deffun_julia_mutable, x)
+_deffun_julia_mutable(x::AbstractArray{T}) where {T<:_JuliaCompound} = _julia_holds_static(T) ? map(_deffun_julia_mutable, x) : x
+_julia_holds_static(::Type) = false
+_julia_holds_static(::Type{<:Union{StaticArrays.SArray,_JuliaStaticRow}}) = true
+_julia_holds_static(::Type{<:AbstractArray{T}}) where {T<:_JuliaCompound} = _julia_holds_static(T)
+_julia_holds_static(::Type{T}) where {T<:Union{Tuple,NamedTuple}} = any(_julia_holds_static, fieldtypes(T))
 # `a[i] += v`: a slice of a matrix is held as a row or as a plain vector, depending
 # on its indices, so the old numbers take the form of the new ones.
 _deffun_julia_orient(old, new) = old
