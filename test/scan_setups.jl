@@ -240,9 +240,9 @@ end
             end
         end
     end
-    generated = stan_block(stan_code(priority), "generated quantities")
-    @test first(findfirst("y_gen[1:p] =", generated)) < first(findfirst("y_gen[4] =", generated)) <
-        first(findfirst("y_gen[3] =", generated))
+    priority_gq = stan_block(stan_code(priority), "generated quantities")
+    @test first(findfirst("y_gen[1:p] =", priority_gq)) < first(findfirst("y_gen[4] =", priority_gq)) <
+        first(findfirst("y_gen[3] =", priority_gq))
 
     # A setup observation can condition on a state from the same plate or
     # a preceding slice. A residual follows the simulation, a latent stays fixed.
