@@ -485,6 +485,99 @@ dimensions select a row or an entry of the array, in reads and in writes.
     ])
 end
 
+@testitem "ReactiveKernels source keeps all trailing dimensions" tags=[:reactivekernels] begin
+    using ReactiveKernels, ReactiveKernelsJAX
+    @deffun @juliacompat begin
+        first_slice(a)::real = sum(a[1])
+        third_slice(a)::real = sum(a[1, 1, 1])
+        fourth_slice(a)::real = sum(a[1, 1, 1, 1])
+        fifth_slice(a)::real = sum(a[1, 1, 1, 1, 1])
+        range_slice(a)::real = sum(a[1:end, 1, 1]) + sum(a[:, 1, 1])
+        computed_end(a)::real = sum((2.0 .* a)[end])
+        many_axes(a)::real = begin
+            b = a
+            b[1, 1, 1] .= 7.0
+            b[end] = a[1]
+            sum(b)
+        end
+        replace_slice(a)::real = begin
+            b = a
+            b[1, 1, 1, 1] = a[2, 1, 1, 1]
+            b[2, 1, 1, 1, 1] = 100.0
+            sum(b)
+        end
+        declared_slice(a::real[n, n, n, n, n])::real = begin
+            b::real[n, n, n, n, n] = a
+            b[1, 1, 1, 1] .= 7.0
+            b[2, 1, 1, 1, 1] = a[1, 1, 1, 1, 1]
+            sum(b) + sum(a[1, 1, 1, 1])
+        end
+        computed_slice(f, a)::real = sum(f(a)[end, 1, 1, 1])
+    end
+
+    # Evaluate the same recorded body at several ranks, without a translator.
+    function recorded(f, args...)
+        m = which(f, Tuple{typeof.(args)...})
+        source = StanBlocks._deffun_julia_source(m.sig)
+        @test source[1] === m
+        g = Core.eval(source[4], Expr(:->, Expr(:tuple, source[2]...), copy(source[3])))
+        Base.invokelatest(g, args...)
+    end
+    array(d) = Array(reshape(collect(1.:2^d), ntuple(_ -> 2, d)))
+    a = array(5)
+    cases = ((first_slice, 256.), (third_slice, 52.), (fourth_slice, 18.), (fifth_slice, 1.),
+             (replace_slice, 628.), (declared_slice, 541.), (many_axes, 488.),
+             (range_slice, 216.), (computed_end, 544.))
+    for (f, expected) in cases
+        @test f(a) == expected
+        @test recorded(f, a) == expected
+        @test vec(a) == 1:32
+    end
+    for d in (4, 6, 8)
+        b = array(d)
+        @test recorded(fourth_slice, b) == fourth_slice(b) == sum(1:16:2^d)
+    end
+    @test recorded(third_slice, array(4)) == third_slice(array(4)) == 10.
+    calls = Ref(0)
+    once(x) = (calls[] += 1; x)
+    @test recorded(computed_slice, once, array(6)) == 104.
+    @test calls[] == 1
+    ext = Base.get_extension(StanBlocks, :StanBlocksReactiveKernelsExt)
+    @test_throws "unknown rank" ext.deffun_source(StanBlocks._julia_source_slice,
+        Tuple{Val{:ref}, AbstractArray{Float64}, Int})
+
+    @kernel slices(a::Array{Float64,5}, b::Array{Float64,6}, scale::Float64) = begin
+        values = [first_slice(a), third_slice(a), fourth_slice(a), fifth_slice(a),
+                  replace_slice(a), declared_slice(a), many_axes(a), range_slice(a), computed_end(a),
+                  fourth_slice(b)]
+        result = scale .* values
+        return result
+    end
+    device = jax_source(slices; have=(:a, :b, :scale), want=:result)
+    host = jax_source(slices; have=(:a, :b, :scale), want=:result, data=(:a, :b))
+    python = get(ENV, "RK_JAX_PYTHON", "")
+    if isempty(python)
+        @test_skip "Set RK_JAX_PYTHON to check higher-dimensional slices"
+    else
+        mktempdir() do dir
+            write(joinpath(dir, "device.py"), device)
+            write(joinpath(dir, "host.py"), host)
+            check = joinpath(dir, "check.py")
+            write(check, """
+            import jax, numpy as np, device, host
+            jax.config.update("jax_enable_x64", True)
+            a = np.arange(1., 33.).reshape((2,)*5, order='F')
+            b = np.arange(1., 65.).reshape((2,)*6, order='F')
+            expected = $(vcat([f(a) for (f, _) in cases], fourth_slice(array(6))))
+            np.testing.assert_array_equal(jax.jit(device.kernel)(a=a, b=b, scale=1.), expected)
+            np.testing.assert_array_equal(host.kernel(scale=1., **host.prepare_data(a=a, b=b)), expected)
+            np.testing.assert_array_equal(a.ravel(order='F'), np.arange(1., 33.))
+            """)
+            @test success(pipeline(`$python $check`; stdout=stdout, stderr=stderr))
+        end
+    end
+end
+
 """
 A Stan row vector is a row in the recorded source too, so `append_row` stacks rows and
 `row * vector` is a number, whether the row is a slice, an argument, a local or a result.

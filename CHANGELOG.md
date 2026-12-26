@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.144
+## v0.2.145
 
 - **A closure that assigns a variable of the function around it changes that variable in Stan
   code too**, as in Julia. In `s = 1.0; g = i -> begin s = i; s end; e = g(5.0)`, Stan gave the
@@ -79,6 +79,15 @@ breaking digit).
   into `a`**: 10 instead of 3 in one example.
 - An argument written as `(a, b)`, as in `f((a, b)) = …`, stops with a message that says what to
   write instead. It was a `MethodError` of an internal function.
+
+## v0.2.144
+
+- **Partial indexing in translated `@juliacompat` functions keeps every remaining
+  dimension**, even for an array with more than four dimensions and no declared
+  rank. For example, on a five-dimensional array, `a[i, j, k, l]` reads or writes
+  the whole slice `a[i, j, k, l, :]`, as in the Julia method. ReactiveKernels
+  previously received too few indices or a refusal. Regenerate translated code
+  to pick up the fix.
 
 ## v0.2.143
 

@@ -47,11 +47,25 @@ function held_source(f, argument_types)
     TraceableSource(names, kind === :row ? :(_julia_row($call)) : refused ? :(_julia_held_unsure()) : call, StanBlocks)
 end
 
+# The array can be a local or the result of a call. Its type is available here,
+# even when the enclosing function has no declared array argument.
+function slice_source(argument_types)
+    op, base = argument_types.parameters[1:2]
+    applicable(ndims, base) || throw(ArgumentError("indexing an array of unknown rank requires a declared number of dimensions"))
+    names = Tuple(Symbol(:argument_, i) for i in 3:length(argument_types.parameters))
+    # A colon must be written in the brackets, not passed as a callable index.
+    args = [T === Colon ? :(:) : name for (name, T) in zip(names, argument_types.parameters[3:end])]
+    body = StanBlocks._julia_source_place(only(op.parameters), ndims(base), :base, args)
+    TraceableSource((:op, :base, names...), body, StanBlocks)
+end
+
 function deffun_source(f, argument_types::Type{<:Tuple})
     StanBlocks._with_slic_read() do
         hasmethod(f, argument_types) || return nothing
         if f === StanBlocks._deffun_julia_alloc || f === StanBlocks._deffun_julia_alloc_type
             return allocation_source(f, argument_types)
+        elseif f === StanBlocks._julia_source_slice
+            return slice_source(argument_types)
         elseif f in HELD_CALLS
             return held_source(f, argument_types)
         end

@@ -3,8 +3,7 @@ What the default of an argument reads: the arguments before it, their sizes and 
 module of the function defines, in Julia and in Stan, whatever variables the caller has.
 """
 @testmodule DefaultScope begin
-    using StanBlocks, BridgeStan
-    import StanBlocks.stan: @deffun, instantiate, stan_model
+    using StanBlocks
     const ds_number = 2.0
     # The caller's variables below have these names too.
     const n = 5
@@ -102,28 +101,20 @@ module of the function defines, in Julia and in Stan, whatever variables the cal
         end
         name === :ds_given || @eval @deffun @juliacompat $(Symbol(:alone_, name))(x::vector[k])::real = begin $call end
     end
-    model(calls) = Core.eval(@__MODULE__, Expr(:macrocall, Symbol("@slic"), LineNumberNode(@__LINE__, @__FILE__), :((; K=2, obs=0.2)), Expr(:block,
-        :(x::vector[K] ~ normal(0.0, 1.0)), :(obs ~ normal(x[1], 1.0)), calls...)))
-    function in_stan(fs, x)
-        problem = Base.invokelatest(() -> instantiate(stan_model(model([:($(Symbol(:v_, f)) = $f(x)) for f in fs]))))
-        names = BridgeStan.param_names(problem.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(problem.model, x; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(problem.model, 1))
-        Dict(f => only(draw[names .== "v_$f"]) for f in fs)
-    end
 end
 
-@testitem "slic: a default reads the arguments before it, not the caller's variables" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DefaultScope] begin
+@testitem "slic: a default reads the arguments before it, not the caller's variables" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DefaultScope, DeffunDraws] begin
     D = DefaultScope
     x = [1.0, 2.0]
     functions = [f => value for (name, (_, value)) in pairs(D.cases) for f in (D.caller(name), Symbol(:alone_, name)) if isdefined(D, f)]
-    stan = D.in_stan(first.(functions), x)
+    stan = DeffunDraws.named(D, x, first.(functions))
     @testset "$f" for (f, value) in functions
         @test getproperty(D, f)(x) ≈ value
         @test stan[f] ≈ value
     end
 end
 
-@testitem "slic: a default reads no variable of the model" tags=[:slic, :bridgestan, :regression] setup=[DefaultScope] begin
+@testitem "slic: a default reads no variable of the model" tags=[:slic, :bridgestan, :regression] setup=[DefaultScope, DeffunDraws] begin
     using StanBlocks
     D = DefaultScope
     # The model itself is the caller here, with parameters and data of these names.
@@ -138,20 +129,19 @@ end
         b ~ normal(v_keyword + v_both, 1.0)
         later ~ normal(b, 1.0)
     end))
-    p = D.instantiate(D.stan_model(model))
-    names = D.BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-    draw = D.BridgeStan.param_constrain(p.model, [0.5, 0.25]; include_tp=true, include_gq=true, rng=D.BridgeStan.StanRNG(p.model, 1))
+    draw = DeffunDraws.draw(model, [0.5, 0.25])
     values = (v_keyword=9.0, v_both=33.0, v_size=2.0, v_closure=6.0)
     @testset "$name" for (name, value) in pairs(values)
-        @test only(draw[names .== string(name)]) ≈ value
+        @test draw[string(name)] ≈ value
     end
 end
 
-@testitem "slic: a default that Stan code cannot have says so" tags=[:slic, :regression] setup=[DefaultScope] begin
+@testitem "slic: a default that Stan code cannot have says so" tags=[:slic, :regression] setup=[DefaultScope, DeffunDraws] begin
     using StanBlocks
     D = DefaultScope
     message(call) = try
-        Base.invokelatest(StanBlocks.stan.stan_code, D.stan_model(D.model([:(ds_number = 60.0), :(b = 70.0), :(v = $call + 0.0 * (ds_number + b))])))
+        statements = [:(ds_number = 60.0), :(b = 70.0), :(v = $call + 0.0 * (ds_number + b))]
+        stan_code(DeffunDraws.vector_model(D, 2, statements))
         "no error"
     catch e
         sprint(showerror, e)
@@ -163,10 +153,10 @@ end
     @test occursin("the default of `a` in `ds_later` reads `b`, which is neither an argument before it nor defined in", message(:(ds_later(x))))
     # The closure is read in the function that receives it, which has a `ds_number` of its own.
     alone = Core.eval(D, :(@slic (; K=2) begin x::vector[K] ~ normal(0.0, 1.0); v = ds_receiver_number(x) end))
-    @test_throws "Found `ds_number`" Base.invokelatest(StanBlocks.stan.stan_code, D.stan_model(alone))
+    @test_throws "Found `ds_number`" stan_code(alone)
 end
 
-@testitem "slic: an argument that is a random draw is drawn once" tags=[:slic, :bridgestan, :regression] setup=[DefaultScope] begin
+@testitem "slic: an argument that is a random draw is drawn once" tags=[:slic, :bridgestan, :regression] setup=[DefaultScope, DeffunDraws] begin
     using StanBlocks
     D = DefaultScope
     model = Core.eval(D, :(@slic (; obs=0.2) begin
@@ -183,16 +173,13 @@ end
             v_cells[i] = ds_together(normal_rng(s, i))
         end
     end))
-    p = D.instantiate(D.stan_model(model))
-    names = D.BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-    draw = D.BridgeStan.param_constrain(p.model, [0.5]; include_tp=true, include_gq=true, rng=D.BridgeStan.StanRNG(p.model, 1))
-    value(name) = only(draw[names .== name])
+    draw = DeffunDraws.draw(model, [0.5])
     @testset "$name" for name in ("v_spread", "v_default", "v_keyword", "v_together")
-        @test value(name) == 0.0
+        @test draw[name] == 0.0
     end
     # Two draws with the same arguments are two draws.
-    @test value("v_apart") != 0.0
-    @test value("v_size") == 3.0
-    @test 0.0 <= value("v_rounds") < 1000.0
-    @test all(value("v_cells.$i") == 0.0 for i in 1:3)
+    @test draw["v_apart"] != 0.0
+    @test draw["v_size"] == 3.0
+    @test 0.0 <= draw["v_rounds"] < 1000.0
+    @test all(draw["v_cells.$i"] == 0.0 for i in 1:3)
 end
