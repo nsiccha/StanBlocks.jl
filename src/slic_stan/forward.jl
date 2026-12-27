@@ -6181,7 +6181,13 @@ _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanM
         traced = isempty(body_stmts) ? nothing :
             forward!(canonical(Expr(:block, body_stmts...)); info=probe)
         defs = OrderedDict{Symbol,Any}()
-        traced === nothing || _plate_size_defs!(defs, traced)
+        if traced !== nothing
+            _plate_size_defs!(defs, traced)
+            # A count that changes, as in `if x < 2; n += 1; end`, has no single definition.
+            for w in _written_entries(traced)
+                haskey(defs, w.name) && center_type(type(root[w.name])) <: types.int && (defs[w.name] = nothing)
+            end
+        end
         merge!(size_table, defs)
         # A nested plate's flattened tables are declared at the root before this
         # loop (`_forward_flat_nested!`): a size may name them as they are.
@@ -6497,13 +6503,14 @@ _split_model(x; info) = begin
             # A statement before a change was traced when the variable had an earlier block than it
             # has now, and the last pass sees the changes after a statement before the statement.
             if !(n in written) && any(r -> first(r) === n, read) && (to === :likelihood ? here === :quantities && :model in blocks : to < here)
-                here === :quantities ? push!(pinned, n) : foreach(t -> raised[t] = (here, false), written)
+                # A call without a value, as in `check(w[1])`, goes where the array it reads is from its first value on.
+                here === :quantities ? push!(pinned, n) : foreach(t -> raised[t] = (here, false), isempty(written) && _is_void_call(final) ? (n,) : written)
             end
             (to === :data || here === :quantities) && continue
             split = n in written ? kind === :whole : _changes_later(n, read, after, again) >= 2
             split || continue
             to === :likelihood && error(
-                "`", _plain_local(n), "` changes after ", _statement_name(final), " has read it. Stan code makes all changes of a variable ",
+                "`", _plain_local(n), "` changes after ", kind === :head ? "the head of a loop" : _statement_name(final), " has read it. Stan code makes all changes of a variable ",
                 "before that, so the statement would read the last value. ", final === s ? "Give the changed value another name." :
                 "Store what it reads in an array of the model first, as in `e[i] = …`.")
             late = Symbol[t for t in written if home(t) === :quantities]
@@ -6517,10 +6524,50 @@ _split_model(x; info) = begin
         end
     end
     _visit_split!(visit, Any[x], _Write[])
+    _check_outdated_sizes(x)
     _check_changed_sizes(x, changed; info)
     _check_cell_sizes(x, changed; info)
     (; raised, pinned)
 end
+# `b = 2.0 * v` takes its size from `v`, and Stan code declares it with the count that gave `v` its
+# size. That is another number if the count has changed since.
+_check_outdated_sizes(x) = begin
+    counts = Set{Symbol}(w.name for w in _written_entries(x))
+    # How often each count has changed so far, and how often it had when a variable was declared.
+    isempty(counts) || _check_outdated_sizes!(Dict{Symbol,Int}(), Dict{Symbol,Dict{Symbol,Int}}(), x, counts)
+    nothing
+end
+_check_outdated_sizes!(times, declared, x, counts) = nothing
+_check_outdated_sizes!(times, declared, x::StanExpr, counts) = _check_outdated_sizes!(times, declared, expr(x), counts)
+_check_outdated_sizes!(times, declared, x::CanonicalExpr, counts) = foreach(a -> _check_outdated_sizes!(times, declared, a, counts), x.args)
+# The second round finds the changes that the first one makes.
+_check_outdated_sizes!(times, declared, x::Union{ForExpr,WhileExpr}, counts) =
+    foreach(_ -> _check_outdated_sizes!(times, declared, x.args[2], counts), 1:2)
+_check_outdated_sizes!(times, declared, x::DeclExpr, counts) = _note_size!(times, declared, x.args[1], counts)
+_check_outdated_sizes!(times, declared, x::Union{AssignmentExpr,UpdatingExpr,SamplingExpr}, counts) = begin
+    target = x.args[1]
+    name, sized = _base_lhs_symbol(target), _size_counts(target, counts)
+    binds = x isa AssignmentExpr && expr(target) isa Union{Symbol,DeclExpr}
+    binds && _note_size!(times, declared, target, counts)
+    if !isempty(sized)
+        own = get(declared, name, times)
+        for v in _size_sources!(Set{Symbol}(), x.args[2], sized, counts), n in sized
+            seen = get(declared, v, nothing)
+            seen === nothing || get(seen, n, 0) == get(own, n, 0) || error(
+                "`", _plain_local(n), "` changes after `", _plain_local(v), "` got its size from it, and `", _plain_local(name), "` gets its size from `",
+                _plain_local(v), "`. Stan code would declare `", _plain_local(name), "` with the changed `", _plain_local(n), "`. Give the changed value another name.")
+        end
+    end
+    binds || name in counts && (times[name] = get(times, name, 0) + 1)
+    nothing
+end
+_note_size!(times, declared, target, counts) = isempty(_size_counts(target, counts)) || (declared[_base_lhs_symbol(target)] = copy(times))
+_size_counts(x, counts) = x isa StanExpr ? intersect!(_read_names(stan_size(type(x))), counts) : Set{Symbol}()
+# The variables that an expression gets its size from.
+_size_sources!(acc, x, sized, counts) = acc
+_size_sources!(acc, x::StanExpr, sized, counts) = isdisjoint(_size_counts(x, counts), sized) ? acc :
+    expr(x) isa Symbol ? push!(acc, expr(x)) : _size_sources!(acc, expr(x), sized, counts)
+_size_sources!(acc, x::CanonicalExpr, sized, counts) = (foreach(a -> _size_sources!(acc, a, sized, counts), x.args); acc)
 # Stan code declares the array that a plate or a scan fills once, before the loop.
 _check_cell_sizes(x, changed; info) = _visit_nodes!(x) do s
     s isa ForExpr || return
@@ -6593,7 +6640,7 @@ _check_changed_sizes(x::Union{AssignmentExpr,DeclExpr,SamplingExpr}, changed; in
     for (n, _) in _read_entries(stan_size(target))
         n in changed && qual(info[n]) !== :data && error(
             "`", _plain_local(n), "` is in the size of `", _plain_local(_base_lhs_symbol(target)), "`, but Stan code computes `", _plain_local(n),
-            "` together with parameters, since it changes after another value has read it. Stan takes only data in a size. Give the changed value another name.")
+            "` together with parameters. Stan takes only data in a size. If no parameter decides `", _plain_local(n), "`, give the value that it changes to another name.")
     end
 end
 _loop_variables!(acc, x) = acc
@@ -6652,7 +6699,7 @@ _written_entries!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
     target = x.args[1]
     fresh = x isa AssignmentExpr && (target isa Symbol || target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr})
     k = _base_lhs_symbol(target)
-    fresh || !(k isa Symbol) && return acc
+    (fresh || !(k isa Symbol)) && return acc
     index = _entry_index(target)
     push!(acc, _Write(k, index, x isa UpdatingExpr || (k, index) in _read_entries(x.args[2]), (), ()))
     acc

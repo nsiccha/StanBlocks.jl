@@ -2858,11 +2858,12 @@ begin
     _throw_return_size_local(s::Symbol, fname, reason::Symbol) = begin
         if fname == "plate cell"
             error(
-                "plate: inferred cell size references local `$s`, ",
+                "plate: inferred cell size references local `$(_plain_local(s))`, ",
                 reason === :reassigned ?
                     "which is reassigned in the body and cannot be expressed outside this cell. " :
                     "which cannot be expressed outside this cell (it is bound by a loop, a declaration, or an inner scope — not by a plain top-level `=` assignment). ",
-                "Spell the size in terms of the sliced inputs or plate index instead."
+                "Spell the size in terms of the sliced inputs or plate index instead",
+                reason === :reassigned ? ", or compute it in a function without `@inline`." : "."
             )
         end
         error(

@@ -31,6 +31,15 @@ breaking digit).
   - `h = square`, `square.(x)` and a function in the same `@deffun` block mean yours too. A variable
     with that name stays a variable.
   - In the Stan program, your function has a name of its own where Stan doesn't allow it.
+- **An array in a plate gets the right number of entries in each round, or the model stops with a
+  message.** After `n = more(ns[i], u[i])` with an `@inline` function that changes its count, as in
+  `n = k; if x < 2.0; n += 1; end`, `@plate for j in 1:n; g[j] = …; end` gave `g` the first count, and
+  each round wrote into the entries of the next one, without a message. Compute such a count in a
+  function without `@inline`. **Check models that take the length of a nested plate from an
+  `@inline` function: their density can be wrong.**
+- **`b = 2.0 * v` stops with a message if the count that gave `v` its size has changed since.** The
+  program stopped when it was built. A call without a value, as in `check(w[1])`, works before a
+  change of `w` that depends on a parameter; stanc refused it.
 
 ## v0.2.146
 
