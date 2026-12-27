@@ -12,10 +12,15 @@ breaking digit).
   square, without a message. **Check models with such a function: their density can change.**
   - Stan's function is still called where yours doesn't take the arguments: `square(2.0)` is 4 in
     this example. A call in another module, and one that StanBlocks writes itself, mean Stan's.
-  - A function that is defined before yours keeps calling Stan's. A warning names it. Define yours
-    first.
-  - `h = square`, `square.(x)` and a function in the same `@deffun` block mean yours too. A variable
-    with that name stays a variable.
+  - A function or a model that is defined before yours keeps calling Stan's. A warning says so.
+    Define yours first.
+  - `square.(x)` and a function in the same `@deffun` block mean yours too. So does `h = square`,
+    and `h` is only yours then: `h(2.0)` stops with a message, as in Julia. A variable with that
+    name stays a variable.
+  - To the right of `~`, the name of a distribution stays the distribution: with a function
+    `gamma` of your own, `s ~ gamma(2.0, 1.0)` is Stan's, also if you define `gamma_lpdf`.
+  - A `@juliacompat` function for a vector that gets an array of numbers stops with a message, and
+    so does one for an array that gets a vector: Julia would call yours, and Stan code Stan's.
   - In the Stan program, your function has a name of its own where Stan doesn't allow it.
 - **An array in a plate gets the right number of entries in each round, or the model stops with a
   message.** After `n = more(ns[i], u[i])` with an `@inline` function that changes its count, as in

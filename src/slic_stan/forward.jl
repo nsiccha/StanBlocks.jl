@@ -523,8 +523,8 @@ end
 # `0osud4e`): one that `@deffun` defines. A function of another package under that name, such
 # as `Statistics.mean`, is none.
 _own_deffun(sym::Symbol, mod::Module) = begin
-    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_known_name(sym) && _uses_name(mod, sym) || return nothing
-    mv = getproperty(mod, sym)
+    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_known_name(sym) && _module_binds(mod, sym) || return nothing
+    mv = _module_global(mod, sym)
     mv isa Function && mv !== getproperty(builtin, sym) && (udf_backed(mv) || _has_inline_body(mv)) ? mv : nothing
 end
 # Whether a module has a meaning for a name. To read `Base.reverse` there gives it that meaning
@@ -545,6 +545,29 @@ _neither_fits_error(sym, bv, call; info) = begin
         "Fix: match a registered signature in one of the two modules — or add a `@deffun` ",
         "overload for this shape.",
     )
+end
+# In Julia, an array of numbers and a vector are the same, and so are a two-dimensional array and a
+# matrix. So a `@juliacompat` function that takes one of them is called with the other there, but
+# not in Stan code, which would then mean Stan's function.
+_reject_julia_match(own, call; info) = begin
+    _julia_declares(own) || return
+    f, name = forward!(own; info), nameof(own)
+    alike(a) = begin
+        a isa StanExpr && stan_ndim(type(a)) in (1, 2) && (_is_scalar_array(type(a)) || l_ndim(type(a)) == 0) &&
+            center_type(type(a)) <: Union{types.vector,types.matrix,types.real,types.int} || return Any[a]
+        sizes = stan_size(type(a))
+        kinds = length(sizes) == 1 ? (StanType(types.vector, sizes), StanType(types.real, sizes), StanType(types.int, sizes)) :
+            (StanType(types.matrix, sizes), StanType(types.real, sizes), StanType(types.int, sizes))
+        Any[a, (StanExpr(expr(a), t) for t in kinds if sigtype(t) != sigtype(type(a)))...]
+    end
+    for args in Iterators.take(Iterators.product(map(alike, call.args)...), 64)
+        all(map(===, args, call.args)) && continue
+        _defines(f, args, true; info) || continue
+        i = findfirst(map(!==, args, call.args))
+        error("slic: your function `", name, "` takes `", sigtype(type(args[i])), "`, but `", short_expr(call), "` gives it `",
+            sigtype(type(call.args[i])), "`. Julia can't tell the two apart and calls yours, while Stan code would call Stan's `", name,
+            "`. Define `", name, "` for this type too, or convert the argument, for example with `to_vector` or `to_array_1d`.")
+    end
 end
 _retried_call_resolves(retried, rv2; info) = begin
     rv2 isa StanExpr || return true
@@ -577,6 +600,7 @@ forward!(x::CanonicalExpr; info) = begin
             _pop_expr!(info)
             return rv
         end
+        _reject_julia_match(first_own, call; info)
     end
     isnothing(s) || (s[end] = (resolved, s[end][2]))
     returned = _trace_field(info, :returned_call)
@@ -9594,7 +9618,9 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     _lower_broadcast_call(Val(kind), f, fwd; info)
 end
 _takes_entries(f, fwd; info) = begin
-    call = CanonicalExpr(builtin.jbroadcasted, forward!(f; info), fwd...)
+    # A matrix goes through the loop as a vector of its entries (`_lower_broadcast_call`).
+    entries(a) = _broadcast_call_iterated(a) && _broadcast_call_kind(type(a)) === :matrix ? forward!(CanonicalExpr(builtin.to_vector, a); info) : a
+    call = CanonicalExpr(builtin.jbroadcasted, forward!(f; info), map(entries, fwd)...)
     passed = _passed_callees(call)
     _defines(call.args[1], passed.args(call), passed.inline; info)
 end

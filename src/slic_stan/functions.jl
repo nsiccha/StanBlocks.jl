@@ -1378,6 +1378,11 @@ function _julia_size_call(tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) whe
     size === nothing || return size
     scope isa _JuliaRowScope && _julia_needs(choice) !== :unknown ? _julia_held_call(tag, scope, args...) : jcall(tag, scope, args...)
 end
+# The same for a function of one's own under a name of Stan's.
+_julia_own_size_call(tag::Val{_JuliaOwn{name}}, scope::_JuliaScope, args::Vararg{Any,N}) where {name,N} =
+    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_size_call(tag, scope, args...) :
+        _julia_size_call(Val{name}(), _julia_stan_scope(scope), args...)
+_julia_size_callee(scope::_JuliaCallScope, tag::Val{<:_JuliaOwn}) = _jcall_callee(scope, tag)
 # A container of `x` with the given sizes: static when every size is static and
 # the result is small, otherwise dense. A static vector or matrix is built from
 # `ntuple(f, Val(n))`: StaticArrays' own `fill` over static axes counts its
@@ -3712,8 +3717,8 @@ begin
         params = !isempty(args) && Meta.isexpr(args[1], :parameters) ? (args[1],) : ()
         positional = isempty(params) ? args : args[2:end]
         s = _syntax_name(f)
-        !isnothing(s) && _deffun_julia_unsupported_call(s) && error(
-            "@deffun ($fname): Julia emission does not implement `$s`. ",
+        !isnothing(s) && _deffun_julia_unsupported_call(_plain_spelling(s)) && error(
+            "@deffun ($fname): Julia emission does not implement `$(_plain_spelling(s))`. ",
             "Probability, RNG, ODE, and reduce_sum parity is outside the deterministic compatibility layer; ",
             "remove the explicit `@juliacompat` opt-in."
         )
@@ -3852,6 +3857,8 @@ begin
             elseif f in (:+, :-, :*) && length(args) >= 2
                 tag = :($Val{$(QuoteNode(f))}())
                 return foldl((a, b) -> :($stan._julia_size_op($tag, $scope, $a, $b)), map(size, args))
+            elseif _is_own_spelling(f)
+                return :($stan._julia_own_size_call($Val{$_JuliaOwn{$(QuoteNode(_plain_spelling(f)))}}(), $scope, $(map(recur, args)...)))
             elseif f !== :(:) && !_deffun_julia_unsupported_call(f)
                 return :($stan._julia_size_call($Val{$(QuoteNode(f))}(), $scope, $(map(recur, args)...)))
             end
@@ -5498,7 +5505,8 @@ begin
                 "@deffun ($fname): Julia emission cannot allocate computed local type `$t`; remove `@juliacompat`."
             )
         elseif x.head === :call
-            f = x.args[1]
+            # In `(v -> square(v))(x)`, the function is written there itself.
+            f = _deffun_julia_written_function(x.args[1]) || Meta.isexpr(x.args[1], :call) ? recur(x.args[1]) : x.args[1]
             positions = isnothing(static) || !_deffun_julia_plain_args(x.args[2:end]) || f in locals ? () :
                 _deffun_julia_size_positions(f, length(x.args) - 1)
             args = [i in positions ? size(a) : recur(a) for (i, a) in enumerate(x.args[2:end])]

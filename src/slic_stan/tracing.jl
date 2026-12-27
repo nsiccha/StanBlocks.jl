@@ -1060,7 +1060,8 @@ _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = beg
     # A call asks for one's own function once its arguments are known (`forward!`).
     own = callee ? nothing : _own_deffun(x, mod)
     own === nothing || return forward!(own; info)
-    _is_builtin_name(x) && return forward!(getproperty(builtin, x); info)
+    # So a callee that is still a plain name means Stan's, also under a name of Base's (`length`).
+    (_is_builtin_name(x) || callee && _own_deffun(x, mod) !== nothing) && return forward!(getproperty(builtin, x); info)
     if isdefined(mod, x)
         Mx = getproperty(mod, x)
         rv = _forward_module_value(Mx, info)
