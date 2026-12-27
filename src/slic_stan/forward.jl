@@ -549,6 +549,18 @@ end
 # The author's calls name it with its module (`_own_callees`).
 _called_own(f) = nothing
 _called_own(f::GlobalRef) = _own_deffun(f.name, f.mod)
+# What a call `_held_or_own(sd, Main.sd, x)` calls: the variable if it holds a function, else one's own.
+_decided_callee(held, own; info) = begin
+    # An inlined body has the argument itself there.
+    held isa Symbol || return (value = forward!(held; info); _is_callable(value) ? value : own)
+    _resolve_submodel_input!(info, held)
+    held in keys(info) && _is_callable(info[held]) ? held : own
+end
+_is_callable(x) = x isa Union{Function,SlicModel,SubmodelFn} || x isa StanExpr && !_uncallable_value(x)
+forward!(x::CanonicalExpr{typeof(_held_or_own)}; info) = begin
+    held, own, args... = x.args
+    forward!(CanonicalExpr(_decided_callee(held, own; info), args...; x.kwargs...); info)
+end
 _neither_fits_error(sym, bv, call; info) = begin
     mod = get_module(info)
     error(
@@ -9600,6 +9612,10 @@ _is_broadcast_call(x::GetPropertyExpr) = x.args[2] isa TupleExpr
 _broadcast_call_iterated(a) = a isa StanExpr && stan_ndim(type(a)) >= 1
 _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     f, call_args = x.args[1], x.args[2].args
+    if f === _held_or_own
+        held, own, args... = call_args
+        return forward!(CanonicalExpr(:., _decided_callee(held, own; info), CanonicalExpr(:tuple, args...)); info)
+    end
     # Forward each arg once (splat-expanding, exactly like `:call` arg
     # handling) and reuse the forwarded values below — re-tracing the raw
     # args in the rebuilt call would double-trace side-effecting args.

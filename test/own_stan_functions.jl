@@ -155,10 +155,17 @@ end
         on_one(v::vector[k])::real = begin v[1] end
         cbrt(a::real)::real = begin 100.0 * a end
         on_applied(cbrt, a::real)::real = begin
-            "Calls `cbrt`."
             cbrt(a) + sum(jmap(q -> cbrt(q), [a, a]))
         end
         @inline on_spliced(cbrt, a) = begin cbrt(a) + 1.0 end
+        # What the caller passes counts, not the default.
+        on_given(a::real, cbrt = 2.0)::real = begin cbrt(a) end
+        on_named(a::real; cbrt = 2.0)::real = begin cbrt(a) end
+        on_first(cbrt, a::real, b = cbrt(1.0))::real = begin cbrt(a) + b end
+        on_number(sd, v::vector[k])::real = begin sd(v) * sd end
+        @inline on_taken(p, a) = begin cbrt = p[1]; cbrt(a) end
+        @inline on_field(p, a) = begin cbrt = p.f; cbrt(a) end
+        @inline on_all(cbrt, v) = begin sum(cbrt.(v)) end
     end))
     check_own(P, (;
         on_closure = (15.0, :(begin t = sum(jmap(sd -> 2.0 * sd, x)); t + sd(x) end)),
@@ -185,28 +192,60 @@ end
         on_round = (302.0, :(begin s = 0.0; n = 1; while n < 2; cbrt = v -> v + 101.0; s += cbrt(x[1]); n += 1; end; s + cbrt(x[2]) end)),
         on_local = (4.0, :(begin s = 0.0; for i in 1:1; h = q -> cbrt(q); cbrt = q -> q + 1.0; s += h(x[1]) + cbrt(x[1]); end; s end)),
         on_argument = (40.0, :(on_applied(q -> q + 1.0, x[2]) + on_applied(q -> 2.0 * x[1] + q, x[1]) + on_spliced(q -> q + 20.0, x[1]))),
+        on_defaults = (205.0, :(on_given(x[1], q -> q + 1.5) + on_given(x[1]) + on_named(x[1]; cbrt = q -> q + 1.5) + on_named(x[1]))),
+        on_signature = (5.0, :(on_first(q -> q + 1.5, x[1]))),
+        on_passed = (18.0, :(on_number(2.0, x))),
+        on_pair = (5.0, :(on_taken((q -> q + 1.5, 2.0), x[1]) + on_field((; f = q -> q + 1.5, b = 2.0), x[1]))),
+        on_numbers = (100.0, :(on_taken((3.0, 2.0), x[1]))),
+        on_dotted = (306.0, :(on_all(q -> q + 1.5, x) + on_all(3.0, x))),
         on_inner = (6.0, :(begin h = cbrt -> cbrt(x[1]); h(v -> v + 1.0) + h(v -> v + 3.0) end)),
         on_function = (8.0, :(begin square = v -> v + 1.0; square(x[1]) + 3.0 * x[2] end)),
         on_at_once = (9.0, :(sum((v -> square(v))(x))))))
 end
 
-@testitem "slic: a call of a variable that may hold a function stops beside one's own function" tags=[:slic, :deffun] setup=[OwnStanFunctions] begin
+@testitem "slic: a call of a variable means what the variable holds beside one's own function" tags=[:slic, :deffun, :regression] setup=[OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@deffun @juliacompat inv(a::real)::real = begin 100.0 * a end))
     define(signature, body) = Core.eval(P, :(@deffun $signature = begin $body end))
-    for body in (:(begin fs = (v -> v + 1.0, v -> v + 2.0); inv = fs[1]; inv(x[1]) end), :(begin p = (; f = v -> v + 1.0); inv = p.f; inv(x[1]) end),
-            :(begin if k > 5; inv = v -> v + 1.0; else; inv = 2.0; end; inv(x[1]) end))
-        @test_throws r"`inv` is a variable here and also a function of yours" define(:(oc_unclear(x::vector[k])::real), body)
-    end
-    # An argument without a type can hold a function, and a number stops. Its type tells, too.
     define(:(oc_untyped(inv, v::real)::real), :(inv(v)))
     define(:(oc_closure(inv::closure, v::real)::real), :(inv(v)))
     define(:(oc_number(inv::real, v::real)::real), :(inv(v)))
-    code(value) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; obs = 0.2) begin a ~ normal(0.0, 1.0); obs ~ normal($value, 1.0) end))))
-    @test occursin("(v + 1.5)", replace(code(:(oc_closure(q -> q + 1.5, a))), r"\bq\b" => "v"))
+    define(:(oc_result(inv, v::vector[n])::typeof(inv(v[1]))[n]), :(jmap(q -> inv(q), v)))
+    code(value) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; obs = 0.2, w = [1.0, 2.0]) begin a ~ normal(0.0, 1.0); obs ~ normal($value, 1.0) end))))
+    for f in (:oc_closure, :oc_untyped)
+        @test occursin("(v + 1.5)", code(:($f(v -> v + 1.5, a))))
+    end
     @test occursin("return inv__2(v)", code(:(oc_number(2.0, a))))
-    @test occursin("(v + 1.5)", replace(code(:(oc_untyped(q -> q + 1.5, a))), r"\bq\b" => "v"))
-    @test_throws r"`inv__argument` is a real value here and cannot be called" code(:(oc_untyped(2.0, a)))
+    @test occursin("inv__2(v)", code(:(oc_untyped(2.0, a))))
+    @test occursin("+ 1.5)", code(:(sum(oc_result(q -> q + 1.5, w)))))
+    # A variable that holds a function at one time and a number at another. Stan has none.
+    for (name, value, body) in ((:oc_branch, 100.0, :(begin if k > 5; inv = v -> v + 1.0; else; inv = 2.0; end; inv(x[1]) end)),
+            (:oc_rounds, 103.0, :(begin inv = 2.0; s = 0.0; for i in 1:2; s += inv(x[i]); inv = v -> v + 1.0; end; s end)))
+        Core.eval(P, :(@deffun @juliacompat $name(x::vector[k])::real = $body))
+        @test Base.invokelatest(getglobal(P, name), [1.0, 2.0]) == value
+        @test_throws Exception code(:($name(w)))
+    end
+    # A name that two packages export is no problem where it is an argument.
+    Core.eval(P, :(module LibA; using ..StanBlocks; import ..StanBlocks.stan: @deffun; export square; @deffun square(v::real)::real = begin 5.0 * v end; end))
+    Core.eval(P, :(module LibB; using ..StanBlocks; import ..StanBlocks.stan: @deffun; export square; @deffun square(v::real)::real = begin 6.0 * v end; end))
+    Core.eval(P, :(using .LibA, .LibB))
+    define(:(oc_exported(square, v::real)::real), :(square(v)))
+    @test occursin("(v + 1.5)", code(:(oc_exported(v -> v + 1.5, a))))
+    @test_throws r"both `Lib[AB]` and `Lib[AB]` export `square`" define(:(oc_ambiguous(v::real)::real), :(square(v)))
+end
+
+@testitem "slic: a variable of a model that holds a number doesn't hide one's own function" tags=[:slic, :deffun, :regression] setup=[OwnStanFunctions] begin
+    P = fresh_module()
+    Core.eval(P, :(@deffun sd(v::vector[k])::real = begin 9.0 * v[1] end))
+    Core.eval(P, :(@slic om_prior() = begin s ~ exponential(1.0); return s end))
+    Core.eval(P, :(@slic om_component() = begin scale ~ std_normal(; lower=0.0); m = sd(v) * sd; return scale * m end))
+    code(body...) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; x = [1.0, 2.0], beta = 2.0, s = 3.0, obs = 0.2) begin
+        $(body...); obs ~ normal(m, 1.0) end))))
+    for sd in (:(sd ~ om_prior()), :(sd = beta), :(sd = s))
+        @test occursin("m = sd__2(x)", code(sd, :(m = sd(x))))
+    end
+    # The input depends on a parameter of the sub-model itself.
+    @test occursin("sd__2(x)", code(:(sd0 = effect_scale + 1.0), :(effect ~ om_component(; v = x, sd = sd0)), :(m = effect)))
 end
 
 @testitem "slic: an input of a model hides one's own function if it holds a function" tags=[:slic, :bridgestan, :regression] setup=[OwnStanFunctions] begin
