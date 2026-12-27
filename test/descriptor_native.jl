@@ -26,6 +26,40 @@
     end
 end
 
+@testitem "slic: size in a descriptor counts Stan array entries or matrix elements" tags=[:slic, :descriptor, :regression] setup=[StanBlocksImports] begin
+    # A size read through transformed data and one read directly in a declaration.
+    model = stan_model(@slic (; ids = [4, 7], weights = [0.2, 0.3, 0.5], y = 0.0) begin
+        n = size(ids)
+        a ~ std_normal(; n = n)
+        b::vector[size(weights)] ~ std_normal()
+        y ~ normal(sum(a) + sum(b), 1.0)
+    end)
+    @test occursin("int n = size(ids);", stan_code(model))
+    withenv("STANBLOCKS_BUILD_DIR" => @__FILE__) do
+        d = stan_descriptor(model)
+        @test only(o.dims for o in d.outputs if o.name === :a) == (2,)
+        @test only(o.dims for o in d.outputs if o.name === :b) == (3,)
+        @test stan_unc_names(d) == ["a.1", "a.2", "b.1", "b.2", "b.3"]
+        rebound = stan_descriptor(model(; ids = Int[], weights = [1.0]))
+        @test only(o.dims for o in rebound.outputs if o.name === :a) == (0,)
+        @test stan_unc_names(rebound) == ["b.1"]
+
+        # X and grid are both Matrix{Float64} in Julia, but only X is a Stan matrix.
+        shapes = @slic (; X = zeros(2, 3), blocks = zeros(4, 2, 3)) begin
+            grid = rep_array(0.0, rows(X), cols(X))
+            entries::vector[size(grid)] ~ std_normal()
+            elements::vector[size(X)] ~ std_normal()
+            width::vector[size(X[1, :])] ~ std_normal()
+            single::vector[size(X[1, 1])] ~ std_normal()
+            groups::vector[size(blocks)] ~ std_normal()
+            total::vector[num_elements(grid)] ~ std_normal()
+        end
+        dims = Dict(o.name => o.dims for o in stan_descriptor(shapes).outputs)
+        @test dims == Dict(:entries => (2,), :elements => (6,), :width => (3,),
+                           :single => (1,), :groups => (4,), :total => (6,))
+    end
+end
+
 @testitem "slic: algebraic data bounds work in executable bundles" tags=[:slic, :descriptor, :regression, :bridgestan] setup=[StanBlocksImports] begin
     definition = :(data_root(k::real)::real = begin
         root = solve_newton_tol(x -> rep_vector(x[1]^2 - k, 1),
