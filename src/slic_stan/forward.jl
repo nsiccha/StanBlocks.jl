@@ -6438,13 +6438,21 @@ _split_model(x; info) = begin
     homes = _binding_homes!(Dict{Symbol,Symbol}(), x; info)
     home(n) = get(() -> qual(info[n]), homes, n)
     visit(s, targets, after, kind) = begin
-        written = filter(known, targets)
-        isempty(written) && _declared_name(s) !== nothing && return
+        written, d = filter(known, targets), _declared_name(s)
+        if isempty(written) && d !== nothing
+            for n in changed
+                known(d) && home(n) === :data && home(d) !== :data && _changes_later(n, _read_entries(s), after, again) >= 2 && error(
+                    "`", _plain_local(n), "` is in the size of `", _plain_local(d), "` and changes after that. Stan code makes all changes of `",
+                    _plain_local(n), "` before it declares `", _plain_local(d), "`. Give the changed value another name.")
+            end
+            return
+        end
         # A likelihood comes after all variables, and so does what is drawn or computed at the end.
         # In a loop that is `kind`, where `s` computes what it reads.
         final = kind isa Symbol ? s : kind
         blocks = isempty(written) ? distribution_blocks(final; info) : ()
-        to = !isempty(written) ? maximum(home, written) : isempty(blocks) ? :data : :likelihood
+        to = !isempty(written) ? maximum(home, written) : isempty(blocks) ? :data :
+            _is_void_call(final) && !(:model in blocks) ? min(qual(final), :quantities) : :likelihood
         read = _read_entries(s)
         decided = any(c -> qual(c) === :parameter, _decisions(s, kind))
         for n in changed
@@ -6475,14 +6483,31 @@ _split_model(x; info) = begin
     end
     _visit_split!(visit, Any[x], _Write[])
     _check_changed_sizes(x, changed; info)
+    _check_cell_sizes(x, changed; info)
     (; raised, pinned)
+end
+# Stan code declares the array that a plate or a scan fills once, before the loop.
+_check_cell_sizes(x, changed; info) = _visit_nodes!(x) do s
+    s isa ForExpr || return
+    written = _loop_writes(s.args[2])
+    sizes = intersect(changed, written)
+    isempty(sizes) && return
+    for cell in setdiff(written, changed, _scratch_bound!(Set{Symbol}(), s.args[2]))
+        k = _variable_key(info, cell)
+        k === nothing && continue
+        for (n, _) in _read_entries(stan_size(type(info[k])))
+            n in sizes && error("The loop changes `", _plain_local(n), "`, and the size of `", _plain_local(cell), "` goes with it. Stan code declares `",
+                _plain_local(cell), "` once, before the loop. Take the size of each round from data, as in `ns[i]`.")
+        end
+    end
 end
 # The values that were moved before a loop (`_plate_hoist_invariants`) although a round of the loop
 # writes into what they read, through whatever function, closure or submodel.
 _changed_in_loop(x; info) = begin
     hoisted, reads, found = _trace_field(info, :hoisted), Dict{Symbol,Set{Symbol}}(), Set{Any}()
     isempty(hoisted) && return found
-    # A moved value can read another one.
+    names(x) = _sized_names!(_read_names(x), x, hoisted)
+    # A moved value can read another one, or its size.
     all_reads(n, seen=Set{Symbol}()) = begin
         for r in get(reads, n, ())
             r in seen || (push!(seen, r); all_reads(r, seen))
@@ -6490,27 +6515,33 @@ _changed_in_loop(x; info) = begin
         seen
     end
     moved(s) = s isa AssignmentExpr && haskey(hoisted, _assigned_name(s))
-    _visit_hoists!(x) do s
+    _visit_nodes!(x) do s
         if s isa ForExpr
             body = s.args[2]
-            before = filter(n -> haskey(hoisted, n), _read_names(body))
+            before = filter(n -> haskey(hoisted, n), names(body))
             # One that is computed in this loop belongs to a loop inside it.
-            _visit_hoists!(t -> moved(t) && delete!(before, _assigned_name(t)), body)
+            _visit_nodes!(t -> moved(t) && delete!(before, _assigned_name(t)), body)
             isempty(before) && return
             written = _loop_writes(body)
             for n in before
                 isdisjoint(all_reads(n), written) || push!(found, hoisted[n])
             end
         elseif moved(s)
-            union!(get!(Set{Symbol}, reads, _assigned_name(s)), _read_names(s.args[2]))
+            union!(get!(Set{Symbol}, reads, _assigned_name(s)), names(s.args[2]))
         end
     end
     found
 end
-_visit_hoists!(visit, x) = nothing
-_visit_hoists!(visit, xs::Union{Tuple,AbstractVector}) = foreach(a -> _visit_hoists!(visit, a), xs)
-_visit_hoists!(visit, x::StanExpr) = _visit_hoists!(visit, expr(x))
-_visit_hoists!(visit, x::CanonicalExpr) = (visit(x); _visit_hoists!(visit, x.args))
+# The moved values whose size `x` reads.
+_sized_names!(acc, x, hoisted, inside=false) = acc
+_sized_names!(acc, x::Symbol, hoisted, inside=false) = inside && haskey(hoisted, x) ? push!(acc, x) : acc
+_sized_names!(acc, xs::Union{Tuple,AbstractVector}, hoisted, inside=false) = (foreach(a -> _sized_names!(acc, a, hoisted, inside), xs); acc)
+_sized_names!(acc, x::StanExpr, hoisted, inside=false) = _sized_names!(acc, expr(x), hoisted, inside)
+_sized_names!(acc, x::CanonicalExpr, hoisted, inside=false) = _sized_names!(acc, x.args, hoisted, inside || _is_size_call(x))
+_visit_nodes!(visit, x) = nothing
+_visit_nodes!(visit, xs::Union{Tuple,AbstractVector}) = foreach(a -> _visit_nodes!(visit, a), xs)
+_visit_nodes!(visit, x::StanExpr) = _visit_nodes!(visit, expr(x))
+_visit_nodes!(visit, x::CanonicalExpr) = (visit(x); _visit_nodes!(visit, x.args))
 _assigned_name(x) = nothing
 _assigned_name(x::StanExpr) = _assigned_name(expr(x))
 _assigned_name(x::DocumentExpr) = _assigned_name(x.args[2])
@@ -6568,7 +6599,8 @@ _statement_name(x::SamplingExpr) = string("`", _stan_snippet(x.args[1]), " ~ …
 # One write to a variable after its binding: the index, `nothing` for the whole variable, and the
 # variables of the loops around it that bring the read before it into a later round. `update`: the
 # entry had a value before.
-# `bounds`: the loops inside the statement, each with its first and last round where they are numbers.
+# `bounds`: the loops inside the statement, each with its first and last round where they are numbers
+# and an object of its own.
 struct _Write
     name::Symbol
     index::Union{Nothing,Tuple}
@@ -6604,7 +6636,7 @@ _loop_bounds(x::StanExpr) = _loop_bounds(expr(x))
 _loop_bounds(x::CanonicalExpr) = begin
     range = x.args[end] isa StanExpr ? expr(x.args[end]) : x.args[end]
     known = range isa CanonicalExpr && length(range.args) == 2 && head(range) in (:(:), Colon())
-    Tuple(n => (known ? map(_index_value, Tuple(range.args)) : (nothing, nothing)) for n in _round_names(x))
+    Tuple((n, known ? map(_index_value, Tuple(range.args)) : (nothing, nothing), Ref(n)) for n in _round_names(x))
 end
 _outside(r, i, bounds) = r isa Integer && any(((n, (from, to)),) -> n === i && (from isa Integer && r < from || to isa Integer && r > to), bounds)
 # The index of `a[i][j]` as `(i, j)`.
@@ -6626,7 +6658,8 @@ _index_value(x::CanonicalExpr) = begin
 end
 # Whether each value of the variable `v` gives another index.
 _tells_apart(i, v) = i === v || i isa _Index && i.of === v
-# What an expression reads, each as the name and the index. The size of a variable stays the same.
+# What an expression reads, each as the name and the index. The size of a variable stays the same,
+# but the one of `u[1:n]` or of a computed value goes with what gives it.
 _read_entries(x) = _read_entries!(Set{Tuple{Symbol,Union{Nothing,Tuple}}}(), x)
 _read_entries!(acc, x) = acc
 _read_entries!(acc, x::Symbol) = push!(acc, (x, nothing))
@@ -6634,13 +6667,19 @@ _read_entries!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _read_entri
 _read_entries!(acc, x::StanExpr) = (_read_entries!(acc, expr(x)); _read_entries!(acc, type(x)))
 _read_entries!(acc, x::StanType) = (_read_entries!(acc, stan_size(x)); _read_entries!(acc, Tuple(values(constraints(x))));
     _read_entries!(acc, Tuple(values(get(info(x), :arg_types, ())))))
-_read_entries!(acc, x::CanonicalExpr) = _is_size_call(x) ? acc : (_read_entries!(acc, x.args); _read_entries!(acc, Tuple(values(x.kwargs))))
+_read_entries!(acc, x::CanonicalExpr) = _is_size_call(x) ? _read_size!(acc, x.args) : (_read_entries!(acc, x.args); _read_entries!(acc, Tuple(values(x.kwargs))))
 _read_entries!(acc, x::CanonicalExpr{typeof(getindex)}) = begin
     base = _indexed_name(x)
     base === nothing && return _read_entries!(acc, x.args)
     push!(acc, (base, _entry_index(x)))
     _read_indices!(acc, x)
 end
+_read_size!(acc, x) = _read_entries!(acc, x)
+_read_size!(acc, x::Symbol) = acc
+_read_size!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _read_size!(acc, a), xs); acc)
+_read_size!(acc, x::StanExpr) = _read_size!(acc, expr(x))
+_read_size!(acc, x::CanonicalExpr{typeof(getfield)}) = _read_size!(acc, x.args[1])
+_read_size!(acc, x::CanonicalExpr{typeof(getindex)}) = (_read_size!(acc, x.args[1]); _read_entries!(acc, x.args[2:end]))
 _indexed_name(x) = nothing
 _indexed_name(x::Symbol) = x
 _indexed_name(x::StanExpr) = _indexed_name(expr(x))
@@ -6667,12 +6706,16 @@ _reached_by(w, index, again) = begin
     fills ? 1 : same ? 3 : 2
 end
 # The writes, each as the name and the index, to an entry that can have a value by then. An array
-# that is only declared has none, and a loop gives each entry one if its index tells the rounds apart.
+# that is only declared has none, and a loop gives each entry one if its index tells the rounds apart
+# and no other statement writes the entry in an earlier round, as `w[i + 1] = …` does for `w[i] = …`.
 _written_again(x) = begin
     empty, seen, again = _only_declared!(Set{Symbol}(), x), _Write[], Set{Tuple{Symbol,Any}}()
-    for w in _written_entries(x)
+    writes = _written_entries(x)
+    in_one_loop(e, w) = any(b -> any(c -> last(b) === last(c), w.bounds), e.bounds)
+    for (k, w) in pairs(writes)
         first_value = w.name in empty && w.index !== nothing &&
-            all(((v, _),) -> any(i -> _tells_apart(i, v), w.index), w.bounds) && !any(e -> _may_meet(e, w), seen)
+            all(((v, _),) -> any(i -> _tells_apart(i, v), w.index), w.bounds) && !any(e -> _may_meet(e, w), seen) &&
+            !any(e -> e.index != w.index && in_one_loop(e, w) && _may_meet(e, w), @view writes[k+1:end])
         first_value || push!(again, (w.name, w.index))
         push!(seen, w)
     end
@@ -6708,7 +6751,7 @@ _round_names(x::CanonicalExpr) = isempty(x.args) ? () : _round_names(x.args[1])
 _visit_split_one!(visit, x, after, readers) = _visit_split_one!(visit, x isa StanExpr ? expr(x) : x, x, after, readers)
 _visit_split_one!(visit, _, x, after, readers) = begin
     targets = _loop_writes(x)
-    readers === nothing || _note_readers!(readers, x, _is_sampling(x) ? (x,) : targets)
+    readers === nothing || _note_readers!(readers, x, _reading_targets(x, targets))
     visit(x, targets, after, :statement)
 end
 _visit_split_one!(visit, ::Union{Nothing,LineNumberNode}, x, after, readers) = nothing
@@ -6726,7 +6769,7 @@ _visit_split_one!(visit, s::ForExpr, x, after, readers) = begin
     head, body = s.args
     inside = _next_round(after, body, _round_names(head))
     targets = _loop_writes(body)
-    readers === nothing || _note_readers!(readers, x, targets)
+    readers === nothing || _note_readers!(readers, x, _reading_targets(body, targets))
     _has_loop_exit(body) && return visit(x, targets, inside, :whole)
     visit(head, targets, inside, :head)
     _visit_split!(visit, body.args, inside, something(readers, Dict{Symbol,Any}()))
@@ -6739,11 +6782,20 @@ _visit_split_one!(visit, s::CanonicalExpr{typeof(_loop_scratch)}, x, after, read
         t isa Symbol ? visit(only(s.args), (t,), after, :statement) : visit(only(s.args), (), after, t)
     end
 end
+# What a statement or the body of a loop writes, and each `y[i] ~ …` and each call without a value in it.
+_reading_targets(x, targets) = _is_sampling(x) ? Any[x] : _add_untargeted!(Any[targets...], x)
+_add_untargeted!(acc, x) = _add_untargeted!(acc, x isa StanExpr ? expr(x) : x, x)
+_add_untargeted!(acc, s, x) = _is_sampling(x) || _is_void_call(x) ? push!(acc, x) : acc
+_add_untargeted!(acc, s::BlockExpr, x) = (foreach(a -> _add_untargeted!(acc, a), s.args); acc)
+_add_untargeted!(acc, s::DocumentExpr, x) = _is_sampling(x) ? push!(acc, x) : _add_untargeted!(acc, s.args[2])
+_add_untargeted!(acc, s::ForExpr, x) = _add_untargeted!(acc, s.args[2])
+_add_untargeted!(acc, s::CanonicalExpr{typeof(_loop_scratch)}, x) = acc
 # The variables, and the statements `y[i] ~ …`, that a value of the round goes into.
 _note_readers!(readers, x, targets) = for n in _read_names(x)
     _add_new!(get!(() -> Any[], readers, n), targets)
 end
 _add_new!(acc, xs) = (foreach(x -> any(y -> y === x, acc) || push!(acc, x), xs); acc)
+_is_void_call(x) = x isa StanExpr{<:CanonicalExpr} && center_type(x) === types.void && isempty(_loop_writes(x))
 _is_sampling(x) = false
 _is_sampling(x::StanExpr) = _is_sampling(expr(x))
 _is_sampling(x::DocumentExpr) = _is_sampling(x.args[2])

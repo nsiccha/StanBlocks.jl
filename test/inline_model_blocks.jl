@@ -151,6 +151,14 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_put_all(w, x) = begin w[1:2] = rep_vector(x, 2); w end
         @inline ia_put_if(w, x) = begin if x > 0.0; w[1] = x; end; w end
         @inline ia_call(f, x) = f(x)
+        @inline ia_put_at(w, i, x) = begin w[i] = x; w end
+        @inline ia_count(k, i) = begin k[1] = i; k end
+        @inline ia_level(x) = begin n = 1; if x > 0.5; n += 1; end; n end
+        ia_check(x::real)::void = begin if x > 5.0; reject("too large"); end; end
+        # The size of a part goes with `n`, and each round overwrites an entry of the round before.
+        @inline ia_part_size(d, z) = begin w::vector[2]; ia_start!(w, d); n = 1; e = length(w[1:n]) * z; n = 2; e + n end
+        @inline ia_overwrite(d, z) = begin v::vector[3]; t = 0.0; for i in 1:2; v[i] = d; v[i + 1] = 10.0 * d; t += v[i + 1] * z; end; t end
+        @inline ia_declared(z) = begin n = 2; v::vector[n]; v[1] = z; v[2] = z; n = 3; length(v) * v[1] + n end
         @inline ia_sized(z) = begin n = 1; t = n * z; n = 3; w = rep_vector(t, n); sum(w[1:n]) end
     end
     # The statements about the arrays `v` and `w`, what a likelihood reads, and the values at `d = 0.5` and `m = 1`.
@@ -176,6 +184,8 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         kept = (:(ia_start!(v, d); ia_start!(w, d); a = ia_kept!(w, v, d, m)), :(sum(v)), (; a=[6.5], v=[0.5, 1.5], w=[3.0, 1.0])),
         late = (:(a = ia_late(d, m)), :a, (; a=[0.5])),
         size = (:(a = ia_size(d, m)), :a, (; a=[1.0])),
+        part_size = (:(a = ia_part_size(d, m)), :a, (; a=[3.0])),
+        overwrite = (:(a = ia_overwrite(d, m)), :a, (; a=[10.0])),
     )
     CELL = @slic begin ia_put(w, x); return 1.0 * x end
     # Each round makes `w[1]` equal to `u[i]`, and most read it after that.
@@ -193,6 +203,12 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         # These read `w[1]` before the round changes it, one of them through two values of the cell.
         before = :(@plate for i in 1:3; e = w[1] * m; ia_put(w, u[i]); h[i] = e; end),
         before_twice = :(@plate for i in 1:3; e = w[1] * 1.0; r = 2.0 * e; ia_put(w, u[i]); h[i] = 0.5 * r * m; end),
+        # `r` is an integer that a parameter decides, so `h` is computed in Stan's model block.
+        model_block = :(@plate for i in 1:3; e = w[1] * m; ia_put(w, u[i]); r = ia_level(m * u[i]); h[i] = e * r; end),
+        # With the last `w`, this stops.
+        call = :(@plate for i in 1:3; e = w[1] * m; ia_put(w, u[i]); ia_check(e); h[i] = m; end),
+        part_size = :(k::int[1]; ia_count(k, 1); @plate for i in 1:3; ia_count(k, i); h[i] = length(u[1:k[1]]) * m; end),
+        overwritten = :(v::vector[4]; @plate for i in 1:3; ia_put_at(v, i, u[i]); ia_put_at(v, i + 1, 10.0 * u[i]); h[i] = v[i + 1] * m; end),
         scan = :(@scan begin h[1] = u[1] * m; for t in 2:3; ia_hand_on(w, u[t]); h[t] = 0.0 * h[t-1] + w[1] * m; end end),
     )
     renamed(x, i) = x
@@ -226,7 +242,7 @@ end
         @test isempty(found) || found ≈ values
     end
     read = (; fill = 1.5, loop = 2.0, read = 0.5, read_loop = 1.5, sum = 2.5, branch = 81.5, two = 2.0, two_loop = 4.0, two_unread = 1.0,
-        refill = 11.0, counter = 7.5, counter_again = 10.0, caught = 1.5, caught_entry = 0.5, counted = 1.5, caught_count = 0.5, kept = 2.0, late = 0.5, size = 1.0)
+        refill = 11.0, counter = 7.5, counter_again = 10.0, caught = 1.5, caught_entry = 0.5, counted = 1.5, caught_count = 0.5, kept = 2.0, late = 0.5, size = 1.0, part_size = 3.0, overwrite = 10.0)
     @test density ≈ -0.5 - 0.5 * sum(v -> (0.2 - v)^2, values(read))
 end
 
@@ -263,7 +279,7 @@ end
     import BridgeStan
     A = InlineModelArrays
     named(x, i) = x
-    named(x::Symbol, i) = x in (:w, :v, :h, :g, :a, :e, :r) ? Symbol(x, :_, i) : x
+    named(x::Symbol, i) = x in (:w, :v, :h, :g, :a, :e, :r, :k) ? Symbol(x, :_, i) : x
     named(x::Expr, i) = x.head === :kw ? Expr(:kw, x.args[1], named(x.args[2], i)) : Expr(x.head, (named(a, i) for a in x.args)...)
     body = Any[:(m ~ normal(0.0, 1.0))]
     for (i, loop) in enumerate(A.LOOPS)
@@ -274,7 +290,9 @@ end
     p = Base.invokelatest(() -> instantiate(stan_model(Core.eval(A, :(@slic (; d = 0.5, u = [2.0, 2.0, 3.0], $(data...)) begin $(body...) end)))))
     names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
     draw = BridgeStan.param_constrain(p.model, [2.0]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-    want(name) = name in (:before, :before_twice) ? [1.0, 4.0, 4.0] : [4.0, 4.0, 6.0]
+    values_at_2 = (; before = [1.0, 4.0, 4.0], before_twice = [1.0, 4.0, 4.0], model_block = [2.0, 8.0, 8.0], call = [2.0, 2.0, 2.0],
+        part_size = [2.0, 4.0, 6.0], overwritten = [40.0, 40.0, 60.0])
+    want(name) = get(values_at_2, name, [4.0, 4.0, 6.0])
     @testset "$name" for (i, name) in enumerate(keys(A.LOOPS))
         @test draw[startswith.(names, "h_$i.")] ≈ want(name)
     end
@@ -310,6 +328,19 @@ end
         (; d = 0.5, u = [2.0, 2.0, 3.0], y = [0.1, 0.3, 0.2]), :(w::vector[2]), :(ia_start!(w, d)), through_cell)
     # Another entry is no change of what it read.
     @test occursin("y ~ normal(", A.code((; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(w[2], 1.0)), :(ia_set!(w, m))))
+    # The number of observations of a round.
+    in_head = quote
+        @plate for i in 1:2; @plate for j in 1:ia_level(1.0 * k[1]); y[i, j] ~ normal(m, 1.0); end; ia_count(k, 0); end
+    end
+    @test_throws "`k` changes after `y[i, j] ~ …` has read it" A.code((; y = [0.1 0.2; 0.3 0.4]), :(k::int[1]), :(ia_count(k, 1)), in_head)
+    # Stan code declares an array once, with the size that it has then.
+    @test_throws "`n` is in the size of `v` and changes after that" A.code((; y = 0.2), :(a = ia_declared(m)), :(y ~ normal(a, 1.0)))
+    @test_throws "`k` is in the size of `v` and changes after that" A.code((; y = 0.2),
+        :(k::int[1]), :(ia_count(k, 2)), :(v::vector[k[1]]), :(ia_count(k, 3)), :(ia_put(v, m)), :(y ~ normal(v[1], 1.0)))
+    cell_size = quote
+        @plate for i in 1:3; ia_count(k, i); q = rep_vector(1.0, k[1]); h[i] = length(q) * m; end
+    end
+    @test_throws "The loop changes `k`, and the size of" A.code((; y = 0.2), :(k::int[1]), :(ia_count(k, 1)), cell_size, :(y ~ normal(sum(h), 1.0)))
     @test_throws "`n` is in the size of `w`" A.code((; y = 0.2), :(a = ia_sized(m)), :(y ~ normal(a, 1.0)))
 end
 

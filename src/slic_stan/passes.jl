@@ -721,7 +721,7 @@ _split_bindings!(bindings, x; info) = begin
     again = _written_again(x)
     _visit_split!(Any[x], _Write[]) do s, targets, after, kind
         written = Tuple(info[t] for t in targets if filled(t) && parameter(t))
-        reads, read = (s, written...), _read_entries(s)
+        reads, read = (s, (info[t] for t in targets if parameter(t))...), _read_entries(s)
         for k in Set{Symbol}(n for (n, _) in read if filled(n))
             _changes_later(k, read, after, again) > 0 && parameter(k) && push!(bindings, (k, type(info[k]), reads))
         end

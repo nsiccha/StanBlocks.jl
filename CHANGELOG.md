@@ -18,6 +18,8 @@ breaking digit).
     in `@plate for i in 1:3; set!(w, u[i]); h[i] = w[1] * m; end`, every `h[i]` read the `w` from
     before the first round. The function can have any name, and a closure or a submodel can call it.
     In `e = w[1] * m; set!(w, u[i]); h[i] = e`, each `e` reads the `w` from the round before.
+  - Where such a function changes a count, `length(u[1:n])` now goes with it. An array keeps the size
+    it was declared with, so a model stops with a message if Stan code would declare it later.
   - Some of these functions need a value in two blocks of the Stan program at once, for example one
     that data and a held-out observation both read. Such a function stops with a message that names
     the variable. The same goes for a distribution that reads an array before its last change:
