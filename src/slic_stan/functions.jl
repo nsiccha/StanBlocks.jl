@@ -7746,9 +7746,11 @@ function _emission_names(functions)
         end
     end
     names = Dict{Tuple{Module,String},String}()
+    defined = Set{Any}(head(call) for (call, def) in pairs(functions) if def !== nothing)
     for (stem, group) in groups
-        # A word of the Stan language, such as `parameters`, names no function there.
-        word = Symbol(stem) in _STAN_RESERVED_IDENTIFIERS && any(f -> string(func_name(f)) == stem, Iterators.flatten(values(group)))
+        # A word of the Stan language, such as `parameters`, names no function there. Stan's own
+        # `print` has no definition here.
+        word = Symbol(stem) in _STAN_RESERVED_IDENTIFIERS && any(f -> f in defined && string(func_name(f)) == stem, Iterators.flatten(values(group)))
         length(group) > 1 || word || continue
         # Native functions, and Julia functions spelled as one (`length` is
         # `num_elements`), must keep Stan's name. Otherwise the first module
