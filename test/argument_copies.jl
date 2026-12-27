@@ -20,7 +20,19 @@ too (todo 1n39cpj).
         # The Julia method handed `vs` on as one more tuple.
         @inline ac_tail(h, vs...; e = h(1.0)) = begin e + sum(+(vs...)) end
         @inline ac_calls(h, v) = begin h(1.0) + sum(v) end
+        # They write into an entry, or store a vector in an array.
+        @inline ac_entry(a, z) = begin a[1][1] = z; z end
+        @inline ac_through(a, z) = begin ac_put(a[1], z) end
+        @inline ac_set(a, v) = begin a[1] = v; v[1] end
+        # An argument that is assigned as well is a variable of its own in Stan code.
+        @inline ac_assigned(v, z) = begin if z > 100.0; v = 2.0 * v; end; v[1] = z; sum(v) end
+        @inline ac_give(f, v) = begin f(v, 5.0) end
+        ac_apply(f, x::vector[k])::real = begin w = 1.0 * x; e = f(w, 5.0); x[1] + 10.0 * w[1] + 100.0 * e end
+        ac_reads(v::vector[k], z::real)::real = begin sum(v) + z end
     end
+    # A second method in a later block leaves the first as it is.
+    @deffun @juliacompat @inline ac_later(v, z) = begin v[1] = z; z end
+    @deffun @juliacompat @inline ac_later(v, z, u) = begin u[1] = z; z end
     # `x = [1, 2]`. Without the copy, `x[1]` was 5 afterwards.
     const CASES = (
         inline = (51.0, :(begin w = x; e = ac_put(w, 5.0); x[1] + 10.0 * w[1] end)),
@@ -54,6 +66,25 @@ too (todo 1n39cpj).
         tail = (8.0, :(begin ac_tail(z -> 2.0 * z, x, x) end)),
         tail_given = (11.0, :(begin ac_tail(z -> 2.0 * z, x, x; e = 5.0) end)),
         called = (5.0, :(begin ac_calls(z -> 2.0 * z, x) end)),
+        entry_inside = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_entry(a, 5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        entry_through = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_through(a, 5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        entry_closure = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; p = z -> begin a[1][1] = z; z end; e = p(5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        stored_inside = (772.0, :(begin a::vector[2, k]; a[2] = x; w = 1.0 * x; e = ac_set(a, w); w[1] = 77.0; a[1][1] + 10.0 * w[1] + e end)),
+        stored_closure = (772.0, :(begin a::vector[2, k]; a[2] = x; w = 1.0 * x; p = v -> begin a[1] = v; v[1] end; e = p(w); w[1] = 77.0; a[1][1] + 10.0 * w[1] + e end)),
+        assigned_inside = (18.0, :(begin w = x; e = ac_assigned(w, 5.0); x[1] + 10.0 * w[1] + e end)),
+        assigned_closure = (18.0, :(begin w = x; p = (v, z) -> begin if z > 100.0; v = 2.0 * v; end; v[1] = z; sum(v) end; e = p(w, 5.0); x[1] + 10.0 * w[1] + e end)),
+        assigned_passed = (18.0, :(begin w = x; e = ac_give(ac_assigned, w); x[1] + 10.0 * w[1] + e end)),
+        # The function's own argument.
+        own_same = (75.0, :(begin x = to_vector(x); e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        own_choice = (75.0, :(begin x = x[1] > 0.0 ? x : 2.0 * x; e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        own_given = (75.0, :(begin x = x; e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        own_updated = (95.0, :(begin x *= 2.0; e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        later_method = (51.0, :(begin w = x; e = ac_later(w, 5.0); x[1] + 10.0 * w[1] end)),
+        later_second = (51.0, :(begin w = x; u = x; e = ac_later(x, 5.0, w); u[1] + 10.0 * w[1] end)),
+        row_place = (62.0, :(begin M = x * x'; N = M; e = ac_put(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + N[1, 2] end)),
+        passed = (751.0, :(ac_apply(ac_put, x))), passed_reads = (811.0, :(ac_apply(ac_reads, x))),
+        given = (751.0, :(begin w = x; e = ac_give(ac_put, w); x[1] + 10.0 * w[1] + 100.0 * e end)),
+        given_closure = (551.0, :(begin w = x; e = ac_give((v, z) -> begin v[1] = z; z end, w); x[1] + 10.0 * w[1] + 100.0 * e end)),
         literal_closure = (55.0, :(begin w = [x[1], x[2]]; p = (v, z) -> begin v[1] = z; z end; e = p(w, 5.0); w[1] + 10.0 * e end)),
     )
     for (name, (_, call)) in pairs(CASES)
@@ -81,5 +112,37 @@ end
         @test x == A.X
         @test f(A.SVector(A.X...)) ≈ want
         @test stan ≈ want
+    end
+end
+
+@testitem "@juliacompat: a loop over an argument's entries leaves them alone" tags=[:slic, :juliacompat, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    Core.eval(A, :(@deffun @juliacompat ac_over(a) = begin s = 0.0; for v in a; s += ac_put(v, 5.0); end; s end))
+    Core.eval(A, :(@deffun @juliacompat ac_over_two(a) = begin s = 0.0; for (i, v) in enumerate(a); s += i * ac_put(v, 5.0); end; s end))
+    entries = [[1.0, 2.0], [3.0, 4.0]]
+    @test Base.invokelatest(A.ac_over, entries) == 16.0
+    @test Base.invokelatest(A.ac_over_two, entries) == 25.0
+    @test entries == [[1.0, 2.0], [3.0, 4.0]]
+end
+
+@testitem "@juliacompat: only a function that writes gets a copy" tags=[:slic, :juliacompat, :regression] setup=[ArgumentCopies] begin
+    using StanBlocks.StaticArrays
+    A = ArgumentCopies
+    Core.eval(A, :(@deffun @juliacompat begin
+        ac_total(f, a) = begin s = 0.0; for i in eachindex(a); w = a[i]; s += f(w, 0.0); end; s end
+        @inline ac_type(v) = begin v end
+        ac_kept(x::vector[k])::vector[k] = begin w = x; ac_type(w) end
+        ac_written(x::vector[k])::vector[k] = begin w = x; e = ac_put(w, 5.0); w end
+    end))
+    entries = [rand(200) for _ in 1:50]
+    total(f) = (Base.invokelatest(A.ac_total, f, entries); @allocated Base.invokelatest(A.ac_total, f, entries))
+    @test total(A.ac_reads) < 1000
+    @test total(A.ac_put) > 50 * 200 * 8
+    # The kind of vector and of number stays.
+    for x in (SVector(1.0, 2.0), MVector(1.0, 2.0), BigFloat[1.0, 2.0], SVector(big"1.0", big"2.0"), Float32[1.0, 2.0])
+        @test Base.invokelatest(A.ac_kept, x) == [1.0, 2.0]
+        @test eltype(Base.invokelatest(A.ac_written, x)) == eltype(x)
+        @test Base.invokelatest(A.ac_written, x) == [5.0, 2.0]
+        @test x == [1.0, 2.0]
     end
 end

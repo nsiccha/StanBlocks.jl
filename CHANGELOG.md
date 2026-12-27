@@ -10,10 +10,12 @@ breaking digit).
   an argument and hands the copy to a function that writes into it. After `w = x`, an `@inline`
   function, a closure or a function `f!` that writes into `w` also wrote into `x`, without a
   message, so the function gave another value than Stan: 55 instead of 51 in one example. The same
-  went for an entry (`a[1] = x`, then `a[1]` given to such a function) and a field of a named
-  tuple. Stan code was right. **Check results that a Julia method of such a function gave.**
-- `w = [x[1], x[2]]` can go to a function that writes into it, also with static arrays. Its write
-  was lost, or stopped with an `ArgumentError`.
+  went for an entry (`a[1] = x`, then `a[1]` given to such a function), a field of a named tuple,
+  a loop variable (`for v in a`) and an argument that gets a value (`x = to_vector(x)`, then
+  `x` given to such a function). Stan code was right. **Check results that a Julia method of such a function
+  gave.** A function that only reads its arguments gets no copy, so it is as fast as before.
+- `w = [x[1], x[2]]` and a matrix row `N[1]` can go to a function that writes into them, also with
+  static arrays. The write was lost, or stopped with an `ArgumentError`.
 - In the Julia method of a function with a variable number of arguments and a keyword, such as
   `f(h, vs...; e = 2.0)`, `g(vs...)` passes these arguments on one by one, as in Stan. They
   were passed on as one tuple.
