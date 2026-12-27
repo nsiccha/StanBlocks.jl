@@ -585,7 +585,8 @@ _change_callees(to, x::Expr, held) = begin
     recur(a, held=held) = _change_callees(to, a, held)
     # A body of its own. It reads the later names of the one around it (`outer`).
     body(a, inner, outer) = _change_callees((; to..., later=_assigned_names!(merge(outer, inner), a, to.value)), a, inner)
-    x.head in (:quote, :inert) && return x
+    # `break` and an empty block have no parts.
+    (x.head in (:quote, :inert) || isempty(x.args)) && return x
     # The function that is defined here keeps its name.
     if _is_definition(x)
         inner = copy(held)
@@ -635,7 +636,8 @@ _unclear_call_error(x) = error("slic: `", x.args[1], "` is a variable here and a
 # What a name holds once `x` is assigned to it. `value(f)`: whether a call of `f` gives a value.
 _held_kind(x, value) = x isa Union{Symbol,GlobalRef} ? :function : :value
 _held_kind(x::Expr, value) = begin
-    f = isempty(x.args) ? nothing : x.args[1]
+    isempty(x.args) && return :value
+    f = x.args[1]
     x.head in (:->, :function) ? :function :
     x.head in (:if, :elseif) && length(x.args) == 3 ? (kinds = unique(_held_kind(a, value) for a in x.args[2:3]); length(kinds) == 1 ? only(kinds) : :unclear) :
     x.head in (:block, :let, :(=), :(::)) ? _held_kind(x.head === :(::) ? f : x.args[end], value) :
