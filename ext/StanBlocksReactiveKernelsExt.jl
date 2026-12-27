@@ -53,7 +53,7 @@ function held_source(f, argument_types)
     # `types[1]` is `Val{name}` and `types[2]` has the module of the call. The kind says whether
     # the result is a row, so nothing of `jcall` is needed. That one hands its arguments on as a
     # tuple, for which ReactiveKernels has no C++ where it holds an array.
-    recorded && callee isa Function &&
+    called && callee isa Function &&
         (call = Expr(:call, GlobalRef(types[2].parameters[1], owned ? only(only(types[1].parameters).parameters) : only(types[1].parameters)), names[3:end]...))
     # A method that Julia's dispatch would not take is called by its source.
     if callee isa Function
