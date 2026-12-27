@@ -26,7 +26,7 @@ _display_statement_count(x::Expr) = x.head === :block ?
 # module, as a generated model that names a callable by its module does (snag
 # `slicmodel-text-p-819e963e`).
 _display_source(x::SlicModel) = begin
-    body = model(x)
+    body = _written_calls(model(x))
     body isa Expr && (body = Base.remove_linenums!(copy(body)))
     sprint(Base.show_unquoted, body)
 end

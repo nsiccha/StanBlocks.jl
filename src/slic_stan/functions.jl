@@ -1038,6 +1038,23 @@ _julia_stan_scope(::_JuliaCallScope{M,Rows}) where {M,Rows} = _JuliaCallScope{bu
 # The same function where a body writes `square.(x)`: each entry decides which one is called.
 struct _JuliaOwnFunction{T,S} <: Function end
 @inline (::_JuliaOwnFunction{T,S})(args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::_JuliaOwnFunction{T,S}, args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...; kwargs...)
+_julia_own_function(name::Symbol, mod) = _JuliaOwnFunction{Val{_JuliaOwn{_plain_spelling(name)}},_JuliaCallScope{mod,true}}()
+# What `inv(x)` calls where `inv` is a variable and also one's own function (`_held_or_own`). The
+# type of the variable tells, so nothing is left of the choice in the compiled code.
+const _JuliaValue = Union{Number,AbstractArray,Tuple,NamedTuple,AbstractString,Symbol,Nothing,Missing}
+@inline _julia_held_or_own(held, own) = held
+@inline _julia_held_or_own(::_JuliaValue, own) = own
+@inline _julia_either_call(held, own, args::Vararg{Any,N}) where {N} = _julia_held_apply(_julia_held_or_own(held, own), args...)
+@inline _julia_either_call(::_JuliaValue, own, args::Vararg{Any,N}) where {N} = own(args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_either_call), held, own, args::Vararg{Any,N}) where {N} =
+    _julia_held_apply(held, args...; kwargs...)
+@inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_either_call), ::_JuliaValue, own, args::Vararg{Any,N}) where {N} = own(args...; kwargs...)
+# The same in the recorded source, where a variable is called as it is written.
+@inline _julia_source_either(held, own, args::Vararg{Any,N}) where {N} = _julia_held_or_own(held, own)(args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_source_either), held, own, args::Vararg{Any,N}) where {N} =
+    _julia_held_or_own(held, own)(args...; kwargs...)
+@inline _julia_either_broadcast(held, own, args::Vararg{Any,N}) where {N} = _julia_held_broadcast(_julia_held_or_own(held, own), args...)
 # A row and a column are no arguments of each other's methods there, as in Stan (`_julia_row_places`).
 @inline _julia_takes(f::F, args::Tuple) where {F} = begin
     rows = typeof(map(_julia_array_entries, args)) !== typeof(args)
@@ -5352,6 +5369,15 @@ begin
             Meta.isexpr(lowered, :call) && length(lowered.args) >= 3 && lowered.args[1] == :($stan.jcall) ||
                 error("@deffun ($fname): internal error lowering the destination fill `$call`.")
             return Expr(:call, :($stan._julia_into), cache, lowered.args[2:end]...)
+        elseif x.head === :__deffun_julia_either__
+            return :($stan._julia_held_or_own($(recur(x.args[1])), $(x.args[2])))
+        elseif (x.head === :call || _is_dotted_call(x)) && Meta.isexpr(x.args[1], :__deffun_julia_either__)
+            # `_plain_callees`: the variable, or one's own function.
+            held, own = x.args[1].args
+            args = map(recur, x.head === :call ? x.args[2:end] : x.args[2].args)
+            n = count(a -> Meta.isexpr(a, :parameters), args)
+            called = x.head !== :call ? :_julia_either_broadcast : isnothing(static) ? :_julia_source_either : :_julia_either_call
+            return Expr(:call, :($stan.$called), args[1:n]..., recur(held), own, args[n+1:end]...)
         elseif x.head === :. && x.args[1] isa Symbol && _is_own_spelling(x.args[1])
             name = _plain_spelling(x.args[1])
             return :($stan._julia_own_broadcast($Val{$stan._JuliaOwn{$(QuoteNode(name))}}(), $stan._JuliaCallScope{$def_mod,true}(),
@@ -5867,7 +5893,8 @@ begin
         _deffun_julia_written_function(f) && return true
         name = _syntax_name(f)
         name === :jcall || return f isa Symbol && f !== :(:) || name in (
-            :_deffun_julia_validate, :_julia_source_call, :_julia_source_stored, :_julia_row_entries, :_julia_row, :_julia_external)
+            :_deffun_julia_validate, :_julia_source_call, :_julia_own_call, :_julia_source_either, :_julia_source_stored,
+            :_julia_row_entries, :_julia_row, :_julia_external)
         at = findfirst(a -> Meta.isexpr(a, :call, 1) && Meta.isexpr(a.args[1], :curly, 2) && a.args[1].args[1] === Val, x.args)
         isnothing(at) && return true
         tag = x.args[at].args[1].args[2].value

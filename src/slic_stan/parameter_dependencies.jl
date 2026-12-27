@@ -92,7 +92,7 @@ _forward_indexed_statement(scope, i) = begin
     scope.states[i] == 1 && _parameter_cycle(_parameter_definition(_parameter_statement(statement)))
     scope.states[i] = 1
     resolved = _at_parameter_statement(scope, i) do
-        forward!(statement; info=scope.info)
+        forward!(_decide_calls(statement; scope.info); scope.info)
     end
     scope.states[i] = 2
     resolved

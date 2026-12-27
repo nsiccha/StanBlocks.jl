@@ -27,6 +27,26 @@ end
 const HELD_CALLS = (StanBlocks._julia_held_call, StanBlocks._julia_source_call, StanBlocks._julia_held_apply,
     StanBlocks._julia_held_broadcast, StanBlocks._julia_held_map, StanBlocks._julia_source_picked,
     StanBlocks._julia_own_call, StanBlocks._julia_own_broadcast)
+# Where a body calls a variable that has the name of one's own function, its type tells which one is
+# meant. One's own is a value of a type that has its name and module.
+const EITHER_CALLS = (StanBlocks._julia_held_or_own, StanBlocks._julia_either_call, StanBlocks._julia_source_either,
+    StanBlocks._julia_either_broadcast)
+function either_source(f, argument_types)
+    types = argument_types.parameters
+    names = Tuple(Symbol(:argument_, i) for i in eachindex(types))
+    own = types[1] <: StanBlocks._JuliaValue
+    f === StanBlocks._julia_held_or_own && return TraceableSource(names, own ? names[2] : names[1], StanBlocks)
+    dotted, args = f === StanBlocks._julia_either_broadcast, names[3:end]
+    call = if own && types[2] <: StanBlocks._JuliaOwnFunction
+        T, scope = types[2].parameters
+        :($(dotted ? :_julia_own_broadcast : :_julia_own_call)($(T()), $(scope()), $(args...)))
+    else
+        called = own ? names[2] : names[1]
+        dotted ? :(_julia_held_broadcast($called, $(args...))) :
+            f === StanBlocks._julia_either_call ? :(_julia_held_apply($called, $(args...))) : :($called($(args...)))
+    end
+    TraceableSource(names, call, StanBlocks)
+end
 function held_source(f, argument_types)
     types = argument_types.parameters
     names = Tuple(Symbol(:argument_, i) for i in eachindex(types))
@@ -113,6 +133,12 @@ function deffun_source(f, argument_types::Type{<:Tuple})
             return slice_source(argument_types)
         elseif f in HELD_CALLS
             return held_source(f, argument_types)
+        elseif f in EITHER_CALLS
+            return either_source(f, argument_types)
+        elseif f isa StanBlocks._JuliaOwnFunction
+            names = Tuple(Symbol(:argument_, i) for i in 1:length(argument_types.parameters))
+            T, scope = typeof(f).parameters
+            return TraceableSource(names, :(_julia_own_call($(T()), $(scope()), $(names...))), StanBlocks)
         end
         recorded_source(which(f, argument_types), argument_types)
     end
