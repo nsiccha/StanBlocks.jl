@@ -660,6 +660,14 @@ end
 # Stan's `X[i]` of a matrix is its row `i`, where Julia's is one number. The traced type
 # says whether a Julia matrix is a matrix here or an array.
 _plate_layout_index_kind(x) = _native_container_kind(x) in (:matrix, :row_vector) ? Val(:matrix) : Val(:array)
+# Only a Stan array counts its outer entries. A matrix and a two-dimensional
+# array of reals can both reach jcall as a Julia matrix, so check the traced
+# type here. For a scalar, vector or matrix Julia's length gives Stan's size.
+_plate_layout_value(x::CanonicalExpr{typeof(size),<:Tuple{<:StanExpr}}, env, mod) = begin
+    arg = only(x.args)
+    value = _plate_layout_value(arg, env, mod)
+    l_ndim(type(arg)) > 0 ? _array_entries(value) : length(value)
+end
 # A value conditional (`cond ? a : b`, `a && b`, `a || b`) is Stan's own lazy
 # operator, not a function: evaluate only the operands Stan evaluates, so an
 # unselected branch that would fail on this data (`ks[1]` of an empty `ks`) is
