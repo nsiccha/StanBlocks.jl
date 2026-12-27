@@ -84,7 +84,7 @@ _slic_fn(model, mod) = begin
         (Meta.isexpr(a, :(::)) && a.args[1] isa Symbol) && return a.args[1]
         error("@slic ", fname, "(...): unsupported argument form `", a, "` — use `name` or `name::type`.")
     end
-    expanded = lower_string_interp(slic_macroexpand(mod, body))
+    expanded = lower_string_interp(slic_macroexpand(mod, body; arguments=argnames))
     doc, stripped = extract_leading_docstring(expanded)
     qbody = Meta.quot(stripped)
     data_pairs = [:($(QuoteNode(nm)) => $nm) for nm in argnames]
