@@ -6112,6 +6112,22 @@ _plate_size_defs!(defs, x::AssignmentExpr) = begin
     nothing
 end
 
+# The first name without a single definition (`nothing` in `table`) that a size goes with.
+_changing_count(x, table, seen=()) = nothing
+_changing_count(x::StanType, table, seen=()) = _changing_count((stan_size(x), get(info(x), :arg_types, ())), table, seen)
+_changing_count(x::StanExpr, table, seen=()) = _changing_count(expr(x), table, seen)
+_changing_count(x::CanonicalExpr, table, seen=()) = _changing_count(x.args, table, seen)
+_changing_count(xs::Union{Tuple,NamedTuple,AbstractVector}, table, seen=()) = begin
+    for x in xs
+        n = _changing_count(x, table, seen)
+        n === nothing || return n
+    end
+end
+_changing_count(x::Symbol, table, seen=()) = begin
+    (x in seen || !haskey(table, x)) && return nothing
+    table[x] === nothing ? x : _changing_count(expr(table[x]), table, (seen..., x))
+end
+
 _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanModel,SubModel}, hide_owner=nothing) =
     _plate_discard_probe_names(info) do; _with_trace_state(info, :inline_pending, Any[]) do
         probe = _plate_probe(info)
@@ -6204,7 +6220,10 @@ _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanM
             # scratch, never a cell binding (`_is_trace_scratch_name`); its size
             # may name another such local, which no cell size can.
             _is_trace_scratch_name(k) && continue
-            push!(fresh, k => _resolve_return_size_type(type(root[k]), size_table, "plate cell"))
+            # A local variable of the round can have such a size, but no array that keeps every round.
+            changing = _changing_count(type(root[k]), size_table)
+            push!(fresh, k => changing === nothing ? _resolve_return_size_type(type(root[k]), size_table, "plate cell") :
+                remake(type(root[k]); changing_count=changing))
         end
         (fresh=fresh, ret_type=ret === nothing ? nothing :
             _resolve_return_size_type(type(ret), size_table, "plate cell"))
@@ -7327,6 +7346,10 @@ _forward_loop_core!(;
         end
         body_stmts = Any[_subst_syms(s, inline_map) for s in kept]
         ret_expr = _subst_syms(ret_expr, inline_map)
+    end
+    for (_, T) in fresh
+        n = get(T.info, :changing_count, nothing)
+        n === nothing || _throw_return_size_local(n, "plate cell", :reassigned)
     end
 
     # `cell_types`/`fresh` are keyed by the GLOBAL (root-namespace) name of each
