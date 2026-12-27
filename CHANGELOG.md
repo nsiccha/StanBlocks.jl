@@ -13,7 +13,8 @@ breaking digit).
   - Stan's function is still called where yours doesn't take the arguments: `square(2.0)` is 4 in
     this example. A call in another module, and one that StanBlocks writes itself, mean Stan's.
   - A function or a model that is defined before yours keeps calling Stan's. Define yours first. A
-    warning says so, but not for a function that arrives with `using`.
+    warning says so, but not for a function that arrives with `using`. If such a function only hands
+    `square` on, as in `jmap(square, x)`, that is yours, as in Julia.
   - `square.(x)` and a function in the same `@deffun` block mean yours too. So does `h = square`,
     also as the default of an argument, and `h` is only yours then: `h(2.0)` stops with a message,
     as in Julia.
