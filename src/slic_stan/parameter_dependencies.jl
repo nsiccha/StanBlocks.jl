@@ -177,7 +177,7 @@ _prepare_parameter_child(scope, i) = begin
     child_info, body = _prepare_model_body(child, child_info)
     scope.children[i] = _register_parameter_scope(body, child_info)
 end
-_forward_prepared_submodel(name, info) = begin
+_forward_prepared_submodel(name, info, wanted=_ -> true) = begin
     scope = _parameter_scope(info)
     scope === nothing && return nothing
     i = get(scope.definitions, name, 0)
@@ -185,8 +185,10 @@ _forward_prepared_submodel(name, info) = begin
     # Ordinary calls keep their established eager-input path. Only a body
     # already opened by a forward reference owns deferred inputs to finish.
     child = get(scope.children, i, false)
-    child isa _ParameterScope ? _forward_scope_body(child) : nothing
+    child isa _ParameterScope && wanted(child) ? _forward_scope_body(child) : nothing
 end
+_is_started(child) = false
+_is_started(scope::_ParameterScope) = any(!iszero, scope.states) || any(_is_started, values(scope.children))
 
 _forward_parameter_reference(name::Symbol, info) = begin
     scope = _parameter_scope(info)

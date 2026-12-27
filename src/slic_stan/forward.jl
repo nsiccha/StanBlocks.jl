@@ -1181,7 +1181,8 @@ _definition_names!(names, stmts, reader, default; info) = begin
         (Base.isoperator(k) || k in (:end, :begin) || k in _SYNTAX_CALLEES && !(k in reads)) && continue
         seen = k in reads ? _caller_binds(k, info) : k in keys(info) && !_uncallable_value(info[k])
         seen || k in held || default && k in reads || continue
-        value = _definition_value(k, default || !seen; info)
+        # A call by the plain name means Stan's function, also if one's own was defined later.
+        value = _definition_value(k, default || !seen, !(k in calls); info)
         value === nothing && !default && seen && continue
         value === nothing && error(
             reader, " reads `", k, "`, which is neither an argument", default ? " before it" : "",
@@ -1199,10 +1200,10 @@ _caller_binds(name, info) = begin
     scope = _parameter_scope(info)
     scope !== nothing && haskey(scope.definitions, name)
 end
-_definition_value(name, main; info) = begin
+_definition_value(name, main, own=true; info) = begin
     mod = get_module(info)
-    own = _own_deffun(name, mod)
-    own === nothing || return own
+    mine = own ? _own_deffun(name, mod) : nothing
+    mine === nothing || return mine
     _is_builtin_name(name) && return getproperty(builtin, name)
     for m in (main ? (mod, Main) : (mod,))
         isdefined(m, name) || continue
@@ -3152,6 +3153,10 @@ forward!(x::SamplingExpr{Symbol}; info) = begin
     end
     raw = rhs
     rhs = forward!(rhs; info)::Union{StanExpr,SlicModel}
+    # An input that reads a parameter of this sub-model, as in `m ~ sub(; k = m_z)`, has traced a
+    # statement of it already.
+    embedded = _forward_prepared_submodel(name, info, _is_started)
+    embedded === nothing || return embedded
     rhs isa SlicModel && _note_returnless_call!(info, name, raw, rhs)
     forward!(remake(x, name, rhs); info)
 end

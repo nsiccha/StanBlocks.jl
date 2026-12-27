@@ -105,6 +105,32 @@ end
     end))
 end
 
+@testitem "slic: a closure in an earlier function keeps calling Stan's" tags=[:slic, :juliacompat, :regression] setup=[OwnStanFunctions] begin
+    # A default and a closure that an `@inline` body passes on are read in the caller.
+    for own in (:(square(v::real)::real = begin 100.0 * v end), :(square(v::vector[k])::vector[k] = begin 100.0 * v end))
+        P = fresh_module()
+        Core.eval(P, :(@deffun @juliacompat begin
+            ol_apply(f, v::real)::real = begin f(v) end
+            ol_default(v::vector[k], g = q -> square(q))::real = begin sum(jmap(g, v)) end
+            ol_keyword(v::vector[k]; g = q -> square(q))::real = begin sum(jmap(g, v)) end
+            ol_mapped(v::vector[k], w = sum(jmap(q -> square(q), v)))::real = begin w end
+        end))
+        Core.eval(P, :(@deffun @juliacompat @inline ol_inline(v) = begin sum(jmap(q -> square(q), v)) end))
+        Core.eval(P, :(@deffun @juliacompat @inline ol_block(v) = begin sum(jmap(q -> square(q), v)) + square(v[1]) - v[1] end))
+        Core.eval(P, :(@deffun @inline ol_passed(v) = begin ol_apply(square, v[1]) end))
+        @test_logs (:warn, r"`square` is defined after .*means Stan's") match_mode=:any Core.eval(P, :(@deffun @juliacompat $own))
+        code(call) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; obs = 0.2, w = [1.0, 2.0]) begin
+            a ~ normal(0.0, 1.0); m = $call; obs ~ normal(m * a, 1.0) end))))
+        for f in (:ol_default, :ol_keyword, :ol_mapped, :ol_inline, :ol_block)
+            # Julia works out a default that reads no argument itself.
+            f in (:ol_default, :ol_keyword) || @test Core.eval(P, :($f([1.0, 2.0]))) == 5.0
+            @test occursin(r"\bsquare\(", code(:($f(w)))) && !occursin("square__2", code(:($f(w))))
+        end
+        # What a function hands on is one's own, as in Julia, where `square` is looked up when it runs.
+        own.args[1].args[1].args[2].args[2] === :real && @test occursin("square__2(", code(:(ol_passed(w))))
+    end
+end
+
 @testitem "slic: a model before one's own function under a name of Stan's gets a warning" tags=[:slic, :deffun] setup=[OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@slic (; obs = 0.2) begin s ~ normal(0.0, 1.0); obs ~ normal(square(s), 1.0) end))

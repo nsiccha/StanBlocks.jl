@@ -420,3 +420,30 @@ end
     @test occursin("Cyclic parameter dependency",
         message(:(effect ~ $dependent(; supplied=effect_scale + 1.0))))
 end
+
+# The input opens the sub-model to declare the parameter, and the call has to finish that one.
+@testitem "slic: an input that reads a parameter of its own sub-model leaves each prior once" tags=[:slic, :submodel, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using BridgeStan, StanBlocks
+    using .StanBlocksTestSetup: stan_block
+    import StanBlocks.stan: @deffun, instantiate, stan_model
+    P = Module(gensym(:OwnParameter))
+    Core.eval(P, :(using StanBlocks; import StanBlocks.stan: @deffun))
+    Core.eval(P, :(@deffun @inline shifted(v) = begin w = v + 1.0; w end))
+    Core.eval(P, :(@slic component(v) = begin scale ~ normal(v, 1.0); return scale * supplied end))
+    Core.eval(P, :(@slic outer(v) = begin inner ~ component(v; supplied = given); return inner + 1.0 end))
+    model(body) = Core.eval(P, :(@slic (; y = 0.4) begin a ~ normal(0.0, 1.0); $(body.args...); y ~ normal(effect, 1.0) end))
+    density(m) = begin
+        problem = Base.invokelatest(instantiate, Base.invokelatest(stan_model, m))
+        [BridgeStan.log_density(problem.model, [a, scale]; propto=false) for (a, scale) in ((0.3, -0.7), (-1.2, 0.5))]
+    end
+    for (call, parameter, value) in (
+            (:(component(a; supplied = effect_scale + 1.0)), :effect_scale, :(effect_scale * (effect_scale + 1.0))),
+            (:(component(a; supplied = effect_scale)), :effect_scale, :(effect_scale * effect_scale)),
+            (:(component(a; supplied = shifted(effect_scale))), :effect_scale, :(effect_scale * (effect_scale + 1.0))),
+            (:(outer(a; given = 2.0 * effect_inner_scale)), :effect_inner_scale, :(effect_inner_scale * 2.0 * effect_inner_scale + 1.0)))
+        composed = model(:(begin effect ~ $call end))
+        code = Base.invokelatest(stan_code, composed)
+        @test count("$parameter ~ normal(a, 1.0);", stan_block(code, "model")) == 1
+        @test density(composed) ≈ density(model(:(begin $parameter ~ normal(a, 1.0); effect = $value end)))
+    end
+end
