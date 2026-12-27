@@ -16,6 +16,7 @@ too (todo 1n39cpj).
         @inline ac_two(a, b) = begin a[1] = 5.0; b[1] end
         @inline ac_corner(m, z) = begin m[1, 1] = z; z end
         ac_store!(v, z) = begin v[1] = z; z end
+        @inline ac_make(z) = begin v -> begin v[1] = z; z end end
         # The Julia method handed `vs` on as one more tuple.
         @inline ac_tail(h, vs...; e = h(1.0)) = begin e + sum(+(vs...)) end
         @inline ac_calls(h, v) = begin h(1.0) + sum(v) end
@@ -32,6 +33,10 @@ too (todo 1n39cpj).
         closure_around = (51.0, :(begin w = x; p = z -> begin w[1] = z; z end; e = p(5.0); x[1] + 10.0 * w[1] end)),
         closure_field = (151.0, :(begin q = (; a = x, b = x); p = (v, z) -> begin v[1] = z; z end; e = p(q.a, 5.0); x[1] + 10.0 * q.a[1] + 100.0 * q.b[1] end)),
         closure_second = (51.0, :(begin w = x; p = (v, z) -> begin v[1] = z; z end; r = p; e = r(w, 5.0); x[1] + 10.0 * w[1] end)),
+        made_at_once = (51.0, :(begin w = x; e = ac_make(5.0)(w); x[1] + 10.0 * w[1] end)),
+        # Each `v` is the entry itself.
+        comprehension = (1415.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 5.0) for v in a]); a[1][1] + 10.0 * x[1] + 100.0 * e end)),
+        part = (51.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; b = a[1:2]; e = ac_put(b[1], 5.0); a[1][1] + 10.0 * b[1][1] end)),
         in_round = (35.0, :(begin s = 0.0; for i in 1:2; u = x; e = ac_put(u, 5.0 * i); s += u[1] + 10.0 * x[1]; end; s end)),
         old_in_round = (156.0, :(begin w = 1.0 * x; s = 0.0; for i in 1:2; u = w; e = ac_put(w, 5.0 * i); s += u[1] + 10.0 * w[1]; end; s end)),
         closure_in_round = (135.0, :(begin w = x; p = (v, z) -> begin v[1] = z; z end; s = 0.0; for i in 1:2; u = w; e = p(u, 5.0 * i); s += u[1] + 10.0 * w[1]; end; s + 100.0 * x[1] end)),

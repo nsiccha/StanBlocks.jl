@@ -2287,6 +2287,8 @@ end
 # A local that a closure in the body also reads is written in place, because
 # rebinding it would box it: it holds a mutable copy of a static value.
 _deffun_julia_mutable(x::StaticArrays.SArray) = StaticArrays.MArray(x)
+# `a[1:2]` of static vectors: the entries get written too, and a static array cannot store such ones.
+_deffun_julia_mutable(x::StaticArrays.SArray{<:Tuple,<:_JuliaCompound}) = map(_deffun_julia_mutable, Array(x))
 _deffun_julia_mutable(x::_JuliaStaticRow) = _julia_rewrap(x, StaticArrays.MArray(parent(x)))
 _deffun_julia_mutable(x) = x
 _deffun_julia_mutable(x::Union{Tuple,NamedTuple}) = map(_deffun_julia_mutable, x)
@@ -5679,7 +5681,8 @@ begin
         end
         places
     end
-    _function_places(f, known, def_mod) = ()
+    # What a call gives, as in `make(z)(w)`, can write into all that it gets.
+    _function_places(f, known, def_mod) = Meta.isexpr(f, :call) ? (0,) : ()
     _function_places(f::Symbol, known, def_mod) = begin
         haskey(known, f) && return known[f]
         writes = endswith(string(f), "!") ? (0,) : ()
@@ -5691,6 +5694,7 @@ begin
     _handed_over!(out, x, known, def_mod) = out
     _handed_over!(out, x::Expr, known, def_mod) = begin
         x.head in (:quote, :inert) && return out
+        x.head === :generator && _written_sources!(out, x, known, def_mod)
         places = x.head === :call ? _call_places(x.args[1], known, def_mod) : ()
         if !isempty(places)
             i, all_places = 0, 0 in places
@@ -5713,6 +5717,17 @@ begin
         end
         foreach(a -> _handed_over!(out, a, known, def_mod), x.args)
         out
+    end
+    # In `[put(v, z) for v in a]`, `v` is the entry of `a` itself, as in Stan code, so `a` is written.
+    _written_sources!(out, x, known, def_mod) = begin
+        inside = Set{Symbol}()
+        _deffun_julia_bindings!(Dict{Symbol,Int}(), inside, x.args[1])
+        foreach(a -> (root = _deffun_julia_owner(a)) isa Symbol && push!(inside, root), _handed_over!(Any[], x.args[1], known, def_mod))
+        arrays(c) = Meta.isexpr(c, :call) && c.args[1] in (:enumerate, :zip) ? mapreduce(arrays, vcat, c.args[2:end]; init=Any[]) : Any[c]
+        for s in x.args[2:end]
+            Meta.isexpr(s, :(=), 2) && any(in(inside), _deffun_julia_targets(s.args[1])) || continue
+            append!(out, (Expr(:ref, c, 1) for c in arrays(s.args[2]) if !_deffun_julia_range(c)))
+        end
     end
     # Adds the arrays that calls write into to `written`, and to `entries` where it is an entry or a
     # field that they get. An entry of an array of numbers is a number.
