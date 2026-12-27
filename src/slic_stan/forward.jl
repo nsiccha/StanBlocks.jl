@@ -3149,6 +3149,10 @@ forward!(x::SamplingExpr{Symbol}; info) = begin
     end
     raw = rhs
     rhs = forward!(rhs; info)::Union{StanExpr,SlicModel}
+    # An input that reads a parameter of this sub-model, as in `m ~ sub(; k = m_z)`, has traced a
+    # statement of it already.
+    embedded = _forward_prepared_submodel(name, info, _is_started)
+    embedded === nothing || return embedded
     rhs isa SlicModel && _note_returnless_call!(info, name, raw, rhs)
     forward!(remake(x, name, rhs); info)
 end

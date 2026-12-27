@@ -33,6 +33,10 @@ breaking digit).
   each round wrote into the entries of the next one, without a message. Compute such a count in a
   function without `@inline`. **Check models that take the length of a nested plate from an
   `@inline` function: their density can be wrong.**
+- **A sub-model whose input reads its own parameter has each prior once.** In
+  `m ~ sub(a; k = m_z + 1.0)`, where `sub` declares `z`, the prior of `m_z` was counted twice,
+  without a message. **Check models with such an input: their density was wrong.** It was right if
+  another statement worked out the input before.
 - **`b = 2.0 * v` stops with a message if the count that gave `v` its size has changed since.** The
   program stopped when it was built. A call without a value, as in `check(w[1])`, works before a
   change of `w` that depends on a parameter; stanc refused it.
