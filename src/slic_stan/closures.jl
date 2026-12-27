@@ -631,6 +631,11 @@ _change_callees(to, x::Expr, held) = begin
         target, family = recur(x.args[2]), _change_family(to, x.args[3], held)
         _hold!(held, x.args[2], x.args[3], to)
         return Expr(:call, :~, target, family)
+    elseif x.head === :do && Meta.isexpr(x.args[1], :call) && get(held, x.args[1].args[1], :value) === :unknown
+        # `sd(x) do v … end` is `sd(v -> …, x)`.
+        f, args... = x.args[1].args
+        n = count(a -> Meta.isexpr(a, :parameters), args)
+        return recur(Expr(:call, f, args[1:n]..., x.args[2], args[n+1:end]...))
     end
     called = (x.head === :call || _is_dotted_call(x)) && x.args[1] isa Symbol
     kind = called ? get(held, x.args[1], :value) : :function
@@ -809,13 +814,55 @@ _plain_callees(x, mod, own) = x
 _plain_callees(x::GlobalRef, mod, own) = x.mod !== mod ? x : x.name in _SYNTAX_HEADS ? x.name :
     x.name in own || _own_deffun(x.name, mod) !== nothing ? _own_spelling(x.name) : x
 _plain_callees(x::Expr, mod, own) = begin
-    args = Any[_plain_callees(a, mod, own) for a in x.args]
-    (x.head === :call || _is_dotted_call(x)) && x.args[1] === _held_or_own || return Expr(x.head, args...)
-    given = x.head === :call ? args[2:end] : args[2].args
-    options = filter(a -> Meta.isexpr(a, :parameters), given)
-    held, mine, rest... = filter(a -> !Meta.isexpr(a, :parameters), given)
-    call(f) = (all = copy(Expr(:tuple, options..., rest...)); x.head === :call ? Expr(:call, f, all.args...) : Expr(:., f, all))
-    Expr(:if, Expr(:call, GlobalRef(Core, :isa), held, GlobalRef(Core, :Function)), call(held), call(mine))
+    x = Expr(x.head, (_plain_callees(a, mod, own) for a in x.args)...)
+    _is_held_or_own(x) || return x
+    held, mine, call = _held_or_own_parts(x)
+    call(Expr(:__deffun_julia_either__, held, mine isa Symbol ? _julia_own_function(mine, mod) : mine))
+end
+
+# The calls `_held_or_own(…)` of a statement are decided before anything else reads it. A closure
+# would capture the number whose name it calls, and a plate lifts only the call of a function. The
+# names that the statement binds itself are left to the statements in it.
+_decide_calls(x; info) = _has_held_or_own(x) ? _decide_calls(x, _bound_within(x), info) : x
+_has_held_or_own(x) = x === _held_or_own
+_has_held_or_own(x::Expr) = any(_has_held_or_own, x.args)
+_has_held_or_own(x::CanonicalExpr) = head(x) === _held_or_own || any(_has_held_or_own, x.args) || any(_has_held_or_own, values(x.kwargs))
+_decide_calls(x, bound, info) = x
+_decide_calls(x::Expr, bound, info) = begin
+    x = Expr(x.head, (_decide_calls(a, bound, info) for a in x.args)...)
+    _is_held_or_own(x) || return x
+    held, own, call = _held_or_own_parts(x)
+    held in bound || !_is_decided(held, info) ? x : call(_decided_callee(held, own; info))
+end
+_decide_calls(x::CanonicalExpr, bound, info) = begin
+    _has_held_or_own(x) || return x
+    args = Any[_decide_calls(a, bound, info) for a in x.args]
+    kwargs = map(a -> _decide_calls(a, bound, info), x.kwargs)
+    called, dotted = head(x) === _held_or_own, head(x) === :. && args[1] === _held_or_own
+    called || dotted || return CanonicalExpr(head(x), args...; kwargs...)
+    held, own, rest... = called ? args : args[2].args
+    (held in bound || !_is_decided(held, info)) && return CanonicalExpr(head(x), args...; kwargs...)
+    f = _decided_callee(held, own; info)
+    called ? CanonicalExpr(f, rest...; kwargs...) : CanonicalExpr(:., f, CanonicalExpr(:tuple, rest...))
+end
+# In an inlined body the argument itself stands there.
+_is_decided(held, info) = held isa Union{Function,StanExpr,SlicModel,SubmodelFn}
+_is_decided(held::Symbol, info) = held in keys(info)
+_bound_within(x) = begin
+    names = Set{Symbol}()
+    # What the statement assigns to is bound once its right side is worked out.
+    _is_binding(x) ? foreach(a -> _bound_within!(names, a), x.args) : _bound_within!(names, x)
+    names
+end
+_is_binding(x) = Meta.isexpr(x, (:(=), :~)) || Meta.isexpr(x, :call, 3) && x.args[1] === :~ || x isa Union{AssignmentExpr,SamplingExpr}
+_bound_within!(names, x) = names
+_bound_within!(names, x::Union{Expr,CanonicalExpr}) = begin
+    kind = x isa Expr ? x.head : head(x)
+    _is_binding(x) && _syntax_names!(names, kind === :call ? x.args[2] : x.args[1])
+    kind in (:->, :function) && _syntax_names!(names, x.args[1])
+    foreach(a -> _bound_within!(names, a), x.args)
+    x isa Expr || foreach(a -> _bound_within!(names, a), values(x.kwargs))
+    names
 end
 
 # An input of a model can hold a function, as in `sub(x; mean = v -> sum(v))`. A call of that name in
