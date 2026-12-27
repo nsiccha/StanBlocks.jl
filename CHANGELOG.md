@@ -32,8 +32,8 @@ breaking digit).
     warning says so, but not for a function that arrives with `using`.
   - `square.(x)` and a function in the same `@deffun` block mean yours too. So does `h = square`,
     and `h` is only yours then: `h(2.0)` stops with a message, as in Julia.
-  - A variable that holds a function, such as `square = v -> v + 1.0`, hides yours. One that holds
-    a number does not: `sd = sd(x)` works. Where that isn't clear, the model stops with a message.
+  - A variable or an argument that holds a function, as after `square = v -> v + 1.0`, hides
+    yours. One that holds a number does not: `sd = sd(x)` works.
   - To the right of `~`, the name of a distribution stays the distribution: with a function
     `gamma` of your own, `s ~ gamma(2.0, 1.0)` is Stan's, also if you define `gamma_lpdf`.
   - If your `@juliacompat` function takes a vector and gets an array of numbers, or the other way
