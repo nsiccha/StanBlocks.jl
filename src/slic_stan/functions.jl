@@ -7950,12 +7950,14 @@ function _emission_names(functions)
         end
     end
     names = Dict{Tuple{Module,String},String}()
+    defined = Set{Any}(head(call) for (call, def) in pairs(functions) if def !== nothing)
     for (stem, group) in groups
-        # A word of the Stan language, such as `parameters`, names no function there.
+        # A word of the Stan language, such as `parameters`, names no function there. Stan's own
+        # `print` has no definition here.
         word = any(Iterators.flatten(values(group))) do f
             name = Symbol(func_name(f))
             # Nor does one's own function that has the name of one of Stan's, or of StanBlocks'.
-            string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS || _is_builtin_name(name) && f !== getproperty(builtin, name) ||
+            f in defined && string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS || _is_builtin_name(name) && f !== getproperty(builtin, name) ||
                 name in _STAN_LIBRARY_NAMES && !(isdefined(builtin, name) && f === getproperty(builtin, name)) && !_keeps_stan_name(f)
         end
         length(group) > 1 || word || continue

@@ -60,6 +60,10 @@ end
         @test in_julia(f, x) == value
         @test stan[f] ≈ value
     end
+    # `print` is a statement of Stan's own and keeps its name.
+    Core.eval(ownnames, :(@deffun oc_prints(x::vector[k])::real = begin print("x = ", x); sum(parameters(x)) end))
+    code = StanBlocks.stan.stan_code(Core.eval(ownnames, :(StanBlocks.stan.@slic (; x = [1.0, 2.0], y = 0.5) begin y ~ normal(oc_prints(x), 1.0) end)))
+    @test occursin("print(\"x = \", x);", string(code)) && occursin("parameters__2(", string(code))
     # The very first Stan draw in the publishing function must use the new method.
     function redefine_and_draw(x)
         slic_eval(ownnames, :(@deffun @juliacompat kw(r) = begin 3.0 * r end))
