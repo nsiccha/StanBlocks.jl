@@ -18540,7 +18540,8 @@ keeps its in-branch declaration.
     temps = stan_code(scalar_model(:branch_local_temps))
     @test count("real u = ", temps) == 2
     @test occursin("int tmp = 1;", temps) && occursin("real tmp = 2.0;", temps)
-    @test occursin("int k = 2;", temps) && occursin("for(k in 1:3)", temps)
+    # The loop variable is another variable than the `k` of the branch, and has a name of its own.
+    @test occursin("int k = 2;", temps) && occursin("for(k__loop in 1:3)", temps)
     @test occursin("int r = 1;", temps) && occursin("real r = (2.5 * s);", temps)
     @test !occursin(r"(real|int) (u|tmp|k|r);", temps)
     @test stanc_compiles(scalar_model(:branch_local_temps))
