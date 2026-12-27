@@ -522,35 +522,45 @@ end
 # The same, for a call that means it wherever it takes the arguments, as in Julia (decision
 # `0osud4e`): one that `@deffun` defines. A function of another package under that name, such
 # as `Statistics.mean`, is none.
-_own_deffun(sym::Symbol, mod::Module) = begin
+# Julia refuses a call of a name that two packages export, and so do we (`reject`), but not a call
+# that StanBlocks itself writes.
+_own_deffun(sym::Symbol, mod::Module; reject=true) = begin
     Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_known_name(sym) || return nothing
-    _reject_ambiguous_own(mod, sym)
-    _module_binds(mod, sym) || return nothing
-    mv = _module_global(mod, sym)
-    mv isa Function && mv !== getproperty(builtin, sym) && (udf_backed(mv) || _has_inline_body(mv)) ? mv : nothing
-end
-# Whether a module has a meaning for a name. To read `Base.reverse` there gives it that meaning
-# for good, and the module couldn't define a `reverse` of its own any more.
-_uses_name(mod::Module, name::Symbol) = Base.isbindingresolved(mod, name) && isdefined(mod, name)
-# Two packages export the name, and one of them defines it with `@deffun`. Julia refuses it, too.
-_reject_ambiguous_own(mod, sym) = begin
-    Base.isbindingresolved(mod, sym) && isdefined(mod, sym) && return
+    own(f) = f isa Function && f !== getproperty(builtin, sym) && (udf_backed(f) || _has_inline_body(f)) ? f : nothing
+    _uses_name(mod, sym) && return own(getglobal(mod, sym))
     used = filter(m -> Base.isexported(m, sym) && isdefined(m, sym), ccall(:jl_module_usings, Any, (Any,), mod))
-    fs = unique(getglobal(m, sym) for m in used)
-    length(fs) > 1 && any(f -> f isa Function && (udf_backed(f) || _has_inline_body(f)), fs) || return
-    error("slic: both `", join(nameof.(used), "` and `"), "` export `", sym, "`. Write `using ", nameof(first(used)), ": ", sym,
-        "` for the one that you mean.")
+    exported = unique(getglobal(m, sym) for m in used)
+    at = findfirst(f -> own(f) !== nothing, exported)
+    at === nothing && return nothing
+    reject && length(exported) > 1 && error("slic: both `", join(nameof.(used), "` and `"), "` export `", sym,
+        "`. Write `using ", nameof(first(used)), ": ", sym, "` for the one that you mean.")
+    exported[at]
 end
-# Whether a definition of the name adds a method to another module's function. Before Julia 1.12
-# that is also so once the module has used the name.
+# Whether a module has a meaning for a name. Before Julia 1.12, to read `Base.reverse` there gives it
+# that meaning for good, and the module couldn't define a `reverse` of its own any more.
+# `_imports_name`: whether a definition of the name adds a method to another module's function.
 @static if VERSION < v"1.12-"
+    _uses_name(mod::Module, name::Symbol) = Base.isbindingresolved(mod, name) && isdefined(mod, name)
     _imports_name(mod::Module, name::Symbol) = _uses_name(mod, name)
 else
+    _uses_name(mod::Module, name::Symbol) = isdefined(mod, name)
     _imports_name(mod::Module, name::Symbol) = name in names(mod; all=true, imported=true)
 end
 # The author's calls name it with its module (`_own_callees`).
 _called_own(f) = nothing
 _called_own(f::GlobalRef) = _own_deffun(f.name, f.mod)
+# What a call `_held_or_own(sd, Main.sd, x)` calls: the variable if it holds a function, else one's own.
+_decided_callee(held, own; info) = begin
+    # An inlined body has the argument itself there.
+    held isa Symbol || return (value = forward!(held; info); _is_callable(value) ? value : own)
+    _resolve_submodel_input!(info, held)
+    held in keys(info) && _is_callable(info[held]) ? held : own
+end
+_is_callable(x) = x isa Union{Function,SlicModel,SubmodelFn} || x isa StanExpr && !_uncallable_value(x)
+forward!(x::CanonicalExpr{typeof(_held_or_own)}; info) = begin
+    held, own, args... = x.args
+    forward!(CanonicalExpr(_decided_callee(held, own; info), args...; x.kwargs...); info)
+end
 _neither_fits_error(sym, bv, call; info) = begin
     mod = get_module(info)
     error(
@@ -9602,6 +9612,10 @@ _is_broadcast_call(x::GetPropertyExpr) = x.args[2] isa TupleExpr
 _broadcast_call_iterated(a) = a isa StanExpr && stan_ndim(type(a)) >= 1
 _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     f, call_args = x.args[1], x.args[2].args
+    if f === _held_or_own
+        held, own, args... = call_args
+        return forward!(CanonicalExpr(:., _decided_callee(held, own; info), CanonicalExpr(:tuple, args...)); info)
+    end
     # Forward each arg once (splat-expanding, exactly like `:call` arg
     # handling) and reuse the forwarded values below — re-tracing the raw
     # args in the rebuilt call would double-trace side-effecting args.

@@ -31,6 +31,16 @@ _is_tilde_stmt(s) = Meta.isexpr(s, :call, 3) && s.args[1] === :~
 # `x.name` has a `QuoteNode` there. A walk that renames reads visits the arguments
 # of the first and only the object of the second.
 _is_dotted_call(x) = Meta.isexpr(x, :., 2) && Meta.isexpr(x.args[2], :tuple)
+# `_held_or_own(sd, Main.sd, x)` is a call `sd(x)` where `sd` is a variable and also one's own function,
+# and the text doesn't tell what the variable holds. If that is a function, the call means it. This is
+# known when the call is translated (`_decided_call`), and when Julia runs it. `sd.(x)` has the same form.
+function _held_or_own end
+_held_or_own_call(head, held, own, args) = begin
+    is_options(a) = Meta.isexpr(a, :parameters)
+    given = head === :call ? args : only(args).args
+    given = (filter(is_options, given)..., held, own, filter(!is_options, given)...)
+    head === :call ? Expr(:call, _held_or_own, given...) : Expr(:., _held_or_own, Expr(:tuple, given...))
+end
 # The two sides of a `lhs ~ rhs` or `lhs = rhs` statement. Any other statement has
 # no left-hand side and is its own right-hand side.
 _stmt_lhs(s) = _is_tilde_stmt(s) ? s.args[2] : Meta.isexpr(s, :(=)) ? s.args[1] : nothing
