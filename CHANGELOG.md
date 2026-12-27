@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.148
+## v0.2.149
 
 - **The Julia method of a `@deffun` function no longer changes its caller's vector** where it copies
   an argument and hands the copy to a function that writes into it. After `w = x`, an `@inline`
@@ -20,7 +20,7 @@ breaking digit).
   `f(h, vs...; e = 2.0)`, `g(vs...)` passes these arguments on one by one, as in Stan. They
   were passed on as one tuple.
 
-## v0.2.147
+## v0.2.148
 
 - **A function that you define under the name of a Stan function, such as `square`, is the one that
   your `@deffun` and `@slic` code calls**, as in Julia. Stan's was called before, or stanc refused
@@ -28,10 +28,18 @@ breaking digit).
   square, without a message. **Check models with such a function: their density can change.**
   - Stan's function is still called where yours doesn't take the arguments: `square(2.0)` is 4 in
     this example. A call in another module, and one that StanBlocks writes itself, mean Stan's.
-  - A function that is defined before yours keeps calling Stan's. A warning names it. Define yours
-    first.
-  - `h = square`, `square.(x)` and a function in the same `@deffun` block mean yours too. A variable
-    with that name stays a variable.
+  - A function or a model that is defined before yours keeps calling Stan's. Define yours first. A
+    warning says so, but not for a function that arrives with `using`.
+  - `square.(x)` and a function in the same `@deffun` block mean yours too. So does `h = square`,
+    and `h` is only yours then: `h(2.0)` stops with a message, as in Julia.
+  - A variable that holds a function, such as `square = v -> v + 1.0`, hides yours. One that holds
+    a number does not: `sd = sd(x)` works. Where that isn't clear, the model stops with a message.
+  - To the right of `~`, the name of a distribution stays the distribution: with a function
+    `gamma` of your own, `s ~ gamma(2.0, 1.0)` is Stan's, also if you define `gamma_lpdf`.
+  - If your `@juliacompat` function takes a vector and gets an array of numbers, or the other way
+    round, the model stops with a message: Julia would call yours, and Stan code Stan's.
+  - A function of a package under such a name counts as yours after `using ThePackage`. The model
+    stops with a message if two packages export the name, as Julia does.
   - In the Stan program, your function has a name of its own where Stan doesn't allow it.
 - **An array in a plate gets the right number of entries in each round, or the model stops with a
   message.** After `n = more(ns[i], u[i])` with an `@inline` function that changes its count, as in
@@ -42,6 +50,13 @@ breaking digit).
 - **`b = 2.0 * v` stops with a message if the count that gave `v` its size has changed since.** The
   program stopped when it was built. A call without a value, as in `check(w[1])`, works before a
   change of `w` that depends on a parameter; stanc refused it.
+
+## v0.2.147
+
+- `stan_descriptor` now evaluates `size(x)` as Stan does, including after
+  rebinding data. It counts the outer entries of an array, all elements of a
+  vector or matrix, or 1 for a scalar. Previously `vector[size(x)]`
+  could fail because Julia returned a tuple.
 
 ## v0.2.146
 

@@ -1060,7 +1060,11 @@ _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = beg
     # A call asks for one's own function once its arguments are known (`forward!`).
     own = callee ? nothing : _own_deffun(x, mod)
     own === nothing || return forward!(own; info)
-    _is_builtin_name(x) && return forward!(getproperty(builtin, x); info)
+    # An argument or a loop variable can be a function (`_change_callees`), and this one is none.
+    uncallable !== nothing && !_names_distribution(x) && _own_deffun(x, mod) !== nothing && error(
+        "slic: `", x, "` is a variable here and also a function of yours, so a call of `", x, "` is unclear. Give the variable another name.")
+    # So a callee that is still a plain name means Stan's, also under a name of Base's (`length`).
+    (_is_builtin_name(x) || callee && _own_deffun(x, mod) !== nothing) && return forward!(getproperty(builtin, x); info)
     if isdefined(mod, x)
         Mx = getproperty(mod, x)
         rv = _forward_module_value(Mx, info)

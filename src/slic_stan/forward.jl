@@ -523,13 +523,31 @@ end
 # `0osud4e`): one that `@deffun` defines. A function of another package under that name, such
 # as `Statistics.mean`, is none.
 _own_deffun(sym::Symbol, mod::Module) = begin
-    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_known_name(sym) && _uses_name(mod, sym) || return nothing
-    mv = getproperty(mod, sym)
+    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_known_name(sym) || return nothing
+    _reject_ambiguous_own(mod, sym)
+    _module_binds(mod, sym) || return nothing
+    mv = _module_global(mod, sym)
     mv isa Function && mv !== getproperty(builtin, sym) && (udf_backed(mv) || _has_inline_body(mv)) ? mv : nothing
 end
 # Whether a module has a meaning for a name. To read `Base.reverse` there gives it that meaning
 # for good, and the module couldn't define a `reverse` of its own any more.
 _uses_name(mod::Module, name::Symbol) = Base.isbindingresolved(mod, name) && isdefined(mod, name)
+# Two packages export the name, and one of them defines it with `@deffun`. Julia refuses it, too.
+_reject_ambiguous_own(mod, sym) = begin
+    Base.isbindingresolved(mod, sym) && isdefined(mod, sym) && return
+    used = filter(m -> Base.isexported(m, sym) && isdefined(m, sym), ccall(:jl_module_usings, Any, (Any,), mod))
+    fs = unique(getglobal(m, sym) for m in used)
+    length(fs) > 1 && any(f -> f isa Function && (udf_backed(f) || _has_inline_body(f)), fs) || return
+    error("slic: both `", join(nameof.(used), "` and `"), "` export `", sym, "`. Write `using ", nameof(first(used)), ": ", sym,
+        "` for the one that you mean.")
+end
+# Whether a definition of the name adds a method to another module's function. Before Julia 1.12
+# that is also so once the module has used the name.
+@static if VERSION < v"1.12-"
+    _imports_name(mod::Module, name::Symbol) = _uses_name(mod, name)
+else
+    _imports_name(mod::Module, name::Symbol) = name in names(mod; all=true, imported=true)
+end
 # The author's calls name it with its module (`_own_callees`).
 _called_own(f) = nothing
 _called_own(f::GlobalRef) = _own_deffun(f.name, f.mod)
@@ -545,6 +563,27 @@ _neither_fits_error(sym, bv, call; info) = begin
         "Fix: match a registered signature in one of the two modules — or add a `@deffun` ",
         "overload for this shape.",
     )
+end
+# In Julia, an array of numbers and a vector are the same, and so are a two-dimensional array and a
+# matrix, and a vector of any kind. So the Julia method can call a `@juliacompat` function of the
+# author's where Stan code, for which it isn't defined, would call Stan's.
+_reject_julia_match(own, call; info) = begin
+    _julia_declares(own) && isempty(call.kwargs) || return
+    given = map(a -> a isa StanExpr ? _julia_type(type(a)) : nothing, call.args)
+    any(isnothing, given) && return
+    Base.invokelatest(_julia_takes_types, own, given) || return
+    name = nameof(own)
+    error("slic: `", short_expr(call), "` is Stan's `", name, "` in Stan code, since your function `", name,
+        "` doesn't take these types. Julia can't tell them from the ones it takes and would call yours. Define `", name,
+        "` for them too, or convert the argument, for example with `to_vector` or `to_array_1d`.")
+end
+# The type that a Julia method gets for a value of type `t`, or `nothing` if that isn't clear. A row
+# has a scope of its own there (`_JuliaRowScope`).
+_julia_type(t::StanType) = begin
+    T, n = center_type(t), l_ndim(t)
+    entry = T <: types.int ? Int : T <: types.real ? Float64 : T <: types.row_vector ? nothing : T <: types.any_vector ? Vector{Float64} :
+        T <: Union{types.matrix,types.square_matrix,types.stochastic_matrix} ? Matrix{Float64} : nothing
+    entry === nothing || n == 0 ? entry : entry <: Number ? (n <= 2 ? Array{entry,n} : nothing) : n == 1 ? Vector{entry} : nothing
 end
 _retried_call_resolves(retried, rv2; info) = begin
     rv2 isa StanExpr || return true
@@ -577,6 +616,7 @@ forward!(x::CanonicalExpr; info) = begin
             _pop_expr!(info)
             return rv
         end
+        _reject_julia_match(first_own, call; info)
     end
     isnothing(s) || (s[end] = (resolved, s[end][2]))
     returned = _trace_field(info, :returned_call)
@@ -9598,7 +9638,9 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     _lower_broadcast_call(Val(kind), f, fwd; info)
 end
 _takes_entries(f, fwd; info) = begin
-    call = CanonicalExpr(builtin.jbroadcasted, forward!(f; info), fwd...)
+    # A matrix goes through the loop as a vector of its entries (`_lower_broadcast_call`).
+    entries(a) = _broadcast_call_iterated(a) && _broadcast_call_kind(type(a)) === :matrix ? forward!(CanonicalExpr(builtin.to_vector, a); info) : a
+    call = CanonicalExpr(builtin.jbroadcasted, forward!(f; info), map(entries, fwd)...)
     passed = _passed_callees(call)
     _defines(call.args[1], passed.args(call), passed.inline; info)
 end
