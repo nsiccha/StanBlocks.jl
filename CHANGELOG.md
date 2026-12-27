@@ -13,7 +13,8 @@ breaking digit).
   - Stan's function is still called where yours doesn't take the arguments: `square(2.0)` is 4 in
     this example. A call in another module, and one that StanBlocks writes itself, mean Stan's.
   - A function or a model that is defined before yours keeps calling Stan's. Define yours first. A
-    warning says so, but not for a function that arrives with `using`.
+    warning says so, but not for a function that arrives with `using`. If such a function only hands
+    `square` on, as in `jmap(square, x)`, that is yours, as in Julia.
   - `square.(x)` and a function in the same `@deffun` block mean yours too. So does `h = square`,
     also as the default of an argument, and `h` is only yours then: `h(2.0)` stops with a message,
     as in Julia.
@@ -32,6 +33,10 @@ breaking digit).
   each round wrote into the entries of the next one, without a message. Compute such a count in a
   function without `@inline`. **Check models that take the length of a nested plate from an
   `@inline` function: their density can be wrong.**
+- **A sub-model whose input reads its own parameter has each prior once.** In
+  `m ~ sub(a; k = m_z + 1.0)`, where `sub` declares `z`, the prior of `m_z` was counted twice,
+  without a message. **Check models with such an input: their density was wrong.** It was right if
+  another statement worked out the input before.
 - **`b = 2.0 * v` stops with a message if the count that gave `v` its size has changed since.** The
   program stopped when it was built. A call without a value, as in `check(w[1])`, works before a
   change of `w` that depends on a parameter; stanc refused it.
