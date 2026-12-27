@@ -383,6 +383,8 @@ end
     # A changing count that is in no size, and indices that a loop fills.
     @test A.density(data, in_round(:(ia_more(ns[i], u[i])), :(q = 1.0), :(n * m)), observed) ≈ density([3.0, 3.0, 2.0])
     @test A.density(data, in_round(:(ns[i]), :(v = ia_indices(u, n, m)), :(sum(v))), observed) ≈ density([2.0, 2.0, 2.0])
+    # No array keeps `q` of every round, so it can have the changed size.
+    @test A.density(data, in_round(:(ia_more(ns[i], u[i])), :(q = rep_vector(m, n)), :(sum(q) + length(q))), observed) ≈ density([6.0, 6.0, 4.0])
 end
 
 @testitem "slic: a call without a value comes with the array that it reads" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin

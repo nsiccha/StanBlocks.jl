@@ -113,3 +113,14 @@ end
     named(name) = StanBlocks._is_builtin_name(name) || name in StanBlocks._STAN_LIBRARY_NAMES || name in StanBlocks._STAN_RESERVED_IDENTIFIERS
     @test sort!(collect(filter(!named, listed))) == Symbol[]
 end
+
+@testitem "slic: the helper for `.+` keeps its name" tags=[:slic, :regression] begin
+    using StanBlocks
+    # In the names of helpers `+` is `add`, which Stan has as well.
+    model = @slic (; k = [2, 3, 4], y = 0.3) begin
+        m ~ normal(0.0, 1.0)
+        n = k .+ 1
+        y ~ normal(m * sum(n), 1.0)
+    end
+    @test occursin("jbroadcasted_add(", string(StanBlocks.stan.stan_code(model)))
+end
