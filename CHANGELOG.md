@@ -4,6 +4,13 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.147
+
+- `stan_descriptor` now evaluates `size(x)` as Stan does, including after
+  rebinding data. It counts the outer entries of an array, all elements of a
+  vector or matrix, or 1 for a scalar. Previously `vector[size(x)]`
+  could fail because Julia returned a tuple.
+
 ## v0.2.146
 
 - **An `@inline` function in a model reads its variables where it does in Julia.** With data `d` and
