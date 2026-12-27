@@ -472,6 +472,13 @@ backward!(x::StanExpr{<:ForExpr}; info) = begin
     info[idx] = StanExpr(idx, StanType(types.int; qual=:data))   # :data — see forward!(::ForExpr)
     body = _backward_loop_body!(body; info)
     pop!(info, idx)
+    # What a likelihood reads and the loop writes depends on how often the loop runs.
+    range = head.args[2]
+    if range isa StanExpr && qual(range) == :parameter && any(_loop_writes(body)) do k
+            k in keys(info) && lqual(info[k]) == :affects_likelihood
+        end
+        head = remake(head, idx, backward!(range; info))
+    end
     StanExpr(remake(fe, head, body), type(x))
 end
 _backward_loop_body!(body; info, updated=_reassigned_updates(body; info)) = begin
@@ -645,7 +652,8 @@ _transform_bindings!(bindings, x::AssignmentExpr{<:StanExpr}; info) = begin
     key = _base_lhs_symbol(lhs)
     base = get(vars(info), key, lhs)
     q = expr(lhs) isa Symbol ? qual(lhs) : qual(base)
-    q == :parameter && push!(bindings, (key, type(base), rhs))
+    # A fill `w[n] = z` goes to the block of the integer `n` too.
+    q == :parameter && push!(bindings, (key, type(base), expr(lhs) isa Symbol ? rhs : (lhs, rhs)))
 end
 _transform_bindings!(bindings, x::DeclExpr; info) = begin
     key = _decl_lhs_symbol(x)
@@ -704,6 +712,22 @@ _scratch_bound!(acc, x::CanonicalExpr) = _scratch_bound!(acc, x.args)
 _scratch_bound!(acc, x::StanExpr) = _scratch_bound!(acc, expr(x))
 _scratch_bound!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) =
     _scratch_bound!(union!(acc, _loop_scratch_names(x)), x.args)
+# A statement that reads a variable of an inlined body before a later write takes the variable along
+# to its block (forward.jl `_split_locals`), and a loop's head goes with every write in the loop.
+_split_bindings!(bindings, x; info) = begin
+    parameter(k) = k in keys(info) && info[k] isa StanExpr && qual(info[k]) == :parameter
+    # What an inlined body writes into: its own variables and the arrays of the model.
+    filled(k) = _is_inline_local_name(k) || k in _trace_field(info, :rewritten, ()) && parameter(k) && _decl_role(info[k]) == :fill
+    again = _written_again(x)
+    _visit_split!(Any[x], _Write[]) do s, targets, after, kind
+        written = Tuple(info[t] for t in targets if filled(t) && parameter(t))
+        reads, read = (s, (info[t] for t in targets if parameter(t))...), _read_entries(s)
+        for k in Set{Symbol}(n for (n, _) in read if filled(n))
+            _changes_later(k, read, after, again) > 0 && parameter(k) && push!(bindings, (k, type(info[k]), reads))
+        end
+        kind === :statement || foreach(t -> push!(bindings, (expr(t), type(t), kind === :head ? s : reads)), written)
+    end
+end
 _model_local_transforms(x; info) = begin
     bindings = Tuple{Symbol,StanType,Any}[]
     _transform_bindings!(bindings, x; info)
@@ -716,6 +740,7 @@ _model_local_transforms(x; info) = begin
         append!(bindings, rebound)
     end
     isempty(names) && return names
+    _split_bindings!(bindings, x; info)
     previous = -1
     while previous != length(names)
         previous = length(names)
@@ -1156,7 +1181,7 @@ distribution_blocks(x::StanExpr{<:ForExpr}; info) = _qual_blocks(_for_body_qual(
 # condition.
 _while_qual(we::WhileExpr, info) = begin
     cond, body = we.args
-    written = filter!(k -> k in keys(info), _inline_loop_writes(body))
+    written = filter!(k -> k in keys(info), _loop_writes(body))
     isempty(written) && return cond isa StanExpr ? qual(cond) : :data
     foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
 end
@@ -1164,7 +1189,7 @@ distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(e
 # An inlined helper's `if` goes whole to the block of the locals its branches
 # write (forward.jl `_forward_if!`). One that writes none follows its conditions.
 _if_qual(x::IfExpr, info) = begin
-    written = filter!(k -> k in keys(info), _inline_loop_writes(x.args[2:end]))
+    written = filter!(k -> k in keys(info), _loop_writes(x.args[2:end]))
     isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
     q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=:undefined)
     q === :undefined ? :data : q

@@ -4,6 +4,51 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.146
+
+- **An `@inline` function in a model reads its variables where it does in Julia.** With data `d` and
+  a parameter `z`, `for i in 1:2; t += s; s += d; end; t += z` added the last `s` twice, without a
+  message: 4 instead of 2.5 in one example. **Check models that call an `@inline` function with a
+  loop: their density can change.** `e = 2.0 * s; s = s + z` works too, and so does
+  `for i in 1:n` with a count `n` that depends on a parameter. stanc refused both.
+  - The same holds for an array of the model that such a function writes into. In
+    `e = w[1] * z; w[1] = w[1] + d; e`, `e` read the new `w[1]`, also where another call writes it.
+    `w[1] += d` works on such an array, and so does `n += 1; w[n] = d` with a count `n`.
+  - In a loop of the model, a value computed from such an array is no longer moved before the loop:
+    in `@plate for i in 1:3; set!(w, u[i]); h[i] = w[1] * m; end`, every `h[i]` read the `w` from
+    before the first round. The function can have any name, and a closure or a submodel can call it.
+    In `e = w[1] * m; set!(w, u[i]); h[i] = e`, each `e` reads the `w` from the round before.
+  - Where such a function changes a count, `length(u[1:n])` now goes with it. An array keeps the size
+    it was declared with, so a model stops with a message if Stan code would declare it later.
+  - Some of these functions need a value in two blocks of the Stan program at once, for example one
+    that data and a held-out observation both read. Such a function stops with a message that names
+    the variable. The same goes for a distribution that reads an array before its last change:
+    `y ~ normal(sum(w), 1.0)` and then a call that writes into `w`, or
+    `y[i] ~ normal(add!(w, d, z), 1.0)` in a loop, where every `y[i]` got the last value. Store it
+    first: `e[i] = add!(w, d, z); y[i] ~ normal(e[i], 1.0)`.
+- **Stan code checks a size that is also an argument**, as in `f(s::vector[n], n::int)` or with a
+  default `n = 3`. It took any `n` without a message, where the Julia method stops. A program
+  that passed a wrong size now stops with a message that names the argument and both sizes. The
+  sizes of an `@inline` function aren't checked.
+- **In the Julia method, a column goes to the method that Stan takes**, also when one of the methods
+  is for a `row_vector`. With `h(r::row_vector[n])` beside `h(v::anything[n])`, `h(x)` with a column
+  `x` called the first one, without a message. A call from plain Julia with an ordinary vector still
+  finds the method for a `row_vector`.
+- **A call from plain Julia gives an argument that is left out the value it has in Stan.** For
+  `f(M::matrix[m, n], r = M[2])`, `f(M)` read one number of the matrix instead of its second row,
+  without a message.
+- **`stan_descriptor`: `X[1]` of a data matrix in a bound or a size is the first row**, as in Stan.
+  It was one number, so `constraint_values` gave a wrong bound, without a message.
+- `r[1:n]`, `r[idx]` and `r[:]` of a `row_vector` work in Stan code and give a `row_vector`.
+- A function can have the name of a word of the Stan language, such as `parameters` or `data`. It
+  gets another name in the Stan program. stanc refused the program before.
+- **ReactiveKernels: `2.0 * x`, `x / 2.0`, `-x`, `M * x` and a call of your own function that gives
+  an array work in C++ in a function with keyword arguments**, also as the default of an argument.
+  They stopped with "tuples containing arrays require reference-preserving storage".
+- **Julia 1.14: StanBlocks can write models with real numbers.** `stan_code` stopped with a
+  `MethodError` on the prerelease. Functions on static arrays that call each other allocate no
+  memory there again.
+
 ## v0.2.145
 
 - **A closure that assigns a variable of the function around it changes that variable in Stan

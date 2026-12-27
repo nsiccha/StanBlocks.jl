@@ -41,9 +41,10 @@ end
 end
 
 @testitem "slic: a function can have the name of a piece of syntax" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnNames, DeffunDraws] begin
-    # `parameters`, `row` and `matrix` are missing here: they fail for other reasons. The first
-    # is a word of the Stan language, which stanc doesn't take as the name of a function.
-    names = (:kw, :vect, :braces, :call, :ref, :block, :comprehension, :macrocall, :nt, :ternary)
+    # The last ones are words of the Stan language, which stanc doesn't take as the name of a
+    # function: Stan code gives it another one (todo 0rlb15d).
+    names = (:kw, :vect, :braces, :call, :ref, :block, :comprehension, :macrocall, :nt, :ternary,
+        :parameters, :data, :model, :transformed, :generated, :functions, :quantities, :target, :array)
     for name in names
         Core.eval(ownnames, :(@deffun @juliacompat $name(r) = begin 2.0 * r end))
         Core.eval(ownnames, :(@deffun @juliacompat $(Symbol(:oc_, name))(x::vector[k])::real = begin sum($name(x)) + $name(x[1]) end))
@@ -59,6 +60,10 @@ end
         @test in_julia(f, x) == value
         @test stan[f] ≈ value
     end
+    # `print` is a statement of Stan's own and keeps its name.
+    Core.eval(ownnames, :(@deffun oc_prints(x::vector[k])::real = begin print("x = ", x); sum(parameters(x)) end))
+    code = StanBlocks.stan.stan_code(Core.eval(ownnames, :(StanBlocks.stan.@slic (; x = [1.0, 2.0], y = 0.5) begin y ~ normal(oc_prints(x), 1.0) end)))
+    @test occursin("print(\"x = \", x);", string(code)) && occursin("parameters__2(", string(code))
     # The very first Stan draw in the publishing function must use the new method.
     function redefine_and_draw(x)
         slic_eval(ownnames, :(@deffun @juliacompat kw(r) = begin 3.0 * r end))

@@ -828,6 +828,8 @@ _julia_oriented(::_JuliaRowResult, result::Number) = result
 function _julia_held end
 # Whether a function has `@juliacompat` methods. Each definition says so.
 _julia_declares(f) = false
+# Whether one of them is for a `row_vector[n]`, which takes a plain vector as well.
+_julia_declares_row(f) = false
 _julia_array_entries(x) = x
 _julia_array_entries(x::LinearAlgebra.AdjOrTransAbsVec) = Base.vec(x)
 # The same for an argument of the Julia type `T`, if that takes them.
@@ -875,7 +877,7 @@ _julia_picked(::_JuliaDeclared{S,Needs,M,W,E}) where {S,Needs,M,W,E} = _JuliaCho
     flat = map(_julia_array_entries, args)
     rows = typeof(flat) !== typeof(args)
     if _julia_declares(f)
-        rows || return _julia_given(_julia_declared(f, args))
+        rows || return _julia_column_choice(f, args)
         found = _julia_declared(f, map(_julia_row_argument, args), _julia_row_places)
         found === nothing || return _julia_picked(found)
         found = _julia_declared(f, map(_julia_entry_argument, args), _julia_row_places)
@@ -892,6 +894,13 @@ _julia_picked(::_JuliaDeclared{S,Needs,M,W,E}) where {S,Needs,M,W,E} = _JuliaCho
     end
     rows && !hasmethod(f, typeof(args)) && hasmethod(f, typeof(flat)) ?
         _JuliaChosen{:flat,Tuple{},:unknown,@NamedTuple{},()}() : _julia_given(nothing)
+end
+# A column goes to another method than the one for a `row_vector[n]`, if there is one.
+@inline function _julia_column_choice(f::F, args::Tuple) where {F}
+    own = _julia_declared(f, args)
+    _julia_declares_row(f) || return _julia_given(own)
+    found = _julia_declared(f, args, _julia_row_places)
+    found === nothing || found === own ? _julia_given(own) : _julia_picked(found)
 end
 _julia_is_row_type(T) = T <: LinearAlgebra.AdjOrTransAbsVec
 @generated _julia_as_matrix(::_JuliaDeclared{S,Needs,M}, args::Tuple) where {S,Needs,M} =
@@ -975,7 +984,7 @@ _julia_no_rows(_) = false
 _julia_no_rows(::Tuple{Vararg{_JuliaNoRow}}) = true
 _julia_no_rows(::NamedTuple{names,<:Tuple{Vararg{_JuliaNoRow}}}) where {names} = true
 @inline function _julia_called(scope, f::F, args::Tuple, kwargs::NamedTuple) where {F}
-    _julia_no_rows(args) && _julia_no_rows(kwargs) || return _julia_called_with_rows(scope, f, args, kwargs)
+    _julia_no_rows(args) && _julia_no_rows(kwargs) && !_julia_declares_row(f) || return _julia_called_with_rows(scope, f, args, kwargs)
     needs = _julia_needs(_julia_given(_julia_declares(f) ? _julia_declared(f, args) : nothing))
     needs === :held && return _julia_held(f, args...; kwargs...)
     result = f(args...; kwargs...)
@@ -1033,10 +1042,25 @@ _julia_held_kind(@nospecialize(f), @nospecialize(types)) = begin
     choice = Core.Compiler.return_type(_julia_choice, Tuple{typeof(f),Tuple{types...}})
     needs = choice isa DataType && choice <: _JuliaChosen ? choice.parameters[3] : :unknown
     needs === :held || return needs === :row ? :row : :plain
-    held = Core.Compiler.return_type(_julia_held, Tuple{typeof(f),types...})
-    held === Core.Compiler.return_type(f, Tuple{types...}) ? :plain : held <: _JuliaRow ? :row :
+    held = Core.Compiler.return_type(_julia_held_apply, Tuple{typeof(f),types...})
+    held === Core.Compiler.return_type(_julia_source_picked, Tuple{Val{f},types...}) ? :plain : held <: _JuliaRow ? :row :
         held <: AbstractArray{<:_JuliaRow} ? :rows : :unsure
 end
+# The method such a call is of, where Julia's own dispatch takes another one or none, for
+# argument types that are known. Its source is that of `_julia_source_picked`.
+_julia_picked_method(@nospecialize(f), @nospecialize(types)) = begin
+    choice = Core.Compiler.return_type(_julia_choice, Tuple{typeof(f),Tuple{types...}})
+    choice isa DataType && choice <: _JuliaChosen && choice.parameters[1] === :picked || return nothing
+    signature = Core.Compiler.return_type(_julia_signature, Tuple{choice,Tuple{types...}})
+    signature isa DataType && signature <: Type && hasmethod(f, signature.parameters[1]) || return nothing
+    picked = which(f, signature.parameters[1])
+    hasmethod(f, Tuple{types...}) && which(f, Tuple{types...}) === picked ? nothing : picked
+end
+@inline _julia_source_picked(::Val{f}, args::Vararg{Any,N}) where {f,N} = _julia_external(_julia_held_apply(f, args...))
+const _JULIA_SOURCE_PICKED = "a function called here has several methods, and Julia's dispatch would take another one " *
+    "than Stan for a row or a column; the one that Stan takes has keyword arguments or defaults, whose code is not " *
+    "recorded. Call a function with one method there"
+@noinline _julia_source_unpicked() = throw(ArgumentError(_JULIA_SOURCE_PICKED))
 const _JULIA_HELD_UNSURE = "the result of a function called here holds row vectors, " *
     "and its type is not declared; declare it"
 @noinline _julia_held_unsure() = throw(ArgumentError(_JULIA_HELD_UNSURE))
@@ -1085,6 +1109,14 @@ jcall(tag::Val{:+}, scope::_JuliaOrientedScope, x, y, z, rest::Vararg{Any,N}) wh
     Base.afoldl((a, b) -> jcall(tag, scope, a, b), x, y, z, rest...)
 jcall(::Val{:+}, ::_JuliaOrientedScope, x::Number, y::Number, z::Number, rest::Vararg{Number,N}) where {N} =
     +(x, y, z, rest...)
+
+# Named arguments, as `+` and `-` have. The general method takes its arguments as a tuple, and
+# ReactiveKernels has no C++ for a tuple that holds an array.
+jcall(::Val{:*}, ::_JuliaOrientedScope, x::Number, y::AbstractArray) = x * y
+jcall(::Val{:*}, ::_JuliaOrientedScope, x::AbstractArray, y::Number) = x * y
+jcall(::Val{:*}, ::_JuliaOrientedScope, x::AbstractArray, y::AbstractArray) = x * y
+jcall(::Val{:/}, ::_JuliaOrientedScope, x::AbstractArray, y::Number) = x / y
+jcall(::Val{:-}, ::_JuliaOrientedScope, x::AbstractArray) = -x
 
 # Julia represents dotted operators as call heads such as `:.*`, not as
 # bindings that can be looked up with `getproperty(Base, name)`.
@@ -6024,7 +6056,8 @@ begin
         read, found = _syntax_names(value), OrderedDict{Symbol,Expr}()
         for (name, item) in zip(names[1:i-1], mapped), (k, dim) in enumerate(item[4])
             dim isa Symbol && dim in read && !(dim in names) && dim !== :_ && !(name in (nothing, :_)) || continue
-            get!(found, dim, :($dim = $Base.size($stan._julia_row_entries($name), $k)))
+            entries = length(item[4]) == 1 ? :($stan._julia_row_entries($name)) : name
+            get!(found, dim, :($dim = $Base.size($entries, $k)))
         end
         found
     end
@@ -6155,13 +6188,12 @@ begin
         if !isnothing(params)
             push!(julia_call_args, Expr(:parameters, map(specialized_keyword, first.(mapped_kw))...))
         end
-        # Julia evaluates such a default itself where a call from outside leaves it out.
-        with_sizes(args) = map(enumerate(args)) do (i, a)
-            Meta.isexpr(a, :kw) || return a
-            sized = _deffun_julia_sizes_read(a.args[2], map(_julia_arg_name, flat_args), mapped, i)
-            isempty(sized) ? a : Expr(:kw, a.args[1], Expr(:let, Expr(:block, Base.values(sized)...), Expr(:block, a.args[2])))
-        end
-        append!(julia_call_args, map(specialized, with_sizes(first.(mapped_pos))))
+        # A default that reads an argument or a size has Stan's value in `_julia_held` only
+        # (`shorter`, below), which a call from outside that leaves it out then takes as well.
+        # Julia evaluates any other default itself.
+        reads_arguments = any(((i, a),) -> Meta.isexpr(a, :kw) && default_value(a.args[2], i) !== a.args[2], enumerate(first.(mapped_pos)))
+        without_defaults(args) = reads_arguments ? Any[Meta.isexpr(a, :kw) ? a.args[1] : a for a in args] : args
+        append!(julia_call_args, map(specialized, without_defaults(first.(mapped_pos))))
         with_params(call) = isempty(static_params) ? call : Expr(:where, call, static_params...)
         julia_call = with_params(Expr(:call, f, julia_call_args...))
 
@@ -6408,7 +6440,7 @@ begin
             held_body = static_body(_deffun_julia_mark_results(julia_source_body, true), (; static..., held=true))
             julia_body = Expr(:block, source,
                 :($stan._julia_external($(Expr(:call, :($stan._julia_held), options..., itself, handed...)))))
-            julia_call = signature(with_sizes(held_args), f)
+            julia_call = signature(without_defaults(held_args), f)
             held_def = Expr(:(=), signature(given_args, of_function(:_julia_held)...), Expr(:block, source, held_body))
         end
         either_positions = Tuple(findall(takes_either, mapped_pos))
@@ -6430,9 +6462,11 @@ begin
         matrices = Tuple(i for (i, item) in enumerate(mapped_pos) if item[2] in ((:real_array, 2), (:int_array, 2), (:array, 2)))
         keyword_types = [(_julia_arg_name(a), declared_type(a)) for a in first.(mapped_kw) if !(a isa Symbol || Meta.isexpr(a, :kw) && a.args[1] isa Symbol) && !Meta.isexpr(a, :...)]
         places_of(n, needs) = Expr(:block, map(((:_julia_places, types), (:_julia_row_places, marked_types))) do (places, given)
-            Expr(:(=), Expr(:call, of_function(places)..., (Expr(:(::), t) for t in given[1:n])...),
-                :($_JuliaDeclared{$Tuple{$(types[1:n]...)},$(QuoteNode(needs)),$matrices,
-                    $NamedTuple{$(Tuple(first.(keyword_types))),$Tuple{$(last.(keyword_types)...)}},$(Tuple(i for i in either_positions if i <= n))}()))
+            # Julia 1.14 keeps a call of it in the compiled caller unless its effects are declared.
+            Expr(:macrocall, GlobalRef(Base, Symbol("@assume_effects")), source, QuoteNode(:total),
+                Expr(:(=), Expr(:call, of_function(places)..., (Expr(:(::), t) for t in given[1:n])...),
+                    Expr(:block, source, :($_JuliaDeclared{$Tuple{$(types[1:n]...)},$(QuoteNode(needs)),$matrices,
+                        $NamedTuple{$(Tuple(first.(keyword_types))),$Tuple{$(last.(keyword_types)...)}},$(Tuple(i for i in either_positions if i <= n))}()))))
         end...)
         # A call that leaves out arguments with defaults is one with them, of whatever method
         # that is. The defaults are read once, in `_julia_held`.
@@ -6448,13 +6482,21 @@ begin
                 call = with_params(Expr(:call, :($stan.$callee), slurped..., Expr(:(::), :($typeof($f))), map(specialized, args)...))
                 Expr(:(=), call, Expr(:block, source, filled..., Expr(:call, :($stan._julia_held_apply), slurped..., itself, (get(values, j, handed[j]) for j in 1:defaults[end])...)))
             end
+            public(args) = begin
+                empty!(static_params)
+                call = with_params(Expr(:call, f, slurped..., map(specialized, args)...))
+                Expr(:(=), call, Expr(:block, source, :($stan._julia_external($(Expr(:call, :($stan._julia_held), slurped..., itself, handed[1:i-1]...))))))
+            end
             Expr(:block, places_of(i - 1, :held),
                 Expr(:(=), Expr(:call, of_function(:_julia_size_twin)..., (Expr(:(::), t) for t in types[1:i-1])...), nothing),
                 defines(:_julia_held, given_args[1:i-1]),
+                reads_arguments ? public(given_args[1:i-1]) : nothing,
                 any(<(i), either_positions) ? defines(:_julia_taken, taking(given_args[1:i-1])) : nothing)
         end
         # Once for each function: a package may not define a method twice.
-        places_def = Expr(:block, :($(Base.invokelatest)($stan._julia_declares, $f) || ($stan._julia_declares(::$typeof($f)) = true)), shorter...,
+        declares_row = any(item -> item[3] == (:row_vector, 1), mapped_pos) ?
+            :($(Base.invokelatest)($stan._julia_declares_row, $f) || ($stan._julia_declares_row(::$typeof($f)) = true)) : nothing
+        places_def = Expr(:block, :($(Base.invokelatest)($stan._julia_declares, $f) || ($stan._julia_declares(::$typeof($f)) = true)), declares_row, shorter...,
             places_of(length(types), holds ? :held : row_result ? :row : :plain))
         julia_def = Expr(:(=), julia_call, julia_body)
         empty!(static_params)
@@ -6588,11 +6630,17 @@ begin
         # only when a dim has >= 2 sites, so the enumeration is always
         # meaningful (user request 2026-08-14).
         fun_size_sites = OrderedDict{Symbol,Vector{Any}}()
+        # Whether the size is itself an `int` argument, as in `f(s::vector[n], n::int)`.
+        # `s` is checked against its value, as in the Julia method.
+        given(dim_name) = actuals !== nothing && let a = actuals[findfirst(==(dim_name), arg_names)]
+            a isa StanExpr && center_type(a) <: types.int && stan_ndim(a) == 0
+        end
         for (arg_index, (arg_name, arg_type, tok)) in enumerate(zip(arg_names, arg_types, is_token))
             for (i, dim_name) in enumerate(arg_type.args[2:end])
                 _is_symbol(dim_name) || continue
                 dim_name == :(_) && continue
-                dim_name in arg_names && continue
+                is_argument = dim_name in arg_names
+                is_argument && (tok || !given(dim_name)) && continue
                 access = if tok
                     _token_size_access(_stan_identifier(arg_name), length(arg_type.args) - 1, i)
                 else
@@ -6600,6 +6648,16 @@ begin
                         (gettype(arg_type.args[1]), length(arg_type.args) - 1) :
                         (center_type(actuals[arg_index]), stan_ndim(actuals[arg_index]))
                     _container_size_access(_stan_identifier(arg_name), ct, nd, i)
+                end
+                if is_argument
+                    fun_size_alias_names[Symbol(access)] = dim_name
+                    size = _stan_identifier(dim_name)
+                    # `dims` of an array without entries ends there, and Stan has no other size to compare.
+                    ct, nd = center_type(actuals[arg_index]), stan_ndim(actuals[arg_index])
+                    holds = join((string(_container_size_access(_stan_identifier(arg_name), ct, nd, j), " > 0 && ") for j in 1:min(i - 1, _array_ndim(ct, nd))))
+                    push!(fun_checks, string("if (", holds, access, " != ", size, ") reject(\"", f, ": dim mismatch — `", arg_name,
+                        "` dim ", i, " (= \", ", access, ", \") does not match the argument `", dim_name, "` (= \", ", size, ", \").\");"))
+                    continue
                 end
                 push!(get!(fun_size_sites, dim_name, Any[]), (arg_name, i, access, tok))
             end
@@ -7486,6 +7544,8 @@ end
 # dimension, or a sized token's tuple field. Stan has no 1-element tuple type, so a
 # 1-dim token is passed as a plain `int`. `@deffun` binds its signature sizes to
 # the same text, which is how a size inferred here is recognised as that binding.
+# The dimensions of an array type that are those of the array itself, not of its vectors or matrices.
+_array_ndim(ct, nd) = nd - (ct <: types.matrix ? 2 : ct <: Union{types.vector,types.row_vector} ? 1 : 0)
 _container_size_access(name, ct, nd, i) = string("dims(", name, ")[", stan_dim_index(ct, nd, i), "]")
 _token_size_access(name, nd, i) = nd == 1 ? string(name) : string(name, ".", i)
 anon_expr(key, x::StanExpr) = StanExpr(key, StanType(center_type(x), ([
@@ -7686,13 +7746,17 @@ function _emission_names(functions)
         end
     end
     names = Dict{Tuple{Module,String},String}()
+    defined = Set{Any}(head(call) for (call, def) in pairs(functions) if def !== nothing)
     for (stem, group) in groups
-        length(group) > 1 || continue
+        # A word of the Stan language, such as `parameters`, names no function there. Stan's own
+        # `print` has no definition here.
+        word = Symbol(stem) in _STAN_RESERVED_IDENTIFIERS && any(f -> f in defined && string(func_name(f)) == stem, Iterators.flatten(values(group)))
+        length(group) > 1 || word || continue
         # Native functions, and Julia functions spelled as one (`length` is
         # `num_elements`), must keep Stan's name. Otherwise the first module
         # keeps the old spelling, so unrelated model output remains unchanged.
         native = Set(mod for (mod, fs) in group if any(_keeps_stan_name, fs))
-        keep = isempty(native) ? first(keys(group)) : nothing
+        keep = isempty(native) && !word ? first(keys(group)) : nothing
         i = 2
         for mod in keys(group)
             (mod in native || mod === keep) && continue

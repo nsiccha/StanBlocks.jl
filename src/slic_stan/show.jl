@@ -25,6 +25,8 @@ Base.write(io::WrappedIO, arg) = error("WrappedIO `write` not defined for argume
 Base.write(io::WrappedIO, arg::Char) = write(parent(io), arg)
 Base.write(io::WrappedIO, arg::Symbol) = write(parent(io), arg)
 Base.write(io::WrappedIO, arg::Array) = write(parent(io), arg)
+# Julia 1.14 writes the digits of a number as a view of its buffer.
+Base.write(io::WrappedIO, arg::StridedArray) = write(parent(io), arg)
 Base.write(io::WrappedIO, arg::Union{SubString{String}, String}) = write(parent(io), arg)
 Base.write(io::WrappedIO, arg::UInt8) = write(parent(io), arg)
 struct StanIO{P} <: WrappedIO

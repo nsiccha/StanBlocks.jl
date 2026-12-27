@@ -656,7 +656,7 @@ end
         ja_listed=1308.0, ja_numbers=9.0, ja_maps=8.0, ja_unambiguous=1.0,
         ja_defaults=1809.0, ja_row_defaults=1110.0, ja_orders=11.0, ja_lists=1308.0, ja_factors=2001.0, ja_factors_too=2001.0,
         ja_mixes=120.0, ja_mixes_too=12.0,
-        ja_options=1809.0, ja_options_read=1809.0, ja_row_options=1110.0)
+        ja_options=1809.0, ja_options_read=1809.0, ja_row_options=1110.0, ja_sliced=5.0, ja_broadcasts=6.0)
     call(f, args...) = Base.invokelatest(getproperty(rowpaths, f), args...)
     in_stan = DeffunDraws.named(rowpaths, x, keys(values))
     @testset "$f" for (f, value) in pairs(values)
@@ -664,10 +664,6 @@ end
         @test in_stan[f] ≈ value
         @test only(Base.invokelatest(Base.return_types, getproperty(rowpaths, f), (Vector{Float64},))) === Float64
     end
-    # Stan code has no slice of a row vector yet.
-    @test call(:ja_sliced, x) == 5.0
-    # Stan code of `jbroadcasted` over a row vector takes its first entry alone.
-    @test call(:ja_broadcasts, x) == 6.0
     @test call(:ja_list_options, x) == 1308.0
     @test call(:ja_own_names, x) == 342.0
     @test call(:ja_later, x) == 3210.0

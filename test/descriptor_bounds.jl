@@ -381,7 +381,24 @@ nested in a `@plate for`, and a varying-length cell's flat memory.
             r3::vector[2] ~ normal(0., 4.; upper = fmin(3.5, hi))
             y ~ normal(sum(r1) + sum(r2) + sum(r3), 1.)
         end),
+        # Stan's `X[i]` of a matrix is its row, and Julia's is one number (todo 02gfp2x).
+        @slic((; X = [1.0 2.0; 3.0 4.0], I2 = [1 2; 3 4], A = [[1.0, 2.0], [3.0, 4.0]], M = [[1.0 2.0; 3.0 4.0], [5.0 6.0; 7.0 8.0]],
+                k = 1, ix = [2, 1], y = 0.2), begin
+            b1 ~ normal(0., 1.; lower = sum(X[1]))
+            b2 ~ normal(0., 1.; lower = X[2][1])
+            b3 ~ normal(0., 1.; lower = sum(X[k + 1]))
+            b4 ~ normal(0., 1.; lower = X[1] * X[2]')
+            b5 ~ normal(0., 1.; lower = sum(X[ix, 1]))
+            b6 ~ normal(0., 1.; lower = sum(I2[1]))
+            b7 ~ normal(0., 1.; lower = sum(A[2]))
+            b8 ~ normal(0., 1.; lower = A[2][1])
+            b9 ~ normal(0., 1.; lower = sum(M[2]))
+            b10 ~ normal(0., 1.; lower = sum(M[2][1]))
+            y ~ normal(b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10, 1.)
+        end),
     )
+    of_rows = Dict(o.name => o.constraint_values.lower for o in stan_descriptor(last(models)).outputs if !isempty(o.constraints))
+    @test [of_rows[Symbol(:b, i)] for i in 1:10] == [3.0, 3.0, 7.0, 11.0, 4.0, 3.0, 7.0, 3.0, 26.0, 11.0]
     for m in models
         d = stan_descriptor(m)
         model = stan_execute(d, :instantiate).model

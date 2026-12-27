@@ -619,7 +619,10 @@ _plate_layout_call(f, mod, args...; kwargs...) = begin
         # `length(ys[i])`); a value with group structure alone stands in by length.
         rv, i = args
         lo = i == 1 ? 1 : rv.ends[i - 1] + 1
-        return rv.mem === nothing ? Base.OneTo(rv.ends[i] - lo + 1) : rv.mem[lo:rv.ends[i]]
+        rv.mem === nothing && return Base.OneTo(rv.ends[i] - lo + 1)
+        group = rv.mem[lo:rv.ends[i]]
+        # A matrix of a list of matrices.
+        return haskey(rv, :rows) ? reshape(group, rv.rows[i], rv.cols[i]) : group
     end
     _plate_layout_jcall(f, args...; kwargs...)
 end
@@ -650,8 +653,13 @@ end
 _plate_layout_value(x::CanonicalExpr, env, mod) = begin
     args = map(a -> _plate_layout_value(a, env, mod), x.args)
     kwargs = (; (k => _plate_layout_value(v, env, mod) for (k, v) in pairs(x.kwargs))...)
+    head(x) === getindex && !_plate_layout_ragged_value(args[1]) &&
+        return _julia_index(_plate_layout_index_kind(x.args[1]), args...)
     _plate_layout_call(head(x), mod, args...; kwargs...)
 end
+# Stan's `X[i]` of a matrix is its row `i`, where Julia's is one number. The traced type
+# says whether a Julia matrix is a matrix here or an array.
+_plate_layout_index_kind(x) = _native_container_kind(x) in (:matrix, :row_vector) ? Val(:matrix) : Val(:array)
 # A value conditional (`cond ? a : b`, `a && b`, `a || b`) is Stan's own lazy
 # operator, not a function: evaluate only the operands Stan evaluates, so an
 # unselected branch that would fail on this data (`ks[1]` of an empty `ks`) is

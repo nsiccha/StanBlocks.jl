@@ -131,21 +131,13 @@ end
 _trace_held(trace, values; info, own=(), until=nothing, seen=(_, changes) -> changes, hold=(_, v, changes) -> _held_before(v, changes; info)) = begin
     pending, noted = _get_inline_pending(info), _trace_field(info, :changes)
     (pending === nothing || noted === nothing || isempty(values)) && return trace(values)
-    start, place = length(noted), length(pending)
-    # In a model every binding is a variable of it.
-    names = _is_model_decl_scope(info) ? Set{Symbol}(keys(info)) : nothing
-    claimed = _claimed_names(info)
-    saved = map(copy, claimed)
+    start = length(noted)
+    undo! = _undo_trace(info, own)
     traced = trace(values)
     length(noted) == start && return traced
     changes = [seen(k, noted[start+1:(until === nothing ? end : until(k))]) for k in eachindex(values)]
     any(k -> _reads_changed(values[k], changes[k]), eachindex(values)) || return traced
-    resize!(noted, start)
-    resize!(pending, place)
-    foreach((s, before) -> union!(empty!(s), before), claimed, saved)
-    for n in (names === nothing ? own : setdiff(keys(info), names))
-        n in keys(info) && pop!(info, n)
-    end
+    undo!()
     trace(Any[hold(k, values[k], changes[k]) for k in eachindex(values)])
 end
 # `value`, or a variable that holds it from before the changes. An array that is only written
@@ -238,8 +230,9 @@ _reads_value(x::Symbol, name) = x === name
 _reads_value(x::Expr, name) = _reads_value(x.args, name)
 _reads_value(xs::Union{Tuple,AbstractVector}, name) = any(a -> _reads_value(a, name), xs)
 _reads_value(x::StanExpr, name) = _reads_value(expr(x), name)
-_reads_value(x::CanonicalExpr, name) = !(head(x) isa Function && nameof(head(x)) in _SIZE_CALLS) &&
+_reads_value(x::CanonicalExpr, name) = !_is_size_call(x) &&
     (_reads_value(x.args, name) || _reads_value(Tuple(values(x.kwargs)), name))
+_is_size_call(x) = head(x) isa Function && nameof(head(x)) in _SIZE_CALLS
 const _SIZE_CALLS = (:length, :size, :num_elements, :rows, :cols, :dims, :eachindex, :axes, :_array_entries)
 # The index of the entry `a[i]` that is the array's own, `()` for an array itself, and `nothing`
 # for a value. The field `p.a` of a named tuple is such an entry too, and so is `p[1]`.
@@ -328,6 +321,74 @@ _close_changes!(seen; info) = begin
 end
 # What `trace()` changes, without its own variables `names`. Nobody outside can tell which entry
 # an index means that reads one of those.
+# A function that undoes what is traced after this: the notes, the statements and the bindings.
+_undo_trace(info, own) = begin
+    pending, noted = _get_inline_pending(info), _trace_field(info, :changes)
+    start, place = length(noted), length(pending)
+    # In a model every binding is a variable of it.
+    names = _is_model_decl_scope(info) ? Set{Symbol}(keys(info)) : nothing
+    claimed = _claimed_names(info)
+    saved = map(copy, claimed)
+    function ()
+        resize!(noted, start)
+        resize!(pending, place)
+        foreach((s, before) -> union!(empty!(s), before), claimed, saved)
+        for n in (names === nothing ? own : setdiff(keys(info), names))
+            n in keys(info) && pop!(info, n)
+        end
+    end
+end
+# In a model, a variable of an inlined body goes to one Stan block with all its writes, the block
+# of its last value. A statement that reads it before a later write can belong to another block,
+# and blocks run one after the other: in `for i in 1:n; t += s; s += d; end; t += z` with a
+# parameter `z`, `t += s` read the last `s`. Such a variable gets the later of the two blocks from
+# its first value on, and the body is traced once more with that.
+_trace_unsplit(trace, own; info) = begin
+    pending, raised = _get_inline_pending(info), _trace_field(info, :raised)
+    (pending === nothing || raised === nothing || isempty(own) || !_is_model_decl_scope(info)) && return trace()
+    context, place, undo! = _trace_context(info), length(pending), _undo_trace(info, own)
+    # The same names again, also for the variables of the bodies inlined in this one.
+    counter = context.inline_counter
+    kept = map(f -> copy(getfield(context, f)), (; reassigned=:reassigned, branch_locals=:branch_locals, held_arrays=:held_arrays))
+    # A variable of the function around a closure is bound there, and gets its block there.
+    around = Set{Symbol}(keys(info))
+    held_out(x) = x isa StanExpr && cv(x)
+    open_values, first_value = nothing, nothing
+    while true
+        traced = trace()
+        # What stays split here can depend on arrays of the model (`_split_model`).
+        later = filter!(((n, to),) -> !(n in around) && get(raised, n, nothing) != to, _split_locals(view(pending, place+1:length(pending)); info))
+        if open_values === nothing
+            open_values, first_value = Set{Symbol}(n for n in around if !held_out(info[n])), traced
+        end
+        if isempty(later)
+            # The later block of a held-out value is no place for one that a likelihood reads.
+            (held_out(traced) && !held_out(first_value) || any(n -> held_out(info[n]), open_values)) && error(
+                "Stan code can't compute ", join(("`" * _plain_local(n) * "`" for (n, (_, held)) in raised if held && n in keys(info)), ", "),
+                " both for a held-out value and for the rest of the model, since it changes after the held-out value read it. ",
+                "Give the changed value another name.")
+            return traced
+        end
+        merge!(raised, later)
+        undo!()
+        context.inline_counter = counter
+        for (f, before) in pairs(kept)
+            setfield!(context, f, copy(before))
+        end
+    end
+end
+_plain_local(n) = replace(String(n), r"__il_\d+$" => "")
+# A value that is stored in the variable `name` of Stan code, in the block that `name` was given.
+_raised(name, value; info) = value
+# A submodel's body binds `w`, which Stan code calls `a_w`.
+_bound_name(name; info) = info isa Union{StanModel,SubModel} ? _plate_global_name(info, name) : name
+_raised(name::Symbol, value::StanExpr; info) = begin
+    raised = _trace_field(info, :raised, (;))
+    # The whole model raises a variable by its name in Stan code (`_split_model`).
+    isempty(raised) && return value
+    q, held_out = get(raised, name, (:undefined, false))
+    q === :undefined ? value : remake(value; qual=_promote_qual(qual(value), q), cv=cv(value) || held_out)
+end
 _without_changes(trace, names; info) = begin
     noted = _trace_field(info, :changes)
     noted === nothing && return trace()
@@ -743,10 +804,16 @@ _assert_builtin_registered(name::Symbol, def_mod::Module) = begin
         "` to the `@builtin_module [ … ]` list."
     )
 end
-expand_inline!(x::CanonicalExpr, meta; info) =
-    _with_inline_module(info, get(meta, :mod, nothing)) do scoped_info
+expand_inline!(x::CanonicalExpr, meta; info) = begin
+    pending, rewritten = _get_inline_pending(info), _trace_field(info, :rewritten)
+    place = pending === nothing ? 0 : length(pending)
+    rv = _with_inline_module(info, get(meta, :mod, nothing)) do scoped_info
         _expand_inline!(x, meta; info=scoped_info)
     end
+    pending === nothing || rewritten === nothing ||
+        union!(rewritten, (w.name for i in place+1:length(pending) for w in _written_entries(pending[i])))
+    rv
+end
 _expand_inline!(x::CanonicalExpr, meta; info) = begin
     arg_names = collect(meta.arg_names)
     n_pos = length(arg_names)
@@ -887,7 +954,9 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
             foreach((n, v) -> n in made.assigned || (names[n] = v), kept, held)
             rewritten = [_outer_assignments(_subst_syms(s, names, meta.vararg_name); info) for s in stmts]
             _with_trace_state(info, :assigned_arguments, assigned) do
-                _do_retrace_inline_body(rewritten; info, noted=empty!(noted), returned)
+                _trace_unsplit(values(rename); info) do
+                    _do_retrace_inline_body(rewritten; info, noted=empty!(noted), returned)
+                end
             end
         end
     end
@@ -1417,8 +1486,10 @@ _returns(x) = false
 _returns(x::Expr) = x.head === :return || !(x.head in (:->, :function, :quote)) && any(_returns, x.args)
 # A block inside a block, as in `z -> begin begin … end end`, has no scope of its own.
 _unfolded_block(x) = Any[x]
-_unfolded_block(x::Expr) = x.head === :block ?
-    Any[s for a in x.args if !(a isa LineNumberNode) for s in _unfolded_block(a)] : Any[x]
+_unfolded_block(x::Expr) =
+    x.head === :block ? Any[s for a in x.args if !(a isa LineNumberNode) for s in _unfolded_block(a)] :
+    x.head in (:for, :while, :if, :elseif) ? Any[Expr(x.head, x.args[1], map(_unfolded_body, x.args[2:end])...)] : Any[x]
+_unfolded_body(x) = Meta.isexpr(x, :block) ? Expr(:block, _unfolded_block(x)...) : only(_unfolded_block(x))
 
 # Walk the un-canonicalised body collecting names introduced as new bindings
 # (LHS of `=`, `for` indices, `::`-decls, tuple destructuring). Indexed LHSes
@@ -2583,11 +2654,15 @@ _forward_updating_assignment!(x::CanonicalExpr; info) = begin
     end
     args = _fill_args(x, args; info)
     _check_integer_quotient_update(x, args)
+    # An array of the model gets its block from the values that fill it (`forward!(::AssignmentExpr)`).
+    _is_model_entry(args[1]; info) && return forward!(CanonicalExpr(:(=), args[1], x isa CanonicalExprV{:(.=)} ?
+        args[2] : CanonicalExpr(_update_operator(x), args...)); info)
     rv = _trace_stan_expr(remake(x, args...), info)
     _tombstone_reassigned!(x.args[1]; info)
     _maybe_mark_reassigned!(x.args[1], rv; info)
     rv
 end
+_is_model_entry(x; info) = _is_model_decl_scope(info) && _entry_index(x) !== nothing && !_is_inline_local_name(_base_lhs_symbol(x))
 # `z .= s` with a scalar `s` fills the container `z`, as in Julia. Stan assigns
 # only a value of the container's own type, so the fill is spelled out.
 _fill_args(x, args; info) = args
@@ -2636,7 +2711,7 @@ _maybe_mark_reassigned!(::Any, rhs; info) = nothing
 # depends on it, so every local the body writes depends on it too. In `acc = 0.0;
 # while acc < b; acc += 1.0; end` no update reads the parameter `b`, yet `acc`
 # is parameter-dependent after the loop. The locals take the condition's
-# qualifier as well.
+# qualifier as well. A `for` loop passes its range, for a count that depends on a parameter.
 _settle_loop_rebinds!(body, cond=nothing; info) = begin
     conds = Any[]
     cond isa StanExpr && push!(conds, cond)
@@ -2685,18 +2760,19 @@ _settle_writes!(x, conds; info) = begin
 end
 _is_inline_binding(x) = (n = _loop_scratch_name(x); n isa Symbol && _is_inline_local_name(n))
 # The inline locals a traced loop body binds, updates or fills, at any depth.
-_inline_loop_writes(x) = _inline_loop_writes!(OrderedSet{Symbol}(), x)
-_inline_loop_writes!(acc, x) = acc
-_inline_loop_writes!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _inline_loop_writes!(acc, a), x); acc)
-_inline_loop_writes!(acc, x::StanExpr) = _inline_loop_writes!(acc, expr(x))
-_inline_loop_writes!(acc, x::CanonicalExpr) = _inline_loop_writes!(acc, x.args)
+_inline_loop_writes(x) = filter!(_is_inline_local_name, _loop_writes(x))
+_loop_writes(x) = _loop_writes!(OrderedSet{Symbol}(), x)
+_loop_writes!(acc, x) = acc
+_loop_writes!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _loop_writes!(acc, a), x); acc)
+_loop_writes!(acc, x::StanExpr) = _loop_writes!(acc, expr(x))
+_loop_writes!(acc, x::CanonicalExpr) = _loop_writes!(acc, x.args)
 # What an `elseif` condition computes first (an inlined helper's locals) is
 # declared and read where the condition is evaluated (show.jl `_elseif_branch`):
 # no write of the `if`, so it takes none of the `if`'s qualifier.
-_inline_loop_writes!(acc, x::ElseIfExpr) = _inline_loop_writes!(acc, x.args[2:end])
-_inline_loop_writes!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
+_loop_writes!(acc, x::ElseIfExpr) = _loop_writes!(acc, x.args[2:end])
+_loop_writes!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
     k = _base_lhs_symbol(x.args[1])
-    k isa Symbol && _is_inline_local_name(k) && push!(acc, k)
+    k isa Symbol && push!(acc, k)
     acc
 end
 # `m /= 2` is `m = m / 2`, a real in Julia (`_lower_integer_quotient`), which an
@@ -2742,6 +2818,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
     @assert name ∉ keys(info)
+    rhs = _raised(_bound_name(name; info), rhs; info)
     # A model-scope `name = rhs` is emitted in transformed data / transformed
     # parameters / generated quantities, never in the parameters block. Keep
     # that declaration provenance on the binding itself: its qualifier alone
@@ -2857,9 +2934,10 @@ forward!(x::AssignmentExpr; info) = begin
         !(local_key in keys(info)) && _is_hoisted(local_key; info)
     # Julia evaluates `v` in `a[i][j] = v` before `a`, `i` and `j`. A declaration comes first.
     fwd = if lhs_raw isa DeclExpr
-        _trace_stan_expr(remake(x, forward!(lhs_raw; info), forward!(x.args[2]; info)), info)
+        _trace_stan_expr(remake(x, forward!(lhs_raw; info), _raised(_bound_name(local_key; info), forward!(x.args[2]; info); info)), info)
     else
         value, target = _forward_in_order((x.args[2], lhs_raw); info)
+        value = _raised(_base_lhs_symbol(target), value; info)
         _trace_stan_expr(remake(x, target, _whole_tuple(value, target; info)), info)
     end
     lhs, rhs = expr(fwd).args
@@ -5806,7 +5884,14 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
         r = _lhs_root(_stmt_lhs(s))
         r === nothing || push!(varying, r)
     end
-    emit_hoist!(s) = _emit!(pending, s; info)
+    # What a round changes shows only in the traced loop (`_changed_in_loop`). A value that reads it
+    # stays in the loop when the model is traced again.
+    hoisted, in_loop = _trace_field(info, :hoisted), _trace_field(info, :in_loop, ())
+    stays(e) = (rv, e) in in_loop
+    emit_hoist!(s) = begin
+        name = _assigned_name(_emit!(pending, s; info))
+        hoisted === nothing || (hoisted[name] = (rv, s.args[2]))
+    end
 
     # PASS A — lift whole cell-invariant assignments. Restricted to an UNTYPED
     # Symbol LHS: a typed `S::matrix[K,K] = …` would have to re-trace through the
@@ -5817,7 +5902,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
         name = (s isa Expr && s.head === :(=) && s.args[1] isa Symbol) ? s.args[1] : nothing
         # `keep`: the sugar's model-scope arrays (`y[i] = f(shared)` desugars to a
         # bare `y = …`) — the user declared an array, so never lift them to a scalar.
-        if name !== nothing && !(name in keys(info)) && !(name in keep) &&
+        if name !== nothing && !(name in keys(info)) && !(name in keep) && !stays(s.args[2]) &&
             _plate_is_invariant(s.args[2], varying) && _plate_probe_hoistable(s.args[2]; info)
             emit_hoist!(s)
             delete!(varying, name)
@@ -5832,7 +5917,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
     n = Ref(0)
     hoist!(e) = begin
         haskey(cache, e) && return cache[e]
-        (_plate_is_hoist_candidate(e) && _plate_is_invariant(e, varying) &&
+        (_plate_is_hoist_candidate(e) && !stays(e) && _plate_is_invariant(e, varying) &&
             _plate_probe_hoistable(e; info)) || return nothing
         n[] += 1
         # Named after the loop's namespace, never a trace id: a nested loop is
@@ -6298,6 +6383,426 @@ _loop_scratch_name(x::DocumentExpr) = _loop_scratch_name(x.args[2])
 _loop_scratch_name(x::StanExpr{<:CanonicalExprV{:(=)}}) = _loop_scratch_name(expr(x))
 _loop_scratch_name(x::AssignmentExpr) = (b = _loop_scratch_binding(x.args[1]); b === nothing ? nothing : expr(b))
 _loop_scratch_wrap(x, names) = _loop_scratch_name(x) in names ? CanonicalExpr(_loop_scratch, x) : x
+# Which variables of inlined bodies are read in another block than theirs before a later write, each
+# with the later of the two blocks. In a loop every write but the binding comes later as well.
+_split_locals(stmts; info) = begin
+    names = Dict{Symbol,Symbol}()
+    for stan in _updated_locals(stmts)
+        n = _variable_key(info, stan)
+        n === nothing || (names[stan] = n)
+    end
+    later = Dict{Symbol,Tuple{Symbol,Bool}}()
+    isempty(names) && return later
+    place(x) = (qual(x), cv(x))
+    joined(a, b) = (_promote_qual(a[1], b[1]), a[2] || b[2])
+    again = _written_again(stmts)
+    of(stan, default) = (k = _variable_key(info, stan); k === nothing ? default : place(info[k]))
+    raise!(n, to) = (later[n] = joined(to, get(later, n, to)))
+    visit(x, targets, after, kind) = begin
+        own_place = x isa StanExpr ? place(x) : (:undefined, false)
+        # A declaration goes with the variable, and the values that it gets later say where that is.
+        _declared_name(x) === nothing || return
+        to = isempty(targets) ? own_place : mapreduce(t -> of(t, own_place), joined, targets)
+        first(to) === :undefined && return
+        read = _read_entries(x)
+        decided = mapreduce(place, joined, _decisions(x, kind); init=(:undefined, false))
+        for (stan, n) in names
+            here = place(info[n])
+            stan in targets && first(decided) === :parameter && here != joined(here, decided) && raise!(n, joined(here, decided))
+            split = stan in targets ? kind === :whole || _binds_elsewhere(x, stan, here; info) : _changes_later(stan, read, after, again) > 0
+            split && here != to && raise!(n, joined(here, to))
+        end
+    end
+    _visit_split!(visit, stmts, _Write[])
+    later
+end
+_variable_block(x) = (qual(x), cv(x))
+# The same for the whole model, once the block of every statement is known. A later statement of the
+# model can have moved an array that an inlined body fills, and what no likelihood reads goes to
+# generated quantities. `raised`: variables that get a later block, by their name in Stan code.
+# `pinned`: those that stay in the block of the likelihood.
+_split_model(x; info) = begin
+    raised, pinned = Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}()
+    # Each entry of a scan, a plate or another loop of the model gets one value. What an inlined body
+    # writes into, or an update like `w[1] += d`, can have had one before.
+    rewritten = _trace_field(info, :rewritten, ())
+    changed = Set{Symbol}(w.name for w in _written_entries(x) if w.update || w.name in rewritten)
+    again = _written_again(x)
+    # Each block's copy of a loop computes such a variable again.
+    setdiff!(changed, _scratch_bound!(Set{Symbol}(), x))
+    rounds = _loop_variables!(Set{Symbol}(), x)
+    known(n) = !(n in rounds) && _variable_key(info, n) !== nothing
+    filter!(known, changed)
+    isempty(changed) && return (; raised, pinned)
+    # A value that no likelihood reads goes to generated quantities by its binding alone.
+    homes = _binding_homes!(Dict{Symbol,Symbol}(), x; info)
+    home(n) = get(() -> qual(info[n]), homes, n)
+    visit(s, targets, after, kind) = begin
+        written, d = filter(known, targets), _declared_name(s)
+        if isempty(written) && d !== nothing
+            for n in changed
+                known(d) && home(n) === :data && home(d) !== :data && _changes_later(n, _read_entries(s), after, again) >= 2 && error(
+                    "`", _plain_local(n), "` is in the size of `", _plain_local(d), "` and changes after that. Stan code makes all changes of `",
+                    _plain_local(n), "` before it declares `", _plain_local(d), "`. Give the changed value another name.")
+            end
+            return
+        end
+        # A likelihood comes after all variables, and so does what is drawn or computed at the end.
+        # In a loop that is `kind`, where `s` computes what it reads.
+        final = kind isa Symbol ? s : kind
+        blocks = isempty(written) ? distribution_blocks(final; info) : ()
+        to = !isempty(written) ? maximum(home, written) : isempty(blocks) ? :data :
+            _is_void_call(final) && !(:model in blocks) ? min(qual(final), :quantities) : :likelihood
+        read = _read_entries(s)
+        decided = any(c -> qual(c) === :parameter, _decisions(s, kind))
+        for n in changed
+            here = home(n)
+            decided && n in written && here === :data && (raised[n] = (:parameter, false))
+            here === to && continue
+            # A statement before a change was traced when the variable had an earlier block than it
+            # has now, and the last pass sees the changes after a statement before the statement.
+            if !(n in written) && any(r -> first(r) === n, read) && (to === :likelihood ? here === :quantities && :model in blocks : to < here)
+                here === :quantities ? push!(pinned, n) : foreach(t -> raised[t] = (here, false), written)
+            end
+            (to === :data || here === :quantities) && continue
+            split = n in written ? kind === :whole : _changes_later(n, read, after, again) >= 2
+            split || continue
+            to === :likelihood && error(
+                "`", _plain_local(n), "` changes after ", _statement_name(final), " has read it. Stan code makes all changes of a variable ",
+                "before that, so the statement would read the last value. ", final === s ? "Give the changed value another name." :
+                "Store what it reads in an array of the model first, as in `e[i] = …`.")
+            late = Symbol[t for t in written if home(t) === :quantities]
+            # What no likelihood reads goes to generated quantities with the reader. What one reads
+            # stays where it is, and the reader comes there.
+            if to === :quantities && lqual(info[n]) === :affects_likelihood
+                union!(pinned, late)
+            else
+                raised[n] = (_promote_qual(to, first(get(raised, n, (to, false)))), false)
+            end
+        end
+    end
+    _visit_split!(visit, Any[x], _Write[])
+    _check_changed_sizes(x, changed; info)
+    _check_cell_sizes(x, changed; info)
+    (; raised, pinned)
+end
+# Stan code declares the array that a plate or a scan fills once, before the loop.
+_check_cell_sizes(x, changed; info) = _visit_nodes!(x) do s
+    s isa ForExpr || return
+    written = _loop_writes(s.args[2])
+    sizes = intersect(changed, written)
+    isempty(sizes) && return
+    for cell in setdiff(written, changed, _scratch_bound!(Set{Symbol}(), s.args[2]))
+        k = _variable_key(info, cell)
+        k === nothing && continue
+        for (n, _) in _read_entries(stan_size(type(info[k])))
+            n in sizes && error("The loop changes `", _plain_local(n), "`, and the size of `", _plain_local(cell), "` goes with it. Stan code declares `",
+                _plain_local(cell), "` once, before the loop. Take the size of each round from data, as in `ns[i]`.")
+        end
+    end
+end
+# The values that were moved before a loop (`_plate_hoist_invariants`) although a round of the loop
+# writes into what they read, through whatever function, closure or submodel.
+_changed_in_loop(x; info) = begin
+    hoisted, reads, found = _trace_field(info, :hoisted), Dict{Symbol,Set{Symbol}}(), Set{Any}()
+    isempty(hoisted) && return found
+    names(x) = _sized_names!(_read_names(x), x, hoisted)
+    # A moved value can read another one, or its size.
+    all_reads(n, seen=Set{Symbol}()) = begin
+        for r in get(reads, n, ())
+            r in seen || (push!(seen, r); all_reads(r, seen))
+        end
+        seen
+    end
+    moved(s) = s isa AssignmentExpr && haskey(hoisted, _assigned_name(s))
+    _visit_nodes!(x) do s
+        if s isa ForExpr
+            body = s.args[2]
+            before = filter(n -> haskey(hoisted, n), names(body))
+            # One that is computed in this loop belongs to a loop inside it.
+            _visit_nodes!(t -> moved(t) && delete!(before, _assigned_name(t)), body)
+            isempty(before) && return
+            written = _loop_writes(body)
+            for n in before
+                isdisjoint(all_reads(n), written) || push!(found, hoisted[n])
+            end
+        elseif moved(s)
+            union!(get!(Set{Symbol}, reads, _assigned_name(s)), names(s.args[2]))
+        end
+    end
+    found
+end
+# The moved values whose size `x` reads.
+_sized_names!(acc, x, hoisted, inside=false) = acc
+_sized_names!(acc, x::Symbol, hoisted, inside=false) = inside && haskey(hoisted, x) ? push!(acc, x) : acc
+_sized_names!(acc, xs::Union{Tuple,AbstractVector}, hoisted, inside=false) = (foreach(a -> _sized_names!(acc, a, hoisted, inside), xs); acc)
+_sized_names!(acc, x::StanExpr, hoisted, inside=false) = _sized_names!(acc, expr(x), hoisted, inside)
+_sized_names!(acc, x::CanonicalExpr, hoisted, inside=false) = _sized_names!(acc, x.args, hoisted, inside || _is_size_call(x))
+_visit_nodes!(visit, x) = nothing
+_visit_nodes!(visit, xs::Union{Tuple,AbstractVector}) = foreach(a -> _visit_nodes!(visit, a), xs)
+_visit_nodes!(visit, x::StanExpr) = _visit_nodes!(visit, expr(x))
+_visit_nodes!(visit, x::CanonicalExpr) = (visit(x); _visit_nodes!(visit, x.args))
+_assigned_name(x) = nothing
+_assigned_name(x::StanExpr) = _assigned_name(expr(x))
+_assigned_name(x::DocumentExpr) = _assigned_name(x.args[2])
+_assigned_name(x::AssignmentExpr) = _base_lhs_symbol(x.args[1])
+# Stan's blocks take only data in the size of a variable. In the size of one in the model block or in
+# a loop, it takes any integer.
+_check_changed_sizes(x, changed; info) = nothing
+_check_changed_sizes(x::StanExpr, changed; info) = _check_changed_sizes(expr(x), changed; info)
+_check_changed_sizes(x::DocumentExpr, changed; info) = _check_changed_sizes(x.args[2], changed; info)
+_check_changed_sizes(x::BlockExpr, changed; info) = foreach(s -> _check_changed_sizes(s, changed; info), x.args)
+_check_changed_sizes(x::Union{AssignmentExpr,DeclExpr,SamplingExpr}, changed; info) = begin
+    target = x.args[1]
+    target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr} || return
+    for (n, _) in _read_entries(stan_size(target))
+        n in changed && qual(info[n]) !== :data && error(
+            "`", _plain_local(n), "` is in the size of `", _plain_local(_base_lhs_symbol(target)), "`, but Stan code computes `", _plain_local(n),
+            "` together with parameters, since it changes after another value has read it. Stan takes only data in a size. Give the changed value another name.")
+    end
+end
+_loop_variables!(acc, x) = acc
+_loop_variables!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _loop_variables!(acc, a), xs); acc)
+_loop_variables!(acc, x::StanExpr) = _loop_variables!(acc, expr(x))
+_loop_variables!(acc, x::CanonicalExpr) = _loop_variables!(acc, x.args)
+_loop_variables!(acc, x::ForExpr) = _loop_variables!(union!(acc, _round_names(x.args[1])), x.args[2])
+# What says whether and how often a branch or a loop runs, also in those inside it.
+_decisions(x, kind) = kind === :head ? _loop_range!(Any[], x) : kind === :whole ? _decisions!(Any[], x) : Any[]
+_decisions!(acc, x) = acc
+_decisions!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _decisions!(acc, a), xs); acc)
+_decisions!(acc, x::StanExpr) = _decisions!(acc, expr(x))
+_decisions!(acc, x::CanonicalExpr) = _decisions!(acc, x.args)
+_decisions!(acc, x::Union{IfExpr,ElseIfExpr,WhileExpr}) = _decisions!(_branch_conditions!(acc, x.args[1]), x.args[2:end])
+_decisions!(acc, x::ForExpr) = _decisions!(_loop_range!(acc, x.args[1]), x.args[2])
+_loop_range!(acc, x) = acc
+_loop_range!(acc, x::StanExpr) = _loop_range!(acc, expr(x))
+_loop_range!(acc, x::CanonicalExpr) = (r = x.args[end]; r isa StanExpr && push!(acc, r); acc)
+_binding_homes!(acc, x; info) = acc
+_binding_homes!(acc, xs::Union{Tuple,AbstractVector}; info) = (foreach(a -> _binding_homes!(acc, a; info), xs); acc)
+_binding_homes!(acc, x::StanExpr; info) = _binding_homes!(acc, expr(x); info)
+_binding_homes!(acc, x::CanonicalExpr; info) = _binding_homes!(acc, x.args; info)
+# `w::vector[n] = v` goes where its variable does (`distribution_blocks`).
+_binding_homes!(acc, x::StanExpr{<:CanonicalExprV{:(=)}}; info) = acc
+_binding_homes!(acc, x::AssignmentExpr; info) = begin
+    target = x.args[1]
+    target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr} && (acc[_base_lhs_symbol(target)] = _assignment_qual(x; info))
+    acc
+end
+# The variable that a statement only declares.
+_declared_name(x) = nothing
+_declared_name(x::StanExpr) = _declared_name(expr(x))
+_declared_name(x::DeclExpr) = _base_lhs_symbol(x.args[1])
+_statement_name(x) = "a statement"
+_statement_name(x::StanExpr) = _statement_name(expr(x))
+_statement_name(x::DocumentExpr) = _statement_name(x.args[2])
+_statement_name(x::SamplingExpr) = string("`", _stan_snippet(x.args[1]), " ~ …`")
+# One write to a variable after its binding: the index, `nothing` for the whole variable, and the
+# variables of the loops around it that bring the read before it into a later round. `update`: the
+# entry had a value before.
+# `bounds`: the loops inside the statement, each with its first and last round where they are numbers
+# and an object of its own.
+struct _Write
+    name::Symbol
+    index::Union{Nothing,Tuple}
+    update::Bool
+    loops::Tuple
+    bounds::Tuple
+end
+_written_entries(x) = _written_entries!(_Write[], x)
+_written_entries!(acc, x) = acc
+_written_entries!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _written_entries!(acc, a), xs); acc)
+_written_entries!(acc, x::StanExpr) = _written_entries!(acc, expr(x))
+_written_entries!(acc, x::CanonicalExpr) = _written_entries!(acc, x.args)
+_written_entries!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
+    target = x.args[1]
+    fresh = x isa AssignmentExpr && (target isa Symbol || target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr})
+    k = _base_lhs_symbol(target)
+    fresh || !(k isa Symbol) && return acc
+    index = _entry_index(target)
+    push!(acc, _Write(k, index, x isa UpdatingExpr || (k, index) in _read_entries(x.args[2]), (), ()))
+    acc
+end
+_written_entries!(acc, x::ForExpr) = begin
+    from, bounds = length(acc), _loop_bounds(x.args[1])
+    _written_entries!(acc, x.args[2])
+    for i in from+1:length(acc)
+        w = acc[i]
+        acc[i] = _Write(w.name, w.index, w.update, w.loops, (w.bounds..., bounds...))
+    end
+    acc
+end
+_loop_bounds(x) = ()
+_loop_bounds(x::StanExpr) = _loop_bounds(expr(x))
+_loop_bounds(x::CanonicalExpr) = begin
+    range = x.args[end] isa StanExpr ? expr(x.args[end]) : x.args[end]
+    known = range isa CanonicalExpr && length(range.args) == 2 && head(range) in (:(:), Colon())
+    Tuple((n, known ? map(_index_value, Tuple(range.args)) : (nothing, nothing), Ref(n)) for n in _round_names(x))
+end
+_outside(r, i, bounds) = r isa Integer && any(((n, (from, to)),) -> n === i && (from isa Integer && r < from || to isa Integer && r > to), bounds)
+# The index of `a[i][j]` as `(i, j)`.
+_entry_index(x) = nothing
+_entry_index(x::StanExpr) = _entry_index(expr(x))
+_entry_index(x::CanonicalExpr) = nothing
+_entry_index(x::CanonicalExpr{typeof(getindex)}) = (something(_entry_index(x.args[1]), ())..., map(_index_value, Tuple(x.args[2:end]))...)
+# An index that is computed: its text, and the variable in `i + 1`, `i - 1` or `4 - i`.
+struct _Index
+    text::String
+    of::Union{Nothing,Symbol}
+end
+_index_value(x) = x
+_index_value(x::StanExpr) = _index_value(expr(x))
+_index_value(x::CanonicalExpr) = begin
+    args = map(_index_value, Tuple(x.args))
+    shifted = head(x) in (+, -, :+, :-) && length(args) == 2 && count(a -> a isa Integer, args) == 1 && count(a -> a isa Symbol, args) == 1
+    _Index(string(x), shifted ? only(a for a in args if a isa Symbol) : nothing)
+end
+# Whether each value of the variable `v` gives another index.
+_tells_apart(i, v) = i === v || i isa _Index && i.of === v
+# What an expression reads, each as the name and the index. The size of a variable stays the same,
+# but the one of `u[1:n]` or of a computed value goes with what gives it.
+_read_entries(x) = _read_entries!(Set{Tuple{Symbol,Union{Nothing,Tuple}}}(), x)
+_read_entries!(acc, x) = acc
+_read_entries!(acc, x::Symbol) = push!(acc, (x, nothing))
+_read_entries!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _read_entries!(acc, a), xs); acc)
+_read_entries!(acc, x::StanExpr) = (_read_entries!(acc, expr(x)); _read_entries!(acc, type(x)))
+_read_entries!(acc, x::StanType) = (_read_entries!(acc, stan_size(x)); _read_entries!(acc, Tuple(values(constraints(x))));
+    _read_entries!(acc, Tuple(values(get(info(x), :arg_types, ())))))
+_read_entries!(acc, x::CanonicalExpr) = _is_size_call(x) ? _read_size!(acc, x.args) : (_read_entries!(acc, x.args); _read_entries!(acc, Tuple(values(x.kwargs))))
+_read_entries!(acc, x::CanonicalExpr{typeof(getindex)}) = begin
+    base = _indexed_name(x)
+    base === nothing && return _read_entries!(acc, x.args)
+    push!(acc, (base, _entry_index(x)))
+    _read_indices!(acc, x)
+end
+_read_size!(acc, x) = _read_entries!(acc, x)
+_read_size!(acc, x::Symbol) = acc
+_read_size!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _read_size!(acc, a), xs); acc)
+_read_size!(acc, x::StanExpr) = _read_size!(acc, expr(x))
+_read_size!(acc, x::CanonicalExpr{typeof(getfield)}) = _read_size!(acc, x.args[1])
+_read_size!(acc, x::CanonicalExpr{typeof(getindex)}) = (_read_size!(acc, x.args[1]); _read_entries!(acc, x.args[2:end]))
+_indexed_name(x) = nothing
+_indexed_name(x::Symbol) = x
+_indexed_name(x::StanExpr) = _indexed_name(expr(x))
+_indexed_name(x::CanonicalExpr{typeof(getindex)}) = _indexed_name(x.args[1])
+_read_indices!(acc, x) = acc
+_read_indices!(acc, x::StanExpr) = _read_indices!(acc, expr(x))
+_read_indices!(acc, x::CanonicalExpr{typeof(getindex)}) = (_read_indices!(acc, x.args[1]); _read_entries!(acc, x.args[2:end]))
+# Whether a later write gives one of the reads of `name` another value: 3, perhaps: 2, or only if a
+# loop that fills an array round by round reads an entry before it has a value: 1. 0: none does.
+# `again`: the writes to entries that can have had a value (`_written_again`).
+_changes_later(name, read, after, again) =
+    maximum((_reached_by(w, index, again) for (n, index) in read if n === name for w in after if w.name === name); init=0)
+_reached_by(w, index, again) = begin
+    index === nothing && w.index === nothing && return 3
+    # An entry that a loop fills round by round has its value before a round reads it.
+    fills = !w.update && w.index !== nothing && !((w.name, w.index) in again) && any(v -> any(i -> _tells_apart(i, v), w.index), w.loops)
+    (index === nothing || w.index === nothing) && return fills ? 1 : 3
+    same = true
+    for (r, i) in zip(index, w.index)
+        (r isa Integer && i isa Integer && r != i || _outside(r, i, w.bounds)) && return 0
+        r == i && any(v -> _tells_apart(i, v), w.loops) && return 0
+        same &= r == i
+    end
+    fills ? 1 : same ? 3 : 2
+end
+# The writes, each as the name and the index, to an entry that can have a value by then. An array
+# that is only declared has none, and a loop gives each entry one if its index tells the rounds apart
+# and no other statement writes the entry in an earlier round, as `w[i + 1] = …` does for `w[i] = …`.
+_written_again(x) = begin
+    empty, seen, again = _only_declared!(Set{Symbol}(), x), _Write[], Set{Tuple{Symbol,Any}}()
+    writes = _written_entries(x)
+    in_one_loop(e, w) = any(b -> any(c -> last(b) === last(c), w.bounds), e.bounds)
+    for (k, w) in pairs(writes)
+        first_value = w.name in empty && w.index !== nothing &&
+            all(((v, _),) -> any(i -> _tells_apart(i, v), w.index), w.bounds) && !any(e -> _may_meet(e, w), seen) &&
+            !any(e -> e.index != w.index && in_one_loop(e, w) && _may_meet(e, w), @view writes[k+1:end])
+        first_value || push!(again, (w.name, w.index))
+        push!(seen, w)
+    end
+    again
+end
+_may_meet(e, w) = e.name === w.name && (e.index === nothing || !any(zip(e.index, w.index)) do (a, b)
+    a isa Integer && b isa Integer && a != b || _outside(a, b, w.bounds) || _outside(b, a, e.bounds)
+end)
+_only_declared!(acc, x) = acc
+_only_declared!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _only_declared!(acc, a), xs); acc)
+_only_declared!(acc, x::StanExpr) = _only_declared!(acc, expr(x))
+_only_declared!(acc, x::CanonicalExpr) = _only_declared!(acc, x.args)
+_only_declared!(acc, x::AssignmentExpr) = acc
+_only_declared!(acc, x::DeclExpr) = push!(acc, _base_lhs_symbol(x.args[1]))
+# A binding that stays in the block of its first value although a fill (`w[1] = z`) has a later one.
+_binds_elsewhere(x, stan, here; info) = false
+_binds_elsewhere(x::StanExpr, stan, here; info) = _binds_elsewhere(expr(x), stan, here; info)
+_binds_elsewhere(x::AssignmentExpr{<:StanExpr{Symbol}}, stan, here; info) =
+    !_is_reassigned(stan; info) && _variable_block(x.args[1]) != here
+_visit_split!(visit, stmts, after, readers=nothing) = begin
+    after = copy(after)
+    for s in Iterators.reverse(stmts)
+        _visit_split_one!(visit, s, after, readers)
+        _written_entries!(after, s)
+    end
+end
+# The writes of a loop's body come after each read in it, in the next round.
+_next_round(after, body, loop=()) = [after; [_Write(w.name, w.index, w.update, (w.loops..., loop...), w.bounds) for w in _written_entries(body)]]
+_round_names(x) = ()
+_round_names(x::StanExpr) = _round_names(expr(x))
+_round_names(x::Symbol) = (x,)
+_round_names(x::CanonicalExpr) = isempty(x.args) ? () : _round_names(x.args[1])
+_visit_split_one!(visit, x, after, readers) = _visit_split_one!(visit, x isa StanExpr ? expr(x) : x, x, after, readers)
+_visit_split_one!(visit, _, x, after, readers) = begin
+    targets = _loop_writes(x)
+    readers === nothing || _note_readers!(readers, x, _reading_targets(x, targets))
+    visit(x, targets, after, :statement)
+end
+_visit_split_one!(visit, ::Union{Nothing,LineNumberNode}, x, after, readers) = nothing
+_visit_split_one!(visit, s::BlockExpr, x, after, readers) = _visit_split!(visit, s.args, after, readers)
+_visit_split_one!(visit, s::DocumentExpr, x, after, readers) = _visit_split_one!(visit, s.args[2], after, readers)
+# An `if` and a `while` go to one block as a whole.
+_visit_split_one!(visit, s::Union{IfExpr,WhileExpr}, x, after, readers) = begin
+    targets = _loop_writes(x)
+    readers === nothing || _note_readers!(readers, x, targets)
+    visit(x, targets, s isa WhileExpr ? _next_round(after, x) : after, :whole)
+end
+# A `for` loop is copied into each block that it has statements for, also with the bindings that
+# those statements read.
+_visit_split_one!(visit, s::ForExpr, x, after, readers) = begin
+    head, body = s.args
+    inside = _next_round(after, body, _round_names(head))
+    targets = _loop_writes(body)
+    readers === nothing || _note_readers!(readers, x, _reading_targets(body, targets))
+    _has_loop_exit(body) && return visit(x, targets, inside, :whole)
+    visit(head, targets, inside, :head)
+    _visit_split!(visit, body.args, inside, something(readers, Dict{Symbol,Any}()))
+end
+_visit_split_one!(visit, s::CanonicalExpr{typeof(_loop_scratch)}, x, after, readers) = begin
+    names = _loop_scratch_names(s)
+    found = readers === nothing ? Any[] : _add_new!(Any[], (t for n in names for t in get(readers, n, ())))
+    readers === nothing || _note_readers!(readers, x, found)
+    for t in found
+        t isa Symbol ? visit(only(s.args), (t,), after, :statement) : visit(only(s.args), (), after, t)
+    end
+end
+# What a statement or the body of a loop writes, and each `y[i] ~ …` and each call without a value in it.
+_reading_targets(x, targets) = _is_sampling(x) ? Any[x] : _add_untargeted!(Any[targets...], x)
+_add_untargeted!(acc, x) = _add_untargeted!(acc, x isa StanExpr ? expr(x) : x, x)
+_add_untargeted!(acc, s, x) = _is_sampling(x) || _is_void_call(x) ? push!(acc, x) : acc
+_add_untargeted!(acc, s::BlockExpr, x) = (foreach(a -> _add_untargeted!(acc, a), s.args); acc)
+_add_untargeted!(acc, s::DocumentExpr, x) = _is_sampling(x) ? push!(acc, x) : _add_untargeted!(acc, s.args[2])
+_add_untargeted!(acc, s::ForExpr, x) = _add_untargeted!(acc, s.args[2])
+_add_untargeted!(acc, s::CanonicalExpr{typeof(_loop_scratch)}, x) = acc
+# The variables, and the statements `y[i] ~ …`, that a value of the round goes into.
+_note_readers!(readers, x, targets) = for n in _read_names(x)
+    _add_new!(get!(() -> Any[], readers, n), targets)
+end
+_add_new!(acc, xs) = (foreach(x -> any(y -> y === x, acc) || push!(acc, x), xs); acc)
+_is_void_call(x) = x isa StanExpr{<:CanonicalExpr} && center_type(x) === types.void && isempty(_loop_writes(x))
+_is_sampling(x) = false
+_is_sampling(x::StanExpr) = _is_sampling(expr(x))
+_is_sampling(x::DocumentExpr) = _is_sampling(x.args[2])
+_is_sampling(x::SamplingExpr) = true
+_read_names(x) = Set{Symbol}(n for (n, _) in _read_entries(x))
+# The variables of inlined bodies that `x` writes to after their binding, at any depth.
+_updated_locals(x) = Set{Symbol}(w.name for w in _written_entries(x) if _is_inline_local_name(w.name))
 # The names one scratch statement writes, which `_loop_select` keeps it for.
 _loop_scratch_names(x::CanonicalExpr{typeof(_loop_scratch)}) = let s = only(x.args), n = _loop_scratch_name(s)
     n === nothing ? something(_scratch_writes(s), ()) : (n,)
@@ -9216,7 +9721,7 @@ _forward_index_for!(x, idx, idx_range, body; info) = begin
     body = _with_compiler_loop(info) do
         _with_loop_scope(() -> forward!(body; info), info)
     end
-    body = _settle_loop_rebinds!(body; info)
+    body = _settle_loop_rebinds!(body, idx_range; info)
     # A helper `for` loop at model scope is copied into each block that needs
     # some of its statements (passes.jl `_loop_select`); an early exit would
     # have to run in every copy. A `while` loop is emitted whole.
