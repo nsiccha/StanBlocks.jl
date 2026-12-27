@@ -16,7 +16,8 @@ breaking digit).
     `w[1] += d` works on such an array, and so does `n += 1; w[n] = d` with a count `n`.
   - In a loop of the model, a value computed from such an array is no longer moved before the loop:
     in `@plate for i in 1:3; set!(w, u[i]); h[i] = w[1] * m; end`, every `h[i]` read the `w` from
-    before the first round.
+    before the first round. The function can have any name, and a closure or a submodel can call it.
+    In `e = w[1] * m; set!(w, u[i]); h[i] = e`, each `e` reads the `w` from the round before.
   - Some of these functions need a value in two blocks of the Stan program at once, for example one
     that data and a held-out observation both read. Such a function stops with a message that names
     the variable. The same goes for a distribution that reads an array before its last change:

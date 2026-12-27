@@ -569,9 +569,6 @@ end
 # "Head-first dispatch tables" in functions.jl).
 inline_body(::Any) = nothing
 function inline_body_by_head end
-# One method for each argument that the body of an `@inline` function writes into, with its place in
-# the third argument's type (`_argument_writes`).
-function _inline_writes end
 inline_body(x::CanonicalExpr) = begin
     meta = inline_body_by_head(getfield(x, :head), x)
     isnothing(meta) || _ordinary_method_wins(x) ? nothing : meta
@@ -5875,38 +5872,6 @@ _plate_probe_hoistable(e; info) = _with_trace_state(info, :inline_pending, Any[]
     _plate_hoistable_center(center_type(v))
 end
 
-# The arrays that the calls in `x` write into, as `set!(w, u[i])` with an `@inline` function `set!`.
-# What reads one of them can differ in every round.
-_call_writes!(names, x; info) = names
-_call_writes!(names, x::Expr; info) = begin
-    x.head in (:quote, :inert) && return names
-    if x.head === :call && x.args[1] isa Union{Symbol,GlobalRef}
-        (places, captured), args = _argument_writes(x.args[1]; info), x.args[2:end]
-        union!(names, captured)
-        simple = !any(a -> Meta.isexpr(a, (:..., :kw, :parameters)), args) && !(0 in places)
-        for (i, a) in enumerate(args)
-            simple ? i in places && (r = _deffun_julia_owner(a)) isa Symbol && push!(names, r) :
-                isempty(places) || union!(names, _syntax_names(a, true))
-        end
-    end
-    foreach(a -> _call_writes!(names, a; info), x.args)
-    names
-end
-# The places of the arguments that `f` writes into, 0 for any of them, and the variables that a
-# closure captured and writes into.
-_argument_writes(f; info) = begin
-    g = f isa Symbol && _is_builtin_name(f) ? nothing : try
-        _forward_head(f, info)
-    catch
-        # A closure that the cell binds itself. The call in the cell gives the message for any other.
-        return (0,), ()
-    end
-    _places_written(g)
-end
-_places_written(f) = (), ()
-_places_written(f::Function) = (Tuple(Base.unwrap_unionall(m.sig).parameters[4].parameters[1]
-    for m in methods(_inline_writes, Tuple{typeof(f),CanonicalExpr,Val})), ())
-
 # Emits each lifted binding into `info` + `pending` (so it lands before the loop
 # in the enclosing block) and returns the rewritten `(body_stmts, ret_expr)`.
 # Runs BEFORE `_plate_discover`, so a lifted name is already in `info` when
@@ -5919,11 +5884,14 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
         r = _lhs_root(_stmt_lhs(s))
         r === nothing || push!(varying, r)
     end
-    for s in (body_stmts..., ret_expr)
-        union!(varying, _body_changes(s).written)
-        _call_writes!(varying, s; info)
+    # What a round changes shows only in the traced loop (`_changed_in_loop`). A value that reads it
+    # stays in the loop when the model is traced again.
+    hoisted, in_loop = _trace_field(info, :hoisted), _trace_field(info, :in_loop, ())
+    stays(e) = (rv, e) in in_loop
+    emit_hoist!(s) = begin
+        name = _assigned_name(_emit!(pending, s; info))
+        hoisted === nothing || (hoisted[name] = (rv, s.args[2]))
     end
-    emit_hoist!(s) = _emit!(pending, s; info)
 
     # PASS A — lift whole cell-invariant assignments. Restricted to an UNTYPED
     # Symbol LHS: a typed `S::matrix[K,K] = …` would have to re-trace through the
@@ -5934,7 +5902,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
         name = (s isa Expr && s.head === :(=) && s.args[1] isa Symbol) ? s.args[1] : nothing
         # `keep`: the sugar's model-scope arrays (`y[i] = f(shared)` desugars to a
         # bare `y = …`) — the user declared an array, so never lift them to a scalar.
-        if name !== nothing && !(name in keys(info)) && !(name in keep) &&
+        if name !== nothing && !(name in keys(info)) && !(name in keep) && !stays(s.args[2]) &&
             _plate_is_invariant(s.args[2], varying) && _plate_probe_hoistable(s.args[2]; info)
             emit_hoist!(s)
             delete!(varying, name)
@@ -5949,7 +5917,7 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
     n = Ref(0)
     hoist!(e) = begin
         haskey(cache, e) && return cache[e]
-        (_plate_is_hoist_candidate(e) && _plate_is_invariant(e, varying) &&
+        (_plate_is_hoist_candidate(e) && !stays(e) && _plate_is_invariant(e, varying) &&
             _plate_probe_hoistable(e; info)) || return nothing
         n[] += 1
         # Named after the loop's namespace, never a trace id: a nested loop is
@@ -6509,6 +6477,44 @@ _split_model(x; info) = begin
     _check_changed_sizes(x, changed; info)
     (; raised, pinned)
 end
+# The values that were moved before a loop (`_plate_hoist_invariants`) although a round of the loop
+# writes into what they read, through whatever function, closure or submodel.
+_changed_in_loop(x; info) = begin
+    hoisted, reads, found = _trace_field(info, :hoisted), Dict{Symbol,Set{Symbol}}(), Set{Any}()
+    isempty(hoisted) && return found
+    # A moved value can read another one.
+    all_reads(n, seen=Set{Symbol}()) = begin
+        for r in get(reads, n, ())
+            r in seen || (push!(seen, r); all_reads(r, seen))
+        end
+        seen
+    end
+    moved(s) = s isa AssignmentExpr && haskey(hoisted, _assigned_name(s))
+    _visit_hoists!(x) do s
+        if s isa ForExpr
+            body = s.args[2]
+            before = filter(n -> haskey(hoisted, n), _read_names(body))
+            # One that is computed in this loop belongs to a loop inside it.
+            _visit_hoists!(t -> moved(t) && delete!(before, _assigned_name(t)), body)
+            isempty(before) && return
+            written = _loop_writes(body)
+            for n in before
+                isdisjoint(all_reads(n), written) || push!(found, hoisted[n])
+            end
+        elseif moved(s)
+            union!(get!(Set{Symbol}, reads, _assigned_name(s)), _read_names(s.args[2]))
+        end
+    end
+    found
+end
+_visit_hoists!(visit, x) = nothing
+_visit_hoists!(visit, xs::Union{Tuple,AbstractVector}) = foreach(a -> _visit_hoists!(visit, a), xs)
+_visit_hoists!(visit, x::StanExpr) = _visit_hoists!(visit, expr(x))
+_visit_hoists!(visit, x::CanonicalExpr) = (visit(x); _visit_hoists!(visit, x.args))
+_assigned_name(x) = nothing
+_assigned_name(x::StanExpr) = _assigned_name(expr(x))
+_assigned_name(x::DocumentExpr) = _assigned_name(x.args[2])
+_assigned_name(x::AssignmentExpr) = _base_lhs_symbol(x.args[1])
 # Stan's blocks take only data in the size of a variable. In the size of one in the model block or in
 # a loop, it takes any integer.
 _check_changed_sizes(x, changed; info) = nothing
@@ -6734,7 +6740,7 @@ _visit_split_one!(visit, s::CanonicalExpr{typeof(_loop_scratch)}, x, after, read
     end
 end
 # The variables, and the statements `y[i] ~ …`, that a value of the round goes into.
-_note_readers!(readers, x, targets) = for n in _read_locals(x)
+_note_readers!(readers, x, targets) = for n in _read_names(x)
     _add_new!(get!(() -> Any[], readers, n), targets)
 end
 _add_new!(acc, xs) = (foreach(x -> any(y -> y === x, acc) || push!(acc, x), xs); acc)
@@ -6742,7 +6748,7 @@ _is_sampling(x) = false
 _is_sampling(x::StanExpr) = _is_sampling(expr(x))
 _is_sampling(x::DocumentExpr) = _is_sampling(x.args[2])
 _is_sampling(x::SamplingExpr) = true
-_read_locals(x) = Set{Symbol}(n for (n, _) in _read_entries(x) if _is_inline_local_name(n))
+_read_names(x) = Set{Symbol}(n for (n, _) in _read_entries(x))
 # The variables of inlined bodies that `x` writes to after their binding, at any depth.
 _updated_locals(x) = Set{Symbol}(w.name for w in _written_entries(x) if _is_inline_local_name(w.name))
 # The names one scratch statement writes, which `_loop_select` keeps it for.

@@ -140,6 +140,17 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_late(d, z) = begin w::vector[2]; ia_start!(w, d); ia_read!(w, d, z) end
         @inline ia_size(d, z) = begin w::vector[2]; ia_start!(w, d); t = rep_vector(z, length(w)); w[1] = 0.0; dot_product(t, w) end
         @inline ia_held!(v, h, z) = begin s = 1.0 * z; v[1] = s * h; s = s + z; s end
+        # Nothing in these names says that they write: one after the other, one that is defined later,
+        # one with a name of Julia's Base, one that writes a range, and one that writes in an `if`.
+        @inline ia_put(w, x) = begin w[1] = x; w end
+        @inline ia_hand_on(w, x) = ia_put(w, x)
+        @inline ia_early(w, x) = ia_later(w, x)
+        @inline ia_later(w, x) = begin w[1] = x; w end
+        @inline reset(w, x) = begin w[1] = x; w end
+        @inline ia_reset(w, x) = reset(w, x)
+        @inline ia_put_all(w, x) = begin w[1:2] = rep_vector(x, 2); w end
+        @inline ia_put_if(w, x) = begin if x > 0.0; w[1] = x; end; w end
+        @inline ia_call(f, x) = f(x)
         @inline ia_sized(z) = begin n = 1; t = n * z; n = 3; w = rep_vector(t, n); sum(w[1:n]) end
     end
     # The statements about the arrays `v` and `w`, what a likelihood reads, and the values at `d = 0.5` and `m = 1`.
@@ -165,6 +176,24 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         kept = (:(ia_start!(v, d); ia_start!(w, d); a = ia_kept!(w, v, d, m)), :(sum(v)), (; a=[6.5], v=[0.5, 1.5], w=[3.0, 1.0])),
         late = (:(a = ia_late(d, m)), :a, (; a=[0.5])),
         size = (:(a = ia_size(d, m)), :a, (; a=[1.0])),
+    )
+    CELL = @slic begin ia_put(w, x); return 1.0 * x end
+    # Each round makes `w[1]` equal to `u[i]`, and most read it after that.
+    const LOOPS = (;
+        direct = :(@plate for i in 1:3; ia_put(w, u[i]); h[i] = w[1] * m; end),
+        handed_on = :(@plate for i in 1:3; ia_hand_on(w, u[i]); h[i] = w[1] * m; end),
+        defined_later = :(@plate for i in 1:3; ia_early(w, u[i]); h[i] = w[1] * m; end),
+        base_name = :(@plate for i in 1:3; ia_reset(w, u[i]); h[i] = w[1] * m; end),
+        range = :(@plate for i in 1:3; ia_put_all(w, u[i]); h[i] = w[1] * m; end),
+        branch = :(@plate for i in 1:3; ia_put_if(w, u[i]); h[i] = w[1] * m; end),
+        closure = :(g = x -> ia_put(w, x); @plate for i in 1:3; v[i] = g(u[i])[1]; h[i] = w[1] * m; end),
+        function_argument = :(@plate for i in 1:3; v[i] = ia_call(r -> ia_put(w, r)[1], u[i]); h[i] = w[1] * m; end),
+        submodel = :(@plate for i in 1:3; a ~ CELL(; w = w, x = u[i]); h[i] = w[1] * m; end),
+        do_block = :(h ~ plate(u) do e; ia_put(w, e); w[1] * m end),
+        # These read `w[1]` before the round changes it, one of them through two values of the cell.
+        before = :(@plate for i in 1:3; e = w[1] * m; ia_put(w, u[i]); h[i] = e; end),
+        before_twice = :(@plate for i in 1:3; e = w[1] * 1.0; r = 2.0 * e; ia_put(w, u[i]); h[i] = 0.5 * r * m; end),
+        scan = :(@scan begin h[1] = u[1] * m; for t in 2:3; ia_hand_on(w, u[t]); h[t] = 0.0 * h[t-1] + w[1] * m; end end),
     )
     renamed(x, i) = x
     renamed(x::Symbol, i) = x in (:v, :w, :a) ? Symbol(x, :_, i) : x
@@ -229,6 +258,36 @@ end
         -0.5 + apart(y, [2.0, 2.0, 3.0]) + apart(y, [0.5, 1.0, 1.5]) + apart([0.2, 0.2], [7.0, 6.0])
 end
 
+@testitem "slic: a value that a loop changes stays in the loop" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    import StanBlocks.stan: instantiate, stan_model
+    import BridgeStan
+    A = InlineModelArrays
+    named(x, i) = x
+    named(x::Symbol, i) = x in (:w, :v, :h, :g, :a, :e, :r) ? Symbol(x, :_, i) : x
+    named(x::Expr, i) = x.head === :kw ? Expr(:kw, x.args[1], named(x.args[2], i)) : Expr(x.head, (named(a, i) for a in x.args)...)
+    body = Any[:(m ~ normal(0.0, 1.0))]
+    for (i, loop) in enumerate(A.LOOPS)
+        steps = [:(w::vector[2]); :(ia_start!(w, d)); Meta.isexpr(loop, :block) ? loop.args : [loop]; :($(Symbol(:y, i)) ~ normal(h, 1.0))]
+        append!(body, (named(s, i) for s in steps))
+    end
+    data = [Expr(:kw, Symbol(:y, i), [0.1, 0.3, 0.2]) for i in eachindex(values(A.LOOPS))]
+    p = Base.invokelatest(() -> instantiate(stan_model(Core.eval(A, :(@slic (; d = 0.5, u = [2.0, 2.0, 3.0], $(data...)) begin $(body...) end)))))
+    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+    draw = BridgeStan.param_constrain(p.model, [2.0]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
+    want(name) = name in (:before, :before_twice) ? [1.0, 4.0, 4.0] : [4.0, 4.0, 6.0]
+    @testset "$name" for (i, name) in enumerate(keys(A.LOOPS))
+        @test draw[startswith.(names, "h_$i.")] ≈ want(name)
+    end
+    @test BridgeStan.log_density(p.model, [2.0]; propto=true) ≈ -2.0 - 0.5 * sum(name -> sum(abs2, [0.1, 0.3, 0.2] .- want(name)), keys(A.LOOPS))
+    # What no round changes is still computed once, before the loop.
+    in_loop = quote
+        @plate for i in 1:3; ia_put(w, u[i]); h[i] = w[1] * m + exp(m); end
+    end
+    code = A.code((; d = 0.5, u = [2.0, 2.0, 3.0], y = [0.1, 0.3, 0.2]), :(w::vector[2]), :(ia_start!(w, d)), in_loop, :(y ~ normal(h, 1.0)))
+    before, loop = split(code, "for(i in 1:3)"; limit=2)
+    @test occursin("exp(m)", before) && !occursin("exp(m)", loop)
+end
+
 @testitem "slic: a value that changes before Stan code can read it is refused" tags=[:slic, :deffun, :regression] setup=[InlineModelArrays] begin
     A = InlineModelArrays
     # The likelihood of `y` stays in the model, or the model is refused.
@@ -244,6 +303,11 @@ end
         @plate for i in 1:3; y[i] ~ normal(ia_read!(w, d, m), 1.0); end
     end
     @test_throws "Store what it reads in an array of the model first" A.code((; d = 0.5, y = [0.1, 0.3, 0.2]), :(w::vector[2]), :(ia_start!(w, d)), in_loop)
+    through_cell = quote
+        @plate for i in 1:3; e = w[1] * m; ia_put(w, u[i]); y[i] ~ normal(e, 1.0); end
+    end
+    @test_throws "Store what it reads in an array of the model first" A.code(
+        (; d = 0.5, u = [2.0, 2.0, 3.0], y = [0.1, 0.3, 0.2]), :(w::vector[2]), :(ia_start!(w, d)), through_cell)
     # Another entry is no change of what it read.
     @test occursin("y ~ normal(", A.code((; d = 0.5, y = 0.2), :(w::vector[2]), :(ia_start!(w, d)), :(y ~ normal(w[2], 1.0)), :(ia_set!(w, m))))
     @test_throws "`n` is in the size of `w`" A.code((; y = 0.2), :(a = ia_sized(m)), :(y ~ normal(a, 1.0)))
