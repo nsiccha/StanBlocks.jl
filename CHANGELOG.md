@@ -31,7 +31,8 @@ breaking digit).
   - A function or a model that is defined before yours keeps calling Stan's. Define yours first. A
     warning says so, but not for a function that arrives with `using`.
   - `square.(x)` and a function in the same `@deffun` block mean yours too. So does `h = square`,
-    and `h` is only yours then: `h(2.0)` stops with a message, as in Julia.
+    also as the default of an argument, and `h` is only yours then: `h(2.0)` stops with a message,
+    as in Julia.
   - A variable or an argument that holds a function, as after `square = v -> v + 1.0`, hides
     yours. One that holds a number does not: `sd = sd(x)` works.
   - To the right of `~`, the name of a distribution stays the distribution: with a function

@@ -559,7 +559,13 @@ end
 _is_callable(x) = x isa Union{Function,SlicModel,SubmodelFn} || x isa StanExpr && !_uncallable_value(x)
 forward!(x::CanonicalExpr{typeof(_held_or_own)}; info) = begin
     held, own, args... = x.args
-    forward!(CanonicalExpr(_decided_callee(held, own; info), args...; x.kwargs...); info)
+    call = CanonicalExpr(_decided_callee(held, own; info), args...; x.kwargs...)
+    _forward_as(x, call; info)
+end
+# `call` in the place of `x`. What the caller returns can be this call (`:returned_call`).
+_forward_as(x, call; info) = begin
+    returned = _trace_field(info, :returned_call)
+    _with_trace_state(() -> forward!(call; info), info, :returned_call, returned === x ? call : returned)
 end
 _neither_fits_error(sym, bv, call; info) = begin
     mod = get_module(info)
@@ -621,7 +627,8 @@ forward!(x::CanonicalExpr; info) = begin
     if first_own !== nothing
         call = CanonicalExpr(forward!(first_own; info), resolved.args...; resolved.kwargs...)
         isnothing(s) || (s[end] = (call, s[end][2]))
-        rv = expand_inline_or_trace(call; info)
+        returned = _trace_field(info, :returned_call)
+        rv = _with_trace_state(() -> expand_inline_or_trace(call; info), info, :returned_call, returned === x ? call : returned)
         if _retried_call_resolves(call, rv; info)
             _pop_expr!(info)
             return rv
@@ -1193,8 +1200,10 @@ _caller_binds(name, info) = begin
     scope !== nothing && haskey(scope.definitions, name)
 end
 _definition_value(name, main; info) = begin
-    _is_builtin_name(name) && return getproperty(builtin, name)
     mod = get_module(info)
+    own = _own_deffun(name, mod)
+    own === nothing || return own
+    _is_builtin_name(name) && return getproperty(builtin, name)
     for m in (main ? (mod, Main) : (mod,))
         isdefined(m, name) || continue
         value = getproperty(m, name)
@@ -1237,8 +1246,9 @@ _do_retrace_inline_body(rewritten; info, noted=Int[], returned=false) = begin
         end
         _at_stmt!(frame, lastindex(stmts))
         # What the caller returns is the value of the last statement, so that can be such a call too.
-        last_call = returned ? stmts[end] : _trace_field(info, :returned_call)
-        result = _with_trace_state(() -> _forward_statement!(stmts[end]; info), info, :returned_call, last_call)
+        final = _decide_calls(stmts[end]; info)
+        last_call = returned ? final : _trace_field(info, :returned_call)
+        result = _with_trace_state(() -> _forward_statement!(final; info), info, :returned_call, last_call)
         push!(noted, length(changes))
         _note_statement!(stmts[end]; info)
         result
@@ -1616,7 +1626,7 @@ forward!(x::BlockExpr; info) = begin
     traced
 end
 # A statement `begin … end` runs where it stands, unlike the block of a branch or a loop.
-_forward_statement!(x; info) = forward!(x; info)
+_forward_statement!(x; info) = forward!(_decide_calls(x; info); info)
 _forward_statement!(x::BlockExpr; info) = _forward_block!(x; info)
 _forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
     new_args = Any[]

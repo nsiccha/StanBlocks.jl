@@ -248,6 +248,72 @@ end
     @test occursin("sd__2(x)", code(:(sd0 = effect_scale + 1.0), :(effect ~ om_component(; v = x, sd = sd0)), :(m = effect)))
 end
 
+@testitem "slic: a call of one's own function beside a number of its name is an ordinary call" tags=[:slic, :deffun, :regression] setup=[OwnStanFunctions] begin
+    # The same program with another name for the variable gives the same code.
+    P = fresh_module()
+    Core.eval(P, :(@deffun begin
+        sd(v::vector[k])::real = begin 9.0 * v[1] end
+        inv(v::real)::real = begin 100.0 * v end
+        sum(f, v::vector[k])::real = begin s = 0.0; for i in 1:k; s += f(v[i]); end; s end
+    end))
+    Core.eval(P, :(@deffun @inline square(v) = begin if v > 0.0; return 100.0 * v; end; return -v end))
+    Core.eval(P, :(@slic oq_prior() = begin s ~ exponential(1.0); return s end))
+    renamed(x, name) = x === :VAR ? name : x isa Expr ? Expr(x.head, (renamed(a, name) for a in x.args)...) : x
+    code(name, body) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, renamed(:(@slic (; w = [1.0, 2.0], y = [0.1, 0.2], obs = 0.2) begin
+        $(body.args...); obs ~ normal(m, 1.0) end), name))))
+    same(name, body) = begin
+        c = code(name, body)
+        @test c == replace(code(:other, body), r"(?<![a-zA-Z0-9])other(?![a-zA-Z0-9])" => string(name))
+        c
+    end
+    # A closure doesn't read the number, so its result is data.
+    c = same(:sd, :(begin VAR ~ oq_prior(); ys = jmap(q -> q / sd(w), w); ys ~ normal(0.0, VAR); m = VAR end))
+    @test occursin(r"transformed data \{[^}]*ys = "s, c)
+    # A plate calls it once.
+    c = same(:sd, :(begin VAR ~ oq_prior(); t::vector[2] ~ normal(0.0, 1.0); @plate for i in 1:2; y[i] ~ normal(sd(t) * w[i], VAR); end; m = VAR end))
+    @test occursin("_inv1 = sd__2(t)", c)
+    for (name, signature, body, call) in (
+            (:inv, :(or_return(VAR, v::real)::real), :(return inv(v)), :(or_return(q -> begin if q > 0.0; return q; end; return -q end, a))),
+            (:square, :(or_inline(VAR, v::real)::real), :(square(v)), :(or_inline(2.0, a))),
+            (:sum, :(or_do(VAR, v::vector[k])::real), :((sum(v) do q; q + 1.5 end) * VAR), :(or_do(2.0, w))))
+        name === :inv || foreach(var -> Core.eval(P, renamed(:(@deffun $signature = begin $body end), var)), (name, :other))
+        name === :inv && Core.eval(P, :(@deffun or_return(inv, v::real)::real = begin return inv(v) end))
+        written = name === :inv ? "return (-v)" : name === :square ? "return (100.0 * v)" : "sum_"
+        @test occursin(written, code(name, :(begin a ~ normal(0.0, 1.0); m = $call end)))
+    end
+end
+
+@testitem "slic: one's own function as a default" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+    P = fresh_module()
+    Core.eval(P, :(@deffun @juliacompat begin
+        square(v::real)::real = begin 3.0 * v end
+        od_apply(f, v::real)::real = begin f(v) end
+        od_positional(v::vector[k], link = square)::real = begin sum(jmap(link, v)) end
+        od_keyword(v::vector[k]; link = square)::real = begin sum(jmap(link, v)) end
+        od_passed(v::real; w = od_apply(square, v))::real = begin w end
+        od_closure(v::real, link = q -> od_apply(square, q))::real = begin link(v) end
+    end))
+    check_own(P, (; oe_positional = (9.0, :(od_positional(x))), oe_keyword = (9.0, :(od_keyword(x))),
+        oe_passed = (6.0, :(od_passed(x[2]))), oe_closure = (6.0, :(od_closure(x[2])))))
+end
+
+@testitem "slic: the Julia method calls an object that can be called" tags=[:slic, :juliacompat, :regression] setup=[OwnStanFunctions] begin
+    P = fresh_module()
+    Core.eval(P, :(struct Shift; by::Float64; end; (f::Shift)(v) = v + f.by))
+    Core.eval(P, :(@deffun @juliacompat inv(v::real; b = 0.0)::real = begin 100.0 * v + b end))
+    Core.eval(P, :(@deffun @juliacompat ob_call(inv, v::real)::real = begin inv(v) end))
+    Core.eval(P, :(@deffun @juliacompat ob_dotted(inv, v::vector[k])::real = begin sum(inv.(v)) end))
+    Core.eval(P, :(@deffun @juliacompat ob_keyword(inv, v::real)::real = begin inv(v; b = 2.0) end))
+    call(x) = Core.eval(P, x)
+    @test call(:(ob_call(Shift(1.5), 2.0))) == 3.5
+    @test call(:(ob_call(Float64, 2))) === 2.0
+    @test call(:(ob_call(2.0, 2.0))) == call(:(ob_call([1.0], 2.0))) == 200.0
+    @test call(:(ob_dotted(Shift(1.5), [1.0, 2.0]))) == 6.0
+    @test call(:(ob_dotted(2.0, [1.0, 2.0]))) == 300.0
+    @test call(:(ob_keyword(2.0, 2.0))) == 202.0
+    @test call(:(ob_keyword((v; b) -> v + b, 2.0))) == 4.0
+end
+
 @testitem "slic: an input of a model hides one's own function if it holds a function" tags=[:slic, :bridgestan, :regression] setup=[OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@deffun mean(v::vector[k])::real = begin 7.0 * v[1] end))
