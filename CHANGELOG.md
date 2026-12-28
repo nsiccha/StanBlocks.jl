@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.148
+## v0.2.149
 
 - **A function that you define under the name of a Stan function, such as `square`, is the one that
   your `@deffun` and `@slic` code calls**, as in Julia. Stan's was called before, or stanc refused
@@ -43,6 +43,13 @@ breaking digit).
 - **`b = 2.0 * v` stops with a message if the count that gave `v` its size has changed since.** The
   program stopped when it was built. A call without a value, as in `check(w[1])`, works before a
   change of `w` that depends on a parameter; stanc refused it.
+
+## v0.2.148
+
+- A ragged plate can now size a generated response using `length(shifted)`
+  when `shifted = xs[i] .+ b` and `b` is a parameter. Each group uses the
+  length of its input `xs[i]`. A length that depends on the value of `b`
+  still raises an error.
 
 ## v0.2.147
 
