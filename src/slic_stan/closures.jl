@@ -224,36 +224,65 @@ _held_before(f::StanExpr2{<:types.closure}, changes; info) = _check_refused(_hel
 # Closures that hold the same array still do so afterwards (`held`). In `i > 0 ? a[i] : w`, only the
 # case itself can tell whether a side exists, so nothing of a side is read outside the `?:`: what
 # has to be copied is held as the whole of it (`around`), and an index with a 1 for the other case.
-_held_captures(v, changes, held; info, around=nothing, guard=identity) = begin
+# So what is held for a side is right only under the conditions that lead to it (`path`).
+_held_captures(v, changes, held; info, around=nothing, guard=identity, path="") = begin
     _given_changed(v, changes) || return v
-    _is_whole(v) && return get!(held, string(around === nothing || expr(v) isa Symbol ? "" : "side ", _template_key(v))) do
+    _is_whole(v) && return get!(held, string(expr(v) isa Symbol ? "" : path, _template_key(v))) do
         why = _one_array_error(v, changes)
         why === nothing || return _refused(v, why)
-        around === nothing || expr(v) isa Symbol ? _held_before(v, changes; info) : _held_place(v, changes; info, guard)
+        around === nothing || expr(v) isa Symbol ? _held_before(_with_declared_sizes(v; info), changes; info) : _held_place(v, changes; info, guard)
     end
-    v isa StanExpr{<:TernaryExpr} || return _map_parts(a -> _held_captures(a, changes, held; info, around, guard), v; info)
+    v isa StanExpr{<:TernaryExpr} || return _map_parts(a -> _held_captures(a, changes, held; info, around, guard, path), v; info)
     x, whole = expr(v), something(around, v)
     cond = x.args[1]
     side(k) = begin
-        a = x.args[k]
+        a, there = x.args[k], string(path, k == 2 ? "if " : "unless ", _template_key(cond), ": ")
         # What is read only where this side is chosen, and `other` elsewhere.
         here(i, other=_literal_expr(1)) = begin
             only_here = _trace_stan_expr(k == 2 ? remake(x, cond, i, other) : remake(x, cond, other, i), info)
             guard === identity ? only_here : guard(only_here, other)
         end
         _is_copied(a, changes) && _with_side_sizes(a; info) !== nothing ||
-            return _held_captures(a, changes, held; info, around=whole, guard=here)
+            return _held_captures(a, changes, held; info, around=whole, guard=here, path=there)
         whys = Any[]
         _any_given(b -> (why = _one_array_error(b, changes); why === nothing || push!(whys, why); false), a)
         isempty(whys) || return _refused(a, first(whys))
         sized = _with_side_sizes(whole; info)
         filler = sized === nothing ? _side_filler(a; info) : nothing
-        filler === nothing ? get!(() -> _hold_source(something(sized, whole); info), held, _template_key(whole)) :
-            get!(() -> _hold_source(here(a, filler); info), held, string("side ", _template_key(a)))
+        hold(value) = _hold_source(_with_declared_sizes(value; info); info)
+        filler === nothing ? get!(() -> hold(something(sized, whole)), held, _template_key(whole)) :
+            get!(() -> hold(here(a, filler)), held, string(there, "filled ", _template_key(a)))
     end
     sides = side(2), side(3)
     _trace_stan_expr(remake(x, _reads_changed(cond, changes) ? _hold_source(guard(cond); info) : cond, sides...), info)
 end
+# `w[i:j]` is empty where `j` is below `i`, and a variable can't be declared with a size below 0.
+_with_declared_sizes(v; info) = v
+_with_declared_sizes(v::StanExpr{<:CanonicalExpr}; info) = begin
+    T = type(v)
+    StanExpr(expr(v), StanType(center_type(T), map(n -> _declared_size(n; info), stan_size(T)), T.info))
+end
+_declared_size(n; info) = n
+_declared_size(n::StanExpr; info) = _declared_size(n, expr(n); info)
+_declared_size(n, x; info) = n
+_declared_size(n, x::TernaryExpr; info) = _trace_stan_expr(remake(x, x.args[1], map(m -> _declared_size(m; info), x.args[2:3])...), info)
+_declared_size(n, x::CanonicalExpr; info) = _size_of_parameter(n, x; info)
+_declared_size(n, x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
+    something(_literal_size(n), -1) >= 0 ? n : _none_below_zero(_size_of_parameter(n, x; info); info)
+# Stan's `max(0, n)` doesn't compile where `n` comes from the length of an array.
+_none_below_zero(n; info) = _trace_stan_expr(CanonicalExpr(:ternary, _trace_stan_call(>, n, _literal_expr(0); info), n, _literal_expr(0)), info)
+# In a model, a size can't even read the length of a parameter, so that is written as it was declared.
+_size_of_parameter(n; info) = n
+_size_of_parameter(n::StanExpr; info) = _size_of_parameter(n, expr(n); info)
+_size_of_parameter(n, x; info) = n
+_size_of_parameter(n, x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
+    _trace_stan_expr(remake(x, map(m -> _size_of_parameter(m; info), x.args)...), info)
+_size_of_parameter(n, x::CanonicalExpr; info) = _is_size_call(x) && nameof(head(x)) in (:length, :num_elements) &&
+    _is_model_decl_scope(info) && qual(x.args[1]) != :data && stan_ndim(type(x.args[1])) == 1 ? only(stan_size(type(x.args[1]))) : n
+_literal_size(n) = nothing
+_literal_size(n::Integer) = n
+_literal_size(n::StanExpr) = _literal_size(expr(n))
+_literal_size(x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}) = (a = map(_literal_size, x.args); any(isnothing, a) ? nothing : head(x)(a...))
 # `c ? w[1:2] : u` has the size of the side that is chosen, and its type has that of the first one.
 # `nothing` where that can't be declared: in a model, a size can't depend on a parameter.
 _with_side_sizes(v; info) = v
@@ -275,7 +304,7 @@ _side_filler(a; info) = begin
     T = type(a)
     f = center_type(T) === types.vector ? rep_vector : center_type(T) === types.row_vector ? rep_row_vector :
         center_type(T) === types.matrix ? rep_matrix : nothing
-    f === nothing || l_ndim(T) != 0 ? nothing : _trace_stan_call(f, _literal_expr(0.0), stan_size(T)...; info)
+    f === nothing || l_ndim(T) != 0 ? nothing : _trace_stan_call(f, _literal_expr(0.0), map(n -> _declared_size(n; info), stan_size(T))...; info)
 end
 # Whether something in a side is copied that only exists where that side is chosen.
 _is_copied(a, changes) = _is_whole(a) ? _reads_changed(a, changes) && !(expr(a) isa Symbol) &&

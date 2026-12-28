@@ -84,6 +84,8 @@ too (todo 1n39cpj).
         @inline ac_times_via(z) = begin g = ac_times(z); g end
         @inline ac_times_early(z) = begin o = v -> begin h(v) end; h = ac_times(z); o end
         @inline ac_add_after(z, p) = begin v -> begin p(v) + 10.0 * z end end
+        @inline ac_plus(a, b) = begin v -> begin a + 10.0 * b + v end end
+        @inline ac_sums(a, b) = begin z -> begin sum(a) + 10.0 * sum(b) + z end end
         @inline ac_sum_times(v) = begin z -> begin sum(v) * z end end
         @inline ac_put_sum(v) = begin z -> begin v[1] = z; sum(v) end end
         @inline ac_two_of(q) = begin z -> begin q.a[1] + 10.0 * q.b[1] end end
@@ -316,6 +318,10 @@ too (todo 1n39cpj).
         given_slice_moved = (18.0, :(begin w = 1.0 * x; i = 1; h = ac_sum_times(w[i:i]); i = 2; w[i - 1] = 8.0; h(1.0) + w[1] + 9.0 end)),
         given_side_values = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
         given_side_nested = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : x[2] > 5.0 ? w[2:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
+        # The same side or entry under two conditions, and a range that is empty.
+        given_twice = (21.0, :(begin w = 1.0 * x; j = 1; h = ac_plus(x[1] > 5.0 ? w[j + 1] : 1.0, x[1] > 0.0 ? w[j + 1] : 1.0); j = 0; w = 4.0 * x; h(0.0) end)),
+        given_twice_slice = (16.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_plus(sum(x[1] > 5.0 ? w[1:1] : u), sum(x[1] > 0.0 ? w[1:1] : u)); w = 4.0 * x; h(0.0) end)),
+        given_empty = (5.0, :(begin w = 1.0 * x; i = 3; h = ac_sum_times(w[i:(i - 2)]); w = 5.0 * x; h(1.0) + w[1] end)),
         # The closure holds the array `w` itself, so a write into it counts.
         shared_vector = (7.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
@@ -448,6 +454,7 @@ end
         changed_inside = :(begin t = z; h = ac_times(t); g = v -> begin t = v * u; h(1.0) + 10.0 * t end; g(2.0) end),
         # The sides have different sizes, and a parameter can choose one.
         sides = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_sum_times(u > 0.0 ? w[1:1] : 2.0 * w); w = 3.0 * w; h(1.0) + w[1] end),
+        sides_twice = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_sums(u > 0.0 ? w[1:1] : 2.0 * w, z > 0.0 ? w[1:1] : 2.0 * w); w = 3.0 * w; h(1.0) + w[1] end),
         # The array that the closure holds gets a new value after the name has a new array.
         writes = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_put_sum(w); e = h(5.0); w = 2.0 * w; e + h(7.0) + w[2] end),
     )

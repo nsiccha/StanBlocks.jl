@@ -14,7 +14,8 @@ code and the Julia method have to give what the same statements give in plain Ju
         :(mkq(q) = begin z -> begin q.a[1] * q.b + z end end), :(mktu(q) = begin z -> begin q[1][2] * q[2] + z end end),
         :(mkw(v) = begin z -> begin v[1] = z; v[1] + v[2] end end), :(mkk(z) = begin a -> begin (b -> begin a * b + z end) end end),
         :(mk2(a, b) = begin z -> begin a[1] + 3.0 * b[2] + z end end), :(via(f) = begin v -> begin f(v) + 1.0 end end),
-        :(put(v, z) = begin v[1] = z; v[2] end), :(ap(f, v) = begin f(v) end)]
+        :(put(v, z) = begin v[1] = z; v[2] end), :(ap(f, v) = begin f(v) end),
+        :(mks(v) = begin z -> begin sum(v) * z end end), :(mkss(a, b) = begin z -> begin sum(a) + 3.0 * sum(b) + z end end)]
     # `writes` allows writes into an entry, which a model refuses for a parameter.
     mutable struct Program
         rng::Xoshiro
@@ -41,7 +42,12 @@ code and the Julia method have to give what the same statements give in plain Ju
         plain() = one_of(p, :w, :w, :u, :u, :(2.0 * $(one_of(p, :w, :u, :x))), :($(number(p, true)) * $(one_of(p, :w, :u, :x))))
         one_of(p, plain(), plain(), :(to_vector($(plain()))), :($(condition(p)) ? $(plain()) : $(plain())))
     end
-    made(p) = one_of(p, :(mk($(number(p)))), :(mk($(number(p)))), :(mkc($(array(p)))), :(mkc($(array(p)))), :(mkq((; a=$(array(p)), b=$(number(p))))),
+    # A part of an array, also an empty one (`j` can be 5), and one of two parts with their own sizes.
+    part(p) = begin
+        plain() = one_of(p, :($(one_of(p, :w, :u))[$(one_of(p, :(1:2), :(2:3), :(3:3), :(j:3), :(3:1)))]), array(p))
+        one_of(p, plain(), :($(condition(p)) ? $(plain()) : $(plain())), :($(condition(p)) ? $(plain()) : $(condition(p)) ? $(plain()) : $(plain())))
+    end
+    made(p) = one_of(p, :(mks($(part(p)))), :(mks($(part(p)))), :(mkss($(part(p)), $(part(p)))), :(mk($(number(p)))), :(mk($(number(p)))), :(mkc($(array(p)))), :(mkc($(array(p)))), :(mkq((; a=$(array(p)), b=$(number(p))))),
         :(mktu(($(array(p)), $(number(p))))), :($(p.writes ? :mkw : :mkc)($(one_of(p, :w, :u)))), :(mkk($(number(p)))($(number(p)))),
         :(mk2($(array(p)), $(array(p)))), isempty(p.closures) ? :(mk(s)) : :(via($(rand(p.rng, p.closures)))))
     name!(p, ended=one_of(p, p.loops, p.branches)) = begin
