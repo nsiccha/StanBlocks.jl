@@ -3053,7 +3053,8 @@ begin
     # return type through the resolution table instead of the call args.
     _resolve_return_size_type(tt::StanType, table, fname) = begin
         sz = stan_size(tt)
-        nsz = map(s -> _resolve_return_size(s, table, fname, ()), sz)
+        # A direct return has no binding where maybe_lazy_size could recover the count.
+        nsz = map(s -> _resolve_return_size(_data_count(s), table, fname, ()), sz)
         at = get(info(tt), :arg_types, nothing)
         nat = _resolve_return_size_arg_types(at, table, fname)
         sz == nsz && nat === at && return tt
@@ -8409,10 +8410,13 @@ function _emission_names(functions)
         # `print` has no definition here.
         word = any(Iterators.flatten(values(group))) do f
             name = Symbol(func_name(f))
-            # Nor does one's own function that has the name of one of Stan's, or of StanBlocks'.
-            f in defined && string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS || _is_builtin_name(name) && f !== getproperty(builtin, name) ||
+            # Nor does one's own function that has the name of one of Stan's. One that only
+            # StanBlocks has, such as `density`, can be a variable's too: `density = density(x)`.
+            f in defined && string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS ||
+                _is_builtin_name(name) && f !== getproperty(builtin, name) && !occursin(_STAN_SUFFIX, string(name)) ||
                 # `+` is `add` in the name of a helper, and no function of one's own.
-                name in _STAN_LIBRARY_NAMES && nameof(f) === name && !(isdefined(builtin, name) && f === getproperty(builtin, name)) && !_keeps_stan_name(f)
+                name in _STAN_FUNCTION_NAMES && (_is_builtin_name(name) || nameof(f) === name) &&
+                    !(isdefined(builtin, name) && f === getproperty(builtin, name)) && !_keeps_stan_name(f)
         end
         length(group) > 1 || word || continue
         # Native functions, and Julia functions spelled as one (`length` is

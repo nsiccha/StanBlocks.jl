@@ -567,6 +567,7 @@ _forward_as(x, call; info) = begin
     returned = _trace_field(info, :returned_call)
     _with_trace_state(() -> forward!(call; info), info, :returned_call, returned === x ? call : returned)
 end
+_neither_fits_error(sym::GlobalRef, bv, call; info) = _neither_fits_error(sym.name, bv, call; info)
 _neither_fits_error(sym, bv, call; info) = begin
     mod = get_module(info)
     error(
@@ -2718,9 +2719,10 @@ is_simple_size(x::CanonicalExpr) = false
 is_simple_size(x::Symbol) = true
 is_simple_size(x::Number) = true
 is_simple_size(x) = false#error(typeof(x))
-maybe_lazy_size(key::Symbol, i, sizei::StanExpr{<:CanonicalExpr}, t; info) = if is_simple_size(sizei) || qual(sizei) == :data
-    sizei
-else
+maybe_lazy_size(key::Symbol, i, sizei::StanExpr{<:CanonicalExpr}, t; info) = begin
+    # Keep a known count before a lazy dims(key) loses the source of the size.
+    sizei = _data_count(sizei)
+    (is_simple_size(sizei) || qual(sizei) == :data) && return sizei
     axis = stan_dim_index(center_type(t), stan_ndim(t), i)
     forward!(canonical(:(dims($key)[$axis])); info)
 end

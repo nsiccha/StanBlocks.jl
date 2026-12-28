@@ -471,8 +471,65 @@ end
     signatures = readlines(`$(StanBlocks._stanc_bin()) --dump-stan-math-signatures`)
     listed = Set(Symbol(first(split(line, '('))) for line in signatures if occursin("=>", line))
     @test length(listed) > 500
-    named(name) = StanBlocks._is_builtin_name(name) || name in StanBlocks._STAN_LIBRARY_NAMES || name in StanBlocks._STAN_RESERVED_IDENTIFIERS
-    @test sort!(collect(filter(!named, listed))) == Symbol[]
+    # A name of a newer Stan belongs in the list. An older one has fewer.
+    @test sort!(collect(setdiff(listed, StanBlocks._STAN_FUNCTION_NAMES, StanBlocks._STAN_RESERVED_IDENTIFIERS))) == Symbol[]
+end
+
+@testitem "slic: one's own function gets another name only where Stan has the name" tags=[:slic, :stanc, :bridgestan, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    @deffun begin
+        # The arguments of StanBlocks' own `truncated_normal_lpdf`, which Stan doesn't have.
+        truncated_normal_lpdf(y::real, loc::real, scale::real, lower::real, upper::real)::real = 7.0 * y
+        Phi(x::vector[n])::real = 5.0 * sum(x)
+        Phi(x::real, y::real)::real = 5.0 * x * y
+        log1m(x::real)::real = 11.0 * x
+    end
+    model = @slic (; y = [1.0, 2.0], o = 0.1) begin
+        b ~ normal(0, 1)
+        o ~ normal(truncated_normal_lpdf(b, 0.0, 1.0, -9.0, 9.0) + log1m(b) + Phi(b * y) + Phi(b, 2.0), 1)
+    end
+    code = string(stan_code(model))
+    @test occursin("real truncated_normal_lpdf(", code) && !occursin("truncated_normal__2", code)
+    @test occursin("real log1m__2(", code) && occursin("real Phi__2(", code)
+    # `7 b + 11 b + 15 b + 10 b`
+    problem = instantiate(model)
+    at(b) = LogDensityProblems.logdensity(problem, [b])
+    density(b) = -abs2(b) / 2 - abs2(0.1 - 43b) / 2
+    for b in (-0.4, 1.3)
+        @test at(b) - at(0.2) ≈ density(b) - density(0.2) rtol = 1e-6
+    end
+    # Of one number, `Phi` is Stan's: directly, in a dotted call and handed to a function.
+    stans = @slic (; y = [1.0, 2.0], o = 0.1) begin
+        b ~ normal(0, 1)
+        o ~ normal(Phi(b) + sum(Phi.(b * y)) + sum(jmap(Phi, y)), 1)
+    end
+    @test !occursin("Phi__2", string(stan_code(stans)))
+    @test stanc_compiles(stans)
+end
+
+@testitem "slic: a variable has the name of one's own function that only StanBlocks has too" tags=[:slic, :stanc, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    @deffun begin
+        density(x::real)::real = 100.0 * x
+        beside(density::real, v::real)::real = density(v) + density
+        # Julia's own names, which StanBlocks writes as Stan's `square` and `%/%`.
+        abs2(v::vector[n])::real = sum(v)
+        div(v::vector[n], k::int)::real = sum(v)
+    end
+    @test stanc_compiles(@slic (; o = 0.1) begin
+        b ~ normal(0, 1)
+        density = density(b)
+        o ~ normal(density, 1)
+    end)
+    @test stanc_compiles(@slic (; o = 0.1) begin
+        density ~ normal(0, 1)
+        o ~ normal(density + density(2.0) + beside(density, 2.0), 1)
+    end)
+    # One's own `abs2` takes no number, so these are Julia's.
+    @test stanc_compiles(@slic (; y = [0.1, 0.2], ks = [4, 6], o = 0.1) begin
+        b ~ normal(0, 1)
+        o ~ normal(b * sum(abs2.(y)) + sum(jmap(abs2, y)) + sum(div.(ks, 2)), 1)
+    end)
 end
 
 @testitem "slic: the helper for `.+` keeps its name" tags=[:slic, :regression] begin
