@@ -507,6 +507,31 @@ end
     @test stanc_compiles(stans)
 end
 
+@testitem "slic: a variable has the name of one's own function that only StanBlocks has too" tags=[:slic, :stanc, :regression] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles
+    @deffun begin
+        density(x::real)::real = 100.0 * x
+        beside(density::real, v::real)::real = density(v) + density
+        # Julia's own names, which StanBlocks writes as Stan's `square` and `%/%`.
+        abs2(v::vector[n])::real = sum(v)
+        div(v::vector[n], k::int)::real = sum(v)
+    end
+    @test stanc_compiles(@slic (; o = 0.1) begin
+        b ~ normal(0, 1)
+        density = density(b)
+        o ~ normal(density, 1)
+    end)
+    @test stanc_compiles(@slic (; o = 0.1) begin
+        density ~ normal(0, 1)
+        o ~ normal(density + density(2.0) + beside(density, 2.0), 1)
+    end)
+    # One's own `abs2` takes no number, so these are Julia's.
+    @test stanc_compiles(@slic (; y = [0.1, 0.2], ks = [4, 6], o = 0.1) begin
+        b ~ normal(0, 1)
+        o ~ normal(b * sum(abs2.(y)) + sum(jmap(abs2, y)) + sum(div.(ks, 2)), 1)
+    end)
+end
+
 @testitem "slic: the helper for `.+` keeps its name" tags=[:slic, :regression] begin
     using StanBlocks
     # In the names of helpers `+` is `add`, which Stan has as well.
