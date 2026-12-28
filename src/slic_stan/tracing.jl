@@ -804,21 +804,12 @@ elseif x.head === :if && length(x.args) == 3 &&
     # (mis)handled as block-bodied control flow — which crashed in `show`
     # while formatting the "tracetype not defined" rejection.
     CanonicalExpr(:ternary, canonical.(x.args)...)
-elseif x.head === :call && _is_composition(x.args[1])
-    # `(f ∘ g)(v)` is `f(g(v))`.
-    canonical(_composed_call(_composed(x.args[1]), x.args[2:end]))
-elseif _is_composition(x)
-    # Anywhere else `f ∘ g` is a function of its own, `v -> f(g(v))`.
-    canonical(Expr(:->, :composed_arg, _composed_call(_composed(x), (:composed_arg,))))
 else
     x.head === :call && _check_probability_bar(x)
+    x.head === :call && Meta.isexpr(x.args[1], :block) &&
+        error("A block of several statements is called here. Give the function in it a name first, and call that.")
     CanonicalExpr(x.head, canonical.(x.args)...)
 end
-_is_composition(x) = Meta.isexpr(x, :call) && length(x.args) >= 3 && _syntax_name(x.args[1]) === :∘
-# The functions `f`, `g` and `h` of `f ∘ g ∘ h`, and their call.
-_composed(x) = _is_composition(x) ? mapreduce(_composed, vcat, x.args[2:end]) : Any[x]
-_composed_call(functions, args) =
-    foldr((f, inner) -> Expr(:call, f, inner), functions[1:end-1]; init=Expr(:call, functions[end], args...))
 # `m = if c; a; else b end` binds the value of the branch that runs. Stan has no
 # `if` expression, so the assignment moves into the tail of every branch,
 # `if c; m = a; else m = b end`, the way `ensure_xreturn` (functions.jl) moves a

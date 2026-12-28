@@ -938,7 +938,7 @@ end
 # these are defined later.
 function _register_julia_gives!(f, places, later, mod)
     _register_julia_places!(_given_place, f, places, mod)
-    always = [(place, counts, true) for (place, needs, counts) in places if needs === ()]
+    always = [(place, counts, true) for (place, needs, counts) in places if needs === () && !(place isa Tuple)]
     ways(p, c) = Expr(:tuple, (needs for (q, d, needs) in later if q == p && d == c)...)
     for (place, counts, value) in Iterators.flatten((always, ((p, c, :($_julia_any_gives_back($(ways(p, c))))) for (p, c, _) in later)))
         any_number = place === 0 || isnothing(counts) || last(counts) === typemax(Int)
@@ -2515,14 +2515,16 @@ _julia_placed(read::AbstractArray, x::AbstractArray{<:Number,D}, I::Vararg{Integ
 # matrix. An inner method has only read the row, so the write would be lost.
 _julia_given_place(value, written, f, from::Vararg{Any,N}) where {N} = value
 _julia_given_place(value::LinearAlgebra.AdjOrTransAbsVec, written, f, from::Vararg{Any,N}) where {N} = begin
-    (written === true || _julia_any_writes_itself(written)) && any(m -> _julia_lost_row(value, m), from) && throw(ArgumentError(string(
+    # A row that one of the arguments holds as it is, as `r` in `(M, r) -> r`, isn't lost.
+    (written === true || _julia_any_writes_itself(written)) && any(m -> _julia_lost_row(value, m), from) &&
+        !any(m -> _deffun_julia_shares(value, m), from) && throw(ArgumentError(string(
         f, " gives back a row of a matrix here, and the function that gets the row writes into it. The Julia method has ",
         "only a copy of the row, so the matrix would stay as it is. Hand on the row itself, as in `g(M[i], z)`.")))
     value
 end
 _julia_lost_row(row, from) = false
 _julia_lost_row(row, from::Union{AbstractArray{<:Number,2},AbstractArray{<:Number,3},AbstractArray{<:Number,4}}) =
-    !(from isa LinearAlgebra.AdjOrTransAbsVec) && !_deffun_julia_shares(row, from)
+    !(from isa LinearAlgebra.AdjOrTransAbsVec)
 _julia_place_as(read, place) = place
 _julia_place_as(read::LinearAlgebra.AdjOrTransAbsVec, place::AbstractVector) = _julia_rewrap(read, place)
 # A local whose entries are written in place: `rep_array(x, n)` holds `x` n times,
@@ -5319,7 +5321,11 @@ begin
         end
         by_name(functions) = foldl((out, f) -> (push!(get!(Vector{Any}, out, f[1]), f); out), functions; init=Dict{Symbol,Vector{Any}}())
         _settled_places!(scope, by_name(inlined), by_name(Any[inlined..., functions...]))
-        foreach(f -> endswith(string(f[1]), "!") || push!(scope.known[f[1]], (0, f[1], nothing)), inlined)
+        for (name, _, _) in inlined
+            endswith(string(name), "!") && continue
+            push!(scope.known[name], (0, name, nothing))
+            union!(scope.gives[name], _gives_by_type(name))
+        end
         scope
     end
     _block_functions!(out, x, own, inlined) = out
@@ -5908,12 +5914,14 @@ begin
         # A function from outside can be decided by a name that means something else here.
         seen(places) = any(((_, by, _),) -> by in own || by in bound, places) ?
             Set{Any}(by in own || by in bound ? (place, nothing, nothing) : (place, by, at) for (place, by, at) in places) : places
-        outside(all) = Dict{Symbol,Set{Any}}(name => seen(places) for (name, places) in all if !(name in own || name in bound))
+        outside(all) = Dict{Symbol,Set{Any}}(name => copy(seen(places)) for (name, places) in all if !(name in own || name in bound))
         hidden(n) = n in own || n in bound
-        given_back(places) = Set{Any}((place isa Tuple && hidden(_deffun_julia_owner(only(place))) ? (:_,) : place,
+        given_back(places) = Set{Any}((place isa Tuple && place[1] !== :through && hidden(_deffun_julia_owner(only(place))) ? (:_,) : place,
             _each_need(d -> hidden(d[1]) ? nothing : (d,), needs), counts) for (place, needs, counts) in places)
         gives = Dict{Symbol,Set{Any}}(name => given_back(places) for (name, places) in scope.gives if !hidden(name))
-        inner = (; known=outside(scope.known), made=outside(scope.made), gives,
+        made = outside(scope.made)
+        foreach(places -> filter!(((place, _...),) -> !(place isa Tuple && place[1] === :outer && any(hidden, _syntax_names(place[2]))), places), values(made))
+        inner = (; known=outside(scope.known), made, gives,
             values=setdiff(union(scope.values, own), bound), bound=union(setdiff(scope.bound, own), bound), here=bound, scope.def_mod)
         asked = Set{Symbol}()
         for (name, functions) in given
@@ -6030,18 +6038,47 @@ begin
             given = by isa Symbol ? get(place_of, by, nothing) : nothing
             isnothing(given) ? (place, by, at) : given === 0 ? (place, nothing, nothing) : (place, (:of, given), at)
         end for r in results for (place, by, at) in _call_places(r, inner))
-        # An argument of `mk` that it holds and gives back, as `mkc(v) = z -> v` does with `v`.
-        for r in results, (b, needs, counts) in (Meta.isexpr(r, :call) ? _held_by_call(r, inner) : _gives_back(r, inner))
-            root = b isa Tuple ? _deffun_julia_owner(only(b)) : nothing
-            k = root isa Symbol && !(root in inner.here) ? get(place_of, root, 0) : 0
-            k === 0 || push!(places, ((:held, k), needs === () ? () : nothing, counts))
+        # What the functions that it gives back hold, one call later. A name means nothing outside, so
+        # what is decided by one isn't known there.
+        keep(b, n, needs, counts) = begin
+            names = _syntax_names(b)
+            k = b isa Symbol ? get(place_of, b, nothing) : nothing
+            any(in(inner.here), names) || k === 0 || isnothing(k) && any(m -> haskey(place_of, m), names) || n > _MOST_CALLS ||
+                push!(places, (isnothing(k) ? (:outer, b, n) : (:held, 1, k, n), needs === () ? () : nothing, counts))
+        end
+        for r in results
+            foreach(((b, needs, counts),) -> b isa Tuple && b[1] !== :through && keep(only(b), 2, needs, counts),
+                Meta.isexpr(r, :call) ? _held_by_call(r, inner) : _gives_back(r, inner))
+            for (place, needs, counts) in _made_places(r, inner)
+                place isa Tuple || continue
+                place[1] === :outer ? keep(place[2], place[3] + 1, needs, counts) : place[4] >= _MOST_CALLS ||
+                    push!(places, ((:held, place[2] + 1, place[3], place[4] + 1), needs, counts))
+            end
         end
         places
     end
+    # A made function has what it holds in the same set, as `(place, needs, counts)`: `(:held, j, k, n)`
+    # for the argument at `k` of the `j`th call, which the `n`th call gives back itself, and
+    # `(:outer, b, n)` for `b` from outside. `mkc(v) = z -> v` has `(:held, 1, 1, 2)`.
+    _MOST_CALLS = 4
+    # The same for what the call `x` gives: there is one call less to come.
+    _later_by_call(x, scope) = begin
+        out, given = Any[], _given_arguments(x)
+        for (place, needs, counts) in _made_places(x.args[1], scope)
+            place isa Tuple || continue
+            if place[1] === :outer
+                push!(out, ((:outer, place[2], place[3] - 1), needs, counts))
+            elseif place[2] > 1
+                push!(out, ((:held, place[2] - 1, place[3], place[4] - 1), needs, counts))
+            else
+                foreach(((b, more),) -> push!(out, ((:outer, b, place[4] - 1), _both_needs(needs, more), counts)),
+                    (s for (k, a) in given if k === place[3] for s in _standing_for(a, scope)))
+            end
+        end
+        out
+    end
     # What `mkc(w)` holds and gives back when it is called (`_gives_back`).
-    _held_by_call(x, scope) = Any[((b,), _both_needs(needs, more), counts)
-        for (place, needs, counts) in _made_places(x.args[1], scope) if place isa Tuple
-        for (k, a) in _given_arguments(x) if k === place[2] for (b, more) in _standing_for(a, scope)]
+    _held_by_call(x, scope) = Any[((place[2],), needs, counts) for (place, needs, counts) in _later_by_call(x, scope) if place[1] === :outer && place[3] == 1]
     _results!(out, x) = out
     _results!(out, x::Expr) = begin
         x.head in (:->, :quote, :inert) && return out
@@ -6063,7 +6100,9 @@ begin
         named((by, _...)) = by isa Symbol
         # Nor can one's own argument and a later function decide together (`f(later(v))`).
         gives = Any[(place, isnothing(needs) || allequal(map(named, needs)) ? needs : nothing, counts)
-            for (place, needs, counts) in _given_back(params, body, peers.writes, inner) if !(place isa Tuple)]
+            for (place, needs, counts) in _given_back(params, body, peers.writes, inner) if !(place isa Tuple) || place[1] === :through]
+        always_given = Set{Any}((place, counts) for (place, needs, counts) in gives if needs === ())
+        filter!(((place, needs, counts),) -> needs === () || !((place, counts) in always_given), gives)
         sort!(gives; by=repr)
         by_later(needs) = !isnothing(needs) && any(named, needs)
         gives_later = [:(($(QuoteNode(place)), $counts, $(QuoteNode(Expr(:tuple, (:(($(_deffun_julia_if_defined(_plain_spelling(by))), $(Val(to)), $(Val(n))))
@@ -6082,18 +6121,16 @@ begin
     end
     # And what a function that it gives back writes into, where that is known.
     _deffun_julia_noted_results(f, params, body, def_mod, peers) = begin
-        places = get(peers.writes.made, f in peers.own ? _own_spelling(f) : f) do
-            _result_places(params, _plain_callees(body, def_mod, peers.own), peers.writes)
-        end
-        # What a function of an earlier block writes into is among them already, unless it hands its
-        # argument to one that was not defined yet.
-        earlier(by) = by isa Symbol && !haskey(peers.writes.known, by) && !isnothing(def_mod) && _module_binds(def_mod, by) &&
-            (g = _module_global(def_mod, by); !isnothing(_noted_places(g)) && !_julia_asks_later(g))
-        places = filter(((_, by, _),) -> !earlier(by), places)
+        # By now the scope says of each `@inline` function of the block that it can get another method.
+        places = _result_places(params, _plain_callees(body, def_mod, peers.own), peers.writes)
+        places = filter(((place, _...),) -> !(place isa Tuple && place[1] === :outer), places)
+        # A function that it calls can get a method that writes in a later block, so the type of the
+        # closure is asked.
         if any(((place, by, _),) -> by isa Symbol || place === 0 && isnothing(by), places)
+            held = filter(((place, _...),) -> place isa Tuple, places)
             # Another method can have told more.
-            isnothing(def_mod) || !_module_binds(def_mod, f) || isnothing(_noted_places(_module_global(def_mod, f), _made_place)) && return nothing
-            places = _writes_anything()
+            isempty(held) && (isnothing(def_mod) || !_module_binds(def_mod, f) || isnothing(_noted_places(_module_global(def_mod, f), _made_place)) && return nothing)
+            places = union!(_writes_anything(), held)
         end
         :($stan._register_julia_places!($stan._made_place, $f, $(QuoteNode(Tuple(sort!(collect(Any, places); by=repr)))),
             $(isnothing(def_mod) ? :(@__MODULE__) : def_mod)))
@@ -6171,9 +6208,12 @@ begin
     _made_places(f, scope) = begin
         places = Set{Any}()
         for g in _deffun_julia_outcomes(f)
+            # `(g = mk(z))(w)` (`_named_callees`).
+            Meta.isexpr(g, :(=), 2) && (union!(places, _made_places(g.args[2], scope)); continue)
             closure = _given_closure(g)
             union!(places, !isnothing(closure) ? _result_places(closure[2], closure[3], scope) :
-                g isa Symbol ? _function_results(g, scope) : _writes_anything())
+                g isa Symbol ? _function_results(g, scope) : _writes_anything(),
+                Meta.isexpr(g, :call) ? filter(((place, _...),) -> place[end] > 1, _later_by_call(g, scope)) : ())
         end
         places
     end
@@ -6233,7 +6273,10 @@ begin
         (Base.isoperator(f) || isnothing(scope.def_mod) || !_deffun_julia_generic_call(f, scope.def_mod)) && return named
         # One that is defined later.
         _module_binds(scope.def_mod, f) || return _gives_by_type(f)
-        noted(_module_global(scope.def_mod, f), f, named)
+        g = _module_global(scope.def_mod, f)
+        places = noted(g, f, named)
+        # One that is known can get another method in a later block.
+        isnothing(_noted_places(g, _given_place)) ? places : union!(places, _gives_by_type(f))
     end
     # What `with` makes of each one, which is `nothing` where it isn't known, or all that it needs.
     _each_need(with, ::Nothing) = nothing
@@ -6249,7 +6292,13 @@ begin
             if Meta.isexpr(p, (:kw, :(=)), 2) && length(_deffun_julia_parameter_names(p)) == 1)
         least = count(p -> !Meta.isexpr(p, (:kw, :(=), :...)), positional)
         most = any(p -> Meta.isexpr(p, :...), positional) ? typemax(Int) : length(positional)
-        add(x, least, most) = for (b, needs) in _standing_for(x, inner)
+        # `ap(f, z) = f(z)` gives back what the closure `f` holds and gives back.
+        add(x, least, most) = begin
+            k = Meta.isexpr(x, :call) && !(x.args[1] in assigned) && !(x.args[1] in inner.here) ? get(place_of, x.args[1], 0) : 0
+            k === 0 || push!(given, ((:through, k), (), (least, most)))
+            added(x, least, most)
+        end
+        added(x, least, most) = for (b, needs) in _standing_for(x, inner)
             root = _deffun_julia_owner(b)
             # A variable of the function itself is a value.
             root isa Symbol && !(root in assigned) && (haskey(place_of, root) || !(root in inner.here)) || continue
@@ -6305,6 +6354,12 @@ begin
         end
         for (place, needs, counts) in _gives_back(x.args[1], scope)
             fits(counts, n) || continue
+            if place isa Tuple && place[1] === :through
+                functions = filter(g -> g[1] === place[2], given)
+                length(functions) == 1 || continue
+                foreach(((b, more, _),) -> b isa Tuple && b[1] !== :through && push!(out, (b, only(b), more)), _gives_back(functions[1][2], scope))
+                continue
+            end
             place isa Tuple && (push!(out, (place, only(place), _each_need(d -> d[1] isa Tuple ? nothing : (d,), needs))); continue)
             for (p, a) in given
                 place === 0 || p === 0 || p === place || continue

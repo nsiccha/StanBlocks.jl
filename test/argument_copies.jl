@@ -64,6 +64,10 @@ too (todo 1n39cpj).
         @inline ac_keeper(v) = begin z -> begin v end end
         @inline ac_vec_keeper(v) = begin z -> begin to_vector(v) end end
         @inline ac_writer(v) = begin u -> begin v[1] = 5.0; u[1] end end
+        # And these after more than one call.
+        @inline ac_keeper_of_keeper(v) = begin z -> begin (y -> begin v end) end end
+        @inline ac_keeper_later(z) = begin v -> begin (y -> begin v end) end end
+        @inline ac_pick(f, m, r) = begin ac_put(f(m, r), 5.0) end
         @inline ac_row(m, i) = begin m[i] end
     end
     # These call functions that are defined after them.
@@ -85,8 +89,14 @@ too (todo 1n39cpj).
     @deffun @juliacompat begin
         @inline ac_added(m::matrix[a, b], z) = begin z end
         @inline ac_adds(v, z) = begin ac_added(v, z) end
+        @inline ac_adder(z) = begin v -> begin ac_added(v, z) end end
+        @inline ac_added_same(m::matrix[a, b]) = begin 2.0 * m[1, 1] end
+        @inline ac_adds_same(v) = begin ac_two(v, ac_added_same(v)) end
     end
-    @deffun @juliacompat @inline ac_added(v::vector[n], z) = begin v[1] = z; z end
+    @deffun @juliacompat begin
+        @inline ac_added(v::vector[n], z) = begin v[1] = z; z end
+        @inline ac_added_same(v::vector[n]) = begin v end
+    end
     # `x = [1, 2]`. Without the copy, `x[1]` was 5 afterwards.
     const CASES = (
         inline = (51.0, :(begin w = x; e = ac_put(w, 5.0); x[1] + 10.0 * w[1] end)),
@@ -181,6 +191,8 @@ too (todo 1n39cpj).
         later_value = (1.0, :(begin w = x; ac_early_beside(w) end)),
         row_curried_writes = (100.0, :(begin N = x * x'; e = ac_curried(50.0)(1.0)(N[1]); N[1, 1] + e end)),
         later_added = (51.0, :(begin w = x; e = ac_adds(w, 5.0); x[1] + 10.0 * w[1] end)),
+        later_added_made = (51.0, :(begin w = x; e = ac_adder(5.0)(w); x[1] + 10.0 * w[1] end)),
+        later_added_same = (5.0, :(begin w = x; ac_adds_same(w) end)),
         # The closure writes into the array that its argument is computed from.
         outside_computed = (1.0, :(begin w = x; p = u -> begin w[1] = 5.0; u[1] end; p(to_vector(w)) end)),
         outside_itself = (5.0, :(begin w = x; p = u -> begin w[1] = 5.0; u[1] end; p(w) end)),
@@ -194,6 +206,14 @@ too (todo 1n39cpj).
         held_entry = (171.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; p = ac_keeper(a[1]); e = ac_put(p(1.0), 7.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
         held_beside = (5.0, :(begin w = x; p = ac_keeper(w); ac_two(w, p(1.0)) end)),
         held_value = (1.0, :(begin w = x; p = ac_vec_keeper(w); ac_two(w, p(1.0)) end)),
+        held_two_calls = (5.0, :(begin w = x; ac_two(w, ac_keeper_of_keeper(w)(1.0)(2.0)) end)),
+        held_two_calls_named = (5.0, :(begin w = x; p = ac_keeper_of_keeper(w); q = p(1.0); ac_two(w, q(2.0)) end)),
+        held_second_call = (5.0, :(begin w = x; ac_two(w, ac_keeper_later(1.0)(w)(2.0)) end)),
+        held_outside = (5.0, :(begin w = x; h = a -> begin (y -> begin w end) end; ac_two(w, h(1.0)(2.0)) end)),
+        held_outside_value = (1.0, :(begin w = x; h = a -> begin (y -> begin to_vector(w) end) end; ac_two(w, h(1.0)(2.0)) end)),
+        held_passed = (71.0, :(begin w = x; p = ac_keeper(w); e = ac_put(ac_call(p, 1.0), 7.0); x[1] + 10.0 * w[1] end)),
+        # A row that is given back as it is, beside a matrix.
+        row_itself = (50.0, :(begin M = x * x'; r = x'; e = ac_pick((m, s) -> begin s end, M, r); 10.0 * r[1] end)),
         # The second argument is computed from the first, before the function writes.
         transposed = (4.0, :(begin N = x * x'; N[1, 2] = 6.0; ac_even(N, N') end)),
         converted = (1.0, :(begin w = x; ac_two(w, to_vector(w)) end)),
