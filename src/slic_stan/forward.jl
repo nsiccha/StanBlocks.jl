@@ -6568,7 +6568,9 @@ _split_model(x; info) = begin
     homes = _binding_homes!(Dict{Symbol,Symbol}(), x; info)
     home(n) = get(() -> qual(info[n]), homes, n)
     visit(s, targets, after, kind) = begin
-        written, d = filter(known, targets), _declared_name(s)
+        # The memory of a ragged law is computed beside the likelihood that reads it.
+        beside = _in_model_block(s; info)
+        written, d = beside ? Symbol[] : filter(known, targets), _declared_name(s)
         if isempty(written) && d !== nothing
             for n in changed
                 known(d) && home(n) === :data && home(d) !== :data && _changes_later(n, _read_entries(s), after, again) >= 2 && error(
@@ -6580,7 +6582,7 @@ _split_model(x; info) = begin
         # A likelihood comes after all variables, and so does what is drawn or computed at the end.
         # In a loop that is `kind`, where `s` computes what it reads.
         final = kind isa Symbol ? s : kind
-        blocks = isempty(written) ? distribution_blocks(final; info) : ()
+        blocks = beside ? (:model,) : isempty(written) ? distribution_blocks(final; info) : ()
         to = !isempty(written) ? maximum(home, written) : isempty(blocks) ? :data :
             _is_void_call(final) && !(:model in blocks) ? min(qual(final), :quantities) : :likelihood
         read = _read_entries(s)
@@ -6766,7 +6768,16 @@ _declared_name(x::DeclExpr) = _base_lhs_symbol(x.args[1])
 _statement_name(x) = "a statement"
 _statement_name(x::StanExpr) = _statement_name(expr(x))
 _statement_name(x::DocumentExpr) = _statement_name(x.args[2])
-_statement_name(x::SamplingExpr) = string("`", _stan_snippet(x.args[1]), " ~ …`")
+_statement_name(x::SamplingExpr) = string("`", _observation_text(_stan_snippet(x.args[1])), " ~ …`")
+# The compiler writes the loop over the groups of a ragged `y ~ …`, and the memory of a missing `y`.
+_observation_text(text) = begin
+    group = match(r"^getindex_RaggedVector\((\w+), g__ro_\d+\)$|^(\w+?)__obs_mem_\d+\b", text)
+    group === nothing ? text : something(group.captures...)
+end
+_statement_name(x::CanonicalExpr{typeof(_unbound_ragged_twin)}) = string("`", x.args[1], " ~ …`")
+# The law memory of `y ~ …` (`_ragged_bind_law_memory`).
+_statement_name(x::CanonicalExpr{typeof(_ragged_scratch_assign)}) =
+    string("`", replace(String(_base_lhs_symbol(only(x.args).args[1])), r"__law_mem_\d+_\d+$" => ""), " ~ …`")
 # One write to a variable after its binding: the index, `nothing` for the whole variable, and the
 # variables of the loops around it that bring the read before it into a later round. `update`: the
 # entry had a value before.

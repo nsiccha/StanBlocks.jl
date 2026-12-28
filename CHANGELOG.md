@@ -4,6 +4,17 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.152
+
+- A model can again have both a missing ragged observation and an array that an `@inline` function
+  fills. Since 0.2.146 `stan_model` stopped with
+  `no method matching distribution_blocks(…_unbound_ragged_twin…)`.
+- **A ragged observation whose law is a computed ragged value no longer reads a changed array's
+  last value.** In `y ~ normal(0.0, s)`, where `s` comes from an `@inline` function that returns a
+  `RaggedVector` computed from `w[1]`, a later change of `w[1]` also changed `s`, without a message.
+  Such a model now stops, as it did for `y ~ normal(mu, w[1])`: "`w` changes after `y ~ …` has read
+  it". Give the changed value another name.
+
 ## v0.2.151
 
 - **`(f ∘ g)(v)` calls both functions in Stan code.** `(sin ∘ exp)(v)` became `v` there, without a
