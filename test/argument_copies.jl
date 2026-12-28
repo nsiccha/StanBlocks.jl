@@ -266,11 +266,26 @@ too (todo 1n39cpj).
         given_in_tuple = (52.0, :(begin s = 2.0; p = z -> begin s = z; z end; ac_both_of((; f=ac_times(s), g=p)) end)),
         given_in_block = (32.0, :(begin s = 2.0; h = ac_times(s); begin n = 2; s = 3.0; end; h(1.0) + 10.0 * s end)),
         given_same_name = (381.0, :(begin h = ac_times(x[1]); e = ac_counts(x[2]); u = ac_counts_in(x[2]); h(1.0) + 10.0 * e + 100.0 * u end)),
+        given_two_blocks = (32.0, :(begin s = 2.0; begin begin h = ac_times(s); s = 3.0; end; end; h(1.0) + 10.0 * s end)),
+        given_to_earlier = (32.0, :(begin s = 2.0; o = v -> begin h(v) end; h = ac_times(s); s = 3.0; o(1.0) + 10.0 * s end)),
+        given_to_two_earlier = (32.0, :(begin s = 2.0; p = v -> begin o(v) end; o = v -> begin h(v) end; h = ac_times(s); s = 3.0; p(1.0) + 10.0 * s end)),
+        given_chosen = (2.0, :(begin i = 0; s = 2.0; h = ac_times(i > 0 ? x[i] : s); s = 3.0; i = 1; h(1.0) end)),
+        given_field = (5.0, :(begin a = 1.0 * x; b = 2.0; h = ac_first_of((; a=a, b=b)); a = 7.0 * x; b = 3.0; h(1.0) + b end)),
+        given_beside_array = (2.0, :(begin s = 2.0; w = 1.0 * x; h = ac_keeper(x[1] > 5.0 ? w : s * w); s = 9.0; w[1] = 7.0; h(1.0)[1] end)),
         # The closure holds the array `w` itself, so a write into it counts.
         shared_vector = (7.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
         shared_chosen = (7.0, :(begin w = 1.0 * x; h = ac_keeper(x[1] > 0.0 ? w : 2.0 * x); w[1] = 7.0; h(1.0)[1] end)),
         shared_in_tuple = (14.0, :(begin w = 1.0 * x; h = ac_first_of((; a=w, b=2.0)); w[1] = 7.0; h(1.0) end)),
+        shared_vector_in_tuple = (14.0, :(begin w = 1.0 * x; h = ac_first_of((; a=to_vector(w), b=2.0)); w[1] = 7.0; h(1.0) end)),
+        shared_row_in_tuple = (14.0, :(begin w = 1.0 * x; s = 2.0; h = ac_first_of((; a=w', b=s)); w[1] = 7.0; s = 5.0; h(1.0) end)),
+        # What decides, or the other array, changes, and the closure holds `w` all the same.
+        shared_condition = (7.0, :(begin s = 2.0; w = 1.0 * x; h = ac_keeper(s > 0.0 ? w : 2.0 * x); s = -1.0; w[1] = 7.0; h(1.0)[1] end)),
+        shared_other = (7.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_keeper(x[1] > 0.0 ? w : u); u = 9.0 * x; w[1] = 7.0; h(1.0)[1] end)),
+        # The other side has no value then.
+        shared_only_side = (7.0, :(begin i = 0; w = 1.0 * x; h = ac_keeper(i < 1 ? w : x[i] * w); i = 1; w[1] = 7.0; h(1.0)[1] end)),
+        shared_entry = (50.0, :(begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; h = ac_keeper(to_vector(a[1])); a[2] = 5.0 * x; a[1][1] = 50.0; h(1.0)[1] end)),
+        shared_entry_index = (50.0, :(begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; i = 1; h = ac_keeper(to_vector(a[i])); i = 2; a[1][1] = 50.0; h(1.0)[1] end)),
         # Only the name goes to a new array.
         shared_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w = 7.0 * x; h(1.0)[1] end)),
         # A closure that is written in place reads the variable itself, also through another one.
@@ -343,6 +358,16 @@ end
     # Stan code has one `w`, and Julia the old and the new one.
     @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both,
         :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; w[1] = 5.0 * i; e = e + h(1.0)[1]; w = 2.0 * x; end; e end))
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_vector,
+        :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); for i in 1:2; w[1] = 5.0 * i; w = 2.0 * x; end; h(1.0)[1] end))
+    # The write is in a function, and only the new array is seen by its name.
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_called,
+        :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; e += ac_put(w, 5.0) + h(1.0)[1]; w = 2.0 * x; end; e end))
+    # A variable of the branch or the loop would hold the value.
+    for (name, body) in (:ac_copy_branch => :(begin s = 2.0; if x[1] > 0.0; h = ac_times(s); s = 3.0; end; h(1.0) + s end),
+            :ac_copy_inner => :(begin s = 2.0; e = 0.0; for i in 1:3; if i > 0; begin h = ac_times(s); s = s + 1.0; end; end; e = e + h(1.0); end; e + s end))
+        @test_throws "`h` is called after the branch or the loop that makes it" code(name, body)
+    end
     @test_throws "changes an argument that stands for `w`" code(:ac_copy_maybe,
         :(begin w = 1.0 * x; h = ac_writer(w); if x[1] > 5.0; w = 3.0 * x; end; e = h(x); w[1] + e end))
 end
@@ -384,6 +409,16 @@ end
     end
     # Each level once more for each level around it would be 32 times the work.
     @test work([:(a = ac_level_10(x))]) < 6 * work([:(a = ac_level_5(x))])
+    # A loop that calls the closure and changes its value, around another such loop.
+    Core.eval(A, :(@deffun @inline ac_rounds_0(z) = begin 1.0 * z end))
+    for d in 1:8
+        inner = Symbol(:ac_rounds_, d - 1)
+        Core.eval(A, :(@deffun @inline $(Symbol(:ac_rounds_, d))(z) = begin t = 1.0 * z; h = ac_times(t); for i in 1:2; t = $inner(t) + h(1.0); end; t + h(2.0) end))
+    end
+    for d in (4, 8)
+        Core.eval(A, :(@deffun $(Symbol(:ac_rounds_of_, d))(z::real)::real = begin $(Symbol(:ac_rounds_, d))(z) end))
+    end
+    @test work([:(a = ac_rounds_of_8(x))]) < 6 * work([:(a = ac_rounds_of_4(x))])
     calls(n) = [:($(Symbol(:a, i)) = ac_times_via(x)($(1.0 * i))) for i in 1:n]
     @test work(calls(80)) < 8 * work(calls(20))
 end
