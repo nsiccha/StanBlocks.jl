@@ -7837,10 +7837,11 @@ function _emission_names(functions)
         # `print` has no definition here.
         word = any(Iterators.flatten(values(group))) do f
             name = Symbol(func_name(f))
-            # Nor does one's own function that has the name of one of Stan's, or of StanBlocks'.
-            f in defined && string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS || _is_builtin_name(name) && f !== getproperty(builtin, name) ||
+            # Nor does one's own function that has the name of one of Stan's.
+            f in defined && string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS ||
                 # `+` is `add` in the name of a helper, and no function of one's own.
-                name in _STAN_LIBRARY_NAMES && nameof(f) === name && !(isdefined(builtin, name) && f === getproperty(builtin, name)) && !_keeps_stan_name(f)
+                name in _STAN_FUNCTION_NAMES && (_is_builtin_name(name) || nameof(f) === name) &&
+                    !(isdefined(builtin, name) && f === getproperty(builtin, name)) && !_keeps_stan_name(f)
         end
         length(group) > 1 || word || continue
         # Native functions, and Julia functions spelled as one (`length` is

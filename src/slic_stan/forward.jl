@@ -567,6 +567,7 @@ _forward_as(x, call; info) = begin
     returned = _trace_field(info, :returned_call)
     _with_trace_state(() -> forward!(call; info), info, :returned_call, returned === x ? call : returned)
 end
+_neither_fits_error(sym::GlobalRef, bv, call; info) = _neither_fits_error(sym.name, bv, call; info)
 _neither_fits_error(sym, bv, call; info) = begin
     mod = get_module(info)
     error(
