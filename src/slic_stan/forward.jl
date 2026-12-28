@@ -311,6 +311,51 @@ _note_statement!(x::CanonicalExpr; info) = begin
     foreach(((n, index, replaced),) -> note(n, Tuple(index), replaced), acc.stores)
     nothing
 end
+# Traces a statement with `trace` and notes what it changes. Where that is something a closure reads
+# which was given its value (`h = mk(s)`), and the closure is called later, the value goes into a
+# variable first, and the statement is traced once more. `called` gets how much was noted before the
+# statement's own assignment.
+_forward_noting!(trace, x; info, called=Ref(0)) = begin
+    noted = _trace_field(info, :changes)
+    run() = begin
+        traced = trace()
+        noted === nothing || (called[] = length(noted))
+        _note_statement!(x; info)
+        traced
+    end
+    names = _closures_in_use(x; info)
+    isempty(names) && return run()
+    start, own, around = length(noted), Symbol[], Set{Symbol}(keys(info))
+    before = Dict{Symbol,Any}(n => info[n] for n in names)
+    undo! = _undo_trace(info, own)
+    traced = run()
+    length(noted) == start && return traced
+    # In `s = h(s)` the closure is called before `s` changes.
+    changes = Dict(n => noted[start+1:(_live_after(n; info) || !_is_plain_update(x) ? end : called[])] for n in names)
+    any(n -> _reads_changed(before[n], changes[n]), names) || return traced
+    append!(own, setdiff(keys(info), around))
+    undo!()
+    held = Dict{String,Any}()
+    for n in names
+        info[n] = _held_captures(before[n], changes[n], held; info)
+    end
+    run()
+end
+_is_plain_update(x) = false
+_is_plain_update(::Union{AssignmentExpr,UpdatingExpr}) = true
+# The closures with such a value that the present list of statements binds, and that this statement
+# or a later one reads. One that a finished `if` or `begin` in the list bound is among them. A
+# statement in a branch or loop doesn't ask for those from outside: the whole `if` or loop did.
+_closures_in_use(x; info) = begin
+    context = _trace_context(info)
+    (context === nothing || isempty(context.closures) || isempty(context.stmt_frames)) && return Symbol[]
+    frames = context.stmt_frames
+    for (n, frame) in context.closures
+        any(f -> f === frame, frames) || (context.closures[n] = last(frames))
+    end
+    sort!(Symbol[n for (n, frame) in context.closures if frame === last(frames) && n in keys(info) &&
+        (_mentions(x, n) || _live_after(n; info))])
+end
 # A variable's name in Stan code, which starts with that of the submodel in one.
 _stan_name(n; info) = n in keys(info) && info[n] isa StanExpr && expr(info[n]) isa Symbol ? expr(info[n]) : n
 # After a branch or a loop's body, nobody knows whether it ran.
@@ -610,6 +655,9 @@ _retried_call_resolves(retried, rv2; info) = begin
     _fundef(retried, _trace_context(info)) === nothing ? false : true
 end
 _is_plain_name(x) = x isa Symbol || x isa StanExpr && expr(x) isa Symbol
+# The function of a call and what `trace` gives for its arguments. Julia finds the function first,
+# so in `mk(s)(g(5.0))` the closure holds the `s` from before `g` changes it.
+_forward_called(trace, f; info) = f, trace()
 forward!(x::CanonicalExpr; info) = begin
     _push_expr!(info, x)
     sym = head(x)
@@ -619,12 +667,13 @@ forward!(x::CanonicalExpr; info) = begin
     resolved_head = own === nothing ? builtin_head : forward!(own; info)
     _nullary_constant_call(x, resolved_head) &&
         _reject_nullary_constant_call(x, resolved_head)
-    args = collect(Any, _forward_call_args(x, resolved_head; info))
-    # Julia reads a plain name among the arguments after the keywords, and the rest before them.
-    # In an inlined body a variable stands as its value.
-    read_before = [k for k in eachindex(args) if length(args) != length(x.args) || !_is_plain_name(x.args[k])]
-    before = view(args, read_before)
-    kwargs = _forward_call_kwargs(x, resolved_head, before; info)
+    resolved_head, (args, kwargs) = _forward_called(resolved_head; info) do
+        args = collect(Any, _forward_call_args(x, resolved_head; info))
+        # Julia reads a plain name among the arguments after the keywords, and the rest before them.
+        # In an inlined body a variable stands as its value.
+        read_before = [k for k in eachindex(args) if length(args) != length(x.args) || !_is_plain_name(x.args[k])]
+        args, _forward_call_kwargs(x, resolved_head, view(args, read_before); info)
+    end
     resolved = _own_callees(x, CanonicalExpr(resolved_head, args...; kwargs...); info)
     s = _expr_stack(info)
     first_own = own === nothing && _hof_spec_of(builtin_head) === nothing ? _called_own(sym) : nothing
@@ -1034,6 +1083,12 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
         subst[k] = _current_variable(v; info)
     end
     names = merge!(Dict{Symbol,Any}(rename), subst)
+    # A closure in the body of a closure reads the same variable, so it gets its name.
+    for (k, v) in get(meta, :captures, ())
+        (k in locals || k in get(meta, :given, ()) || !any(s -> _in_closure(k, s), stmts)) && continue
+        key = _variable_key(v; info)
+        key === nothing || key !== k && any(s -> key in _syntax_names(s), stmts) || (names[k] = key)
+    end
     haskey(meta, :captures) || _definition_names!(names, stmts, reader, default; info)
     kept, made, assigned = _kept_arguments!(names, stmts, rename, arg_set; info)
     # How much was noted before the assignment of each statement.
@@ -1238,24 +1293,24 @@ _with_inline_module(body, info::AbstractDict, mod::Module) = begin
     end
 end
 _do_retrace_inline_body(rewritten; info, noted=Int[], returned=false) = begin
-    pending, changes = _get_inline_pending(info), _trace_field(info, :changes, ())
+    pending, called = _get_inline_pending(info), Ref(0)
     stmts = map(canonical, rewritten)
     _with_stmt_frame(info, stmts) do frame
         for i in firstindex(stmts):lastindex(stmts)-1
             _at_stmt!(frame, i)
-            result = _forward_statement!(stmts[i]; info)
-            push!(noted, length(changes))
-            _note_statement!(stmts[i]; info)
+            result = _forward_noting!(() -> _forward_statement!(stmts[i]; info), stmts[i]; info, called)
+            push!(noted, called[])
             # A name for a function (`h = z -> z + 1`) is no statement, and neither is a value.
             pending === nothing || _is_inert_block_stmt(result) || push!(pending, _trace_scratch_wrap(result; info))
         end
         _at_stmt!(frame, lastindex(stmts))
-        # What the caller returns is the value of the last statement, so that can be such a call too.
-        final = _decide_calls(stmts[end]; info)
-        last_call = returned ? final : _trace_field(info, :returned_call)
-        result = _with_trace_state(() -> _forward_statement!(final; info), info, :returned_call, last_call)
-        push!(noted, length(changes))
-        _note_statement!(stmts[end]; info)
+        result = _forward_noting!(stmts[end]; info, called) do
+            # What the caller returns is the value of the last statement, so that can be such a call too.
+            final = _decide_calls(stmts[end]; info)
+            last_call = returned ? final : _trace_field(info, :returned_call)
+            _with_trace_state(() -> _forward_statement!(final; info), info, :returned_call, last_call)
+        end
+        push!(noted, called[])
         result
     end
 end
@@ -1641,9 +1696,9 @@ _forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
         for (i, arg) in enumerate(x.args)
             _at_stmt!(frame, i)
             scope = _parameter_scope(info)
-            resolved = scope !== nothing && scope.body === x ?
-                _forward_indexed_statement(scope, i) : _forward_statement!(arg; info)
-            _note_statement!(arg; info)
+            resolved = _forward_noting!(arg; info) do
+                scope !== nothing && scope.body === x ? _forward_indexed_statement(scope, i) : _forward_statement!(arg; info)
+            end
             # A partly missing series a scan of this statement consumed is,
             # from the next model-body statement on, its completed series.
             root_body && _bind_completed_series!(info)
@@ -9643,7 +9698,7 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # Forward each arg once (splat-expanding, exactly like `:call` arg
     # handling) and reuse the forwarded values below — re-tracing the raw
     # args in the rebuilt call would double-trace side-effecting args.
-    fwd = collect(Any, _forward_in_order(x.args[2]; info))
+    f, fwd = _forward_called(() -> collect(Any, _forward_in_order(x.args[2]; info)), _dotted_callee(f; info); info)
     # All-scalar broadcast is exactly the undotted call — re-trace as one, so
     # inline UDFs, module shadowing, and every other call-lane rule applies.
     any(_broadcast_call_iterated, fwd) ||
@@ -9671,6 +9726,11 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # and infers the output container from its return type.
     _lower_broadcast_call(Val(kind), f, fwd; info)
 end
+# Julia computes the function of a dotted call, as in `mk(s).(x)`, once and before the arguments.
+_dotted_callee(f; info) = f
+_dotted_callee(f::Symbol; info) = f in keys(info) && _holds_given(info[f]) ? _forward_head(f, info) : f
+_dotted_callee(f::CanonicalExpr; info) = forward!(f; info)
+_dotted_callee(f::CanonicalExprV{:->}; info) = f
 _takes_entries(f, fwd; info) = begin
     # A matrix goes through the loop as a vector of its entries (`_lower_broadcast_call`).
     entries(a) = _broadcast_call_iterated(a) && _broadcast_call_kind(type(a)) === :matrix ? forward!(CanonicalExpr(builtin.to_vector, a); info) : a

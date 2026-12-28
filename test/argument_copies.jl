@@ -78,6 +78,11 @@ too (todo 1n39cpj).
         @inline ac_ring_a(v, z) = begin ac_ring_b(v, z) end
         @inline ac_ring_b(v, z::int) = begin ac_ring_a(v, 1.0 * z) end
         @inline ac_ring_b(v, z::real) = begin v * z end
+        # Closures that hold a value they were given.
+        @inline ac_times(z) = begin v -> begin v * z end end
+        @inline ac_times_later(z) = begin a -> begin (b -> begin a * b * z end) end end
+        @inline ac_times_via(z) = begin g = ac_times(z); g end
+        @inline ac_both(f, g) = begin e = g(5.0); f(1.0) + 10.0 * e end
         # Only the method with two arguments writes.
         @inline ac_one_or_two(r) = begin 3.0 * sum(r) end
         @inline ac_one_or_two(v, z) = begin v[1] = z; sum(v) end
@@ -234,6 +239,29 @@ too (todo 1n39cpj).
         forward_put = (571.0, :(begin w = x; e = ac_forward_put(w, 5); x[1] + 10.0 * (w[1] + 2.0) + 100.0 * e end)),
         ring = (2.0, :(begin w = x; ac_two(w, ac_ring_a(w, 2)) end)),
         computed_row = (18.0, :(ac_one_or_two(ac_row_of(x * x')))),
+        # What a closure was given stays as it was, whatever the statements after it change.
+        given_number = (32.0, :(begin s = 2.0; h = ac_times(s); s = 3.0; h(x[1]) + 10.0 * s end)),
+        given_sum = (3.0, :(begin s = 2.0; h = ac_times(s + 1.0); s = 5.0; h(x[1]) end)),
+        given_vector = (6.0, :(begin w = 2.0 * x; h = ac_times(w); w = 3.0 * x; sum(h(1.0)) end)),
+        given_entry = (2.0, :(begin w = 2.0 * x; h = ac_times(w[1]); w[1] = 30.0; h(1.0) end)),
+        given_entry_put = (2.0, :(begin w = 2.0 * x; h = ac_times(w[1]); e = ac_put(w, 30.0); h(1.0) end)),
+        given_index = (2.0, :(begin w = 2.0 * x; i = 1; h = ac_times(w[i]); i = 2; h(1.0) end)),
+        given_curried = (12.0, :(begin s = 2.0; h = ac_times_later(s)(3.0); s = 5.0; h(x[2]) end)),
+        given_via = (2.0, :(begin s = 2.0; h = ac_times_via(s); s = 3.0; h(1.0) end)),
+        given_loop = (72.0, :(begin s = 2.0; h = ac_times(s); for i in 1:2; s = s + 2.5; end; h(1.0) + 10.0 * s end)),
+        given_in_loop = (5.0, :(begin s = 1.0; e = 0.0; for i in 1:2; h = ac_times(s); s = s + 1.0; e = e + h(x[i]); end; e end)),
+        given_branch = (22.0, :(begin s = 2.0; h = ac_times(s); if x[1] > 5.0; s = 3.0; end; h(1.0) + 10.0 * s end)),
+        given_itself = (8.0, :(begin s = 2.0; h = ac_times(s); s = h(s); s = h(s); s end)),
+        given_twice = (32.0, :(begin s = 2.0; h = ac_times(s); s = 3.0; g = ac_times(s); s = 4.0; h(1.0) + 10.0 * g(1.0) end)),
+        given_around = (25.0, :(begin s = 2.0; h = ac_times(s); o = v -> begin h(v) + s end; s = 3.0; o(1.0) + 10.0 * h(1.0) end)),
+        given_by_closure = (52.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; e = p(5.0); h(1.0) + 10.0 * s end)),
+        given_called = (10.0, :(begin s = 2.0; p = z -> begin s = z; z end; ac_times(s)(p(5.0)) end)),
+        given_dotted = (30.0, :(begin s = 2.0; p = z -> begin s = z; z end; sum(ac_times(s).(x .* p(5.0))) end)),
+        given_as_argument = (52.0, :(begin s = 2.0; p = z -> begin s = z; z end; ac_both(ac_times(s), p) end)),
+        # A closure that is written in place reads the variable itself, also through another one.
+        read_later = (3.0, :(begin s = 2.0; h = v -> begin v * s end; s = 3.0; h(1.0) end)),
+        read_later_inside = (9.0, :(begin s = 2.0; o = a -> begin (b -> begin a * b * s end) end; h = o(3.0); s = 3.0; h(1.0) end)),
+        read_and_given = (23.0, :(begin s = 2.0; o = a -> begin (b -> begin 10.0 * a * b + s end) end; h = o(s); s = 3.0; h(1.0) end)),
         # A row that is given back as it is, beside a matrix.
         row_itself = (50.0, :(begin M = x * x'; r = x'; e = ac_pick((m, s) -> begin s end, M, r); 10.0 * r[1] end)),
         # The second argument is computed from the first, before the function writes.
@@ -280,6 +308,27 @@ end
         @test f(A.SVector(A.X...)) ≈ want
         @test stan ≈ want
     end
+end
+
+@testitem "slic: a closure's value gets a copy in Stan code only where it changes afterwards" tags=[:slic, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    code(name, body) = begin
+        Core.eval(A, :(@deffun $name(x::vector[k])::real = begin $body end))
+        Base.invokelatest(A.StanBlocks.stan_code, Core.eval(A, :(@slic (; y=1.0) begin x::vector[2] ~ normal(0.0, 1.0); y ~ normal($name(x), 1.0) end)))
+    end
+    copies(name, body) = occursin("source__il", code(name, body))
+    @test copies(:ac_copy_later, :(begin s = 2.0; h = ac_times(s); s = 3.0; h(x[1]) end))
+    # Nothing calls `h` after the change, or nothing changes.
+    @test !copies(:ac_copy_called, :(begin s = 2.0; h = ac_times(s); e = h(x[1]); s = 3.0; e + s end))
+    @test !copies(:ac_copy_itself, :(begin s = 2.0; h = ac_times(s); s = h(s); s end))
+    @test !copies(:ac_copy_round, :(begin e = 0.0; for i in 1:k; h = ac_times(x[i]); e = e + h(2.0); end; e end))
+    # A write into an array reaches the closure, as in Julia.
+    @test !copies(:ac_copy_shared, :(begin w = 1.0 * x; h = ac_keeper(w); w[1] = 7.0; h(1.0)[1] end))
+    # Stan code has one `w`, and Julia the old and the new one.
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both,
+        :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; w[1] = 5.0 * i; e = e + h(1.0)[1]; w = 2.0 * x; end; e end))
+    @test_throws "changes an argument that stands for `w`" code(:ac_copy_maybe,
+        :(begin w = 1.0 * x; h = ac_writer(w); if x[1] > 5.0; w = 3.0 * x; end; e = h(x); w[1] + e end))
 end
 
 @testitem "@juliacompat: a loop over an argument's entries leaves them alone" tags=[:slic, :juliacompat, :regression] setup=[ArgumentCopies] begin

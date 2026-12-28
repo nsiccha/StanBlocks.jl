@@ -155,6 +155,7 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
     # A variable that the function assigns only after the closure (`_with_later_values`).
     later = Symbol[n for n in _outer_names(body, bound) if n isa Symbol && !(n in keys(info))]
     captures = _closure_scope_captures(body, bound; info)
+    variables = Set{Symbol}(keys(captures))
     body = _capture_spliced!(captures, body, bound)
 
     id = _next_closure_id(info)
@@ -168,6 +169,8 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
         source     = source,
         id         = id,
         later      = later,
+        # The captures that are values, not variables (`_given_captures`).
+        given      = Symbol[n for n in keys(captures) if !(n in variables)],
         # Snapshot the model's module so the lifted-closure `fundef` path
         # (phase 2-deeper, used when a closure flows directly to a Stan
         # builtin like `ode_rk45`) can resolve user-module names while
@@ -176,6 +179,35 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
     )
     _closure_stan_expr(record)
 end
+# `mk(z) = v -> v * z` gives a closure that holds the value which `mk` got. In Stan code it stands
+# for what the caller wrote, `s` or `x[1]`, which another statement can change before the closure is
+# called (`_forward_noting!`). A closure written in place, `v -> v * s`, reads the variable itself.
+# A captured closure can hold such a value as well.
+_given_captures(f::StanExpr2{<:types.closure}) = begin
+    cl = type(f).info.value
+    given = get(cl, :given, ())
+    [(n, v) for (n, v) in pairs(cl.captures) if n in given || v isa StanExpr2{<:types.closure}]
+end
+_reads_changed(f::StanExpr2{<:types.closure}, changes) = any(((_, v),) -> _reads_changed(v, changes), _given_captures(f))
+_held_before(f::StanExpr2{<:types.closure}, changes; info) = _held_captures(f, changes, Dict{String,Any}(); info)
+# Closures that hold the same array still do so afterwards (`held`).
+_held_captures(v, changes, held; info) = get!(() -> _held_before(v, changes; info), held, _template_key(v))
+_held_captures(f::StanExpr2{<:types.closure}, changes, held; info) = begin
+    _reads_changed(f, changes) || return f
+    cl = type(f).info.value
+    captures = copy(cl.captures)
+    for (n, v) in _given_captures(f)
+        captures[n] = _held_captures(v, changes, held; info)
+    end
+    _closure_stan_expr(merge(cl, (; captures)))
+end
+_forward_called(trace, f::StanExpr2{<:types.closure}; info) = begin
+    called = Any[f]
+    traced = _trace_after!(trace, (_, value, changes) -> _held_before(value, changes; info), called; info)
+    only(called), traced
+end
+_holds_given(f) = false
+_holds_given(f::StanExpr2{<:types.closure}) = !isempty(get(type(f).info.value, :given, ())) || any(((_, v),) -> _holds_given(v), _given_captures(f))
 # The closure's qual must reflect its captures' quals — at any HOF
 # call site, `stan_expr(::CanonicalExpr)` computes its qual via
 # `maximum(qual, x.args)`, which decides which Stan block the call
@@ -495,6 +527,8 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:Union{types.func,types.closure}}
         "bound to a name is a SLIC-side compile-time alias, not a Stan variable. Bind it to a new name."
     )
     info[name] = rhs
+    context = _trace_context(info)
+    context === nothing || isempty(context.stmt_frames) || !_holds_given(rhs) || (context.closures[name] = last(context.stmt_frames))
     nothing
 end
 _is_inert_block_stmt(::Nothing) = true
