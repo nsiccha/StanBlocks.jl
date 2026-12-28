@@ -28,7 +28,8 @@ breaking digit).
   - A function of a package under such a name counts as yours after `using ThePackage`. The model
     stops with a message if two packages export the name, as Julia does.
   - The same holds for functions that only StanBlocks has, such as `truncated_normal_lpdf`.
-  - In the Stan program, your function has a name of its own where Stan doesn't allow it.
+  - In the Stan program, your function gets a name of its own, such as `square__2`, where the name
+    is taken.
 - **An array in a plate gets the right number of entries in each round, or the model stops with a
   message.** After `n = more(ns[i], u[i])` with an `@inline` function that changes its count, as in
   `n = k; if x < 2.0; n += 1; end`, `@plate for j in 1:n; g[j] = …; end` gave `g` the first count, and

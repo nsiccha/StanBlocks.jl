@@ -53,8 +53,8 @@ call that reached the other one would change the density.
         o ~ normal(sum(u[1]) + sum(v), 1)
     end
     solved_code = squash(stan_code(solved))
-    @test occursin("vectorcensored(", solved_code) && occursin("ode_rk45(censored,", solved_code)
-    @test occursin("vectortruncated(", solved_code) && occursin("solve_newton(truncated,", solved_code)
+    @test occursin("vectorcensored__2(", solved_code) && occursin("ode_rk45(censored__2,", solved_code)
+    @test occursin("vectortruncated__2(", solved_code) && occursin("solve_newton(truncated__2,", solved_code)
     @test stanc_compiles(solved)
 
     # In the same module, a call that names a family is still the combinator's.

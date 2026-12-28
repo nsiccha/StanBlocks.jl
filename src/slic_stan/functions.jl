@@ -7837,8 +7837,10 @@ function _emission_names(functions)
         # `print` has no definition here.
         word = any(Iterators.flatten(values(group))) do f
             name = Symbol(func_name(f))
-            # Nor does one's own function that has the name of one of Stan's.
+            # Nor does one's own function that has the name of one of Stan's. One that only
+            # StanBlocks has, such as `density`, can be a variable's too: `density = density(x)`.
             f in defined && string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS ||
+                _is_builtin_name(name) && f !== getproperty(builtin, name) && !occursin(_STAN_SUFFIX, string(name)) ||
                 # `+` is `add` in the name of a helper, and no function of one's own.
                 name in _STAN_FUNCTION_NAMES && (_is_builtin_name(name) || nameof(f) === name) &&
                     !(isdefined(builtin, name) && f === getproperty(builtin, name)) && !_keeps_stan_name(f)
