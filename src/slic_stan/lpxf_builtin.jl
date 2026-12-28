@@ -164,7 +164,12 @@ _own_callees(x, resolved; info) = begin
         name = x.args[i]
         if name isa Symbol && bv === _own_deffun(name, get_module(info)) || name isa GlobalRef && bv === _called_own(name)
             _defines(bv, called, passed.inline; info) && continue
-            args[i] = forward!(getproperty(builtin, name isa Symbol ? name : name.name); info)
+            known = name isa Symbol ? name : name.name
+            bv = getproperty(builtin, known)
+            token = forward!(bv; info)
+            known in _STAN_FUNCTION_NAMES || _defines(token, called, passed.inline; info) ||
+                _neither_fits_error(known, bv, CanonicalExpr(args[i], called...); info)
+            args[i] = token
             changed = true
             continue
         end
