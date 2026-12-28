@@ -4,6 +4,13 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.148
+
+- A ragged plate can now size a generated response using `length(shifted)`
+  when `shifted = xs[i] .+ b` and `b` is a parameter. Each group uses the
+  length of its input `xs[i]`. A length that depends on the value of `b`
+  still raises an error.
+
 ## v0.2.147
 
 - `stan_descriptor` now evaluates `size(x)` as Stan does, including after
