@@ -10,9 +10,11 @@ breaking digit).
   `mk(z) = v -> v * z`, the statements `h = mk(s); s = 3.0; h(x)` used the new `s` in Stan code,
   without a message, while Julia uses the one that `mk` got. **Check functions that make closures
   this way and change the value afterwards: their result changes.** The same went for `mk(w[1])`
-  before a write into `w`, and for `mk(s)(p(5.0))`, where the closure `p` assigns `s`. This only
-  concerns `@deffun` functions, since a model can't assign a variable twice. A closure that is
-  written in place, `h = v -> v * s`, reads the new `s`, as in Julia.
+  before a write into `w`, and for `mk(s)(p(5.0))`, where the closure `p` assigns `s`. This concerns
+  `@deffun` functions, also `@inline` ones that a model calls. A model's own statements can't do
+  it, since a model can't assign a variable twice. A closure that is written in place,
+  `h = v -> v * s`, reads the new `s`, as in Julia, and one that was given an array `w` sees what is
+  written into `w` later, also through `to_vector(w)`, `w'`, `c ? w : v` or a tuple.
 - If one loop or branch both writes into an array that such a closure holds and gives its name a new
   array, a message says to give the new one another name.
 

@@ -188,7 +188,31 @@ _given_captures(f::StanExpr2{<:types.closure}) = begin
     given = get(cl, :given, ())
     [(n, v) for (n, v) in pairs(cl.captures) if n in given || v isa StanExpr2{<:types.closure}]
 end
-_reads_changed(f::StanExpr2{<:types.closure}, changes) = any(((_, v),) -> _reads_changed(v, changes), _given_captures(f))
+_reads_changed(f::StanExpr2{<:types.closure}, changes) = any(((_, v),) -> _given_changed(v, changes), _given_captures(f))
+# In Julia, `to_vector(w)`, `w'` and `c ? w : v` stand for the array `w` itself, so a closure that was
+# given one of them sees what is written into `w` afterwards. Only a new array counts for it.
+_given_changed(v, changes) = _reads_changed(v, changes)
+_given_changed(v::StanExpr{<:CanonicalExpr}, changes) = begin
+    # How many indices lead to each of these arrays, and what is read as a value.
+    shared, read = Dict{Symbol,Int}(), Set{Symbol}()
+    _shared_arrays!(shared, read, v)
+    filter!(((n, _),) -> !(n in read), shared)
+    inside(c) = c.index !== nothing && length(c.index) > get(shared, c.name, typemax(Int))
+    _reads_changed(v, isempty(shared) ? changes : filter(!inside, changes))
+end
+_shared_arrays!(shared, read, x) = nothing
+_shared_arrays!(shared, read, x::Symbol) = push!(read, x)
+_shared_arrays!(shared, read, x::StanExpr) = begin
+    entry = shared === nothing ? nothing : _array_entry(x)
+    entry === nothing && return _shared_arrays!(shared, read, expr(x))
+    name = _written_variable(x)
+    shared[name] = min(length(entry), get(shared, name, typemax(Int)))
+    foreach(i -> _shared_arrays!(nothing, read, i), entry)
+end
+_shared_arrays!(shared, read, x::CanonicalExpr) = begin
+    stands = x isa TernaryExpr ? (2, 3) : head(x) in (builtin.to_vector, builtin.to_row_vector, adjoint, transpose) ? (1,) : ()
+    foreach(((i, a),) -> _shared_arrays!(i in stands ? shared : nothing, read, a), enumerate(x.args))
+end
 _held_before(f::StanExpr2{<:types.closure}, changes; info) = _held_captures(f, changes, Dict{String,Any}(); info)
 # Closures that hold the same array still do so afterwards (`held`).
 _held_captures(v, changes, held; info) = get!(() -> _held_before(v, changes; info), held, _template_key(v))
@@ -197,7 +221,7 @@ _held_captures(f::StanExpr2{<:types.closure}, changes, held; info) = begin
     cl = type(f).info.value
     captures = copy(cl.captures)
     for (n, v) in _given_captures(f)
-        captures[n] = _held_captures(v, changes, held; info)
+        _given_changed(v, changes) && (captures[n] = _held_captures(v, changes, held; info))
     end
     _closure_stan_expr(merge(cl, (; captures)))
 end
@@ -527,8 +551,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:Union{types.func,types.closure}}
         "bound to a name is a SLIC-side compile-time alias, not a Stan variable. Bind it to a new name."
     )
     info[name] = rhs
-    context = _trace_context(info)
-    context === nothing || isempty(context.stmt_frames) || !_holds_given(rhs) || (context.closures[name] = last(context.stmt_frames))
+    _holds_given(rhs) && _note_closure!(name; info)
     nothing
 end
 _is_inert_block_stmt(::Nothing) = true
