@@ -20,9 +20,11 @@ breaking digit).
   function gave back, `p(to_vector(w))` where the closure `p` writes into `w`, a writing method that
   is added after its caller, `a[1][2]` of an array `a::vector[2, 2, k]`, and a comprehension that
   writes into the vector it goes through.
-  One form is new: in `two(w, f(g(w)))`, where `two` writes into its first argument and `f` and `g` are
-  passed functions that give back their argument itself, the second argument is now a copy. In Stan
-  code it is `w`, which `two` has changed.
+  Three of these differences are new. In `two(w, f(g(w)))`, where `two` writes into its first argument
+  and `f` and `g` are passed functions that give back their argument itself, the second argument is now
+  a copy. In Stan code it is `w`, which `two` has changed. The other two are new for static arrays only:
+  `a[1][2]` for an `SVector` or `MVector`, and for an `SVector` a comprehension over `enumerate(w)` that
+  writes into `w`.
 - `w = [x[1], x[2]]` and a matrix row, `N[1]` or `a[1][2]`, can go to a function that writes into
   them, also with static arrays. The write was lost, or stopped with an `ArgumentError`.
 - In the Julia method of a function with a variable number of arguments and a keyword, such as
