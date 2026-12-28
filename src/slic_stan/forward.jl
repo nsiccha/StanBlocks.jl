@@ -235,21 +235,23 @@ _reads_value(x::CanonicalExpr, name) = !_is_size_call(x) &&
 _is_size_call(x) = head(x) isa Function && nameof(head(x)) in _SIZE_CALLS
 const _SIZE_CALLS = (:length, :size, :num_elements, :rows, :cols, :dims, :eachindex, :axes, :_array_entries)
 # The index of the entry `a[i]` that is the array's own, `()` for an array itself, and `nothing`
-# for a value. The field `p.a` of a named tuple is such an entry too, and so is `p[1]`.
-_array_entry(x) = nothing
-_array_entry(x::StanExpr) = expr(x) isa Symbol ? () : _array_entry(expr(x))
-_array_entry(x::CanonicalExpr{typeof(getfield)}) = _field_entry(x)
+# for a value. The field `p.a` of a named tuple is such an entry too, and so is `p[1]`. In
+# `a[1][2]` of an array of arrays, `a[1]` is only the way to an entry (not `whole`).
+_array_entry(x, whole=true) = nothing
+_array_entry(x::StanExpr, whole=true) = expr(x) isa Symbol ? () : _array_entry(expr(x), whole)
+_array_entry(x::CanonicalExpr{typeof(getfield)}, whole=true) = _field_entry(x)
 _field_entry(x) = (around = _array_entry(x.args[1]); around === nothing ? nothing : (around..., _field_step(x)))
 _field_step(x) = (T = type(x.args[1]); k = expr(x.args[2]); center_type(T) <: types.ntup ? QuoteNode(keys(T.info.arg_types)[k]) : k)
 _is_field(x) = false
 _is_field(x::CanonicalExpr{typeof(getfield)}) = true
 _is_field(x::CanonicalExpr{typeof(getindex)}) = (T = type(x.args[1]); length(x.args) == 2 && stan_ndim(T) == 0 &&
     center_type(T) <: types.tup && !(center_type(T) <: types.usertype) && expr(x.args[2]) isa Integer)
-_array_entry(x::CanonicalExpr{typeof(getindex)}) = begin
+_array_entry(x::CanonicalExpr{typeof(getindex)}, whole=true) = begin
     _is_field(x) && return _field_entry(x)
-    l_ndim(type(x.args[1])) == length(x.args) - 1 && center_type(type(x.args[1])) <: types.any_vector &&
+    left = l_ndim(type(x.args[1])) - (length(x.args) - 1)
+    (whole ? left == 0 : left >= 0) && center_type(type(x.args[1])) <: types.any_vector &&
         all(i -> center_type(type(i)) <: types.int && stan_ndim(type(i)) == 0, x.args[2:end]) || return nothing
-    around = _array_entry(x.args[1])
+    around = _array_entry(x.args[1], false)
     around === nothing ? nothing : (around..., x.args[2:end]...)
 end
 # Two entries are others for certain where their indices tell: `1` and `2`, or `i` and `i - 1`
@@ -612,6 +614,7 @@ forward!(x::CanonicalExpr; info) = begin
     _push_expr!(info, x)
     sym = head(x)
     builtin_head = _forward_head(sym, info)
+    _check_computed_callee(sym, builtin_head)
     own = _own_combinator(x, builtin_head; info)
     resolved_head = own === nothing ? builtin_head : forward!(own; info)
     _nullary_constant_call(x, resolved_head) &&

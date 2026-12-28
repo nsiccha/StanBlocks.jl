@@ -806,6 +806,8 @@ elseif x.head === :if && length(x.args) == 3 &&
     CanonicalExpr(:ternary, canonical.(x.args)...)
 else
     x.head === :call && _check_probability_bar(x)
+    x.head === :call && Meta.isexpr(x.args[1], :block) &&
+        error("A block of several statements is called here. Give the function in it a name first, and call that.")
     CanonicalExpr(x.head, canonical.(x.args)...)
 end
 # `m = if c; a; else b end` binds the value of the branch that runs. Stan has no
@@ -1027,6 +1029,17 @@ _uncallable_callee_error(x, v, mod) = string(
     "`", x, "` is a ", type(v), " value here and cannot be called. A call head names a ",
     "function, a distribution family or a sub-model, and no function `", x, "` exists ",
     "(builtin, ", mod, " or Main).")
+# The same for a value that is computed where it is called, such as `(a + b)(v)`. Its Stan code would
+# be `(v)`, without the value.
+_check_computed_callee(x, callee) = nothing
+_check_computed_callee(::Union{Symbol,GlobalRef}, callee::StanExpr) = nothing
+_check_computed_callee(x, callee::StanExpr) = begin
+    T = center_type(callee)
+    chosen = T <: types.func && !hasproperty(type(callee).info, :value)
+    chosen || T === types.anything || _uncallable_value(callee) || return nothing
+    error("`", expr(callee), "` is called here, but it is ", chosen ? "one of several functions, and Stan has no variables that hold one. Call each of them, as in `c ? f(v) : g(v)`." :
+        string(T === types.anything ? "not known to be a function" : string("a ", type(callee), " value"), ". Call a function by its name, or a closure `v -> …`."))
+end
 _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = begin
     # A value binding skipped in callee position, named if nothing callable is found.
     uncallable = nothing

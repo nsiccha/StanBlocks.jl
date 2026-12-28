@@ -4,6 +4,38 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.151
+
+- **`(f ∘ g)(v)` calls both functions in Stan code.** `(sin ∘ exp)(v)` became `v` there, without a
+  message, while Julia gave `sin(exp(v))`. The same went for a composition that has a name, as
+  `h = sin ∘ exp`. **Check models that call a composition: their density changes.** ReactiveKernels
+  can translate such functions now. A composition with a name takes as many arguments as its calls
+  have, and one that is passed on takes one. Otherwise write a closure, `(a, b) -> f(g(a, b))`.
+  Calling any other computed value, such as `(2.0 * x)(v)`, now stops with a message, and so does
+  calling a function that `c ? f : g` chooses: write `c ? f(v) : g(v)`. `(begin f end)(v)` calls `f`.
+- **More functions that write into an argument give Stan's value in their Julia method.** These
+  forms still differed in 0.2.150, without a message:
+  - `two(w, f(g(w)))`, where `f` and `g` are passed functions that give back their argument itself,
+  - a comprehension that writes into the vector it goes through, also with `enumerate`,
+  - `p(to_vector(w))`, where the closure `p` writes into `w`,
+  - a closure made by another function, as `p = make(w)`, that writes into `w` or gives it back,
+    also after several calls, `make(w)(1.0)(2.0)`, or through a function that calls it, `ap(p, 1.0)`,
+  - an `@inline` function that gets a method in a later `@deffun` block than its caller, if that
+    method writes into its argument or gives it back.
+
+  The entry for 0.2.150 also named `x = keep(x)`. That form gave Stan's value there already.
+- `a[1][2]` of an array `a::vector[2, 2, k]`, given to a function that writes into it, is changed
+  in Stan code too, as `a[1, 2]` was. Stan code wrote into a copy there.
+- Two forms can't give Stan's value in Julia, and now say so. A matrix row that one function gives
+  back and another one writes into stops with an `ArgumentError`. If an ordinary function gets a
+  method that writes into its argument after it had only methods that don't, a warning says to
+  define that method first.
+- A closure as a default, as in `f(v, g = q -> square(q))`, calls the same `square` in Julia as in
+  Stan code. The Julia method called your own `square` if you defined it after `f`, and
+  failed if you had none.
+- A closure that writes into its argument and is called where it is written no longer stops the
+  definition with a syntax error.
+
 ## v0.2.150
 
 - **The Julia method of a `@deffun` function no longer changes its caller's vector** where it copies
