@@ -42,7 +42,30 @@ too (todo 1n39cpj).
         # Its closure calls a function of an earlier block.
         @inline ac_maker(z) = begin v -> begin ac_put(v, z) end end
         ac_reader(t) = begin v -> begin ac_same(t) * sum(v) end end
+        # A default, a field and a variable from outside are given back too.
+        @inline ac_default(v, u = v) = begin u end
+        @inline ac_field(q) = begin q.a end
+        @inline ac_captured(v) = begin p = u -> begin v end; p(1.0) end
+        # Only the method with two arguments gives one back.
+        @inline ac_methods(v) = begin to_vector(v) end
+        @inline ac_methods(v, z) = begin v end
+        ac_plain(v::vector[n])::vector[n] = begin v end
+        @inline ac_curried(a) = begin d -> begin v -> begin v[1] = a * d; a end end end
+        # What `f` gives back, only its type tells.
+        @inline ac_beside(f, w) = begin ac_two(w, f(w)) end
     end
+    # These call functions that are defined after them.
+    @deffun @juliacompat begin
+        @inline ac_early(v, z) = begin ac_early_put(v, z) end
+        @inline ac_early_bang(m) = begin ac_early_store!(m[1], 50.0) end
+        @inline ac_early_beside(w) = begin ac_two(w, ac_early_plain(w)) end
+    end
+    @deffun @juliacompat begin
+        @inline ac_early_put(v, z) = begin v[1] = z; sum(v) end
+        ac_early_store!(v, z) = begin ac_put(v, z) end
+        ac_early_plain(v::vector[n])::vector[n] = begin v end
+    end
+    @deffun @juliacompat @inline ac_early_maker(z) = begin v -> begin ac_early(v, z) end end
     # A second method in a later block leaves the first as it is.
     @deffun @juliacompat @inline ac_later(v, z) = begin v[1] = z; z end
     @deffun @juliacompat @inline ac_later(v, z, u) = begin u[1] = z; z end
@@ -110,6 +133,23 @@ too (todo 1n39cpj).
         same_entry = (171.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_put(ac_first(a), 7.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
         same_beside = (5.0, :(begin w = x; ac_two(w, ac_same(w)) end)),
         value_beside = (1.0, :(begin w = x; ac_two(w, ac_vec(w)) end)),
+        same_index = (171.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_put(ac_same(a)[1], 7.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        same_field = (71.0, :(begin w = x; q = (; a = w, z = 1.0); e = ac_put(ac_same(q).a, 7.0); x[1] + 10.0 * q.a[1] end)),
+        same_field_inside = (71.0, :(begin w = x; q = (; a = w, z = 1.0); e = ac_put(ac_field(q), 7.0); x[1] + 10.0 * q.a[1] end)),
+        same_comprehension = (771.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 7.0) for v in ac_same(a)]); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        same_default = (71.0, :(begin w = x; e = ac_put(ac_default(w), 7.0); x[1] + 10.0 * w[1] end)),
+        same_captured = (71.0, :(begin w = x; e = ac_put(ac_captured(w), 7.0); x[1] + 10.0 * w[1] end)),
+        # What an unknown function gives back beside the array that is written.
+        unknown_same = (5.0, :(begin w = x; ac_beside(ac_same, w) end)),
+        unknown_same_closure = (5.0, :(begin w = x; ac_beside(v -> begin v end, w) end)),
+        unknown_value = (1.0, :(begin w = x; ac_beside(ac_plain, w) end)),
+        unknown_value_closure = (1.0, :(begin w = x; ac_beside(v -> begin to_vector(v) end, w) end)),
+        unknown_method = (1.0, :(begin w = x; ac_beside(ac_methods, w) end)),
+        method_value = (1.0, :(begin w = x; ac_two(w, ac_methods(w)) end)),
+        later_put = (501.0, :(begin w = x; p = ac_early_maker(50.0); e = p(w); x[1] + 10.0 * w[1] end)),
+        later_bang = (53.0, :(begin N = x * x'; e = ac_early_bang(N); N[1, 1] + e end)),
+        later_value = (1.0, :(begin w = x; ac_early_beside(w) end)),
+        row_curried_writes = (100.0, :(begin N = x * x'; e = ac_curried(50.0)(1.0)(N[1]); N[1, 1] + e end)),
         # The second argument is computed from the first, before the function writes.
         transposed = (4.0, :(begin N = x * x'; N[1, 2] = 6.0; ac_even(N, N') end)),
         converted = (1.0, :(begin w = x; ac_two(w, to_vector(w)) end)),
