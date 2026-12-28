@@ -207,6 +207,9 @@ end
         ac_total_held(f, a) = begin g = f; s = 0.0; for i in eachindex(a); w = a[i]; s += g(w, 0.0); end; s end
         ac_scaled(t) = begin v -> begin t * sum(v) end end
         ac_total_made(t, a) = begin g = ac_scaled(t); s = 0.0; for i in eachindex(a); w = a[i]; s += g(w); end; s end
+        # Closures that give something back or write, and call one another.
+        ac_total_entry(a, j) = begin f = v -> begin v[j] end; g = v -> begin f(v) end; s = 0.0; for i in eachindex(a); s += g(a[i]); end; s end
+        ac_total_writes(x, t) = begin w = 1.0 * x; f = v -> begin v[1] = t; t end; g = v -> begin f(v) end; s = 0.0; for i in 1:1000; s += g(w); end; s end
         ac_total_earlier(t, a) = begin g = ac_reader(t); s = 0.0; for i in eachindex(a); w = a[i]; s += g(w); end; s end
         ac_steps(f, u0::vector[n])::vector[n] = begin g = f; u = u0; for i in 1:2; u = u + g(u); end; u end
         ac_fresh(x::vector[n])::real = begin x = 2.0 * x; x[1] = 0.0; sum(x) end
@@ -223,6 +226,8 @@ end
     @test allocated(A.ac_total_held, A.ac_put, entries) > 50 * 200 * 8
     @test allocated(A.ac_total_made, 0.5, entries) < 1000
     @test allocated(A.ac_total_earlier, 0.5, entries) < 1000
+    @test allocated(A.ac_total_entry, entries, 2) < 1000
+    @test allocated(A.ac_total_writes, rand(3), 0.5) < 1000
     # `2.0 * x` is new, so nothing else can hold it.
     @test allocated(A.ac_fresh, rand(10_000)) < 1.5 * 10_000 * 8
     # A copy would be an `MVector`, which this function doesn't take.

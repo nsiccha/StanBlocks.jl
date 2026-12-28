@@ -842,7 +842,7 @@ _julia_named_writer(f) = false
 @generated _julia_named_writer(::F) where {F<:Function} = isdefined(F, :instance) && endswith(string(nameof(F.instance)), "!")
 # Where a function hands its argument to one that is defined later, that one tells.
 _julia_writes_through(f, ::Val) = false
-_julia_asks_later(f) = any(m -> Base.unwrap_unionall(m.sig).parameters[2] === typeof(f), methods(_julia_writes_through))
+_julia_asks_later(f) = any(m -> Base.unwrap_unionall(m.sig).parameters[2] === typeof(f), methods(_julia_writes_through, Tuple{typeof(f),Val}))
 _julia_any_writes(::Tuple{}) = false
 _julia_any_writes(deciders::Tuple) = _julia_writes(first(deciders)...) || _julia_any_writes(Base.tail(deciders))
 # Whether it writes there itself. Otherwise it only hands the argument on to a function that does,
@@ -873,7 +873,10 @@ struct _JuliaWriter{P,D,G,F} <: Function
     f::F
 end
 _JuliaWriter{P,D,G}(f::F) where {P,D,G,F} = _JuliaWriter{P,D,G,F}(f)
-(w::_JuliaWriter)(args::Vararg{Any,N}; options...) where {N} = w.f(args...; options...)
+# A method with `options...` would be compiled apart where one such closure calls another, and
+# then allocates in each call.
+(w::_JuliaWriter)(args::Vararg{Any,N}) where {N} = w.f(args...)
+Core.kwcall(options::NamedTuple, w::_JuliaWriter, args::Vararg{Any,N}) where {N} = Core.kwcall(options, w.f, args...)
 @generated _julia_writes(::_JuliaWriter{P}, ::Val{at}) where {P,at} = at === 0 ? !isempty(P) : 0 in P || at in P
 @generated _julia_writes_itself(::_JuliaWriter{P,D}, ::Val{at}) where {P,D,at} = at === 0 ? !isempty(D) : 0 in D || at in D
 @generated _julia_gives_back(::_JuliaWriter{P,D,G}, ::Val{at}, ::Val{n}) where {P,D,G,at,n} =
@@ -931,7 +934,7 @@ function _register_julia_gives!(f, places, later, mod)
         any_number = place === 0 || isnothing(counts) || last(counts) === typemax(Int)
         for at in (place === 0 ? Val : Val{place}, Val{0}), n in (any_number ? (Val,) : (Val{nothing}, (Val{n} for n in counts[1]:counts[2])...))
             sig = Tuple{typeof(_julia_gives_back),typeof(f),at,n}
-            any(m -> m.sig == sig, methods(_julia_gives_back)) ||
+            any(m -> m.sig == sig, methods(_julia_gives_back, Tuple{typeof(f),at,n})) ||
                 slic_eval(mod, :($(GlobalRef(@__MODULE__, :_julia_gives_back))(::$(typeof(f)), ::$at, ::$n) = $value))
         end
     end
