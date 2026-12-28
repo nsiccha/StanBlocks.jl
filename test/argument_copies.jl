@@ -53,6 +53,13 @@ too (todo 1n39cpj).
         @inline ac_curried(a) = begin d -> begin v -> begin v[1] = a * d; a end end end
         # What `f` gives back, only its type tells.
         @inline ac_beside(f, w) = begin ac_two(w, f(w)) end
+        # Here two functions must both give it back.
+        @inline ac_beside_both(f, g, w) = begin ac_two(w, f(g(w))) end
+        @inline ac_same_maker(z) = begin v -> begin v end end
+        @inline ac_vec_maker(z) = begin v -> begin to_vector(v) end end
+        @inline ac_calling(f) = begin v -> begin f(v) end end
+        @inline ac_call(f, v) = begin f(v) end
+        @inline ac_last(v, z) = begin v[2] = z; z end
     end
     # These call functions that are defined after them.
     @deffun @juliacompat begin
@@ -125,6 +132,9 @@ too (todo 1n39cpj).
         row_maker = (53.0, :(begin N = x * x'; p = ac_maker(50.0); e = p(N[1]); N[1, 1] + e end)),
         row_curried = (53.0, :(begin N = x * x'; h = a -> begin d -> begin v -> begin ac_put(v, a * d) end end end; e = h(50.0)(1.0)(N[1]); N[1, 1] + e end)),
         row_closure = (100.0, :(begin N = x * x'; p = (v, z) -> begin v[1] = z; z end; e = p(N[1], 50.0); N[1, 1] + e end)),
+        # `a[1][2]` is the entry `a[1, 2]`, also for a function that passes it on.
+        entry_in_steps = (171.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_outer(a[1][2], 7.0); x[1] + 10.0 * a[1, 2][1] + 100.0 * a[2, 1][1] end)),
+        entry_at_once = (171.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_outer(a[1, 2], 7.0); x[1] + 10.0 * a[1, 2][1] + 100.0 * a[2, 1][1] end)),
         # A call that gives back its argument stands for it.
         same_bang = (20.0, :(begin w = x; ac_double!(ac_fill!(w, 3.0)); sum(w) + 10.0 * x[1] end)),
         same_inline = (71.0, :(begin w = x; e = ac_put(ac_same(w), 7.0); x[1] + 10.0 * w[1] end)),
@@ -145,6 +155,15 @@ too (todo 1n39cpj).
         unknown_value = (1.0, :(begin w = x; ac_beside(ac_plain, w) end)),
         unknown_value_closure = (1.0, :(begin w = x; ac_beside(v -> begin to_vector(v) end, w) end)),
         unknown_method = (1.0, :(begin w = x; ac_beside(ac_methods, w) end)),
+        both_same = (5.0, :(begin w = x; ac_beside_both(ac_same, ac_same, w) end)),
+        both_first_value = (1.0, :(begin w = x; ac_beside_both(ac_vec, ac_same, w) end)),
+        both_second_value = (1.0, :(begin w = x; ac_beside_both(ac_same, ac_vec, w) end)),
+        both_made = (5.0, :(begin w = x; ac_two(w, ac_same_maker(1.0)(ac_same_maker(2.0)(w))) end)),
+        both_made_value = (1.0, :(begin w = x; ac_two(w, ac_same_maker(1.0)(ac_vec_maker(2.0)(w))) end)),
+        calling_same = (5.0, :(begin w = x; ac_two(w, ac_calling(ac_same)(w)) end)),
+        calling_value = (1.0, :(begin w = x; ac_two(w, ac_calling(ac_vec)(w)) end)),
+        call_made = (5.0, :(begin w = x; ac_two(w, ac_call(ac_same_maker(1.0), w)) end)),
+        call_made_value = (1.0, :(begin w = x; ac_two(w, ac_call(ac_vec_maker(1.0), w)) end)),
         method_value = (1.0, :(begin w = x; ac_two(w, ac_methods(w)) end)),
         later_put = (501.0, :(begin w = x; p = ac_early_maker(50.0); e = p(w); x[1] + 10.0 * w[1] end)),
         later_bang = (53.0, :(begin N = x * x'; e = ac_early_bang(N); N[1, 1] + e end)),
@@ -155,6 +174,14 @@ too (todo 1n39cpj).
         converted = (1.0, :(begin w = x; ac_two(w, to_vector(w)) end)),
         chosen = (1.0, :(begin w = x; ac_two(w, x[1] > 0.0 ? w : x) end)),
         comprehension_part = (141.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 5.0) for v in a[1:2]]); a[1][1] + 10.0 * e end)),
+        # In a comprehension, `u` stands for `w[i]` and is read after the write, as `w[i]` is.
+        comprehension_number = (301.0, :(begin w = x; e = sum([ac_last(w, 5.0 * i) * u for (i, u) in enumerate(w)]); x[1] + 10.0 * (e - 75.0) end)),
+        comprehension_index = (301.0, :(begin w = x; e = sum([ac_last(w, 5.0 * i) * w[i] for i in 1:2]); x[1] + 10.0 * (e - 75.0) end)),
+        comprehension_before = (551.0, :(begin w = x; e = sum([u * ac_last(w, 5.0 * i) for (i, u) in enumerate(w)]); x[1] + 10.0 * e end)),
+        comprehension_single = (127.0, :(begin w = x; sum([ac_last(w, 5.0 + u) * u for u in w]) + 0.0 * x[1] end)),
+        comprehension_given = (301.0, :(begin w = x; e = sum([ac_last(w, 5.0 * i) * u for (i, u) in enumerate(ac_same(w))]); x[1] + 10.0 * (e - 75.0) end)),
+        comprehension_value = (251.0, :(begin w = x; e = sum([ac_last(w, 5.0 * i) * u for (i, u) in enumerate(ac_vec(w))]); x[1] + 10.0 * e end)),
+        comprehension_closure = (301.0, :(begin w = x; p = z -> begin w[2] = z; z end; e = sum([p(5.0 * i) * u for (i, u) in enumerate(w)]); x[1] + 10.0 * (e - 75.0) end)),
         passed = (751.0, :(ac_apply(ac_put, x))), passed_reads = (811.0, :(ac_apply(ac_reads, x))),
         given = (751.0, :(begin w = x; e = ac_give(ac_put, w); x[1] + 10.0 * w[1] + 100.0 * e end)),
         given_closure = (551.0, :(begin w = x; e = ac_give((v, z) -> begin v[1] = z; z end, w); x[1] + 10.0 * w[1] + 100.0 * e end)),

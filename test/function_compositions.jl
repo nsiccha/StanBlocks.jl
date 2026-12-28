@@ -1,0 +1,63 @@
+"""
+In Stan code, `(sin ∘ exp)(v)` was `(v)`, without a message: a call of a value that is computed where
+it is called lost that value (todo 1wk7s57).
+"""
+@testmodule FunctionCompositions begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun, instantiate, stan_model
+    import BridgeStan
+    const X = [0.3, -0.4]
+    @deffun begin
+        @juliacompat @inline fc_scaled(z) = begin v -> begin v * z end end
+        @juliacompat fc_minus(a::real, b::real)::real = begin a - 2.0 * b end
+    end
+    const CASES = (
+        called = (x -> sin(exp(x[1])), :((sin ∘ exp)(x[1]))),
+        three = (x -> sin(exp(cos(x[1]))), :((sin ∘ exp ∘ cos)(x[1]))),
+        grouped = (x -> sin(exp(cos(x[1]))), :((sin ∘ (exp ∘ cos))(x[1]))),
+        # The last function takes all arguments.
+        two_arguments = (x -> exp(x[1] - 2.0 * x[2]), :((exp ∘ fc_minus)(x[1], x[2]))),
+        assigned = (x -> sin(exp(x[1])) + sin(exp(x[2])), :(begin h = sin ∘ exp; h(x[1]) + h(x[2]) end)),
+        mapped = (x -> sum(sin.(exp.(x))), :(sum(jmap(sin ∘ exp, x)))),
+        dotted = (x -> sum(sin.(exp.(x))), :(sum((sin ∘ exp).(x)))),
+        in_comprehension = (x -> sum(sin.(exp.(x))), :(sum([(sin ∘ exp)(v) for v in x]))),
+        closures = (x -> 3.0 * exp(2.0 * x[1]), :(begin p = v -> 3.0 * v; (p ∘ exp ∘ (v -> 2.0 * v))(x[1]) end)),
+        made = (x -> 3.0 * exp(x[1]), :((fc_scaled(3.0) ∘ exp)(x[1]))),
+    )
+    for (name, (_, call)) in pairs(CASES)
+        Core.eval(@__MODULE__, :(@deffun @juliacompat $(Symbol(:fc_call_, name))(x::vector[k])::real = begin $call end))
+    end
+    stan_values() = begin
+        model = Core.eval(@__MODULE__, :(@slic (; K=2, obs=0.2) begin
+            x::vector[K] ~ normal(0.0, 1.0)
+            obs ~ normal((sin ∘ exp)(x[1]), 1.0)
+            $([:($(Symbol(:v_, i)) = $(Symbol(:fc_call_, name))(x)) for (i, name) in enumerate(keys(CASES))]...)
+        end))
+        p = Base.invokelatest(() -> instantiate(stan_model(model)))
+        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
+        [only(draw[names .== "v_$i"]) for i in eachindex(collect(keys(CASES)))]
+    end
+end
+
+@testitem "a composition `f ∘ g` calls both functions in Stan code" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[FunctionCompositions] begin
+    F = FunctionCompositions
+    @testset "$name" for (name, (want, _), stan) in zip(keys(F.CASES), F.CASES, F.stan_values())
+        @test getproperty(F, Symbol(:fc_call_, name))(F.X) ≈ want(F.X)
+        @test stan ≈ want(F.X)
+    end
+end
+
+@testitem "a computed value that is called is refused" tags=[:slic, :regression] begin
+    import StanBlocks.stan: @deffun, @slic, stan_code
+    code(call) = begin
+        M = Module(gensym(:Refused))
+        Core.eval(M, :(using StanBlocks; import StanBlocks.stan: @deffun))
+        Core.eval(M, :(@deffun f(x::vector[k])::real = begin $call end))
+        string(Base.invokelatest(stan_code, Core.eval(M, :(@slic (; K=2, obs=0.2) begin x::vector[K] ~ normal(0.0, 1.0); obs ~ normal(f(x), 1.0) end))))
+    end
+    @test_throws "but it is a real value" code(:((x[1] + x[2])(x[1])))
+    @test_throws "but it is a vector" code(:(sum((to_vector(x))(x))))
+    @test_throws "one of several functions" code(:((x[1] > 0.0 ? sin : exp)(x[1])))
+    @test occursin("sin(x[1]) : exp(x[1])", code(:(x[1] > 0.0 ? sin(x[1]) : exp(x[1]))))
+end

@@ -804,10 +804,21 @@ elseif x.head === :if && length(x.args) == 3 &&
     # (mis)handled as block-bodied control flow — which crashed in `show`
     # while formatting the "tracetype not defined" rejection.
     CanonicalExpr(:ternary, canonical.(x.args)...)
+elseif x.head === :call && _is_composition(x.args[1])
+    # `(f ∘ g)(v)` is `f(g(v))`.
+    canonical(_composed_call(_composed(x.args[1]), x.args[2:end]))
+elseif _is_composition(x)
+    # Anywhere else `f ∘ g` is a function of its own, `v -> f(g(v))`.
+    canonical(Expr(:->, :composed_arg, _composed_call(_composed(x), (:composed_arg,))))
 else
     x.head === :call && _check_probability_bar(x)
     CanonicalExpr(x.head, canonical.(x.args)...)
 end
+_is_composition(x) = Meta.isexpr(x, :call) && length(x.args) >= 3 && _syntax_name(x.args[1]) === :∘
+# The functions `f`, `g` and `h` of `f ∘ g ∘ h`, and their call.
+_composed(x) = _is_composition(x) ? mapreduce(_composed, vcat, x.args[2:end]) : Any[x]
+_composed_call(functions, args) =
+    foldr((f, inner) -> Expr(:call, f, inner), functions[1:end-1]; init=Expr(:call, functions[end], args...))
 # `m = if c; a; else b end` binds the value of the branch that runs. Stan has no
 # `if` expression, so the assignment moves into the tail of every branch,
 # `if c; m = a; else m = b end`, the way `ensure_xreturn` (functions.jl) moves a
@@ -1027,6 +1038,17 @@ _uncallable_callee_error(x, v, mod) = string(
     "`", x, "` is a ", type(v), " value here and cannot be called. A call head names a ",
     "function, a distribution family or a sub-model, and no function `", x, "` exists ",
     "(builtin, ", mod, " or Main).")
+# The same for a value that is computed where it is called, such as `(a + b)(v)`. Its Stan code would
+# be `(v)`, without the value.
+_check_computed_callee(x, callee) = nothing
+_check_computed_callee(::Union{Symbol,GlobalRef}, callee::StanExpr) = nothing
+_check_computed_callee(x, callee::StanExpr) = begin
+    T = center_type(callee)
+    chosen = T <: types.func && !hasproperty(type(callee).info, :value)
+    chosen || T === types.anything || _uncallable_value(callee) || return nothing
+    error("`", expr(callee), "` is called here, but it is ", chosen ? "one of several functions, and Stan has no variables that hold one. Call each of them, as in `c ? f(v) : g(v)`." :
+        string(T === types.anything ? "not known to be a function" : string("a ", type(callee), " value"), ". Call a function by its name, or a closure `v -> …`."))
+end
 _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = begin
     # A value binding skipped in callee position, named if nothing callable is found.
     uncallable = nothing

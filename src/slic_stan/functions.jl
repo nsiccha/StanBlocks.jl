@@ -862,9 +862,12 @@ _julia_writes_itself(::AbstractArray{<:Union{Number,AbstractArray}}, ::Val) = fa
 # Whether a function that is called with `n` arguments (`nothing` where that isn't known) gives back
 # the one at a place itself, as `idf(v) = v` does (`_gives_back`).
 _julia_gives_back(f, ::Val, ::Val) = _julia_named_writer(f) && !_julia_noted(f)
+# In `f(g(w))` both must. `ways` has such a tuple of functions for each way to give it back.
+_julia_all_give_back(::Tuple{}) = true
+_julia_all_give_back(needs::Tuple) = _julia_gives_back(first(needs)...) && _julia_all_give_back(Base.tail(needs))
 _julia_any_gives_back(::Tuple{}) = false
-_julia_any_gives_back(deciders::Tuple) = _julia_gives_back(first(deciders)...) || _julia_any_gives_back(Base.tail(deciders))
-_julia_gives_back(fs::Union{Tuple,NamedTuple}, at::Val, n::Val) = _julia_any_gives_back(map(f -> (f, at, n), values(fs)))
+_julia_any_gives_back(ways::Tuple) = _julia_all_give_back(first(ways)) || _julia_any_gives_back(Base.tail(ways))
+_julia_gives_back(fs::Union{Tuple,NamedTuple}, at::Val, n::Val) = _julia_any_gives_back(map(f -> ((f, at, n),), values(fs)))
 _julia_gives_back(fs::AbstractArray, at::Val, n::Val) = any(f -> _julia_gives_back(f, at, n), fs)
 _julia_gives_back(::AbstractArray{<:Union{Number,AbstractArray}}, ::Val, ::Val) = false
 # A closure that writes into the arguments at the places `P`, and at the places `D` itself. `G` has
@@ -881,6 +884,12 @@ Core.kwcall(options::NamedTuple, w::_JuliaWriter, args::Vararg{Any,N}) where {N}
 @generated _julia_writes_itself(::_JuliaWriter{P,D}, ::Val{at}) where {P,D,at} = at === 0 ? !isempty(D) : 0 in D || at in D
 @generated _julia_gives_back(::_JuliaWriter{P,D,G}, ::Val{at}, ::Val{n}) where {P,D,G,at,n} =
     any(((place, least, most),) -> (at === 0 || place === 0 || place === at) && (isnothing(n) || least <= n <= most), G)
+# `given` has the places that it gives back if other functions do, each with these (`_julia_any_gives_back`).
+_julia_writer(f, places::Val, more::Val, itself::Val, gives::Val, deciders, given::Tuple) =
+    _julia_writer(f, places, more, itself, _julia_giving(gives, given...), deciders)
+_julia_giving(gives::Val) = gives
+_julia_giving(gives::Val{G}, (place, needs)::Tuple{Val{P},Tuple}, given::Vararg{Any,N}) where {G,P,N} =
+    _julia_giving(_julia_all_give_back(needs) ? Val{(G..., P)}() : gives, given...)
 _julia_writer(f, ::Val{P}, ::Val{Q}, ::Val{D}, ::Val{G}, deciders) where {P,Q,D,G} =
     _julia_any_writes(deciders) ? _JuliaWriter{(P..., Q...),D,G}(f) : P === () && G === () ? f : _JuliaWriter{P,D,G}(f)
 # What `_written_places` finds for a function `f!` or an `@inline` one, each kept by a method, and
@@ -925,12 +934,13 @@ function _register_julia_places!(noted_by, f, places, mod)
             slic_eval(mod, :($(GlobalRef(@__MODULE__, nameof(noted_by)))(::$(typeof(f)), ::$at) = nothing))
     end
 end
-# `later` has a place, the number of arguments and what decides, where that is a function that is
-# defined later.
+# `later` has a place, the number of arguments and the functions that must give it back too, where
+# these are defined later.
 function _register_julia_gives!(f, places, later, mod)
     _register_julia_places!(_given_place, f, places, mod)
-    always = [(place, counts, true) for (place, by, at, _, counts) in places if isnothing(by) && isnothing(at)]
-    for (place, counts, value) in Iterators.flatten((always, ((p, c, :($_julia_any_gives_back($d))) for (p, c, d) in later)))
+    always = [(place, counts, true) for (place, needs, counts) in places if needs === ()]
+    ways(p, c) = Expr(:tuple, (needs for (q, d, needs) in later if q == p && d == c)...)
+    for (place, counts, value) in Iterators.flatten((always, ((p, c, :($_julia_any_gives_back($(ways(p, c))))) for (p, c, _) in later)))
         any_number = place === 0 || isnothing(counts) || last(counts) === typemax(Int)
         for at in (place === 0 ? Val : Val{place}, Val{0}), n in (any_number ? (Val,) : (Val{nothing}, (Val{n} for n in counts[1]:counts[2])...))
             sig = Tuple{typeof(_julia_gives_back),typeof(f),at,n}
@@ -1646,8 +1656,14 @@ _julia_rounds(x, I...) = ((x, i, I) for i in eachindex(x))
 _julia_rounds(x::_JuliaEntryArray, I...) = ((x, i, I) for i in axes(x, 1))
 _julia_round((x, i, I), now) = _julia_loop_entry(x, i)
 _julia_round((_, i, _)::Tuple{Any,Any,Tuple{}}, now) = _julia_loop_entry(now, i)
+# What a call gave back has no variable to read it from.
+_julia_round((x, i, _)::Tuple{Any,Any,Tuple{}}, ::Nothing) = _julia_loop_entry(x, i)
 _julia_round((_, i, I)::Tuple{Union{StaticArrays.SArray,LinearAlgebra.AdjOrTrans{<:Any,<:StaticArrays.SArray}},Any,Tuple{Integer,Vararg{Integer}}},
     now::AbstractArray{<:AbstractArray}) = _julia_loop_entry(now[I...], i)
+# In a comprehension, a number `u` from `for u in w` stands for `w[i]` in Stan code, so it is read
+# where it is used. An entry that is an array is the array's own already.
+_julia_live(u, round, now) = u
+_julia_live(u::Number, round, now) = _julia_round(round, now)
 # A static entry has no memory of its own, which the loop could go on through.
 const _LOOP_MIXED = "a loop goes through the entry `a[i]` of an array of vectors, and its body both stores " *
     "a new vector in an entry and writes into one, and both can be `a[i]`. Give the loop a variable of its own: `v = a[i]`, then `for m in v`"
@@ -3573,9 +3589,11 @@ begin
     _entry_steps(x) = Any[]
     _entry_steps(x::Expr) = x.head === :ref ? Any[_entry_steps(x.args[1])..., x.args[2:end]...] :
         x.head === :. ? Any[_entry_steps(x.args[1])..., x.args[2] isa Symbol ? QuoteNode(x.args[2]) : x.args[2]] : Any[]
-    # What a loop's body changes, also through the local `functions` that it names.
-    _loop_changes(body, functions) = begin
+    # What a loop's body changes, also through the local `functions` that it names. `more(body, params)`
+    # gives other names that a body writes.
+    _loop_changes(body, functions, more=(_, _) -> ()) = begin
         acc, left = _changed_names!(_no_changes(), body), collect(Any, functions)
+        union!(acc.written, more(body, ()))
         reads = _syntax_names(body)
         while true
             i = findfirst(f -> f[1] in reads, left)
@@ -3583,6 +3601,7 @@ begin
             _, params, inner = popat!(left, i)
             own = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
             made = _changed_names!(_no_changes(), inner)
+            union!(made.written, more(inner, params))
             foreach(k -> union!(acc[k], setdiff(made[k], own)), (:assigned, :written))
             append!(acc.stores, filter(s -> !(s[1] in own), made.stores))
             union!(reads, _syntax_names(inner))
@@ -5495,8 +5514,10 @@ begin
         stored(base, write) = rebinds(base) ? :($base = $write) : :($stan._deffun_julia_in_place($base, $write))
         # A local a closure reads holds a mutable copy of a static value, and so does one that is
         # handed to a function that writes into it.
-        decides(deciders) = Expr(:tuple, (Expr(:tuple, by in locals ? by : _deffun_julia_if_defined(_plain_spelling(by)),
-            :($Val{$(QuoteNode(at))}())) for (by, at) in deciders)...)
+        decider(by) = by in locals ? by : _deffun_julia_if_defined(_plain_spelling(by))
+        decides(deciders) = Expr(:tuple, (Expr(:tuple, decider(by), :($Val{$(QuoteNode(at))}())) for (by, at) in deciders)...)
+        # The functions that must all give something back (`_gives_back`).
+        asks(needs) = Expr(:tuple, (:(($(decider(by)), $Val{$(QuoteNode(at))}(), $Val{$n}())) for (by, at, n) in needs)...)
         mutable_rhs(name, rhs) = begin
             handed = isnothing(static) ? false : name in static.captured || get(static.handed, name, false)
             handed === false ? rhs : handed === true ? :($stan._deffun_julia_mutable($rhs)) :
@@ -5585,10 +5606,8 @@ begin
         elseif x.head === :__deffun_julia_beside__
             # `_deffun_julia_beside`. The value comes first, as it can bind a name of the `givers`.
             value, own, written, givers, writers = x.args[1:5]
-            asked = Expr(:tuple, (:(($(by in locals ? by : _deffun_julia_if_defined(_plain_spelling(by))), $Val{$(QuoteNode(at))}(), $Val{$n}()))
-                for (by, at, n) in givers)...)
             return :($stan._deffun_julia_own_beside($stan.$own, $(recur(value)), $(written === true ? true : decides(written)),
-                $asked, $(decides(writers)), $(map(_deffun_julia_if_defined, x.args[6:end])...)))
+                $(Expr(:tuple, map(asks, givers)...)), $(decides(writers)), $(map(_deffun_julia_if_defined, x.args[6:end])...)))
         elseif x.head === :__deffun_julia_entries__
             return :($stan._julia_loop_entries($(recur(only(x.args)))))
         elseif x.head === :__deffun_julia_rounds__
@@ -5597,6 +5616,8 @@ begin
             return :($stan._julia_unmixed($(recur(only(x.args)))))
         elseif x.head === :__deffun_julia_round__
             return :($stan._julia_round($(x.args[1]), $(recur(x.args[2]))))
+        elseif x.head === :__deffun_julia_live__
+            return :($stan._julia_live($(x.args[1]), $(x.args[2]), $(recur(x.args[3]))))
         elseif x.head === :__deffun_julia_own_entry__
             array, value, deciders = x.args[1:3]
             others = map(_deffun_julia_if_defined, x.args[4:end])
@@ -5604,12 +5625,13 @@ begin
                 :($stan._deffun_julia_own_entry_if_writes($array, $(decides(deciders)), $(recur(value)), $(others...)))
         elseif x.head === :__deffun_julia_writer__
             # A closure, with what it gives back and the places it writes into (`_JuliaWriter`).
-            gives, places = x.args[2], x.args[3:end]
+            gives, given, places = x.args[2], x.args[3], x.args[4:end]
             always = Tuple(unique(place for (place, by, _) in places if !(by isa Symbol)))
             depends = [(place, by, at) for (place, by, at) in places if by isa Symbol && !(place in always)]
             itself = Tuple(unique(place for (place, _, at) in places if at === :itself))
             return :($stan._julia_writer($(recur(x.args[1])), $Val{$(QuoteNode(always))}(), $Val{$(QuoteNode(Tuple(unique(first.(depends)))))}(),
-                $Val{$(QuoteNode(itself))}(), $Val{$(QuoteNode(gives))}(), $(decides([(by, at) for (_, by, at) in depends]))))
+                $Val{$(QuoteNode(itself))}(), $Val{$(QuoteNode(gives))}(), $(decides([(by, at) for (_, by, at) in depends])),
+                $((isempty(given) ? () : (Expr(:tuple, (:(($Val{$(QuoteNode(at))}(), $(asks(needs)))) for (at, needs) in given)...),))...)))
         elseif x.head === :__deffun_julia_place__
             place, deciders = x.args[1], x.args[2:end]
             _deffun_julia_static_slice(place, static) || return recur(place)
@@ -5872,9 +5894,8 @@ begin
             Set{Any}(by in own || by in bound ? (place, nothing, nothing) : (place, by, at) for (place, by, at) in places) : places
         outside(all) = Dict{Symbol,Set{Any}}(name => seen(places) for (name, places) in all if !(name in own || name in bound))
         hidden(n) = n in own || n in bound
-        given_back(places) = any(((place, by, _...),) -> place isa Tuple && hidden(only(place)) || hidden(by), places) ?
-            Set{Any}((place isa Tuple && hidden(only(place)) ? (:_,) : place, (hidden(by) ? (nothing, :unknown, nothing) : (by, at, n))..., counts)
-                for (place, by, at, n, counts) in places) : places
+        given_back(places) = Set{Any}((place isa Tuple && hidden(only(place)) ? (:_,) : place,
+            _each_need(d -> hidden(d[1]) ? nothing : (d,), needs), counts) for (place, needs, counts) in places)
         gives = Dict{Symbol,Set{Any}}(name => given_back(places) for (name, places) in scope.gives if !hidden(name))
         inner = (; known=outside(scope.known), made=outside(scope.made), gives,
             values=setdiff(union(scope.values, own), bound), bound=union(setdiff(scope.bound, own), bound), here=bound, scope.def_mod)
@@ -6008,10 +6029,15 @@ begin
         through = [at => Expr(:tuple, (Expr(:tuple, _deffun_julia_if_defined(_plain_spelling(by)), :($Val{$(QuoteNode(to))}()))
             for (place, by, to) in places if place === at && later(by))...) for at in unique(place for (place, by, _) in places if later(by))]
         # A name means nothing in another module, so what a later function decides, this one's type tells.
-        gives = sort!(filter!(p -> !(p[1] isa Tuple), collect(Any, _given_back(params, body, peers.writes, inner))); by=repr)
-        gives_later = [:(($(QuoteNode(place)), $counts, $(QuoteNode(:((($(_deffun_julia_if_defined(_plain_spelling(by))), $(Val(to)), $(Val(n))),))))))
-            for (place, by, to, n, counts) in gives if by isa Symbol]
-        gives = unique!(Any[by isa Symbol ? (place, :later, nothing, nothing, counts) : (place, by, to, n, counts) for (place, by, to, n, counts) in gives])
+        named((by, _...)) = by isa Symbol
+        # Nor can one's own argument and a later function decide together (`f(later(v))`).
+        gives = Any[(place, isnothing(needs) || allequal(map(named, needs)) ? needs : nothing, counts)
+            for (place, needs, counts) in _given_back(params, body, peers.writes, inner) if !(place isa Tuple)]
+        sort!(gives; by=repr)
+        by_later(needs) = !isnothing(needs) && any(named, needs)
+        gives_later = [:(($(QuoteNode(place)), $counts, $(QuoteNode(Expr(:tuple, (:(($(_deffun_julia_if_defined(_plain_spelling(by))), $(Val(to)), $(Val(n))))
+            for (by, to, n) in needs)...))))) for (place, needs, counts) in gives if by_later(needs)]
+        gives = unique!(Any[(place, by_later(needs) ? ((:later, nothing, nothing),) : needs, counts) for (place, needs, counts) in gives])
         mod = isnothing(def_mod) ? :(@__MODULE__) : def_mod
         quote
             $stan._register_julia_writes!($f, $(QuoteNode(Tuple(p for p in places if !(p[2] isa Symbol)))), $(QuoteNode(Tuple(through))), $mod)
@@ -6139,19 +6165,19 @@ begin
     # Which arguments a call of `f` gives back itself, as `idf(v) = v` does with its first. In Stan
     # code such a call of an `@inline` function, a function `f!` or a closure stands for the argument,
     # so `put(idf(w), z)` writes `w`. What another function gives is a value. The set has
-    # `(place, by, at, n, counts)`: the place as above, or `(name,)` for a variable from outside, and
-    # `counts` the least and the greatest number of arguments of the method, or `nothing`. Where `by`
-    # is `nothing`, it always does, or `at` is `:unknown`. Otherwise it does so if the function
-    # `by` gives back its argument at `at`, called with `n` ones (`_julia_gives_back`).
-    _gives_by_type(name) = Set{Any}(((0, name, nothing, nothing, nothing),))
+    # `(place, needs, counts)`: the place as above, or `(name,)` for a variable from outside, and
+    # `counts` the least and the greatest number of arguments of the method, or `nothing`. It does so if
+    # each `(by, at, n)` of `needs` holds: the function `by` gives back its argument at `at`, called
+    # with `n` ones (`_julia_gives_back`). With none it always does, and `nothing` is unknown.
+    _gives_by_type(name) = Set{Any}(((0, ((name, nothing, nothing),), nothing),))
     _gives_back(f, scope) = begin
         closure = _given_closure(f)
         isnothing(closure) || return _given_back(closure[2], closure[3], scope)
-        unknown = Set{Any}(((0, nothing, :unknown, nothing, nothing),))
+        unknown = Set{Any}(((0, nothing, nothing),))
         noted(g, name, otherwise) = begin
             places = _noted_places(g, _given_place)
             isnothing(places) ? otherwise :
-                Set{Any}((place, by === :later ? name : by, at, n, counts) for (place, by, at, n, counts) in places)
+                Set{Any}((place, _each_need(((by, at, n),) -> ((by === :later ? name : by, at, n),), needs), counts) for (place, needs, counts) in places)
         end
         # `(g = mk(z))(w)` (`_named_callees`).
         Meta.isexpr(f, :(=), 2) && f.args[1] isa Symbol && return _gives_by_type(f.args[1])
@@ -6164,12 +6190,16 @@ begin
         f isa Symbol || return unknown
         haskey(scope.gives, f) && return scope.gives[f]
         (f in scope.values || f in scope.bound) && return _gives_by_type(f)
-        named = endswith(string(f), "!") ? Set{Any}(((0, nothing, nothing, nothing, nothing),)) : Set{Any}()
+        named = endswith(string(f), "!") ? Set{Any}(((0, (), nothing),)) : Set{Any}()
         (Base.isoperator(f) || isnothing(scope.def_mod) || !_deffun_julia_generic_call(f, scope.def_mod)) && return named
         # One that is defined later.
         _module_binds(scope.def_mod, f) || return _gives_by_type(f)
         noted(_module_global(scope.def_mod, f), f, named)
     end
+    # What `with` makes of each one, which is `nothing` where it isn't known, or all that it needs.
+    _each_need(with, ::Nothing) = nothing
+    _each_need(with, needs::Tuple) = foldl(_both_needs, map(with, needs); init=())
+    _both_needs(a, b) = isnothing(a) || isnothing(b) ? nothing : Tuple(unique((a..., b...)))
     _given_back(params, body, scope, inner=_inner_scope(params, body, scope)) = begin
         place_of, given = _parameter_places(params), Set{Any}()
         names = collect(Symbol, keys(place_of))
@@ -6180,17 +6210,17 @@ begin
             if Meta.isexpr(p, (:kw, :(=)), 2) && length(_deffun_julia_parameter_names(p)) == 1)
         least = count(p -> !Meta.isexpr(p, (:kw, :(=), :...)), positional)
         most = any(p -> Meta.isexpr(p, :...), positional) ? typemax(Int) : length(positional)
-        add(x, least, most) = for (b, by, at, n) in _standing_for(x, inner)
+        add(x, least, most) = for (b, needs) in _standing_for(x, inner)
             root = _deffun_julia_owner(b)
             # A variable of the function itself is a value.
             root isa Symbol && !(root in assigned) && (haskey(place_of, root) || !(root in inner.here)) || continue
-            if by isa Symbol
+            needs = _each_need(needs) do (by, at, n)
                 k = get(place_of, by, nothing)
-                by, at, n = k === 0 || by in inner.here ? (nothing, :unknown, nothing) : isnothing(k) ? (by, at, n) : ((k,), at, n)
+                k === 0 || by in inner.here ? nothing : ((isnothing(k) ? by : (k,), at, n),)
             end
             i, value = get(optional, root, (0, nothing))
             i === 0 || least >= i || add(value, least, min(most, i - 1))
-            most >= i && push!(given, (get(place_of, root, (root,)), by, at, n, (max(least, i), most)))
+            most >= i && push!(given, (get(place_of, root, (root,)), needs, (max(least, i), most)))
         end
         # One that is chosen, as in `z > 0.0 ? v : u`, is a value in Stan code.
         foreach(x -> add(x, least, most), _returned!(Any[_last_value(body)], body))
@@ -6205,52 +6235,57 @@ begin
         out
     end
     # The variables, entries and fields that an expression stands for in Stan code, as
-    # `(place, by, at, n)` with what decides (`_gives_back`): a name, `a[1]` and `q.a` for themselves, a
+    # `(place, needs)` with what decides (`_gives_back`): a name, `a[1]` and `q.a` for themselves, a
     # call for what it gives back, and anything else, such as `a[1:2]`, for none.
-    _standing_for(x, scope) = x isa Symbol ? Any[(x, nothing, nothing, nothing)] : Any[]
+    _standing_for(x, scope) = x isa Symbol ? Any[(x, ())] : Any[]
     _standing_for(x::Expr, scope) = begin
         if x.head === :ref ? !any(i -> _deffun_julia_range(i) || i === :(:), x.args[2:end]) : Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode
-            return Any[(Expr(x.head, b, x.args[2:end]...), by...) for (b, by...) in _standing_for(x.args[1], scope)]
+            return Any[(Expr(x.head, b, x.args[2:end]...), needs) for (b, needs) in _standing_for(x.args[1], scope)]
         end
         x.head === :call || return Any[]
-        unknown, out = (nothing, :unknown, nothing), Any[]
-        both(a, b) = a === (nothing, nothing, nothing) || a == b ? b : b === (nothing, nothing, nothing) ? a : unknown
-        for (place, a, decides) in _given_by_call(x, scope)
-            place isa Tuple ? push!(out, (a, decides...)) :
-                foreach(((b, by...),) -> push!(out, (b, both(decides, by)...)), _standing_for(a, scope))
+        out = Any[]
+        for (place, a, needs) in _given_by_call(x, scope)
+            place isa Tuple ? push!(out, (a, needs)) :
+                foreach(((b, more),) -> push!(out, (b, _both_needs(needs, more))), _standing_for(a, scope))
         end
         unique!(out)
     end
-    _always_stands(stands) = any(((_, by, at, _),) -> isnothing(by) && isnothing(at), stands)
-    # The arguments that a call gives back, as `(place, argument, (by, at, n))`.
+    _always_stands(stands) = any(((_, needs),) -> needs === (), stands)
+    # The arguments that a call gives back, as `(place, argument, needs)`.
     _given_by_call(x, scope) = begin
         given, out = _given_arguments(x), Any[]
         n = any(a -> Meta.isexpr(a, :...), x.args[2:end]) ? nothing : count(a -> !Meta.isexpr(a, (:parameters, :kw)), x.args[2:end])
         fits(counts, n) = isnothing(counts) || isnothing(n) || counts[1] <= n <= counts[2]
-        for (place, by, at, m, counts) in _gives_back(x.args[1], scope)
+        # What the argument at `p` needs, one for each way. A function that is handed on decides itself.
+        ways(p, (by, at, m)) = begin
+            by isa Tuple || return Any[((by, something(at, Some(p)), isnothing(at) ? n : m),)]
+            functions = filter(g -> g[1] === by[1], given)
+            length(functions) == 1 || return Any[nothing]
+            Any[_each_need(((g, t, l),) -> g isa Tuple ? nothing : ((g, something(t, Some(at)), isnothing(t) ? m : l),), needs)
+                for (i, needs, inside) in _gives_back(functions[1][2], scope) if !(i isa Tuple) && (i === 0 || at === 0 || i === at) && fits(inside, m)]
+        end
+        for (place, needs, counts) in _gives_back(x.args[1], scope)
             fits(counts, n) || continue
-            place isa Tuple && (push!(out, (place, only(place), (by isa Tuple ? (nothing, :unknown, nothing) : (by, at, m)))); continue)
+            place isa Tuple && (push!(out, (place, only(place), _each_need(d -> d[1] isa Tuple ? nothing : (d,), needs))); continue)
             for (p, a) in given
                 place === 0 || p === 0 || p === place || continue
-                by isa Tuple || (push!(out, (p, a, isnothing(by) ? (by, at, m) : (by, something(at, Some(p)), isnothing(at) ? n : m))); continue)
-                # A function that is handed on decides.
-                functions = filter(g -> g[1] === by[1], given)
-                length(functions) == 1 || (push!(out, (p, a, (nothing, :unknown, nothing))); continue)
-                for (i, g, t, l, inside) in _gives_back(functions[1][2], scope)
-                    !(i isa Tuple) && (i === 0 || at === 0 || i === at) && fits(inside, m) || continue
-                    push!(out, (p, a, g isa Tuple ? (nothing, :unknown, nothing) : isnothing(g) ? (g, t, l) : (g, something(t, Some(at)), isnothing(t) ? m : l)))
-                end
+                all = isnothing(needs) ? Any[nothing] : foldl((some, d) -> Any[_both_needs(b, c) for b in some for c in ways(p, d)], needs; init=Any[()])
+                foreach(way -> push!(out, (p, a, way)), all)
             end
         end
         out
     end
-    # `mk(z)(w)` as `(g = mk(z))(w)`, so that the type of `g` can be asked for.
-    _named_callees(x) = x
-    _named_callees(x::Expr) = begin
+    # `mk(z)(w)` as `(g = mk(z))(w)`, so that the type of `g` can be asked for. So is the `mk(z)` of
+    # `ap(mk(z), w)`, if it decides what `ap` gives back.
+    _named_callees(x, scope) = x
+    _named_callees(x::Expr, scope) = begin
         x.head in (:quote, :inert) && return x
-        args = map(_named_callees, x.args)
-        x.head === :call && Meta.isexpr(args[1], :call) && (args[1] = Expr(:(=), gensym(:called), args[1]))
-        Expr(x.head, args...)
+        args = map(a -> _named_callees(a, scope), x.args)
+        x.head === :call || return Expr(x.head, args...)
+        named(a) = Meta.isexpr(a, :call) ? Expr(:(=), gensym(:called), a) : a
+        deciding = Set{Any}(only(by) for (_, needs, _) in _gives_back(x.args[1], scope) if !isnothing(needs) for (by, _...) in needs if by isa Tuple)
+        first_place = Meta.isexpr(get(args, 2, nothing), :parameters) ? 2 : 1
+        Expr(:call, (i == 1 || i - first_place in deciding ? named(a) : a for (i, a) in enumerate(args))...)
     end
     # The arguments of a call as pairs of place and value. After `x...` the places aren't known.
     _given_arguments(x) = begin
@@ -6358,7 +6393,7 @@ begin
     # that decide do give that back. Then it is no copy, and neither is one that one of `writers` writes.
     _deffun_julia_beside(value, own, written, stands, writers, names) = _always_stands(stands) ? value :
         Expr(:__deffun_julia_beside__, value, own, written === true ? true : (written...,),
-            Tuple(unique((by, at, n) for (_, by, at, n) in stands if !isnothing(by))), (writers...,), names...)
+            Tuple(unique(needs for (_, needs) in stands if !isnothing(needs))), (writers...,), names...)
     # Marks the assignments whose value must not share memory with a name it reads
     # (`_deffun_julia_own`): those where the assigned local, or such a name, is
     # written by index or `.=` somewhere in the body. So does the value of
@@ -6394,7 +6429,8 @@ begin
         end
         if x.head === :generator
             x = _deffun_julia_own_sources((c, names, decides) -> _deffun_julia_owned(c, :_deffun_julia_own_entries, decides, names), x, written, reads, facts.scope)
-            return Expr(:generator, recur(x.args[1]), _deffun_julia_entries(x, 2).args[2:end]...)
+            return _deffun_julia_live_entries(recur(x.args[1]), _deffun_julia_entries(x, 2).args[2:end],
+                _generator_changes(x.args[1], facts), facts.scope)
         elseif x.head === :->
             _, params, body = _deffun_julia_closure(x)
             own = Symbol[n for p in params for n in _deffun_julia_parameter_names(p)]
@@ -6402,9 +6438,11 @@ begin
             inner = (; facts..., scope=_inner_scope(params, body, facts.scope), arguments=union(facts.arguments, own), outside,
                 visible=_scope_names!(union(outside, own), body))
             closure, places = Expr(:->, x.args[1], _deffun_julia_mark_owned(body, inner)), _written_places(params, body, facts.scope, inner.scope)
-            gives = Tuple(sort!(Any[(place, counts...) for (place, by, at, _, counts) in _given_back(params, body, facts.scope, inner.scope)
-                if !(place isa Tuple) && isnothing(by) && isnothing(at)]; by=repr))
-            return isempty(places) && isempty(gives) ? closure : Expr(:__deffun_julia_writer__, closure, gives, sort!(collect(Any, places); by=repr)...)
+            given = sort!(Any[((place, counts...), needs) for (place, needs, counts) in _given_back(params, body, facts.scope, inner.scope)
+                if !(place isa Tuple || isnothing(needs)) && !any(d -> d[1] isa Tuple, needs)]; by=repr)
+            gives, given = Tuple(at for (at, needs) in given if needs === ()), Tuple(g for g in given if g[2] !== ())
+            return isempty(places) && isempty(gives) && isempty(given) ? closure :
+                Expr(:__deffun_julia_writer__, closure, gives, given, sort!(collect(Any, places); by=repr)...)
         elseif x.head === :call
             return _deffun_julia_mark_call(x, facts, ())
         end
@@ -6488,8 +6526,9 @@ begin
     # A loop that writes into the array it goes through (`changed`), so that a static array is
     # read anew in each round (`_julia_rounds`): the loop's new target and source, with the
     # assignments that begin a round added to `entry`.
-    _deffun_julia_live_rounds!(entry, target, source, changed) = begin
-        again(t, c) = _deffun_julia_live_rounds!(entry, t, c, changed)
+    # In a comprehension, which has a `scope`, a call can stand for the array too (`_standing_for`).
+    _deffun_julia_live_rounds!(entry, target, source, changed, scope=nothing) = begin
+        again(t, c) = _deffun_julia_live_rounds!(entry, t, c, changed, scope)
         if Meta.isexpr(source, :call) && Meta.isexpr(target, :tuple)
             if source.args[1] === :enumerate && length(source.args) == length(target.args) == 2
                 t, c = again(target.args[2], source.args[2])
@@ -6501,6 +6540,13 @@ begin
         end
         Meta.isexpr(source, :__deffun_julia_entries__) || return (target, source)
         array = only(source.args)
+        call = Meta.isexpr(array, :__deffun_julia_beside__) ? array.args[1] : array
+        if !isnothing(scope) && Meta.isexpr(call, :call)
+            any(((b, _),) -> _deffun_julia_owner(b) in changed.written, _standing_for(call, scope)) || return (target, source)
+            at = Symbol(_loop_names(target)..., :__at)
+            push!(entry, Expr(:(=), target, Expr(:__deffun_julia_round__, at, nothing)))
+            return at, Expr(:__deffun_julia_rounds__, array)
+        end
         now = Meta.isexpr(array, :__deffun_julia_own__) && array.args[2] === :_deffun_julia_own_source ? array.args[1] : array
         root, index = now isa Symbol ? (now, ()) : Meta.isexpr(now, :ref) ? (now.args[1], now.args[2:end]) : (_deffun_julia_field_owner(now), ())
         root in changed.written && !(root in changed.assigned) || return (target, source)
@@ -6516,6 +6562,38 @@ begin
         at = Symbol(_loop_names(target)..., :__at)
         push!(entry, Expr(:(=), target, Expr(:__deffun_julia_round__, at, Meta.isexpr(now, :.) ? now : root)))
         at, Expr(:__deffun_julia_rounds__, array, index...)
+    end
+    # What the body of a comprehension writes, also through the functions that it calls.
+    _generator_changes(body, facts) = _loop_changes(body, facts.functions, (b, params) -> begin
+        inside = params === () ? facts.scope : _inner_scope(params, b, facts.scope)
+        Symbol[root for root in (_deffun_julia_owner(first(h)) for h in _handed_over!(Any[], b, inside)) if root isa Symbol]
+    end)
+    # A comprehension with the marked `body`. A number from an array that the body writes is read where
+    # the body uses it, as in Stan code (`_julia_live`).
+    _deffun_julia_live_entries(body, specs, changed, scope) = begin
+        entry = Any[]
+        specs = map(s -> Meta.isexpr(s, :(=), 2) ? Expr(:(=), _deffun_julia_live_rounds!(entry, s.args..., changed, scope)...) : s, specs)
+        for e in reverse(entry)
+            u, now = e.args
+            u isa Symbol && !(u in changed.assigned) && (body = _deffun_julia_live(body, u, Expr(:__deffun_julia_live__, u, now.args...)))
+            body = Expr(:let, e, Expr(:block, body))
+        end
+        Expr(:generator, body, specs...)
+    end
+    # `x` with `now` for the number `u`, except where another variable has that name. The marks keep the
+    # names that they compare, and a number has no entries and no fields.
+    _deffun_julia_live(x, u, now) = x === u ? now : x
+    _deffun_julia_live(x::Expr, u, now) = begin
+        recur(a) = _deffun_julia_live(a, u, now)
+        only_at(k) = Expr(x.head, (i == k ? recur(a) : a for (i, a) in enumerate(x.args))...)
+        x.head in (:quote, :inert, :__deffun_julia_round__, :__deffun_julia_live__) && return x
+        x.head === :-> && return u in _lambda_names(x.args[1]) ? x : only_at(2)
+        x.head in (:kw, :__deffun_julia_own_entry__) && return only_at(2)
+        x.head in (:__deffun_julia_own__, :__deffun_julia_beside__, :__deffun_julia_writer__, :__deffun_julia_place__) && return only_at(1)
+        x.head in (:generator, :for) && u in _syntax_names(Expr(:tuple, (s.args[1] for s in (x.head === :for ? _block_statements(x.args[1]) : x.args[2:end]) if Meta.isexpr(s, :(=)))...)) && return x
+        x.head === :parameters && return Expr(:parameters, (a === u ? Expr(:kw, a, now) : recur(a) for a in x.args)...)
+        x.head in (:ref, :.) && x.args[1] === u && return Expr(x.head, u, map(recur, x.args[2:end])...)
+        Expr(x.head, map(recur, x.args)...)
     end
     # A loop or a generator (`from` is where its bindings start) that goes through the
     # entries of each container, also inside `enumerate` and `zip` (`_julia_loop_entries`).
@@ -6965,7 +7043,7 @@ begin
         facts = _deffun_julia_writes(args, body, scope, declared.numeric)
         static = (; sizes=Dict{Symbol,Symbol}(), locals=union(locals, keys(counts)), row_result=false, held=true, facts.handed,
             captured=intersect(facts.written, _deffun_julia_closure_names!(Set{Symbol}(), body)), declared...)
-        body = _deffun_julia_mark_owned(_named_callees(body), facts)
+        body = _deffun_julia_mark_owned(_named_callees(body, facts.scope), facts)
         body = _deffun_julia_mark_rebinds(body, Dict{Symbol,Int}(n => 0 for n in names), 0, static.captured)
         _deffun_julia_transform(body, locals, def_mod, f, Any[names...], static)
     catch e
@@ -7222,7 +7300,7 @@ begin
         size_preamble = Any[:($(sizes[dim]) = $stan._julia_static_dim($name, $Val{$i}()))
             for (dim, (name, i)) in dim_origin if haskey(sizes, dim)]
         # The arguments are bound on entry, at the body's own level.
-        marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(_named_callees(b), facts), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
+        marked(b) = _deffun_julia_mark_rebinds(_deffun_julia_mark_owned(_named_callees(b, facts.scope), facts), Dict{Symbol,Int}(n => 0 for n in arg_names), 0, static.captured)
         static_body(b, static=static; either=either_keywords) = begin
             given = [name => gensym(name) for name in either]
             Expr(:block, source, row_entries..., Iterators.flatten((:($g = $n), :($n = $stan._julia_row_entries($n))) for (n, g) in given)...,
