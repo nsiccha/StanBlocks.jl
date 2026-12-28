@@ -27,6 +27,7 @@ model block, together with all that it reads and all that a loop does `n` times.
         @inline im_held(d, z) = begin s = 1.0 * d; g = i -> begin s = s + i; s end; s + g(z) end
         @inline im_branch(d, z) = begin s = 1.0 * d; t = 0.0; if s > 0.1; t = s; end; s = 3.0 * s; t += z; t + s end
         @inline im_branch_writes(d, z) = begin s = 1.0 * d; t = 0.0; if s > 0.1; t = s; s = 2.0 * s; end; t += z; t + s end
+        @inline im_branch_unread(d, z) = begin t = 0.0; if z > 0.1; r = 2.0 * z; q = r; t = d; else; n = 0; end; t + z end
         @inline im_while(d, z) = begin s = 1.0 * d; t = 0.0; while s < 2.0; t += s; s += d; end; t += z; t + s end
         @inline im_range(u, z) = begin n = 2; t = 0.0; for i in 1:n; t += u[i]; end; n = 3; t += z * n; t end
         @inline im_typed(d, z) = begin s::real = 1.0 * d; t::real = 0.0; for i in 1:2; t += s; s += d; end; t += z; t end
@@ -48,7 +49,7 @@ model block, together with all that it reads and all that a loop does `n` times.
     const D, U, Z = 0.5, [2.0, 2.0, 3.0], 1.0
     const CASES = (;
         split = 2.5, order = 3.5, nested = 4.0, inner_call = 6.5, through_local = 4.0, updated_local = 18.0, closure = 3.5, copy = 2.5,
-        copies = 4.5, held = 2.0, branch = 3.0, branch_writes = 2.5, var"while" = 6.0, range = 7.0, typed = 2.5, index = 11.0, block = 5.5,
+        copies = 4.5, held = 2.0, branch = 3.0, branch_writes = 2.5, branch_unread = 1.5, var"while" = 6.0, range = 7.0, typed = 2.5, index = 11.0, block = 5.5,
         count_reads = 104.0, count_once = 4.5, count_chain = 6.5, head = 0.5, head_two = 1.5, head_changes = 5.5, head_nested = 1.5)
     takes_u(name) = name in (:updated_local, :range, :index)
     call(name) = :($(Symbol(:im_, name))($(takes_u(name) ? :u : :d), m))

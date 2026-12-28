@@ -204,7 +204,7 @@ _is_whole(v, x::TernaryExpr) = _is_number(v) || all(_is_value, x.args[2:3]) && _
 _same_sizes(a, b) = map(_template_key, stan_size(a)) == map(_template_key, stan_size(b))
 _is_whole(v, x::CanonicalExpr) = !(head(x) in (adjoint, transpose)) &&
     !(head(x) in (builtin.to_vector, builtin.to_row_vector) && !_is_scalar_array(type(x.args[1])))
-_is_value(v) = _is_whole(v) && _array_entry(v) === nothing && !(v isa StanExpr && expr(v) isa _Refused)
+_is_value(v) = _is_whole(v) && _array_entry(v) === nothing && !_is_refused(v)
 # Whether `test` holds for a part, and `v` with `g(part)` for each.
 _any_given(test, v) = _is_whole(v) ? test(v) : any(a -> _any_given(test, a), _given_parts(v))
 _map_given(g, v; info) = _is_whole(v) ? g(v) : _map_parts(a -> _map_given(g, a; info), v; info)
@@ -225,8 +225,9 @@ _held_before(f::StanExpr2{<:types.closure}, changes; info) = _check_refused(_hel
 # case itself can tell whether a side exists, so nothing of a side is read outside the `?:`: what
 # has to be copied is held as the whole of it (`around`), and an index with a 1 for the other case.
 # So what is held for a side is right only under the conditions that lead to it (`path`).
+# A closure with a part that can't be held is never called, so nothing is held for it.
 _held_captures(v, changes, held; info, around=nothing, guard=identity, path="") = begin
-    _given_changed(v, changes) || return v
+    _given_changed(v, changes) && !_any_given(_is_refused, v) || return v
     _is_whole(v) && return get!(held, string(expr(v) isa Symbol ? "" : path, _template_key(v))) do
         why = _one_array_error(v, changes)
         why === nothing || return _refused(v, why)
@@ -271,14 +272,20 @@ _declared_size(n, x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
     something(_literal_size(n), -1) >= 0 ? n : _none_below_zero(_size_of_parameter(n, x; info); info)
 # Stan's `max(0, n)` doesn't compile where `n` comes from the length of an array.
 _none_below_zero(n; info) = _trace_stan_expr(CanonicalExpr(:ternary, _trace_stan_call(>, n, _literal_expr(0); info), n, _literal_expr(0)), info)
-# In a model, a size can't even read the length of a parameter, so that is written as it was declared.
+# In a model, a size can't even read the length of a parameter, so that is written as it was declared,
+# where that is a number or a variable of the model, which nothing changes.
 _size_of_parameter(n; info) = n
 _size_of_parameter(n::StanExpr; info) = _size_of_parameter(n, expr(n); info)
 _size_of_parameter(n, x; info) = n
 _size_of_parameter(n, x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
     _trace_stan_expr(remake(x, map(m -> _size_of_parameter(m; info), x.args)...), info)
-_size_of_parameter(n, x::CanonicalExpr; info) = _is_size_call(x) && nameof(head(x)) in (:length, :num_elements) &&
-    _is_model_decl_scope(info) && qual(x.args[1]) != :data && stan_ndim(type(x.args[1])) == 1 ? only(stan_size(type(x.args[1]))) : n
+_size_of_parameter(n, x::CanonicalExpr; info) = begin
+    _is_size_call(x) && nameof(head(x)) in (:length, :num_elements) && _is_model_decl_scope(info) &&
+        qual(x.args[1]) != :data && stan_ndim(type(x.args[1])) == 1 || return n
+    declared = only(stan_size(type(x.args[1])))
+    name = declared isa StanExpr ? expr(declared) : declared
+    _literal_size(declared) !== nothing || name isa Symbol && !_is_inline_local_name(name) ? declared : n
+end
 _literal_size(n) = nothing
 _literal_size(n::Integer) = n
 _literal_size(n::StanExpr) = _literal_size(expr(n))
@@ -317,7 +324,8 @@ end
 _refused(v, why) = StanExpr(_Refused(why), type(v))
 _check_refused(v) = v
 _check_refused(f::StanExpr2{<:types.closure}) = (_any_given(_check_part, f); f)
-_check_part(v) = v isa StanExpr && expr(v) isa _Refused && error(expr(v).why)
+_is_refused(v) = v isa StanExpr && expr(v) isa _Refused
+_check_part(v) = _is_refused(v) && error(expr(v).why)
 _forward_called(trace, f::StanExpr2{<:types.closure}; info) = begin
     called = Any[_check_refused(f)]
     traced = _trace_after!(trace, (_, value, changes) -> _held_before(value, changes; info), called; info)

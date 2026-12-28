@@ -319,7 +319,7 @@ too (todo 1n39cpj).
         given_side_values = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
         given_side_nested = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : x[2] > 5.0 ? w[2:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
         # The same side or entry under two conditions, and a range that is empty.
-        given_twice = (21.0, :(begin w = 1.0 * x; j = 1; h = ac_plus(x[1] > 5.0 ? w[j + 1] : 1.0, x[1] > 0.0 ? w[j + 1] : 1.0); j = 0; w = 4.0 * x; h(0.0) end)),
+        given_twice_entry = (21.0, :(begin w = 1.0 * x; j = 1; h = ac_plus(x[1] > 5.0 ? w[j + 1] : 1.0, x[1] > 0.0 ? w[j + 1] : 1.0); j = 0; w = 4.0 * x; h(0.0) end)),
         given_twice_slice = (16.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_plus(sum(x[1] > 5.0 ? w[1:1] : u), sum(x[1] > 0.0 ? w[1:1] : u)); w = 4.0 * x; h(0.0) end)),
         given_empty = (5.0, :(begin w = 1.0 * x; i = 3; h = ac_sum_times(w[i:(i - 2)]); w = 5.0 * x; h(1.0) + w[1] end)),
         # The closure holds the array `w` itself, so a write into it counts.
@@ -457,6 +457,10 @@ end
         sides_twice = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_sums(u > 0.0 ? w[1:1] : 2.0 * w, z > 0.0 ? w[1:1] : 2.0 * w); w = 3.0 * w; h(1.0) + w[1] end),
         # The array that the closure holds gets a new value after the name has a new array.
         writes = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_put_sum(w); e = h(5.0); w = 2.0 * w; e + h(7.0) + w[2] end),
+        # `i` changes after `v` got its size from it.
+        length_in_loop = :(begin w::vector[2]; w[1] = z; w[2] = u; i = 1; e = 0.0; for n in 1:2; v = w[1:i]; i = 2; h = ac_sum_times(w[1:length(v)]); w = 2.0 * w; e = e + h(1.0); end; e end),
+        # `h` can't be called after the loop, and a later statement changes what a part of it was given.
+        made_in_loop = :(begin w::vector[2]; w[1] = z; w[2] = u; b = 2.0 * w; e = 0.0; if u > 5.0; e = 1.0; else; n = 0; while n < 2; n = n + 1; h = ac_sum_times(w[1] > 0.1 ? b[1:1] : 2.0 * w); e = e + h(1.0); w = 0.5 * w; end; end; b = 3.0 * b; e + b[1] + w[1] end),
     )
     draw = [0.3, -0.4]
     @testset "$name, $order" for (name, body) in pairs(bodies), order in ((:(x[1]), :d), (:d, :(x[2])))
@@ -468,6 +472,9 @@ end
         want = -0.5 * sum(abs2, draw) - 0.5 * abs2(0.2 - Base.invokelatest(getproperty(A, f), map(value, order)...))
         @test A.BridgeStan.log_density(p.model, draw; propto=true) ≈ want
     end
+    # Stan takes only data in the size of what the closure holds.
+    Core.eval(A, :(@deffun @inline ac_model_size(z, u) = begin j = 1; w = [1.0, 2.0, 3.0] * z; h = ac_sum_times(w[j:3]); if u > 0.0; j = 2; end; h(1.0) + j end))
+    @test_throws "`j` is in the size of `source`" A.StanBlocks.stan_code(Core.eval(A, :(@slic (; d=1.5, y=0.2) begin x ~ normal(0.0, 1.0); y ~ normal(ac_model_size(d, x), 1.0) end)))
 end
 
 @testitem "slic: closures that are made by functions don't slow down the translation" tags=[:slic, :regression] setup=[ArgumentCopies] begin

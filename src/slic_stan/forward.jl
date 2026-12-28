@@ -6924,9 +6924,9 @@ _check_outdated_sizes!(times, declared, x::Union{ForExpr,WhileExpr}, counts) =
 _check_outdated_sizes!(times, declared, x::DeclExpr, counts) = _note_size!(times, declared, x.args[1], counts)
 _check_outdated_sizes!(times, declared, x::Union{AssignmentExpr,UpdatingExpr,SamplingExpr}, counts) = begin
     target = x.args[1]
-    name, sized = _base_lhs_symbol(target), _size_counts(target, counts)
+    name, sized = _base_lhs_symbol(target), _size_counts(_declared_like(x), counts)
     binds = x isa AssignmentExpr && expr(target) isa Union{Symbol,DeclExpr}
-    binds && _note_size!(times, declared, target, counts)
+    binds && _note_size!(times, declared, target, counts, sized)
     if !isempty(sized)
         own = get(declared, name, times)
         for v in _size_sources!(Set{Symbol}(), x.args[2], sized, counts), n in sized
@@ -6939,7 +6939,12 @@ _check_outdated_sizes!(times, declared, x::Union{AssignmentExpr,UpdatingExpr,Sam
     binds || name in counts && (times[name] = get(times, name, 0) + 1)
     nothing
 end
-_note_size!(times, declared, target, counts) = isempty(_size_counts(target, counts)) || (declared[_base_lhs_symbol(target)] = copy(times))
+_note_size!(times, declared, target, counts, sized=_size_counts(target, counts)) =
+    isempty(sized) || (declared[_base_lhs_symbol(target)] = copy(times))
+# What gives a declared variable its size in Stan code. A name bound to a value is declared like the
+# value, also where its own type only says that it is as long as itself.
+_declared_like(x) = x.args[1]
+_declared_like(x::AssignmentExpr{<:StanExpr{Symbol}}) = x.args[2]
 _size_counts(x, counts) = x isa StanExpr ? intersect!(_read_names(stan_size(type(x))), counts) : Set{Symbol}()
 # The variables that an expression gets its size from.
 _size_sources!(acc, x, sized, counts) = acc
@@ -7015,7 +7020,7 @@ _check_changed_sizes(x::BlockExpr, changed; info) = foreach(s -> _check_changed_
 _check_changed_sizes(x::Union{AssignmentExpr,DeclExpr,SamplingExpr}, changed; info) = begin
     target = x.args[1]
     target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr} || return
-    for (n, _) in _read_entries(stan_size(target))
+    for (n, _) in _read_entries(stan_size(_declared_like(x)))
         n in changed && qual(info[n]) !== :data && error(
             "`", _plain_local(n), "` is in the size of `", _plain_local(_base_lhs_symbol(target)), "`, but Stan code computes `", _plain_local(n),
             "` together with parameters. Stan takes only data in a size. If no parameter decides `", _plain_local(n), "`, give the value that it changes to another name.")

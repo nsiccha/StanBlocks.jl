@@ -26,6 +26,8 @@ breaking digit).
 - On Julia 1.12 and later, a module can export a name of Stan's before it defines a function of that
   name: `export square` above `@deffun square(…) = …` stopped with ``UndefVarError: `square` not
   defined`` since 0.2.149.
+- A model can call an `@inline` function with a branch that computes a variable nothing reads.
+  `if c; e = 1.0; else; n = 0; end` stopped with ``KeyError: key :n__il_1 not found``.
 
 ## v0.2.152
 
