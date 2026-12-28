@@ -10,7 +10,7 @@ breaking digit).
   message, while Julia gave `sin(exp(v))`. The same went for a composition that has a name, as
   `h = sin ∘ exp`. **Check models that call a composition: their density changes.** ReactiveKernels
   can translate such functions now. A composition with a name takes as many arguments as its calls
-  have, and one that is passed on takes one.
+  have, and one that is passed on takes one. Otherwise write a closure, `(a, b) -> f(g(a, b))`.
   Calling any other computed value, such as `(2.0 * x)(v)`, now stops with a message, and so does
   calling a function that `c ? f : g` chooses: write `c ? f(v) : g(v)`. `(begin f end)(v)` calls `f`.
 - **More functions that write into an argument give Stan's value in their Julia method.** These

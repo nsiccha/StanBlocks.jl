@@ -15,6 +15,8 @@ it is called lost that value (todo 1wk7s57).
         # One's own under a name of Stan's.
         @juliacompat square(v::real)::real = begin 100.0 * v end
         @juliacompat fc_default(v::vector[k], g = sin ∘ square)::real = begin sum(jmap(g, v)) end
+        # Here `g` gets two arguments, and above one.
+        @juliacompat fc_other(g, a::real, b::real)::real = begin g(a, b) end
         @juliacompat @inline fc_same(v) = begin v end
         @juliacompat @inline fc_two(a, b) = begin a[1] = 50.0; b[1] end
     end
@@ -37,6 +39,11 @@ it is called lost that value (todo 1wk7s57).
         own_named = (x -> 100.0 * exp(x[1]), :(begin h = square ∘ exp; h(x[1]) end)),
         own_dotted = (x -> 100.0 * sum(exp.(x)), :(sum((square ∘ exp).(x)))),
         own_default = (x -> sum(sin.(100.0 .* x)), :(fc_default(x))),
+        broadcast_two = (x -> sum(exp.(x .- 2.0 .* x)), :(sum((exp ∘ fc_minus).(x, x)))),
+        broadcast_named = (x -> sum(exp.(x .- 2.0 .* x)), :(begin h = exp ∘ fc_minus; sum(h.(x, x)) end)),
+        # `sum(x)` is computed once.
+        computed = (x -> sum(sum(x) .* exp.(x)), :(sum(jmap(fc_scaled(sum(x)) ∘ exp, x)))),
+        computed_named = (x -> sum(x) * exp(x[1]), :(begin h = fc_scaled(sum(x)) ∘ exp; h(x[1]) end)),
         same_name = (x -> 2.0 * exp(x[1]), :(begin composed_arg = 2.0; h = (v -> v * composed_arg) ∘ exp; h(x[1]) end)),
         nested = (x -> sin(2.0 * exp(cos(x[1]))), :(begin h = (sin ∘ fc_scaled(2.0)) ∘ (exp ∘ cos); h(x[1]) end)),
         gives_back = (x -> 50.0, :(begin w = x; fc_two(w, (fc_same ∘ fc_same)(w)) end)),

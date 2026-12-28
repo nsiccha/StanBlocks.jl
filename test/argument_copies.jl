@@ -68,6 +68,20 @@ too (todo 1n39cpj).
         @inline ac_keeper_of_keeper(v) = begin z -> begin (y -> begin v end) end end
         @inline ac_keeper_later(z) = begin v -> begin (y -> begin v end) end end
         @inline ac_pick(f, m, r) = begin ac_put(f(m, r), 5.0) end
+        @inline ac_call_call(f, v) = begin ac_call(f, v) end
+        @inline ac_same_call(f, v) = begin ac_same(f(v)) end
+        # A function that calls its own other method, and two that call each other.
+        @inline ac_forward(v, z::int) = begin ac_forward(v, 1.0 * z) end
+        @inline ac_forward(v, z::real) = begin v * z end
+        @inline ac_forward_put(v, z::int) = begin ac_forward_put(v, 1.0 * z) end
+        @inline ac_forward_put(v, z::real) = begin v[1] = z; z end
+        @inline ac_ring_a(v, z) = begin ac_ring_b(v, z) end
+        @inline ac_ring_b(v, z::int) = begin ac_ring_a(v, 1.0 * z) end
+        @inline ac_ring_b(v, z::real) = begin v * z end
+        # Only the method with two arguments writes.
+        @inline ac_one_or_two(r) = begin 3.0 * sum(r) end
+        @inline ac_one_or_two(v, z) = begin v[1] = z; sum(v) end
+        @inline ac_row_of(m) = begin 2.0 * m[1] end
         @inline ac_row(m, i) = begin m[i] end
     end
     # These call functions that are defined after them.
@@ -212,6 +226,14 @@ too (todo 1n39cpj).
         held_outside = (5.0, :(begin w = x; h = a -> begin (y -> begin w end) end; ac_two(w, h(1.0)(2.0)) end)),
         held_outside_value = (1.0, :(begin w = x; h = a -> begin (y -> begin to_vector(w) end) end; ac_two(w, h(1.0)(2.0)) end)),
         held_passed = (71.0, :(begin w = x; p = ac_keeper(w); e = ac_put(ac_call(p, 1.0), 7.0); x[1] + 10.0 * w[1] end)),
+        held_passed_on = (5.0, :(begin w = x; p = z -> begin w end; ac_two(w, ac_call_call(p, 1.0)) end)),
+        held_same = (5.0, :(begin w = x; p = z -> begin w end; ac_two(w, ac_same_call(p, 1.0)) end)),
+        # Names that the code uses itself for such functions.
+        named_through = (5.0, :(begin through = x; p = z -> begin through end; ac_two(through, p(1.0)) end)),
+        forward = (2.0, :(begin w = x; ac_two(w, ac_forward(w, 2)) end)),
+        forward_put = (571.0, :(begin w = x; e = ac_forward_put(w, 5); x[1] + 10.0 * (w[1] + 2.0) + 100.0 * e end)),
+        ring = (2.0, :(begin w = x; ac_two(w, ac_ring_a(w, 2)) end)),
+        computed_row = (18.0, :(ac_one_or_two(ac_row_of(x * x')))),
         # A row that is given back as it is, beside a matrix.
         row_itself = (50.0, :(begin M = x * x'; r = x'; e = ac_pick((m, s) -> begin s end, M, r); 10.0 * r[1] end)),
         # The second argument is computed from the first, before the function writes.

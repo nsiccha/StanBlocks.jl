@@ -881,7 +881,7 @@ end
 _without_compositions(mod::Module, x) = _calls_plainly(x) ? x : begin
     # One's own `∘` stays, and with a method for values so does `a ∘ b`, unless it is called.
     own = isdefined(mod, :∘) && getproperty(mod, :∘) !== Base.:∘
-    _without_compositions(x, (; names=_syntax_names(x), own, closures=!own && !udf_backed(Base.:∘), counts=_argument_counts!(Dict{Symbol,Set{Int}}(), x)))
+    _without_compositions(x, (; names=_syntax_names(x), own, closures=!own && !udf_backed(Base.:∘), _composition_facts(x)..., within=false))
 end
 _calls_plainly(x) = !_is_composition(x)
 _calls_plainly(x::Expr) = !_is_composition(x) && !(x.head === :call && Meta.isexpr(x.args[1], :block)) && all(_calls_plainly, x.args)
@@ -891,6 +891,8 @@ _without_compositions(x, to) = x
 _without_compositions(x::Expr, to) = begin
     recur(a) = _without_compositions(a, to)
     x.head in (:quote, :inert) && return x
+    # Each function of a block has names of its own.
+    !to.within && _is_definition(x) && return _without_compositions(x, (; to..., _composition_facts(x)..., within=true))
     if x.head === :call && _is_composition(x.args[1]) && !to.own
         return recur(_composed_call(_composed(x.args[1]), x.args[2:end]))
     elseif to.closures && _is_composition(x)
@@ -899,6 +901,8 @@ _without_compositions(x::Expr, to) = begin
         # A name can take as many arguments as its calls have. `-1` stands for any number.
         counts = get(to.counts, x.args[1], (1,))
         return Expr(x.head, x.args[1], recur(_composed_closure(x.args[2], to, length(counts) == 1 ? only(counts) : -1)))
+    elseif to.closures && _is_dotted_call(x) && _is_composition(x.args[1])
+        return Expr(:., recur(_composed_closure(x.args[1], to, _argument_count(x.args[2].args))), recur(x.args[2]))
     elseif x.head === :call && Meta.isexpr(x.args[1], :block)
         statements = filter(a -> !(a isa LineNumberNode), x.args[1].args)
         length(statements) == 1 && return recur(Expr(:call, only(statements), x.args[2:end]...))
@@ -906,23 +910,45 @@ _without_compositions(x::Expr, to) = begin
     Expr(x.head, map(recur, x.args)...)
 end
 _composed_closure(x, to, count) = begin
-    args = map(1:abs(count)) do _
-        n, i = :composed_arg, 1
+    named(first) = begin
+        n, i = first, 1
         while n in to.names
-            n = Symbol(:composed_arg_, i += 1)
+            n = Symbol(first, :_, i += 1)
         end
         push!(to.names, n)
         n
     end
-    count < 0 && (args = [Expr(:..., only(args))])
-    Expr(:->, count == 1 ? only(args) : Expr(:tuple, args...), _composed_call(_composed(x), args))
+    args = Any[named(:composed_arg) for _ in 1:abs(count)]
+    count < 0 && (args = Any[Expr(:..., only(args))])
+    closure(functions) = Expr(:->, count == 1 ? only(args) : Expr(:tuple, args...), _composed_call(functions, args))
+    # Julia computes the functions once, before the first call: `mk(z)`, or `h` in `h = h ∘ exp`.
+    functions = _composed(x)
+    computed = [!(f isa GlobalRef || f isa Symbol && get(to.assigned, f, 0) < 2 || Meta.isexpr(f, (:->, :.))) for f in functions]
+    any(computed) || return closure(functions)
+    names = [c ? named(:composed) : f for (f, c) in zip(functions, computed)]
+    Expr(:call, Expr(:->, Expr(:tuple, names[computed]...), closure(names)), functions[computed]...)
 end
+# How many arguments each name is called with, and how often each is assigned. A function that is
+# handed on is taken to get one.
+_composition_facts(x) = (; counts=_argument_counts!(Dict{Symbol,Set{Int}}(), x), assigned=_times_assigned!(Dict{Symbol,Int}(), x))
+_argument_count(args) = any(a -> Meta.isexpr(a, :...), args) ? -1 : count(a -> !Meta.isexpr(a, (:kw, :parameters)), args)
 _argument_counts!(counts, x) = counts
 _argument_counts!(counts, x::Expr) = begin
-    x.head === :call && x.args[1] isa Symbol &&
-        push!(get!(Set{Int}, counts, x.args[1]), any(a -> Meta.isexpr(a, :...), x.args) ? -1 : count(a -> !Meta.isexpr(a, (:kw, :parameters)), x.args[2:end]))
+    note(f, n) = f isa Symbol && push!(get!(Set{Int}, counts, f), n)
+    if x.head === :call
+        note(x.args[1], _argument_count(x.args[2:end]))
+        foreach(a -> note(a, 1), x.args[2:end])
+    elseif _is_dotted_call(x)
+        note(x.args[1], _argument_count(x.args[2].args))
+    end
     foreach(a -> _argument_counts!(counts, a), x.args)
     counts
+end
+_times_assigned!(times, x) = times
+_times_assigned!(times, x::Expr) = begin
+    x.head === :(=) && x.args[1] isa Symbol && (times[x.args[1]] = get(times, x.args[1], 0) + 1)
+    foreach(a -> _times_assigned!(times, a), x.args)
+    times
 end
 # The functions `f`, `g` and `h` of `f ∘ g ∘ h`, and their call.
 _composed(x) = _is_composition(x) ? mapreduce(_composed, vcat, x.args[2:end]) : Any[x]
