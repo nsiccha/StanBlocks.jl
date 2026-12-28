@@ -114,6 +114,43 @@ end
     end
 end
 
+"""
+A closure as a default that calls a function of Stan's, with one's own function of that name
+defined later, first, or not at all (todo 1txuewv).
+"""
+@testmodule DefaultStanCalls begin
+    using StanBlocks
+    module Later
+        using StanBlocks
+        @deffun @juliacompat dc_position(v::vector[k], g = q -> square(q))::real = begin sum(jmap(g, v)) end
+        @deffun @juliacompat dc_keyword(v::vector[k]; g = q -> square(q))::real = begin sum(jmap(g, v)) end
+        @deffun @juliacompat square(v::real)::real = begin 100.0 * v end
+    end
+    module Alone
+        using StanBlocks
+        @deffun @juliacompat dc_position(v::vector[k], g = q -> square(q))::real = begin sum(jmap(g, v)) end
+        @deffun @juliacompat dc_keyword(v::vector[k]; g = q -> square(q))::real = begin sum(jmap(g, v)) end
+    end
+    module First
+        using StanBlocks
+        @deffun @juliacompat square(v::real)::real = begin 100.0 * v end
+        @deffun @juliacompat dc_position(v::vector[k], g = q -> square(q))::real = begin sum(jmap(g, v)) end
+        @deffun @juliacompat dc_keyword(v::vector[k]; g = q -> square(q))::real = begin sum(jmap(g, v)) end
+    end
+end
+
+@testitem "slic: a closure as a default calls the same function in Julia and in Stan" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DefaultStanCalls, DeffunDraws] begin
+    x = [1.0, 2.0]
+    @testset "$(nameof(D))" for (D, value) in ((DefaultStanCalls.Later, 5.0), (DefaultStanCalls.Alone, 5.0), (DefaultStanCalls.First, 300.0))
+        stan = DeffunDraws.named(D, x, (:dc_position, :dc_keyword))
+        @testset "$f" for f in (:dc_position, :dc_keyword)
+            @test getproperty(D, f)(x) ≈ value
+            @test stan[f] ≈ value
+        end
+        @test D.dc_position(x, q -> 3.0 * q) ≈ 9.0
+    end
+end
+
 @testitem "slic: a default reads no variable of the model" tags=[:slic, :bridgestan, :regression] setup=[DefaultScope, DeffunDraws] begin
     using StanBlocks
     D = DefaultScope

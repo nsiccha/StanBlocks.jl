@@ -7171,9 +7171,16 @@ begin
             isempty(sized) ? sized_default(value, i, Symbol[]) : Expr(:let, Expr(:block, Base.values(sized)...),
                 Expr(:block, sized_default(value, i, collect(keys(sized)))))
         end
+        holds_closure(x) = Meta.isexpr(x, :->) || x isa Expr && !(x.head in (:quote, :inert)) && any(holds_closure, x.args)
         sized_default(value, i, dims) = begin
             read = intersect(_syntax_names(value), map(_julia_arg_name, flat_args[1:i-1]))
-            isempty(read) && return value
+            # A closure that calls a function of Stan's, which the module doesn't have, is lowered as in a
+            # body. Otherwise it would call one's own of that name, if that is defined later.
+            if isempty(read)
+                called = Set{Symbol}()
+                holds_closure(value) && !isnothing(def_mod) && _add_stan_calls!(called, def_mod, value, peers.own)
+                return any(g -> !_module_binds(def_mod, g), called) ? something(_deffun_julia_default(value, Any[], Set{Symbol}(), def_mod, f, peers.writes), value) : value
+            end
             written = as_written(value, read, i)
             typed = mapped[i][2][1] === :exact
             typed && written === value && Meta.isexpr(value, (:vect, :hcat, :vcat, :ref)) && return value
