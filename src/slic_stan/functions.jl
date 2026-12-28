@@ -6374,7 +6374,7 @@ begin
         if x.head === :for
             facts = (; facts..., visible=_scope_names!(union(facts.visible, _loop_names(x.args[1])), x.args[2]))
             changed = _loop_changes(x.args[2], facts.functions)
-            return _deffun_julia_rounds(_deffun_julia_entries(_deffun_julia_own_sources(x, written, reads, facts.scope) do c, names, decides
+            return _deffun_julia_rounds(_deffun_julia_entries(_deffun_julia_own_sources(x, written, reads) do c, names, decides
                     _deffun_julia_owned(c, c.head === :ref ? :_deffun_julia_own_source : :_deffun_julia_own_entries, decides, names)
                 end, 1), recur(x.args[2])) do s, body, refused
                 target, source = s.args
@@ -6528,6 +6528,7 @@ begin
     # writes (`to_vector(v)`, `v'`) or holds one (`a[1:2]`). `own(source, names, decides)` copies it,
     # where `written(names)` gives `decides` (`_deffun_julia_written`).
     # Only a name, the entry `a[i]` of an array of vectors and a field `p.a` stay the array itself.
+    # In a comprehension, which has a `scope`, so does a call that gives one of them back.
     _deffun_julia_own_sources(own, x, written, reads, scope=nothing) = begin
         source(c) = c
         source(c::Expr) = begin
