@@ -17,6 +17,9 @@ breaking digit).
   written into `w` later, also through `to_vector(w)`, `w'`, `c ? w : v` or a tuple.
 - If one loop or branch both writes into an array that such a closure holds and gives its name a new
   array, a message says to give the new one another name.
+- On Julia 1.12 and later, a module can export a name of Stan's before it defines a function of that
+  name: `export square` above `@deffun square(…) = …` stopped with ``UndefVarError: `square` not
+  defined`` since 0.2.149.
 
 ## v0.2.151
 

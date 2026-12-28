@@ -662,7 +662,9 @@ end
     _imports_name(mod::Module, name::Symbol) = _uses_name(mod, name)
 else
     _uses_name(mod::Module, name::Symbol) = isdefined(mod, name)
-    _imports_name(mod::Module, name::Symbol) = name in names(mod; all=true, imported=true)
+    # `names` also has an exported name that nothing defines yet, or that `using` makes visible.
+    _imports_name(mod::Module, name::Symbol) = name in names(mod; all=true, imported=true) &&
+        Base.is_some_explicit_imported(Base.binding_kind(mod, name))
 end
 # The author's calls name it with its module (`_own_callees`).
 _called_own(f) = nothing
