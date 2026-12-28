@@ -15,9 +15,12 @@ breaking digit).
   it, since a model can't assign a variable twice. A closure that is written in place,
   `h = v -> v * s`, reads the new `s`, as in Julia, and one that was given an array `w` sees what is
   written into `w` later, also through `to_vector(w)`, `w'`, `c ? w : v` or a tuple.
-- If one loop or branch both writes into an array that such a closure holds and gives its name a new
-  array, a message says to give the new one another name. It says the same where a branch or a loop
-  makes the closure and changes what it was given, and the closure is called after it.
+- Where a name gets a new array, Julia has two arrays: the new one, and the one that such a closure
+  holds. Stan code can't always keep them apart, for example where a loop both writes into the array
+  and gives its name a new one, or where a branch may do that and a later statement writes into it.
+  A call of the closure then stops with a message that says to give the new one another name. The
+  same goes for a closure that a branch or a loop makes, if what it was given changes in there and
+  the closure is called after it.
 - **A closure can call one that is bound after it again.** The Julia method of a function with
   `o = v -> h(v); h = mk(s); o(x)` stopped with ``UndefVarError: `h` not defined`` in 0.2.151.
 - On Julia 1.12 and later, a module can export a name of Stan's before it defines a function of that

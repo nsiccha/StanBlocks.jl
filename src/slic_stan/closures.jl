@@ -188,45 +188,76 @@ _given_captures(f::StanExpr2{<:types.closure}) = begin
     given = get(cl, :given, ())
     [(n, v) for (n, v) in pairs(cl.captures) if n in given || v isa StanExpr2{<:types.closure}]
 end
-_reads_changed(f::StanExpr2{<:types.closure}, changes) = any(v -> _given_changed(v, changes), _given_parts(f))
-# Stops where an array that a closure was given is both written into and replaced.
-_check_given(v, changes) = (parts = _given_parts(v); isempty(parts) ? _check_one_array(v, _array_entry(v), changes) : foreach(a -> _check_given(a, changes), parts))
-# In Julia, `to_vector(w)`, `w'` and `c ? w : v` stand for the array `w` itself, so a closure that was
-# given one of them sees what is written into `w` afterwards, and `(w, 1.0)` holds `w`. Each such part
-# counts for itself (`_is_whole`), and anything else is a value.
-_given_changed(v, changes) = (parts = _given_parts(v); isempty(parts) ? _reads_changed(v, changes) : any(a -> _given_changed(a, changes), parts))
+_reads_changed(f::StanExpr2{<:types.closure}, changes) = _given_changed(f, changes)
+# In Julia, `w'`, `c ? w : v` and `to_vector(w)` of a vector stand for the array `w` itself, so a
+# closure that was given one of them sees what is written into `w` afterwards, and `(w, 1.0)` holds
+# `w`. Each such part counts for itself, and anything else is a value (`_is_whole`).
 _given_parts(v) = ()
-_given_parts(f::StanExpr2{<:types.closure}) = map(last, _given_captures(f))
-_given_parts(v::StanExpr{<:CanonicalExpr}) = _is_whole(v) ? () : expr(v) isa KwExpr ? expr(v).args[2:2] : expr(v).args
+_given_parts(v::StanExpr) = _given_parts(v, expr(v))
+_given_parts(v, x) = v isa StanExpr2{<:types.closure} ? map(last, _given_captures(v)) : ()
+_given_parts(v, x::CanonicalExpr) = _is_whole(v) ? () : x isa KwExpr ? x.args[2:2] : x.args
 _is_whole(v) = true
-_is_whole(v::StanExpr{<:Union{TupleExpr,NamedTupleExpr,KwExpr}}) = false
-_is_whole(v::StanExpr{<:TernaryExpr}) = _is_number(v) || all(_is_value, expr(v).args[2:3])
-_is_whole(v::StanExpr{<:CanonicalExpr}) = !(head(expr(v)) in (builtin.to_vector, builtin.to_row_vector, adjoint, transpose))
+_is_whole(v::StanExpr) = _is_whole(v, expr(v))
+_is_whole(v, x) = !(v isa StanExpr2{<:types.closure})
+_is_whole(v, x::Union{TupleExpr,NamedTupleExpr,KwExpr}) = false
+_is_whole(v, x::TernaryExpr) = _is_number(v) || all(_is_value, x.args[2:3])
+_is_whole(v, x::CanonicalExpr) = !(head(x) in (adjoint, transpose)) &&
+    !(head(x) in (builtin.to_vector, builtin.to_row_vector) && !_is_scalar_array(type(x.args[1])))
 _is_value(v) = _is_whole(v) && _array_entry(v) === nothing
-_held_before(f::StanExpr2{<:types.closure}, changes; info) = _held_captures(f, changes, Dict{String,Any}(); info)
-# Closures that hold the same array still do so afterwards (`held`).
-_held_captures(v, changes, held; info) = _given_changed(v, changes) ?
-    get!(() -> _held_given(v, changes, held; info), held, _template_key(v)) : v
-_held_given(v, changes, held; info) = _held_before(v, changes; info)
-_held_given(v::StanExpr{<:CanonicalExpr}, changes, held; info) = begin
-    _is_whole(v) && return _held_before(v, changes; info)
-    x, part = expr(v), a -> _held_captures(a, changes, held; info)
-    # In `i > 0 ? w : v[1:i]`, only the case itself can tell whether the value of a side exists.
-    side(a) = _is_value(a) && _given_changed(a, changes) ? _hold_source(v; info) : part(a)
-    args = x isa KwExpr ? (x.args[1], part(x.args[2])) :
-        x isa TernaryExpr ? (part(x.args[1]), side(x.args[2]), side(x.args[3])) : map(part, x.args)
-    _trace_stan_expr(remake(x, args...), info)
-end
-_held_given(f::StanExpr2{<:types.closure}, changes, held; info) = begin
+# Whether `test` holds for a part, and `v` with `g(part)` for each.
+_any_given(test, v) = _is_whole(v) ? test(v) : any(a -> _any_given(test, a), _given_parts(v))
+_map_given(g, v; info) = _is_whole(v) ? g(v) : _map_parts(a -> _map_given(g, a; info), v; info)
+_map_parts(g, v; info) = _map_parts(g, v, expr(v); info)
+_map_parts(g, v, x::CanonicalExpr; info) =
+    _trace_stan_expr(remake(x, (x isa KwExpr ? (x.args[1], g(x.args[2])) : map(g, x.args))...), info)
+_map_parts(g, f, x; info) = begin
     cl = type(f).info.value
     captures = copy(cl.captures)
     for (n, v) in _given_captures(f)
-        captures[n] = _held_captures(v, changes, held; info)
+        captures[n] = g(v)
     end
     _closure_stan_expr(merge(cl, (; captures)))
 end
+_given_changed(v, changes) = _any_given(a -> _reads_changed(a, changes), v)
+_held_before(f::StanExpr2{<:types.closure}, changes; info) = _held_captures(f, changes, Dict{String,Any}(); info)
+# Closures that hold the same array still do so afterwards (`held`). In `i > 0 ? a[i] : w`, only the
+# case itself can tell whether a side exists, so nothing of a side is read outside the `?:`: what
+# has to be copied is held as the whole of it (`around`), and an index with a 1 for the other case.
+_held_captures(v, changes, held; info, around=nothing, guard=identity) = begin
+    _given_changed(v, changes) || return v
+    _is_whole(v) && return get!(held, string(around === nothing || expr(v) isa Symbol ? "" : "side ", _template_key(v))) do
+        why = _one_array_error(v, changes)
+        why === nothing || return _refused(v, why)
+        around === nothing || expr(v) isa Symbol ? _held_before(v, changes; info) : _held_place(v, changes; info, guard)
+    end
+    v isa StanExpr{<:TernaryExpr} || return _map_parts(a -> _held_captures(a, changes, held; info, around, guard), v; info)
+    x, whole = expr(v), something(around, v)
+    cond, one = x.args[1], _literal_expr(1)
+    side(k) = begin
+        a = x.args[k]
+        _is_copied(a, changes) || return _held_captures(a, changes, held; info, around=whole,
+            guard=i -> guard(_trace_stan_expr(k == 2 ? remake(x, cond, i, one) : remake(x, cond, one, i), info)))
+        whys = Any[]
+        _any_given(b -> (why = _one_array_error(b, changes); why === nothing || push!(whys, why); false), a)
+        isempty(whys) ? get!(() -> _hold_source(whole; info), held, _template_key(whole)) : _refused(a, first(whys))
+    end
+    sides = side(2), side(3)
+    _trace_stan_expr(remake(x, _reads_changed(cond, changes) ? _hold_source(guard(cond); info) : cond, sides...), info)
+end
+# Whether something in a side is copied that only exists where that side is chosen.
+_is_copied(a, changes) = _is_whole(a) ? _reads_changed(a, changes) && !(expr(a) isa Symbol) &&
+        (entry = _array_entry(a); entry === nothing || _replaces(a, entry, changes)) :
+    any(b -> _is_copied(b, changes), a isa StanExpr{<:TernaryExpr} ? expr(a).args[2:3] : _given_parts(a))
+# What a closure was given and Stan code can't hold. A call of the closure stops with the reason.
+struct _Refused
+    why::String
+end
+_refused(v, why) = StanExpr(_Refused(why), type(v))
+_check_refused(v) = v
+_check_refused(f::StanExpr2{<:types.closure}) = (_any_given(_check_part, f); f)
+_check_part(v) = v isa StanExpr && expr(v) isa _Refused && error(expr(v).why)
 _forward_called(trace, f::StanExpr2{<:types.closure}; info) = begin
-    called = Any[f]
+    called = Any[_check_refused(f)]
     traced = _trace_after!(trace, (_, value, changes) -> _held_before(value, changes; info), called; info)
     only(called), traced
 end
@@ -276,7 +307,7 @@ _collect_captures!(acc, f::StanExpr2{<:types.closure}) = begin
     acc
 end
 _collect_capture!(acc, name, v) =
-    (always_inline(v) || get!(acc, _capture_id(name, v), v); nothing)
+    (_check_part(v); always_inline(v) || get!(acc, _capture_id(name, v), v); nothing)
 _collect_capture!(acc, name, f::StanExpr2{<:types.closure}) = (_collect_captures!(acc, f); nothing)
 _captures(f) = _collect_captures!(OrderedDict{Tuple{Symbol,String},Any}(), f)
 # `f` with `g(id, value)` in place of each of those captures.

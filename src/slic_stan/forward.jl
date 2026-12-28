@@ -154,11 +154,13 @@ _held_before(value::StanExpr, changes; info) = begin
     _check_one_array(value, entry, changes)
     _hold_array(value, entry, changes; info)
 end
-_check_one_array(value, ::Nothing, changes) = nothing
-_check_one_array(value, entry, changes) = _replaces(value, entry, changes) && _writes_into(value, entry, _seen_changes(changes)) && error(
-    "`$(_written_variable(value))` is read before a call or in a loop that can both write into the array and put a ",
+_check_one_array(value, entry, changes) = (why = _one_array_error(value, entry, changes); why === nothing || error(why))
+_one_array_error(value, changes) = _one_array_error(value, _array_entry(value), changes)
+_one_array_error(value, ::Nothing, changes) = nothing
+_one_array_error(value, entry, changes) = _replaces(value, entry, changes) && _writes_into(value, entry, _seen_changes(changes)) ? string(
+    "`", _written_variable(value), "` is read before a call or in a loop that can both write into the array and put a ",
     "new one in its place. Julia keeps the old array with what was written into it, and Stan has only one. ",
-    "Give the new one another name.")
+    "Give the new one another name.") : nothing
 # A variable that holds an array while its name gets another one. A write into the variable is
 # right then, and noted for who read the name before. Where the name may still have the array, the
 # write would be lost.
@@ -203,10 +205,11 @@ _held_target(x, changes; info, why=name -> "An assignment writes into `$name`, a
     _held_place(x, changes; info)
 end
 # The entry `a[i]` that Julia found before the changes, which is no copy of it.
-_held_place(x, changes; info) = x
-_held_place(x::StanExpr{<:CanonicalExpr{typeof(getindex)}}, changes; info) = begin
+_held_place(x, changes; info, guard=identity) = x
+_held_place(x::StanExpr{<:CanonicalExpr{typeof(getindex)}}, changes; info, guard=identity) = begin
     base, index = expr(x).args[1], expr(x).args[2:end]
-    _trace_stan_expr(remake(expr(x), _held_place(base, changes; info), _held_before(index, changes; info)...), info)
+    hold(i) = guard === identity || !_reads_changed(i, changes) || expr(i) isa Symbol ? _held_before(i, changes; info) : _hold_source(guard(i); info)
+    _trace_stan_expr(remake(expr(x), _held_place(base, changes; info, guard), map(hold, index)...), info)
 end
 _reads_changed(value, changes) = false
 _reads_changed(values::Union{Tuple,AbstractVector}, changes) = any(v -> _reads_changed(v, changes), values)
@@ -322,130 +325,193 @@ _note_statement!(x::CanonicalExpr; info) = begin
     foreach(((n, index, replaced),) -> note(n, Tuple(index), replaced), acc.stores)
     nothing
 end
-# A list of statements that is being traced. `closures` has the closures that hold a value they were
-# given (`h = mk(s)`), each with the last statement of the list that reads it. The names of an
-# inlined body (`inlined`) mean nothing outside it.
-struct _StatementList
-    bindings::Any
-    stmts::Any
-    inlined::Bool
-    # Whether it is the body of a branch or a loop, whose variables don't exist after it.
-    braces::Bool
-    at::Base.RefValue{Int}
-    closures::Dict{Symbol,Int}
-    # The statements that have each name in them, collected for the first closure.
-    named::Dict{Symbol,Vector{Int}}
+# `h = mk(s)` binds a closure that holds the `s` that `mk` got (closures.jl `_given_captures`). Before
+# a statement changes `s`, the value goes into a variable, and `h` reads that from then on. Whether
+# `h` is called afterwards only shows later, so each such value is held, and those that nothing
+# reads are dropped again (`_drop_unread`). For the same reason a closure whose value Stan code
+# can't hold stops where it is called (`_Refused`).
+#
+# The names of these closures in the scope of `info`, and what each of them reads.
+struct _GivenClosures
+    names::Vector{Symbol}
+    reads::Dict{Symbol,Tuple{Any,Set{Symbol}}}
 end
-_with_statement_list(trace, info, stmts, inlined, braces=false) = begin
-    context = _trace_context(info)
-    context === nothing && return trace(nothing)
-    list = _StatementList(_bindings(info), stmts, inlined, braces, Ref(0), Dict{Symbol,Int}(), Dict{Symbol,Vector{Int}}())
-    push!(context.closure_lists, list)
-    try
-        trace(list)
-    finally
-        pop!(context.closure_lists)
-    end
-end
-# Where the names of `info` are kept, which is the same object for all statement lists of a function.
+# Where the names of `info` are kept, which is the same object in all of a function.
 _bindings(info) = info
 _bindings(info::StanModel) = vars(info)
 _bindings(info::SubModel) = locals(info)
-# The last statement after the present one that mentions `name`, itself or through a closure that
-# was written before (`o = v -> h(v)`). One that is written later is noted itself.
-_last_mention(list, name; info) = begin
-    named = list.named
-    isempty(named) && for (i, s) in enumerate(list.stmts), n in _mentioned!(Set{Symbol}(), s)
-        push!(get!(() -> Int[], named, n), i)
-    end
-    readers, last_use = Symbol[name], nothing
-    for reader in readers, i in get(named, reader, ())
-        _mentions(list.stmts[i], reader) || continue
-        i > list.at[] && (last_use = max(i, something(last_use, i)); continue)
-        s = _statement_syntax(list.stmts[i])
-        _in_closure(reader, s) && append!(readers, (n for n in _changed_names!(_no_changes(), s).assigned
-            if !(n in readers) && n in keys(info) && _holds_function(info[n])))
-    end
-    last_use
+_given_closures(info) = begin
+    context = _trace_context(info)
+    context === nothing ? nothing : get(context.given_closures, _bindings(info), nothing)
 end
-_holds_function(v) = false
-_holds_function(v::StanExpr) = any(T -> center_type(T) <: Union{types.func,types.closure}, (type(v), get(type(v).info, :arg_types, ())...))
-# A closure bound in an `if` can be called after it, so the lists around it look after the name too.
 _note_closure!(name; info) = begin
     context = _trace_context(info)
     context === nothing && return
-    lists, bindings, inside = context.closure_lists, _bindings(info), _StatementList[]
-    for list in Iterators.reverse(lists)
-        list.bindings === bindings || break
-        last_use = _last_mention(list, name; info)
-        if last_use !== nothing
-            list.closures[name] = last_use
-            # The whole of each list inside counts then.
-            foreach(l -> l.closures[name] = length(l.stmts) + 1, inside)
+    closures = get!(() -> _GivenClosures(Symbol[], Dict{Symbol,Tuple{Any,Set{Symbol}}}()), context.given_closures, _bindings(info))
+    name in closures.names || push!(closures.names, name)
+    nothing
+end
+_closure_count(info) = (closures = _given_closures(info); closures === nothing ? 0 : length(closures.names))
+# Forgets those that came after the first `count`.
+_forget_closures!(count; info) = _closure_count(info) > count && (resize!(_given_closures(info).names, count); nothing)
+# Those closures as they are now.
+_given_now(info) = (closures = _given_closures(info); closures === nothing ? Pair{Symbol,Any}[] :
+    Pair{Symbol,Any}[n => info[n] for n in closures.names if n in keys(info)])
+# Those of them that hold something which the changes reach.
+_closures_changed(changes; info) = begin
+    closures = isempty(changes) ? nothing : _given_closures(info)
+    closures === nothing && return Symbol[]
+    arrays = _trace_field(info, :held_arrays)
+    filter(closures.names) do n
+        n in keys(info) || return false
+        value = info[n]
+        known = get(closures.reads, n, nothing)
+        if known === nothing || known[1] !== value
+            read = _names_in!(Set{Symbol}(), _given_parts(value))
+            known = closures.reads[n] = (value, union!(read, (arrays[r][1] for r in read if haskey(arrays, r) && !arrays[r][3])))
         end
-        list.inlined && break
-        push!(inside, list)
+        any(c -> c.name in known[2], changes) && (_given_changed(value, changes) || _any_given(v -> _maybe_written(v, changes; info), value))
     end
 end
-# Traces statement `i` of the list, `x`, with `trace`, and notes what it changes. Where that is
-# something that a closure's given value reads, and the closure is called later, the value goes into a
-# variable before the statement. Only a statement that calls the closure as well, and changes the value
-# in another call, is traced once more. `called` gets how much was noted before the statement's own assignment.
-_forward_noting!(trace, list, i, x; info, called=Ref(0)) = begin
-    noted, pending = _trace_field(info, :changes), _get_inline_pending(info)
-    run() = begin
-        traced = trace()
-        noted === nothing || (called[] = length(noted))
-        _note_statement!(x; info)
-        traced
+# Whether the changes write into an array that `v` holds a copy of, because another one can have
+# taken its place (`_hold_array`). Where that didn't happen, Julia writes into what `v` holds.
+_maybe_written(v, changes; info) = begin
+    origin, entry, gone = get(_trace_field(info, :held_arrays), _written_variable(v), (nothing, (), true))
+    !gone && any(c -> c.name === origin && c.index !== nothing && !c.old && !_other_entry(entry, c.index, changes), changes)
+end
+# Holds what the changes reach, after the first `place` statements that wait to be written.
+_hold_closures!(changes; info, place=nothing) = begin
+    names, pending = _closures_changed(changes; info), _get_inline_pending(info)
+    (isempty(names) || pending === nothing) && return
+    after, arrays = place === nothing ? Any[] : splice!(pending, place+1:length(pending)), _trace_field(info, :held_arrays)
+    start, held, noted = length(pending), Dict{String,Any}(), _trace_field(info, :held_names)
+    for n in names
+        value = _map_given(info[n]; info) do v
+            _maybe_written(v, changes; info) || return v
+            _refused(v, string("`", arrays[_written_variable(v)][1], "` can get a new array and is written into afterwards. A closure that was given ",
+                "the array sees that only if it is still the same one, and Stan can't tell. Give the new one another name."))
+        end
+        info[n] = _held_captures(value, changes, held; info)
     end
-    list === nothing || (list.at[] = i)
-    (list === nothing || isempty(list.closures) || noted === nothing || pending === nothing) && return run()
-    filter!(((n, last),) -> last >= i, list.closures)
-    names = sort!(Symbol[n for n in keys(list.closures) if n in keys(info) && _holds_given(info[n])])
-    isempty(names) && return run()
-    before = Dict{Symbol,Any}(n => info[n] for n in names)
-    read = filter(n -> _mentions(x, n), names)
-    # What a loop or a branch assigns by its name is known before that.
-    known = isempty(read) ? _Change[] : _assigned_inside(x; info)
-    early = any(n -> _reads_changed(before[n], known), read)
-    given = copy(before)
-    if early
-        held = Dict{String,Any}()
-        foreach(n -> _reads_changed(before[n], known) && _check_called_inside(n; info), names)
-        foreach(n -> before[n] = info[n] = _held_captures(before[n], known, held; info), names)
+    for s in view(pending, start+1:length(pending))
+        name = _assigned_variable(s)
+        name === nothing || push!(noted, name)
     end
-    start, place = length(noted), length(pending)
-    undo! = isempty(read) ? nothing : _undo_statement(info)
-    traced = run()
-    length(noted) == start && return traced
-    early && foreach(n -> _check_given(given[n], view(noted, start+1:length(noted))), names)
-    changes, held = noted[start+1:end], Dict{String,Any}()
-    hold!(n) = _reads_changed(before[n], changes) && (_check_called_inside(n; info); info[n] = _held_captures(before[n], changes, held; info))
-    # In `s = h(s)` the closure is called before `s` changes.
-    meanwhile = _is_plain_update(x) ? view(noted, start+1:called[]) : changes
-    if any(n -> _reads_changed(before[n], meanwhile), read)
-        undo!()
-        foreach(hold!, names)
-        return run()
-    end
-    after = splice!(pending, place+1:length(pending))
-    foreach(n -> list.closures[n] > i && hold!(n), names)
     append!(pending, after)
+    nothing
+end
+# Traces the statement `x` with `trace` and notes what it changes. `called` gets how much was noted
+# before the statement's own assignment. The statements of a call in it have held their own.
+_forward_noting!(trace, x; info, called=Ref(0)) = begin
+    traced, noted = trace(), _trace_field(info, :changes)
+    noted === nothing && return traced
+    called[] = length(noted)
+    _note_statement!(x; info)
+    _hold_closures!(view(noted, called[]+1:length(noted)); info)
     traced
 end
-# The variable that holds the value would not exist where a closure is called after such a body.
-_check_called_inside(name; info) = for list in Iterators.reverse(_trace_context(info).closure_lists)
-    get(list.closures, name, 0) > length(list.stmts) || break
-    list.braces && error(
-        "`$name` is called after the branch or the loop that makes it, and a variable that it was given changes in there. ",
-        "Stan has no variable of a branch or a loop after it. Give the changed value another name.")
+# Traces the body of a branch or a loop. After it, a closure holds what it held before: that is
+# where another branch or round starts, and Stan has no variable of the body after it.
+_in_braces(trace; info) = begin
+    before, held = _given_now(info), _trace_field(info, :held_names, ())
+    start = length(held)
+    traced = trace()
+    for (n, value) in before
+        info[n] = value
+    end
+    length(held) == start && return traced
+    ended = Set{Symbol}(view(held, start+1:length(held)))
+    for (n, value) in _given_now(info)
+        any(b -> first(b) === n, before) && continue
+        info[n] = _map_given(value; info) do v
+            isdisjoint(ended, _names_in!(Set{Symbol}(), v)) ? v : _refused(v, string(
+                "`", _plain_local(n), "` is called after the branch or the loop that makes it, and a variable that it was given ",
+                "changes in there. Stan has no variable of a branch or a loop after it. Give the changed value another name."))
+        end
+    end
+    traced
 end
-_is_plain_update(x) = false
-_is_plain_update(::Union{AssignmentExpr,UpdatingExpr}) = true
-_assigned_inside(x; info) = _Change[]
-_assigned_inside(x::CanonicalExpr; info) = head(x) in (:for, :while, :if, :elseif, :block) ?
-    [_Change(_stan_name(n; info), nothing, true, false, false, false) for n in _changed_names!(_no_changes(), _statement_syntax(x)).assigned] : _Change[]
+# Traces the branches of an `if` with `trace`. What one of them changes is held before the `if`.
+_in_branches(trace; info) = begin
+    noted, pending = _trace_field(info, :changes), _get_inline_pending(info)
+    (noted === nothing || pending === nothing) && return trace()
+    start, place = length(noted), length(pending)
+    traced = trace()
+    _hold_closures!(noted[start+1:end]; info, place)
+    traced
+end
+# Traces a loop over the syntax `x` with `trace`. A round reads what the one before it left, so what
+# the loop changes is held before it. What it assigns by its name is known at once. Where a call
+# in it changes more, it is traced once more.
+_in_rounds(trace, x; info) = begin
+    noted, given = _trace_field(info, :changes), _given_now(info)
+    (noted === nothing || isempty(given) || _get_inline_pending(info) === nothing) && return trace()
+    start, undo! = length(noted), _undo_statement(info)
+    known = _assigned_inside(x; info)
+    _hold_closures!(known; info)
+    traced = trace()
+    changes = noted[start+1:end]
+    refused(v) = _one_array_error(v, changes) !== nothing && _one_array_error(v, known) === nothing
+    isempty(_closures_changed(changes; info)) && !any(((_, f),) -> _any_given(refused, f), given) && return traced
+    undo!()
+    _hold_closures!(changes; info)
+    trace()
+end
+_assigned_inside(x; info) = begin
+    found = _changed_names!(_no_changes(), _statement_syntax(x))
+    _Change[[_Change(_stan_name(n; info), nothing, true, false, false, false) for n in found.assigned];
+        [_Change(_stan_name(n; info), (), false, false, false, false) for n in found.written]]
+end
+# The variables that `x` reads, also in the sizes of a type and in what a closure captured.
+_names_in!(names, x) = names
+_names_in!(names, x::Symbol) = push!(names, x)
+_names_in!(names, x::Expr) = _names_in!(names, x.args)
+_names_in!(names, xs::Union{Tuple,NamedTuple,AbstractVector}) = (foreach(a -> _names_in!(names, a), values(xs)); names)
+_names_in!(names, xs::AbstractArray{<:Number}) = names
+_names_in!(names, xs::AbstractDict) = (foreach(a -> _names_in!(names, a), values(xs)); names)
+_names_in!(names, x::CanonicalExpr) = _names_in!(_names_in!(_names_in!(names, head(x)), x.args), values(x.kwargs))
+_names_in!(names, x::StanExpr) = _names_in!(_names_in!(names, expr(x)), type(x))
+_names_in!(names, x::StanType) = _names_in!(_names_in!(names, stan_size(x)), x.info)
+# `stmts` without the variables that hold a value for a closure (`_hold_closures!`) and that neither
+# they nor `value` read. A closure that can still be called reads what it holds.
+_drop_unread(stmts, value=nothing; info) = begin
+    held = Set{Symbol}(_trace_field(info, :held_names, ()))
+    isempty(held) && return stmts
+    read, through = Set{Symbol}(), Dict{Symbol,Set{Symbol}}()
+    foreach(s -> _held_reads!(read, through, held, s), stmts)
+    _names_in!(read, value)
+    foreach(((_, f),) -> _names_in!(read, _given_parts(f)), _given_now(info))
+    queue = collect(intersect(read, keys(through)))
+    while !isempty(queue)
+        for n in intersect(through[pop!(queue)], keys(through))
+            n in read || (push!(read, n); push!(queue, n))
+        end
+    end
+    unread = setdiff(keys(through), read)
+    isempty(unread) && return stmts
+    foreach(unread) do n
+        key = _variable_key(info, n)
+        key === nothing || pop!(info, key)
+    end
+    _without_held(stmts, unread)
+end
+_assigned_variable(s) = nothing
+_assigned_variable(s::StanExpr) = _assigned_variable(expr(s))
+_assigned_variable(s::AssignmentExpr) = (name = s.args[1] isa StanExpr ? expr(s.args[1]) : s.args[1]; name isa Symbol ? name : nothing)
+_held_reads!(read, through, held, s) = _names_in!(read, s)
+_held_reads!(read, through, held, s::StanExpr) = _is_statement(s) ? _held_reads!(read, through, held, expr(s)) : _names_in!(read, s)
+_held_reads!(read, through, held, s::Union{BlockExpr,IfExpr,ElseIfExpr,ForExpr,WhileExpr}) =
+    (foreach(a -> _held_reads!(read, through, held, a), s.args); read)
+_held_reads!(read, through, held, s::AssignmentExpr) = begin
+    name = _assigned_variable(s)
+    name in held || return _names_in!(read, s)
+    _names_in!(get!(Set{Symbol}, through, name), (s.args[2], s.args[1] isa StanExpr ? type(s.args[1]) : nothing))
+end
+_without_held(stmts, unread) = Any[_without_held_inside(s, unread) for s in stmts if !(_assigned_variable(s) in unread)]
+_without_held_inside(s, unread) = s
+_without_held_inside(s::StanExpr, unread) = _is_statement(s) ? StanExpr(_without_held_inside(expr(s), unread), type(s)) : s
+_without_held_inside(s::BlockExpr, unread) = remake(s, _without_held(s.args, unread)...)
+_without_held_inside(s::Union{IfExpr,ElseIfExpr,ForExpr,WhileExpr}, unread) = remake(s, map(a -> _without_held_inside(a, unread), s.args)...)
 # As `_undo_trace`, for one statement, which can also have given a variable of the inlined body around
 # it another Stan block (`_mark_reassigned!`).
 _undo_statement(info) = begin
@@ -480,6 +546,8 @@ _undo_trace(info, own) = begin
     start, place = length(noted), length(pending)
     # In a model every binding is a variable of it.
     names = _is_model_decl_scope(info) ? Set{Symbol}(keys(info)) : nothing
+    given, closures_before, held = _given_now(info), _closure_count(info), _trace_field(info, :held_names)
+    held_before = held === nothing ? 0 : length(held)
     claimed = _claimed_names(info)
     saved = map(copy, claimed)
     function ()
@@ -489,6 +557,9 @@ _undo_trace(info, own) = begin
         for n in (names === nothing ? own : setdiff(keys(info), names))
             n in keys(info) && pop!(info, n)
         end
+        foreach(((n, value),) -> info[n] = value, given)
+        held === nothing || resize!(held, held_before)
+        _forget_closures!(closures_before; info)
     end
 end
 # In a model, a variable of an inlined body goes to one Stan block with all its writes, the block
@@ -1402,17 +1473,19 @@ _with_inline_module(body, info::AbstractDict, mod::Module) = begin
 end
 _do_retrace_inline_body(rewritten; info, noted=Int[], returned=false) = begin
     pending, called = _get_inline_pending(info), Ref(0)
+    held, place = _trace_field(info, :held_names, ()), pending === nothing ? 0 : length(pending)
+    held_before, closures_before = length(held), _closure_count(info)
     stmts = map(canonical, rewritten)
-    _with_statements(info, stmts, true) do frame, list
+    result = _with_stmt_frame(info, stmts) do frame
         for i in firstindex(stmts):lastindex(stmts)-1
             _at_stmt!(frame, i)
-            result = _forward_noting!(() -> _forward_statement!(stmts[i]; info), list, i, stmts[i]; info, called)
+            result = _forward_noting!(() -> _forward_statement!(stmts[i]; info), stmts[i]; info, called)
             push!(noted, called[])
             # A name for a function (`h = z -> z + 1`) is no statement, and neither is a value.
             pending === nothing || _is_inert_block_stmt(result) || push!(pending, _trace_scratch_wrap(result; info))
         end
         _at_stmt!(frame, lastindex(stmts))
-        result = _forward_noting!(list, lastindex(stmts), stmts[end]; info, called) do
+        result = _forward_noting!(stmts[end]; info, called) do
             # What the caller returns is the value of the last statement, so that can be such a call too.
             final = _decide_calls(stmts[end]; info)
             last_call = returned ? final : _trace_field(info, :returned_call)
@@ -1421,7 +1494,18 @@ _do_retrace_inline_body(rewritten; info, noted=Int[], returned=false) = begin
         push!(noted, called[])
         result
     end
+    # Unless the body gives back a function, nothing calls its closures any more.
+    _holds_function(result) && return result
+    _forget_closures!(closures_before; info)
+    if length(held) > held_before
+        kept = _drop_unread(splice!(pending, place+1:length(pending)), result; info)
+        append!(pending, kept)
+    end
+    result
 end
+_holds_function(v) = false
+_holds_function(v::StanExpr) = _holds_function(type(v))
+_holds_function(T::StanType) = center_type(T) <: Union{types.func,types.closure} || any(_holds_function, values(get(T.info, :arg_types, ())))
 
 # Per-callsite counter for locals (uniqueness within a trace is the only
 # requirement). The root model's TraceContext owns it.
@@ -1789,22 +1873,23 @@ fold_shape_query(x::StanExpr) = x
 # scope" below).
 forward!(x::BlockExpr; info) = begin
     seen = length(_trace_field(info, :changes, ()))
-    traced = _forward_block!(x; info, braces=true)
+    traced = _in_braces(() -> _forward_block!(x; info); info)
     _close_changes!(seen; info)
     traced
 end
 # A statement `begin … end` runs where it stands, unlike the block of a branch or a loop.
 _forward_statement!(x; info) = forward!(_decide_calls(x; info); info)
 _forward_statement!(x::BlockExpr; info) = _forward_block!(x; info)
-_forward_block!(x; info, braces=false) = _with_trace_state(info, :inline_pending, Any[]) do
+_forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
     new_args = Any[]
     pending = _get_inline_pending(info)
     root_body = (context = _trace_context(info); context !== nothing && context.root_body === x)
-    _with_statements(info, x.args, false, braces) do frame, list
+    whole = root_body || !_is_model_decl_scope(info) && !any(f -> f.info === info, something(_stmt_frames(info), ()))
+    _with_stmt_frame(info, x.args) do frame
         for (i, arg) in enumerate(x.args)
             _at_stmt!(frame, i)
             scope = _parameter_scope(info)
-            resolved = _forward_noting!(list, i, arg; info) do
+            resolved = _forward_noting!(arg; info) do
                 scope !== nothing && scope.body === x ? _forward_indexed_statement(scope, i) : _forward_statement!(arg; info)
             end
             # A partly missing series a scan of this statement consumed is,
@@ -1828,7 +1913,7 @@ _forward_block!(x; info, braces=false) = _with_trace_state(info, :inline_pending
             end
         end
     end
-    remake(x, new_args...)
+    remake(x, (whole ? _drop_unread(new_args; info) : new_args)...)
 end
 # A call that ends with an assignment, a loop or an `if` statement has no value in Stan code. A
 # function that doesn't read this argument would leave the statement out.
@@ -2063,9 +2148,6 @@ struct _StmtFrame
 end
 _stmt_frames(info) = _trace_field(info, :stmt_frames)
 _branch_scopes(info) = _trace_field(info, :branch_scopes)
-_with_statements(body, info, stmts, inlined, braces=false) = _with_statement_list(info, stmts, inlined, braces) do list
-    _with_stmt_frame(frame -> body(frame, list), info, stmts)
-end
 _with_stmt_frame(body::Function, info, stmts; boundary=false) = body(nothing)
 _with_stmt_frame(body::Function, info::AbstractDict, stmts; boundary=false) = begin
     frames = _stmt_frames(info)
@@ -2114,19 +2196,6 @@ _mentions(x::GeneratorExpr, name; targets=true) = begin
 end
 _mentions(x::CanonicalExprV{:->}, name; targets=true) =
     !_mentions(x.args[1], name) && _mentions(x.args[2], name; targets)
-
-# Every name that `_mentions` can find in `x`, also those that something in it shadows.
-_mentioned!(names, x) = names
-_mentioned!(names, x::Symbol) = push!(names, x)
-_mentioned!(names, x::Expr) = (foreach(a -> _mentioned!(names, a), x.args); names)
-_mentioned!(names, x::StanExpr) = _mentioned!(names, expr(x))
-_mentioned!(names, x::CanonicalExpr{Val{H}}) where {H} = (H isa Symbol && push!(names, H); _mentioned_args!(names, x))
-_mentioned!(names, x::CanonicalExpr) = _mentioned_args!(names, x)
-_mentioned_args!(names, x) = begin
-    foreach(a -> _mentioned!(names, a), x.args)
-    foreach(a -> _mentioned!(names, a), values(x.kwargs))
-    names
-end
 
 _binding_name(x::Symbol) = x
 _binding_name(x::DeclExpr) = x.args[1] isa Symbol ? x.args[1] : nothing
@@ -2274,9 +2343,11 @@ end
 _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
     cond = _forward_condition!(x.args[1]; info)
     _branch_conditions!(conds, cond)
-    then = _forward_model_branch!(x.args[2]; info)
-    length(x.args) == 3 || return _trace_stan_expr(remake(x, cond, then), info)
-    _trace_stan_expr(remake(x, cond, then, _forward_model_else!(x.args[3], conds; info)), info)
+    branches = _in_branches(; info) do
+        then = _forward_model_branch!(x.args[2]; info)
+        length(x.args) == 3 ? (then, _forward_model_else!(x.args[3], conds; info)) : (then,)
+    end
+    _trace_stan_expr(remake(x, cond, branches...), info)
 end
 _forward_model_else!(x::Union{IfExpr,ElseIfExpr}, conds; info) = _forward_model_if!(x, conds; info)
 _forward_model_else!(x, conds; info) = _forward_model_branch!(x; info)
@@ -2299,7 +2370,7 @@ end
 # block, ahead of the condition, so they run only where Julia evaluates it
 # (show.jl `_elseif_branch`); an `if` condition's go before the `if`.
 _forward_condition!(x; info) = forward!(x; info)
-_forward_condition!(x::BlockExpr; info) = _with_trace_state(info, :inline_pending, Any[]) do
+_forward_condition!(x::BlockExpr; info) = _in_braces(; info) do; _with_trace_state(info, :inline_pending, Any[]) do
     pending, seen = _get_inline_pending(info), length(_trace_field(info, :changes, ()))
     args = Any[]
     for arg in x.args
@@ -2309,7 +2380,7 @@ _forward_condition!(x::BlockExpr; info) = _with_trace_state(info, :inline_pendin
     end
     _close_changes!(seen; info)
     remake(x, args...)
-end
+end; end
 _branch_conditions!(acc, x::StanExpr) = push!(acc, x)
 # The statements before the condition only compute what it reads.
 _branch_conditions!(acc, x::BlockExpr) = begin
@@ -2344,9 +2415,11 @@ _forward_if!(x, info::AbstractDict) = begin
 end
 _forward_if_chain!(x::Union{IfExpr,ElseIfExpr}, scope; info) = begin
     cond = _forward_condition!(x.args[1]; info)
-    then = _forward_branch!(x.args[2], scope; info)
-    length(x.args) == 3 || return _trace_stan_expr(remake(x, cond, then), info)
-    _trace_stan_expr(remake(x, cond, then, _forward_else!(x.args[3], scope; info)), info)
+    branches = _in_branches(; info) do
+        then = _forward_branch!(x.args[2], scope; info)
+        length(x.args) == 3 ? (then, _forward_else!(x.args[3], scope; info)) : (then,)
+    end
+    _trace_stan_expr(remake(x, cond, branches...), info)
 end
 _forward_else!(x::Union{IfExpr,ElseIfExpr}, scope; info) = _forward_if_chain!(x, scope; info)
 _forward_else!(x, scope; info) = _forward_branch!(x, scope; info)
@@ -2612,7 +2685,7 @@ function _forward_comprehension(value_raw, specs, flatten, sources, pending; inf
         # Isolate them so they stay INSIDE the innermost loop instead of leaking
         # into the enclosing block.
         seen = length(_trace_field(info, :changes, ()))
-        value, loop_stmts = _with_trace_state(info, :inline_pending, Any[]) do
+        value, loop_stmts = _in_rounds(value_raw; info) do; _in_braces(; info) do; _with_trace_state(info, :inline_pending, Any[]) do
             for (k, p) in enumerate(plans)
                 idx_k = p[1]
                 info[idx_k] = StanExpr(idx_k, StanType(types.int; qual=:data))
@@ -2626,9 +2699,9 @@ function _forward_comprehension(value_raw, specs, flatten, sources, pending; inf
                 "@deffun array comprehension: element expression forwarded to `",
                 typeof(value), "`, expected a scalar Stan expression."
             )
+            _close_changes!(seen; info)
             value, copy(_get_inline_pending(info))
-        end
-        _close_changes!(seen; info)
+        end; end; end
         value_type = type(value)
         if _ragged_element_kind(value_type) !== nothing
             ndim == 1 || error(
@@ -10091,8 +10164,9 @@ _forward_index_for!(x, idx, idx_range, body; info) = begin
     # must declare that SAME emitted symbol used by forwarded body references;
     # keeping the raw local `idx` would produce `for(i ...) body[prefix_i]`.
     emitted_idx = expr(info[idx])
-    body = _with_compiler_loop(info) do
-        _with_loop_scope(() -> forward!(body; info), info)
+    body = _in_rounds(body; info) do
+        info[idx] = StanExpr(idx, StanType(types.int; qual=:data))
+        _with_compiler_loop(() -> _with_loop_scope(() -> forward!(body; info), info), info)
     end
     body = _settle_loop_rebinds!(body, idx_range; info)
     # A helper `for` loop at model scope is copied into each block that needs
@@ -10162,16 +10236,20 @@ forward!(x::WhileExpr; info) = begin
     @assert length(x.args) == 2
     cond, body = x.args
     @assert _is_block_canonical(body)
-    traced, first = _with_trace_state(info, :inline_pending, Any[]) do
-        forward!(cond; info), something(_get_inline_pending(info), ())
+    traced = _in_rounds(x; info) do
+        traced, first = _in_braces(; info) do
+            _with_trace_state(info, :inline_pending, Any[]) do
+                forward!(cond; info), something(_get_inline_pending(info), ())
+            end
+        end
+        isempty(first) ? (traced, _with_loop_scope(() -> forward!(body; info), info)) : nothing
     end
     # Statements that the condition needs first have to run before each round, not once before
     # the loop: `while true; if !cond break end; … end`.
-    isempty(first) || return forward!(remake(x, true, remake(body,
+    traced === nothing && return forward!(remake(x, true, remake(body,
         CanonicalExpr(:if, CanonicalExpr(:!, cond), CanonicalExpr(:block, CanonicalExpr(:break))),
         body.args...)); info)
-    cond = traced
-    body = _with_loop_scope(() -> forward!(body; info), info)
+    cond, body = traced
     # An inlined helper's `while` at model scope: the locals it writes settle on
     # one qualifier, the condition's included (todo 13n9w1n).
     body = _settle_loop_rebinds!(body, cond; info)
