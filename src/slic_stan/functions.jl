@@ -871,6 +871,8 @@ _julia_writer(f, ::Val{P}, ::Val{Q}, ::Val{D}, deciders) where {P,Q,D} =
 function _written_place end
 # The same for the function that a call of it gives back (`_result_places`).
 function _made_place end
+# Which arguments such a function gives back itself (`_gives_back`).
+function _given_place end
 _noted_places(f, noted_by=_written_place) = begin
     noted = Set{Any}(Base.unwrap_unionall(m.sig).parameters[3].parameters[1] for m in methods(noted_by, Tuple{typeof(f),Val}))
     isempty(noted) ? nothing : delete!(noted, ())
@@ -897,11 +899,11 @@ function _register_julia_writes!(f, places, through, mod)
         add(:_julia_writes, Val{0}, true)
     end
 end
-function _register_julia_made!(f, places, mod)
+function _register_julia_places!(noted_by, f, places, mod)
     for place in ((), places...)
         at = Val{place}
-        any(m -> m.sig == Tuple{typeof(_made_place),typeof(f),at}, methods(_made_place, Tuple{typeof(f),at})) ||
-            slic_eval(mod, :($(GlobalRef(@__MODULE__, :_made_place))(::$(typeof(f)), ::$at) = nothing))
+        any(m -> m.sig == Tuple{typeof(noted_by),typeof(f),at}, methods(noted_by, Tuple{typeof(f),at})) ||
+            slic_eval(mod, :($(GlobalRef(@__MODULE__, nameof(noted_by)))(::$(typeof(f)), ::$at) = nothing))
     end
 end
 _julia_result(::Union{_JuliaScope,Nothing}, ::F, args::Tuple, result) where {F} = result
@@ -5244,6 +5246,7 @@ begin
             old = isnothing(def_mod) || !_module_binds(def_mod, name) ? nothing : Some(_module_global(def_mod, name))
             scope.known[name] = isnothing(old) ? Set{Any}() : something(_noted_places(something(old)), Set{Any}())
             scope.made[name] = isnothing(old) ? Set{Any}() : something(_noted_places(something(old), _made_place), _writes_anything())
+            scope.gives[name] = isnothing(old) ? Set{Any}() : something(_noted_places(something(old), _given_place), Set{Any}())
         end
         by_name(functions) = foldl((out, f) -> (push!(get!(Vector{Any}, out, f[1]), f); out), functions; init=Dict{Symbol,Vector{Any}}())
         _settled_places!(scope, by_name(inlined), by_name(Any[inlined..., functions...]))
@@ -5802,16 +5805,18 @@ begin
     # `p(q.a, z)`), so the body that calls them writes that array (todo 1n39cpj). What is known of
     # a function is a set of `(place, by, at)`: it writes into its argument at `place`, which is a
     # number, the name of a keyword, or 0 for any of them. Where `by` is `nothing`, it always
-    # does, and `at` is `:itself` where it does so itself. Otherwise it hands the argument to another
+    # does, and `at` is `:itself` where it does so itself (`_writes_anything` has `:unknown`). Otherwise
+    # it hands the argument to another
     # function, which gets it at `at` (`nothing`: at the same place, as that function is called
     # itself): the one named `by`, or the one it is given itself as its argument
     # `by[1]`. The type of that function tells whether it writes (`_julia_writes`).
     #
     # In a `scope`, `known` has these sets for the functions of the block and for all names that
     # a body binds, and `made` those of the functions that a call of such a function gives back.
-    # `values` has the names of arguments, which can hold a function, and `bound` the other names
-    # that are bound there.
-    _writes_scope(def_mod) = (; known=Dict{Symbol,Set{Any}}(), made=Dict{Symbol,Set{Any}}(), values=Set{Symbol}(), bound=Set{Symbol}(), def_mod)
+    # `gives` has the arguments that each function gives back itself (`_gives_back`). `values` has the
+    # names of arguments, which can hold a function, and `bound` the other names that are bound
+    # there.
+    _writes_scope(def_mod) = (; known=Dict{Symbol,Set{Any}}(), made=Dict{Symbol,Set{Any}}(), gives=Dict{Symbol,Set{Any}}(), values=Set{Symbol}(), bound=Set{Symbol}(), def_mod)
     _inner_scope(params, body, scope) = begin
         own = Set{Symbol}(n for p in params for n in _deffun_julia_parameter_names(p))
         given = _given_values!(Dict{Symbol,Vector{Any}}(), body)
@@ -5820,22 +5825,25 @@ begin
         seen(places) = any(((_, by, _),) -> by in own || by in bound, places) ?
             Set{Any}(by in own || by in bound ? (place, nothing, nothing) : (place, by, at) for (place, by, at) in places) : places
         outside(all) = Dict{Symbol,Set{Any}}(name => seen(places) for (name, places) in all if !(name in own || name in bound))
-        inner = (; known=outside(scope.known), made=outside(scope.made),
+        inner = (; known=outside(scope.known), made=outside(scope.made), gives=filter(((name, _),) -> !(name in own || name in bound), scope.gives),
             values=setdiff(union(scope.values, own), bound), bound=union(setdiff(scope.bound, own), bound), scope.def_mod)
         for name in keys(given)
             around = haskey(scope.known, name) || name in scope.values || name in scope.bound
             inner.known[name] = name in own ? Set{Any}(((0, name, nothing),)) : around ? copy(seen(_function_places(name, scope))) : Set{Any}()
             inner.made[name] = name in own || around ? _writes_anything() : Set{Any}()
+            inner.gives[name] = name in own ? _gives_anything() : around ? copy(_gives_back(name, scope)) : Set{Any}()
         end
         _settled_places!(inner, given)
     end
-    # Adds what the functions `given` to each name write into, and what those that they give back do.
+    # Adds what the functions `given` to each name write into and give back, and what those that they
+    # give back write into.
     _settled_places!(scope, given, makers=given) = begin
-        count() = sum(length, values(scope.known); init=0) + sum(length, values(scope.made); init=0)
+        count() = sum(all -> sum(length, values(all); init=0), (scope.known, scope.made, scope.gives))
         while !isempty(given) || !isempty(makers)
             before = count()
             for (name, functions) in given, f in functions
                 union!(scope.known[name], _call_places(f, scope))
+                union!(scope.gives[name], _gives_back(f, scope))
             end
             for (name, functions) in makers, f in functions
                 union!(scope.made[name], _made_places(f, scope))
@@ -5934,20 +5942,29 @@ begin
         later(by) = by isa Symbol && !haskey(peers.writes.known, by) && !isnothing(def_mod) && !_module_binds(def_mod, by)
         through = [at => Expr(:tuple, (Expr(:tuple, _deffun_julia_if_defined(_plain_spelling(by)), :($Val{$(QuoteNode(to))}()))
             for (place, by, to) in places if place === at && later(by))...) for at in unique(place for (place, by, _) in places if later(by))]
-        :($stan._register_julia_writes!($f, $(QuoteNode(Tuple(p for p in places if !(p[2] isa Symbol)))), $(QuoteNode(Tuple(through))),
-            $(isnothing(def_mod) ? :(@__MODULE__) : def_mod)))
+        gives = Tuple(sort!(filter!(p -> !(p isa Tuple), collect(Any, _given_back(params, _plain_callees(body, def_mod, peers.own), peers.writes))); by=repr))
+        mod = isnothing(def_mod) ? :(@__MODULE__) : def_mod
+        quote
+            $stan._register_julia_writes!($f, $(QuoteNode(Tuple(p for p in places if !(p[2] isa Symbol)))), $(QuoteNode(Tuple(through))), $mod)
+            $stan._register_julia_places!($stan._given_place, $f, $(QuoteNode(gives)), $mod)
+        end
     end
     # And what a function that it gives back writes into, where that is known.
     _deffun_julia_noted_results(f, params, body, def_mod, peers) = begin
         places = get(peers.writes.made, f in peers.own ? _own_spelling(f) : f) do
             _result_places(params, _plain_callees(body, def_mod, peers.own), peers.writes)
         end
+        # What a function of an earlier block writes into is among them already.
+        earlier(by) = by isa Symbol && !haskey(peers.writes.known, by) && !isnothing(def_mod) && _module_binds(def_mod, by) &&
+            !isnothing(_noted_places(_module_global(def_mod, by)))
+        places = filter(((_, by, _),) -> !earlier(by), places)
         if any(((place, by, _),) -> by isa Symbol || place === 0 && isnothing(by), places)
             # Another method can have told more.
             isnothing(def_mod) || !_module_binds(def_mod, f) || isnothing(_noted_places(_module_global(def_mod, f), _made_place)) && return nothing
             places = _writes_anything()
         end
-        :($stan._register_julia_made!($f, $(QuoteNode(Tuple(sort!(collect(Any, places); by=repr)))), $(isnothing(def_mod) ? :(@__MODULE__) : def_mod)))
+        :($stan._register_julia_places!($stan._made_place, $f, $(QuoteNode(Tuple(sort!(collect(Any, places); by=repr)))),
+            $(isnothing(def_mod) ? :(@__MODULE__) : def_mod)))
     end
     # An argument that a function assigns and also writes into is a variable of its own from the
     # assignment on, as in Stan code (`_copy_assigned_args`). The body with these variables.
@@ -5970,7 +5987,8 @@ begin
     _closures_apart(x::Expr, scope) = x.head in (:quote, :inert) ? x :
         x.head === :-> ? Expr(:->, x.args[1], _deffun_julia_own_arguments(_deffun_julia_closure(x)[2], x.args[2], scope)) :
         Expr(x.head, map(a -> _closures_apart(a, scope), x.args)...)
-    _writes_anything() = Set{Any}(((0, nothing, :itself),))
+    # Nothing is known. Where such a function is called, its type tells (`_deffun_julia_mark_owned`).
+    _writes_anything() = Set{Any}(((0, nothing, :unknown),))
     # What a call of `f` writes into. A tuple or an array stands for any function in it.
     _call_places(f, scope) = begin
         places = Set{Any}()
@@ -6048,6 +6066,52 @@ begin
         end
         places
     end
+    # Which arguments a call of `f` gives back itself, as `idf(v) = v` does with its first: their
+    # places as above, 0 where nothing is known, and `(name,)` for a variable from outside. In
+    # Stan code such a call of an `@inline` function, a function `f!` or a closure stands for the
+    # argument, so `put(idf(w), z)` writes `w`. What another function gives is a value.
+    _gives_anything() = Set{Any}((0,))
+    _gives_back(f, scope) = begin
+        closure = _given_closure(f)
+        isnothing(closure) || return _given_back(closure[2], closure[3], scope)
+        f isa Symbol || return _gives_anything()
+        haskey(scope.gives, f) && return scope.gives[f]
+        (f in scope.values || f in scope.bound) && return _gives_anything()
+        named = endswith(string(f), "!") ? _gives_anything() : Set{Any}()
+        (Base.isoperator(f) || isnothing(scope.def_mod) || !_deffun_julia_generic_call(f, scope.def_mod)) && return named
+        # One that is defined later.
+        _module_binds(scope.def_mod, f) || return _gives_anything()
+        something(_noted_places(_module_global(scope.def_mod, f), _given_place), named)
+    end
+    _given_back(params, body, scope) = begin
+        place_of = _parameter_places(params)
+        names = collect(Symbol, keys(place_of))
+        assigned = isempty(names) || !(body isa Expr) ? Set{Symbol}() : _udf_rebinds!(_udf_new_rebinds(names), body, names).rebound
+        bound = keys(_given_values!(Dict{Symbol,Vector{Any}}(), body))
+        # A variable of the function itself is a value.
+        places(x::Symbol) = haskey(place_of, x) ? (x in assigned ? () : (place_of[x],)) : x in bound ? () : ((x,),)
+        places(x) = _stands_for_place(x) ? places(_deffun_julia_owner(x)) : !Meta.isexpr(x, :call) ? () :
+            union(Set{Any}(), map(places, _given_by_call(x, x.args[1] in bound || haskey(place_of, x.args[1]) ? _gives_anything() : _gives_back(x.args[1], scope)))...)
+        # One that is chosen, as in `z > 0.0 ? v : u`, is a value in Stan code.
+        union(Set{Any}(), map(places, _returned!(Any[_last_value(body)], body))...)
+    end
+    _last_value(x) = Meta.isexpr(x, :block) && !isempty(x.args) ? _last_value(x.args[end]) : x
+    _returned!(out, x) = out
+    _returned!(out, x::Expr) = begin
+        x.head in (:->, :quote, :inert) && return out
+        x.head === :return && push!(out, _last_value(x.args[1]))
+        foreach(a -> _returned!(out, a), x.args)
+        out
+    end
+    # What a call gives back, for a function that gives back the arguments `gives`.
+    _given_by_call(x, gives) = Any[Any[only(n) for n in gives if n isa Tuple]...,
+        (a for (place, a) in _given_arguments(x) if 0 in gives || place in gives || place === 0 && any(n -> !(n isa Tuple), gives))...]
+    # The variables and entries that an argument of a call stands for.
+    _standing_for(a, scope) = _stands_for_place(a) ? Any[a] : !Meta.isexpr(a, :call) ? Any[] :
+        mapreduce(b -> _standing_for(b, scope), vcat, _given_by_call(a, _gives_back(a.args[1], scope)); init=Any[])
+    # Whether an expression names a variable, an entry or a field, and no part such as `a[1:2]`.
+    _stands_for_place(x) = x isa Symbol || Meta.isexpr(x, :ref) && _stands_for_place(x.args[1]) && !any(i -> _deffun_julia_range(i) || i === :(:), x.args[2:end]) ||
+        Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && _stands_for_place(x.args[1])
     # The arguments of a call as pairs of place and value. After `x...` the places aren't known.
     _given_arguments(x) = begin
         given, i, counted = Any[], 0, true
@@ -6067,8 +6131,8 @@ begin
         given
     end
     # Whether a call of `f` writes into its argument at `place`, as `(by, at, itself)`: always
-    # where `by` is `nothing`. `itself` tells whether that function does so itself.
-    _place_deciders(f, place, scope) = Set{Any}(isnothing(by) ? (nothing, nothing, at === :itself) : (by, something(at, Some(place)), isnothing(at))
+    # where `by` is `nothing`. `itself` tells whether that function does so itself, or is `:unknown`.
+    _place_deciders(f, place, scope) = Set{Any}(isnothing(by) ? (nothing, nothing, at === :unknown ? at : at === :itself) : (by, something(at, Some(place)), isnothing(at))
         for (i, by, at) in _call_places(f, scope) if i === 0 || place === 0 || i === place)
     # The arguments of the calls in `x` that are written there, as `(argument, by, at, itself)`.
     _handed_over!(out, x, scope) = out
@@ -6088,12 +6152,18 @@ begin
     _call_handed_over!(out, x, scope) = begin
         isempty(_call_places(x.args[1], scope)) && return out
         given = _given_arguments(x)
-        for (place, a) in given, (by, at, itself) in _place_deciders(x.args[1], place, scope)
-            by isa Tuple || (push!(out, (a, by, at, itself)); continue)
-            # A function that is handed on decides. What that one is handed itself isn't looked at.
-            functions = filter(g -> g[1] === by[1], given)
-            for (b, t, _) in (length(functions) == 1 ? _place_deciders(functions[1][2], at, scope) : ((nothing, nothing, false),))
-                push!(out, b isa Tuple ? (a, nothing, nothing, false) : (a, b, t, false))
+        for (place, a) in given
+            deciders = _place_deciders(x.args[1], place, scope)
+            isempty(deciders) && continue
+            others = filter!(!=(a), _standing_for(a, scope))
+            hand(by, at, itself) = (push!(out, (a, by, at, itself)); foreach(b -> push!(out, (b, by, at, false)), others))
+            for (by, at, itself) in deciders
+                by isa Tuple || (hand(by, at, itself); continue)
+                # A function that is handed on decides. What that one is handed itself isn't looked at.
+                functions = filter(g -> g[1] === by[1], given)
+                for (b, t, _) in (length(functions) == 1 ? _place_deciders(functions[1][2], at, scope) : ((nothing, nothing, false),))
+                    b isa Tuple ? hand(nothing, nothing, false) : hand(b, t, false)
+                end
             end
         end
         out
@@ -6191,7 +6261,12 @@ begin
         elseif x.head === :call
             handed = _call_handed_over!(Any[], x, facts.scope)
             isempty(handed) && return Expr(:call, map(recur, x.args)...)
-            return Expr(:call, recur(x.args[1]), map(a -> _deffun_julia_handed_value(a, handed, recur, reads), x.args[2:end])...)
+            # The type of a function that nothing is known of tells what it writes. One that is
+            # called at once, as `mk(z)(w)`, has no name to ask by.
+            places(a) = unique(place for (place, b) in _given_arguments(x) if b === a)
+            handed = Any[itself !== :unknown ? (a, by, at, itself) : x.args[1] isa Symbol ? (a, x.args[1], length(places(a)) == 1 ? only(places(a)) : 0, true) :
+                (a, by, at, false) for (a, by, at, itself) in handed]
+            return Expr(:call, recur(x.args[1]), map(a -> _deffun_julia_handed_value(a, handed, recur, reads, facts.scope), x.args[2:end])...)
         end
         x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where)) || return Expr(x.head, map(recur, x.args)...)
         lhs, rhs = x.args
@@ -6230,16 +6305,15 @@ begin
     # An argument of a call that writes into the arguments `handed` (`_call_handed_over!`). In
     # `put(N[1], z)` it is the place in `N` itself for a function that writes there itself, also
     # where `N[1]` is a copy as a value. One that is computed, as in `f(w, to_vector(w))`, has its
-    # value from before the call, as in Stan code.
-    _deffun_julia_handed_value(a, handed, recur, reads) = begin
-        same(b) = _deffun_julia_handed_value(b, handed, recur, reads)
+    # value from before the call, as in Stan code, unless it stands for a variable itself
+    # (`_gives_back`).
+    _deffun_julia_handed_value(a, handed, recur, reads, scope) = begin
+        same(b) = _deffun_julia_handed_value(b, handed, recur, reads, scope)
         Meta.isexpr(a, :kw) && return Expr(:kw, a.args[1], same(a.args[2]))
         Meta.isexpr(a, (:parameters, :...)) && return Expr(a.head, map(same, a.args)...)
         a isa Expr && isnothing(_deffun_julia_closure(a)) || return recur(a)
-        slice(b) = Meta.isexpr(b, :ref) && any(i -> _deffun_julia_range(i) || i === :(:), b.args[2:end])
-        entry(b) = b isa Symbol || Meta.isexpr(b, :ref) && !slice(b) && entry(b.args[1]) ||
-            Meta.isexpr(b, :., 2) && b.args[2] isa QuoteNode && entry(b.args[1])
-        if !entry(a)
+        if !_stands_for_place(a)
+            isempty(_standing_for(a, scope)) || return recur(a)
             names = _deffun_julia_value_names!(Symbol[], a, reads)
             deciders = unique!(Any[(by, at) for (b, by, at, _) in handed if b === a || _deffun_julia_owner(b) in names])
             (isempty(names) || isempty(deciders)) && return recur(a)

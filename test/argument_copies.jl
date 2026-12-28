@@ -32,6 +32,17 @@ too (todo 1n39cpj).
         ac_apply(f, x::vector[k])::real = begin w = 1.0 * x; e = f(w, 5.0); x[1] + 10.0 * w[1] + 100.0 * e end
         ac_reads(v::vector[k], z::real)::real = begin sum(v) + z end
     end
+    # They give back their argument itself, or an entry of it, and `ac_vec` a value.
+    @deffun @juliacompat begin
+        @inline ac_same(v) = begin v end
+        @inline ac_first(a) = begin a[1] end
+        @inline ac_vec(v) = begin to_vector(v) end
+        ac_fill!(v, z) = begin v[1] = z; v end
+        ac_double!(v) = begin v .= 2.0 * v; v end
+        # Its closure calls a function of an earlier block.
+        @inline ac_maker(z) = begin v -> begin ac_put(v, z) end end
+        ac_reader(t) = begin v -> begin ac_same(t) * sum(v) end end
+    end
     # A second method in a later block leaves the first as it is.
     @deffun @juliacompat @inline ac_later(v, z) = begin v[1] = z; z end
     @deffun @juliacompat @inline ac_later(v, z, u) = begin u[1] = z; z end
@@ -88,6 +99,17 @@ too (todo 1n39cpj).
         row_in_entry = (70.0, :(begin M = x * x'; a::matrix[2, k, k]; a[1] = M; a[2] = M; e = ac_put(a[1][2], 50.0); a[1][2, 1] + 10.0 * a[2][2, 1] end)),
         row_passed = (63.0, :(begin M = x * x'; N = M; e = ac_outer(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + e end)),
         row_given = (71.0, :(begin N = x * x'; e = ac_give(ac_put, N[1]); N[1, 1] + 10.0 * e end)),
+        row_maker = (53.0, :(begin N = x * x'; p = ac_maker(50.0); e = p(N[1]); N[1, 1] + e end)),
+        row_curried = (53.0, :(begin N = x * x'; h = a -> begin d -> begin v -> begin ac_put(v, a * d) end end end; e = h(50.0)(1.0)(N[1]); N[1, 1] + e end)),
+        row_closure = (100.0, :(begin N = x * x'; p = (v, z) -> begin v[1] = z; z end; e = p(N[1], 50.0); N[1, 1] + e end)),
+        # A call that gives back its argument stands for it.
+        same_bang = (20.0, :(begin w = x; ac_double!(ac_fill!(w, 3.0)); sum(w) + 10.0 * x[1] end)),
+        same_inline = (71.0, :(begin w = x; e = ac_put(ac_same(w), 7.0); x[1] + 10.0 * w[1] end)),
+        same_closure = (71.0, :(begin w = x; p = v -> begin v end; e = ac_put(p(w), 7.0); x[1] + 10.0 * w[1] end)),
+        same_outer = (71.0, :(begin w = x; p = z -> begin w end; e = ac_put(p(1.0), 7.0); x[1] + 10.0 * w[1] end)),
+        same_entry = (171.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_put(ac_first(a), 7.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        same_beside = (5.0, :(begin w = x; ac_two(w, ac_same(w)) end)),
+        value_beside = (1.0, :(begin w = x; ac_two(w, ac_vec(w)) end)),
         # The second argument is computed from the first, before the function writes.
         transposed = (4.0, :(begin N = x * x'; N[1, 2] = 6.0; ac_even(N, N') end)),
         converted = (1.0, :(begin w = x; ac_two(w, to_vector(w)) end)),
@@ -145,6 +167,7 @@ end
         ac_total_held(f, a) = begin g = f; s = 0.0; for i in eachindex(a); w = a[i]; s += g(w, 0.0); end; s end
         ac_scaled(t) = begin v -> begin t * sum(v) end end
         ac_total_made(t, a) = begin g = ac_scaled(t); s = 0.0; for i in eachindex(a); w = a[i]; s += g(w); end; s end
+        ac_total_earlier(t, a) = begin g = ac_reader(t); s = 0.0; for i in eachindex(a); w = a[i]; s += g(w); end; s end
         ac_steps(f, u0::vector[n])::vector[n] = begin g = f; u = u0; for i in 1:2; u = u + g(u); end; u end
         ac_fresh(x::vector[n])::real = begin x = 2.0 * x; x[1] = 0.0; sum(x) end
         @inline ac_type(v) = begin v end
@@ -159,6 +182,7 @@ end
     @test allocated(A.ac_total_held, A.ac_reads, entries) < 1000
     @test allocated(A.ac_total_held, A.ac_put, entries) > 50 * 200 * 8
     @test allocated(A.ac_total_made, 0.5, entries) < 1000
+    @test allocated(A.ac_total_earlier, 0.5, entries) < 1000
     # `2.0 * x` is new, so nothing else can hold it.
     @test allocated(A.ac_fresh, rand(10_000)) < 1.5 * 10_000 * 8
     # A copy would be an `MVector`, which this function doesn't take.
