@@ -266,8 +266,12 @@ mutable struct TraceContext
     # expression (forward.jl `_plate_hoist_invariants`, `_changed_in_loop`).
     hoisted::Dict{Symbol,Any}
     in_loop::Set{Any}
+    # The closures that hold a value they were given, by the scope that binds them (forward.jl
+    # `_GivenClosures`), and the variables that hold such a value, in the order in which they came.
+    given_closures::IdDict{Any,Any}
+    held_names::Vector{Symbol}
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}())
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}(), IdDict{Any,Any}(), Symbol[])
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value

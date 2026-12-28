@@ -4,6 +4,31 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.153
+
+- **A closure that another function made keeps the value it was given.** With
+  `mk(z) = v -> v * z`, the statements `h = mk(s); s = 3.0; h(x)` used the new `s` in Stan code,
+  without a message, while Julia uses the one that `mk` got. **Check functions that make closures
+  this way and change the value afterwards: their result changes.** The same went for `mk(w[1])`
+  before a write into `w`, and for `mk(s)(p(5.0))`, where the closure `p` assigns `s`. This concerns
+  `@deffun` functions, also `@inline` ones that a model calls. A model's own statements can't do
+  it, since a model can't assign a variable twice. A closure that is written in place,
+  `h = v -> v * s`, reads the new `s`, as in Julia, and one that was given an array `w` sees what is
+  written into `w` later, also through `to_vector(w)`, `w'`, `c ? w : v` or a tuple.
+- Where a name gets a new array, Julia has two arrays: the new one, and the one that such a closure
+  holds. Stan code can't always keep them apart, for example where a loop both writes into the array
+  and gives its name a new one, or where a branch may do that and a later statement writes into it.
+  A call of the closure then stops with a message that says to give the new one another name. The
+  same goes for a closure that a branch or a loop makes, if what it was given changes in there and
+  the closure is called after it.
+- **A closure can call one that is bound after it again.** The Julia method of a function with
+  `o = v -> h(v); h = mk(s); o(x)` stopped with ``UndefVarError: `h` not defined`` in 0.2.151.
+- On Julia 1.12 and later, a module can export a name of Stan's before it defines a function of that
+  name: `export square` above `@deffun square(…) = …` stopped with ``UndefVarError: `square` not
+  defined`` since 0.2.149.
+- A model can call an `@inline` function with a branch that computes a variable nothing reads.
+  `if c; e = 1.0; else; n = 0; end` stopped with ``KeyError: key :n__il_1 not found``.
+
 ## v0.2.152
 
 - A model can again have both a missing ragged observation and an array that an `@inline` function

@@ -1063,7 +1063,7 @@ _forward_symbol(x::Symbol, info, callee::Bool; value_fallback::Bool=false) = beg
                 pending = get(meta(info), :_pending_rebinds, nothing)
                 pending === nothing || delete!(pending, x)
             end
-            return _with_later_values(value; info)
+            return _check_refused(_with_later_values(value; info))
         end
     end
     if !callee

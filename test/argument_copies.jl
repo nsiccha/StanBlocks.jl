@@ -78,6 +78,23 @@ too (todo 1n39cpj).
         @inline ac_ring_a(v, z) = begin ac_ring_b(v, z) end
         @inline ac_ring_b(v, z::int) = begin ac_ring_a(v, 1.0 * z) end
         @inline ac_ring_b(v, z::real) = begin v * z end
+        # Closures that hold a value they were given.
+        @inline ac_times(z) = begin v -> begin v * z end end
+        @inline ac_times_later(z) = begin a -> begin (b -> begin a * b * z end) end end
+        @inline ac_times_via(z) = begin g = ac_times(z); g end
+        @inline ac_times_early(z) = begin o = v -> begin h(v) end; h = ac_times(z); o end
+        @inline ac_add_after(z, p) = begin v -> begin p(v) + 10.0 * z end end
+        @inline ac_plus(a, b) = begin v -> begin a + 10.0 * b + v end end
+        @inline ac_sums(a, b) = begin z -> begin sum(a) + 10.0 * sum(b) + z end end
+        @inline ac_sum_times(v) = begin z -> begin sum(v) * z end end
+        @inline ac_put_sum(v) = begin z -> begin v[1] = z; sum(v) end end
+        @inline ac_two_of(q) = begin z -> begin q.a[1] + 10.0 * q.b[1] end end
+        @inline ac_both(f, g) = begin e = g(5.0); f(1.0) + 10.0 * e end
+        @inline ac_both_of(t) = begin e = t.g(5.0); t.f(1.0) + 10.0 * e end
+        @inline ac_first_of(q) = begin z -> begin q.a[1] * q.b * z end end
+        # `h` is a number here.
+        ac_counts(v::real)::real = begin h = v; for i in 1:3; h = h + 1.0 * i; end; h end
+        @inline ac_counts_in(v) = begin h = v; h = h + 1.0; h end
         # Only the method with two arguments writes.
         @inline ac_one_or_two(r) = begin 3.0 * sum(r) end
         @inline ac_one_or_two(v, z) = begin v[1] = z; sum(v) end
@@ -234,6 +251,101 @@ too (todo 1n39cpj).
         forward_put = (571.0, :(begin w = x; e = ac_forward_put(w, 5); x[1] + 10.0 * (w[1] + 2.0) + 100.0 * e end)),
         ring = (2.0, :(begin w = x; ac_two(w, ac_ring_a(w, 2)) end)),
         computed_row = (18.0, :(ac_one_or_two(ac_row_of(x * x')))),
+        # What a closure was given stays as it was, whatever the statements after it change.
+        given_number = (32.0, :(begin s = 2.0; h = ac_times(s); s = 3.0; h(x[1]) + 10.0 * s end)),
+        given_sum = (3.0, :(begin s = 2.0; h = ac_times(s + 1.0); s = 5.0; h(x[1]) end)),
+        given_vector = (6.0, :(begin w = 2.0 * x; h = ac_times(w); w = 3.0 * x; sum(h(1.0)) end)),
+        given_entry = (2.0, :(begin w = 2.0 * x; h = ac_times(w[1]); w[1] = 30.0; h(1.0) end)),
+        given_entry_put = (2.0, :(begin w = 2.0 * x; h = ac_times(w[1]); e = ac_put(w, 30.0); h(1.0) end)),
+        given_index = (2.0, :(begin w = 2.0 * x; i = 1; h = ac_times(w[i]); i = 2; h(1.0) end)),
+        given_curried = (12.0, :(begin s = 2.0; h = ac_times_later(s)(3.0); s = 5.0; h(x[2]) end)),
+        given_via = (2.0, :(begin s = 2.0; h = ac_times_via(s); s = 3.0; h(1.0) end)),
+        given_loop = (72.0, :(begin s = 2.0; h = ac_times(s); for i in 1:2; s = s + 2.5; end; h(1.0) + 10.0 * s end)),
+        given_in_loop = (5.0, :(begin s = 1.0; e = 0.0; for i in 1:2; h = ac_times(s); s = s + 1.0; e = e + h(x[i]); end; e end)),
+        given_branch = (22.0, :(begin s = 2.0; h = ac_times(s); if x[1] > 5.0; s = 3.0; end; h(1.0) + 10.0 * s end)),
+        given_itself = (8.0, :(begin s = 2.0; h = ac_times(s); s = h(s); s = h(s); s end)),
+        given_twice = (32.0, :(begin s = 2.0; h = ac_times(s); s = 3.0; g = ac_times(s); s = 4.0; h(1.0) + 10.0 * g(1.0) end)),
+        given_around = (25.0, :(begin s = 2.0; h = ac_times(s); o = v -> begin h(v) + s end; s = 3.0; o(1.0) + 10.0 * h(1.0) end)),
+        given_by_closure = (52.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; e = p(5.0); h(1.0) + 10.0 * s end)),
+        given_called = (10.0, :(begin s = 2.0; p = z -> begin s = z; z end; ac_times(s)(p(5.0)) end)),
+        given_dotted = (30.0, :(begin s = 2.0; p = z -> begin s = z; z end; sum(ac_times(s).(x .* p(5.0))) end)),
+        given_as_argument = (52.0, :(begin s = 2.0; p = z -> begin s = z; z end; ac_both(ac_times(s), p) end)),
+        given_in_tuple = (52.0, :(begin s = 2.0; p = z -> begin s = z; z end; ac_both_of((; f=ac_times(s), g=p)) end)),
+        given_in_block = (32.0, :(begin s = 2.0; h = ac_times(s); begin n = 2; s = 3.0; end; h(1.0) + 10.0 * s end)),
+        given_same_name = (381.0, :(begin h = ac_times(x[1]); e = ac_counts(x[2]); u = ac_counts_in(x[2]); h(1.0) + 10.0 * e + 100.0 * u end)),
+        given_two_blocks = (32.0, :(begin s = 2.0; begin begin h = ac_times(s); s = 3.0; end; end; h(1.0) + 10.0 * s end)),
+        given_to_earlier = (32.0, :(begin s = 2.0; o = v -> begin h(v) end; h = ac_times(s); s = 3.0; o(1.0) + 10.0 * s end)),
+        given_to_two_earlier = (32.0, :(begin s = 2.0; p = v -> begin o(v) end; o = v -> begin h(v) end; h = ac_times(s); s = 3.0; p(1.0) + 10.0 * s end)),
+        given_chosen = (2.0, :(begin i = 0; s = 2.0; h = ac_times(i > 0 ? x[i] : s); s = 3.0; i = 1; h(1.0) end)),
+        given_field = (5.0, :(begin a = 1.0 * x; b = 2.0; h = ac_first_of((; a=a, b=b)); a = 7.0 * x; b = 3.0; h(1.0) + b end)),
+        given_beside_array = (2.0, :(begin s = 2.0; w = 1.0 * x; h = ac_keeper(x[1] > 5.0 ? w : s * w); s = 9.0; w[1] = 7.0; h(1.0)[1] end)),
+        # The name can stand for another closure after the branch or the loop.
+        given_again_branch = (37.0, :(begin s = 2.0; e = 0.0; if x[1] > 0.0; h = ac_times(s); e = h(1.0); s = 3.0; end; h = ac_times(5.0); e + h(1.0) + 10.0 * s end)),
+        given_again_loop = (92.0, :(begin s = 2.0; e = 0.0; for i in 1:2; h = ac_times(s); e = e + h(1.0); s = s + 1.0; end; for i in 1:2; h = ac_times(3.0 * s); e = e + h(1.0); s = s + 1.0; end; e + 10.0 * s end)),
+        # `a[5]` doesn't exist.
+        given_guarded = (3.0, :(begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; w = 3.0 * x; i = 5; h = ac_keeper(i <= 2 ? a[i] : w); a[1] = 5.0 * x; h(1.0)[1] end)),
+        # The closure is called through one that was written before it.
+        given_to_earlier_loop = (44.0, :(begin s = 2.0; e = 0.0; o = v -> begin h(v) end; h = ac_times(s); for i in 1:2; e = e + o(1.0); s = s + 1.0; end; e + 10.0 * s end)),
+        given_to_earlier_branch = (32.0, :(begin s = 2.0; e = 0.0; o = v -> begin h(v) end; h = ac_times(s); if x[1] > 0.0; s = 3.0; e = o(1.0); end; e + 10.0 * s end)),
+        given_to_earlier_call = (57.0, :(begin s = 2.0; o = v -> begin h(v) end; h = ac_times(s); p = z -> begin s = z; z end; e = p(5.0) + o(1.0); e + 10.0 * s end)),
+        given_to_named = (32.0, :(begin s = 2.0; o = v -> begin h(v) end; q = o; h = ac_times(s); s = 3.0; q(1.0) + 10.0 * s end)),
+        given_to_returned = (32.0, :(begin s = 2.0; h = ac_times_early(s); s = 3.0; h(1.0) + 10.0 * s end)),
+        # The value changes in a call, and in a round of a loop before the closure is called.
+        given_in_condition = (23.0, :(begin s = 2.0; e = 0.0; h = ac_times(s); while h(1.0) + e < 5.0; s = s + 1.0; e = e + 1.0; end; e + 10.0 * h(1.0) end)),
+        given_in_rounds = (538.0, :(begin s = 2.0; e = 0.0; n = 0; h = ac_times(s); p = z -> begin s = s + z; s end; while n < 3; n = n + 1; e = e + h(1.0) + p(1.0); end; e + 10.0 * h(1.0) + 100.0 * s end)),
+        given_in_elements = (765.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = s + z; s end; v = [h(1.0) + p(1.0) for i in 1:3]; v[1] + 10.0 * v[2] + 100.0 * v[3] end)),
+        given_elseif = (4220.0, :(begin s = 2.0; e = 0.0; h = ac_times(s); if x[1] > 5.0; s = 3.0; e = h(1.0); elseif x[2] > 1.0; s = 4.0; e = 10.0 * h(1.0); else; e = h(3.0); end; e + 100.0 * h(1.0) + 1000.0 * s end)),
+        given_else_call = (2203.0, :(begin s = 2.0; e = 0.0; h = ac_times(s); p = z -> begin s = z; z end; if x[1] > 5.0; e = p(7.0) + h(1.0); else; e = h(1.5); end; e + 100.0 * h(1.0) + 1000.0 * s end)),
+        given_elseif_call = (622.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; e = 0.0; if x[1] > 5.0; e = 1.0; elseif p(6.0) > 1.0; e = h(1.0); end; e + 10.0 * h(1.0) + 100.0 * s end)),
+        given_elseif_else = (622.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; e = 0.0; if x[1] > 5.0; e = 1.0; elseif p(6.0) > 7.0; e = 3.0; else; e = h(1.0); end; e + 10.0 * h(1.0) + 100.0 * s end)),
+        # Another closure changes the value and calls the closure that was given it.
+        given_then_changed = (52.0, :(begin s = 2.0; h = ac_times(s); g = v -> begin s = v; h(1.0) + 10.0 * s end; g(5.0) end)),
+        given_then_changed_call = (525.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; g = v -> begin p(v) + 10.0 * h(1.0) end; g(5.0) + 100.0 * s end)),
+        given_then_changed_early = (502.0, :(begin s = 2.0; o = v -> begin h(v) end; h = ac_times(s); p = z -> begin s = z; o(1.0) end; p(5.0) + 100.0 * s end)),
+        given_then_changed_branch = (104.0, :(begin s = 2.0; h = ac_times(s); g = v -> begin if v > 1.0; s = v; end; h(1.0) + 10.0 * s end; g(5.0) + g(0.5) end)),
+        given_then_changed_loop = (124.0, :(begin s = 2.0; h = ac_times(s); g = v -> begin e = 0.0; for i in 1:2; s = s + v; e = e + h(1.0); end; e + 10.0 * s end; g(5.0) end)),
+        given_then_changed_array = (51.0, :(begin w = 1.0 * x; h = ac_times(w[1]); g = v -> begin w = v * x; h(1.0) + 10.0 * w[1] end; g(5.0) end)),
+        # The closure's own call changes it.
+        given_and_changing = (2725.0, :(begin s = 2.0; p = z -> begin s = z; z end; g = ac_add_after(s, p); g(5.0) + 100.0 * g(7.0) end)),
+        # The two sides have different sizes, and `w[5:2]` doesn't exist.
+        given_side_sizes = (6.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : u); w = 4.0 * x; h(1.0) end)),
+        given_side_range = (6.0, :(begin w = 1.0 * x; u = 2.0 * x; i = 5; h = ac_sum_times(i <= 2 ? w[i:2] : u); w = 4.0 * x; h(1.0) end)),
+        # A write into another entry changes nothing.
+        given_other_entry = (1.0, :(begin w = 1.0 * x; if x[1] > 0.0; h = ac_times(w[1]); w[2] = 9.0; end; h(1.0) end)),
+        given_other_slice = (10.0, :(begin w = 1.0 * x; if x[1] > 0.0; h = ac_sum_times(w[1:1]); w[2] = 9.0; end; h(1.0) + w[2] end)),
+        given_slice = (12.0, :(begin w = 1.0 * x; h = ac_sum_times(w[1:2]); w[2] = 9.0; h(1.0) + w[2] end)),
+        given_slice_entry = (11.0, :(begin w = 1.0 * x; h = ac_times(w[1:2][2]); w[2] = 9.0; h(1.0) + w[2] end)),
+        given_slice_moved = (18.0, :(begin w = 1.0 * x; i = 1; h = ac_sum_times(w[i:i]); i = 2; w[i - 1] = 8.0; h(1.0) + w[1] + 9.0 end)),
+        given_side_values = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
+        given_side_nested = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : x[2] > 5.0 ? w[2:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
+        # The same side or entry under two conditions, and a range that is empty.
+        given_twice_entry = (21.0, :(begin w = 1.0 * x; j = 1; h = ac_plus(x[1] > 5.0 ? w[j + 1] : 1.0, x[1] > 0.0 ? w[j + 1] : 1.0); j = 0; w = 4.0 * x; h(0.0) end)),
+        given_twice_slice = (16.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_plus(sum(x[1] > 5.0 ? w[1:1] : u), sum(x[1] > 0.0 ? w[1:1] : u)); w = 4.0 * x; h(0.0) end)),
+        given_empty = (5.0, :(begin w = 1.0 * x; i = 3; h = ac_sum_times(w[i:(i - 2)]); w = 5.0 * x; h(1.0) + w[1] end)),
+        # The closure holds the array `w` itself, so a write into it counts.
+        shared_vector = (7.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w[1] = 7.0; h(1.0)[1] end)),
+        shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
+        shared_chosen = (7.0, :(begin w = 1.0 * x; h = ac_keeper(x[1] > 0.0 ? w : 2.0 * x); w[1] = 7.0; h(1.0)[1] end)),
+        shared_in_tuple = (14.0, :(begin w = 1.0 * x; h = ac_first_of((; a=w, b=2.0)); w[1] = 7.0; h(1.0) end)),
+        shared_vector_in_tuple = (14.0, :(begin w = 1.0 * x; h = ac_first_of((; a=to_vector(w), b=2.0)); w[1] = 7.0; h(1.0) end)),
+        shared_row_in_tuple = (14.0, :(begin w = 1.0 * x; s = 2.0; h = ac_first_of((; a=w', b=s)); w[1] = 7.0; s = 5.0; h(1.0) end)),
+        # What decides, or the other array, changes, and the closure holds `w` all the same.
+        shared_condition = (7.0, :(begin s = 2.0; w = 1.0 * x; h = ac_keeper(s > 0.0 ? w : 2.0 * x); s = -1.0; w[1] = 7.0; h(1.0)[1] end)),
+        shared_other = (7.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_keeper(x[1] > 0.0 ? w : u); u = 9.0 * x; w[1] = 7.0; h(1.0)[1] end)),
+        # The other side has no value then.
+        shared_only_side = (7.0, :(begin i = 0; w = 1.0 * x; h = ac_keeper(i < 1 ? w : x[i] * w); i = 1; w[1] = 7.0; h(1.0)[1] end)),
+        shared_nested_side = (7.0, :(begin s = 2.0; w = 1.0 * x; u = 2.0 * x; h = ac_keeper(s > 0.0 ? (s > 1.0 ? w : u) : u); s = -1.0; w[1] = 7.0; h(1.0)[1] end)),
+        # The two parts and the other closure still hold the same array.
+        shared_side_and_part = (977.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_two_of((; a=x[1] > 0.0 ? w : u, b=w)); g = ac_put_sum(w); w = 3.0 * x; e = g(7.0); h(1.0) + 100.0 * e end)),
+        shared_in_block = (46.0, :(begin w = 1.0 * x; e = 0.0; h = ac_put_sum(w); begin e = h(5.0); w = 3.0 * x; end; h(7.0) + 10.0 * w[1] + e end)),
+        shared_entry = (50.0, :(begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; h = ac_keeper(to_vector(a[1])); a[2] = 5.0 * x; a[1][1] = 50.0; h(1.0)[1] end)),
+        shared_entry_index = (50.0, :(begin a::vector[2, k]; a[1] = x; a[2] = 2.0 * x; i = 1; h = ac_keeper(to_vector(a[i])); i = 2; a[1][1] = 50.0; h(1.0)[1] end)),
+        # Only the name goes to a new array.
+        shared_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w = 7.0 * x; h(1.0)[1] end)),
+        # A closure that is written in place reads the variable itself, also through another one.
+        read_later = (3.0, :(begin s = 2.0; h = v -> begin v * s end; s = 3.0; h(1.0) end)),
+        read_later_inside = (9.0, :(begin s = 2.0; o = a -> begin (b -> begin a * b * s end) end; h = o(3.0); s = 3.0; h(1.0) end)),
+        read_and_given = (23.0, :(begin s = 2.0; o = a -> begin (b -> begin 10.0 * a * b + s end) end; h = o(s); s = 3.0; h(1.0) end)),
         # A row that is given back as it is, beside a matrix.
         row_itself = (50.0, :(begin M = x * x'; r = x'; e = ac_pick((m, s) -> begin s end, M, r); 10.0 * r[1] end)),
         # The second argument is computed from the first, before the function writes.
@@ -277,9 +389,127 @@ end
         f, x = getproperty(A, Symbol(:ac_call_, name)), copy(A.X)
         @test f(x) ≈ want
         @test x == A.X
-        @test f(A.SVector(A.X...)) ≈ want
+        # A static vector is a value, which a closure can't share (todo 0x1cf1z).
+        startswith(string(name), "shared_") || @test f(A.SVector(A.X...)) ≈ want
         @test stan ≈ want
     end
+end
+
+@testitem "slic: a closure's value gets a copy in Stan code only where it changes afterwards" tags=[:slic, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    code(name, body) = begin
+        Core.eval(A, :(@deffun $name(x::vector[k])::real = begin $body end))
+        Base.invokelatest(A.StanBlocks.stan_code, Core.eval(A, :(@slic (; y=1.0) begin x::vector[2] ~ normal(0.0, 1.0); y ~ normal($name(x), 1.0) end)))
+    end
+    copies(name, body) = occursin("source__il", code(name, body))
+    @test copies(:ac_copy_later, :(begin s = 2.0; h = ac_times(s); s = 3.0; h(x[1]) end))
+    # Nothing calls `h` after the change, or nothing changes.
+    @test !copies(:ac_copy_called, :(begin s = 2.0; h = ac_times(s); e = h(x[1]); s = 3.0; e + s end))
+    @test !copies(:ac_copy_itself, :(begin s = 2.0; h = ac_times(s); s = h(s); s end))
+    @test !copies(:ac_copy_round, :(begin e = 0.0; for i in 1:k; h = ac_times(x[i]); e = e + h(2.0); end; e end))
+    # A write into an array reaches the closure, as in Julia.
+    @test !copies(:ac_copy_shared, :(begin w = 1.0 * x; h = ac_keeper(w); w[1] = 7.0; h(1.0)[1] end))
+    # Stan code has one `w`, and Julia the old and the new one.
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both,
+        :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; w[1] = 5.0 * i; e = e + h(1.0)[1]; w = 2.0 * x; end; e end))
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_vector,
+        :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); for i in 1:2; w[1] = 5.0 * i; w = 2.0 * x; end; h(1.0)[1] end))
+    # The write is in a function, and only the new array is seen by its name.
+    @test_throws "`w` can get a new array and is written into afterwards" code(:ac_copy_both_called,
+        :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; e += ac_put(w, 5.0) + h(1.0)[1]; w = 2.0 * x; end; e end))
+    # A variable of the branch or the loop would hold the value.
+    for (name, body) in (:ac_copy_branch => :(begin s = 2.0; if x[1] > 0.0; h = ac_times(s); s = 3.0; end; h(1.0) + s end),
+            :ac_copy_inner => :(begin s = 2.0; e = 0.0; for i in 1:3; if i > 0; begin h = ac_times(s); s = s + 1.0; end; end; e = e + h(1.0); end; e + s end))
+        @test_throws "`h` is called after the branch or the loop that makes it" code(name, body)
+    end
+    # The branch may have put a new array there, and then the write doesn't reach the closure.
+    @test_throws "`w` can get a new array and is written into afterwards" code(:ac_copy_either,
+        :(begin w = 1.0 * x; h = ac_keeper(w); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; h(1.0)[1] end))
+    @test_throws "`w` can get a new array and is written into afterwards" code(:ac_copy_either_inside,
+        :(begin w = 1.0 * x; h = ac_keeper(w); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; ac_both(v -> begin h(v)[1] end, v -> begin v end) end))
+    # The argument of the call changes the array.
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_argument,
+        :(begin w = 1.0 * x; h = ac_sum_times(w); p = z -> begin w[1] = z; w = 2.0 * x; z end; h(p(5.0)) + w[1] end))
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_sides,
+        :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 0.0 ? w : w); p = z -> begin w[1] = z; w = 2.0 * x; z end; h(p(5.0)) + w[1] end))
+    @test !copies(:ac_copy_other, :(begin w = 1.0 * x; h = ac_times(w[1]); w[2] = 9.0; h(1.0) + w[2] end))
+    # The same, but nothing calls the closure.
+    @test !copies(:ac_copy_neither, :(begin w = 1.0 * x; h = ac_keeper(w); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; w[2] end))
+    @test !copies(:ac_copy_neither_loop, :(begin w = 1.0 * x; h = ac_keeper(w); o = v -> begin h(v) end; for i in 1:2; w[1] = 5.0 * i; w = 2.0 * x; end; w[1] end))
+    # Nothing calls the closures after it here, although `t` and `e` were computed with them.
+    @test !copies(:ac_copy_ended, :(begin s = 2.0; t = 1.0; e = 0.0; if x[1] > 0.0; h = ac_times(s); g = v -> begin h(v) + 1.0 end; t = h(2.0); e = g(t); s = 3.0; end; e + t + s end))
+    @test_throws "changes an argument that stands for `w`" code(:ac_copy_maybe,
+        :(begin w = 1.0 * x; h = ac_writer(w); if x[1] > 5.0; w = 3.0 * x; end; e = h(x); w[1] + e end))
+end
+
+@testitem "slic: a closure keeps the value it was given where a model calls the function" tags=[:slic, :bridgestan, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    # In a model, `t` can be data first and a parameter afterwards, or the other way around.
+    bodies = (
+        plain = :(begin t = z; h = ac_times(t); t = u; h(1.0) + 10.0 * t end),
+        unused = :(begin t = z; h = ac_times(t); t = u; h(1.0) + 0.0 * u end),
+        loop = :(begin t = z; h = ac_times(t); for i in 1:2; b = t * 0.5; t = b + u; end; h(1.0) + 10.0 * t end),
+        branch = :(begin t = z; h = ac_times(t); if u > -100.0; b = t + u; t = b * h(1.0); end; h(1.0) + 10.0 * t end),
+        block = :(begin t = z; h = ac_times(t); begin n = 2; t = u; end; h(1.0) * n + t end),
+        changed_inside = :(begin t = z; h = ac_times(t); g = v -> begin t = v * u; h(1.0) + 10.0 * t end; g(2.0) end),
+        # The sides have different sizes, and a parameter can choose one.
+        sides = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_sum_times(u > 0.0 ? w[1:1] : 2.0 * w); w = 3.0 * w; h(1.0) + w[1] end),
+        sides_twice = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_sums(u > 0.0 ? w[1:1] : 2.0 * w, z > 0.0 ? w[1:1] : 2.0 * w); w = 3.0 * w; h(1.0) + w[1] end),
+        # The array that the closure holds gets a new value after the name has a new array.
+        writes = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_put_sum(w); e = h(5.0); w = 2.0 * w; e + h(7.0) + w[2] end),
+        # `i` changes after `v` got its size from it.
+        length_in_loop = :(begin w::vector[2]; w[1] = z; w[2] = u; i = 1; e = 0.0; for n in 1:2; v = w[1:i]; i = 2; h = ac_sum_times(w[1:length(v)]); w = 2.0 * w; e = e + h(1.0); end; e end),
+        # `h` can't be called after the loop, and a later statement changes what a part of it was given.
+        made_in_loop = :(begin w::vector[2]; w[1] = z; w[2] = u; b = 2.0 * w; e = 0.0; if u > 5.0; e = 1.0; else; n = 0; while n < 2; n = n + 1; h = ac_sum_times(w[1] > 0.1 ? b[1:1] : 2.0 * w); e = e + h(1.0); w = 0.5 * w; end; end; b = 3.0 * b; e + b[1] + w[1] end),
+    )
+    draw = [0.3, -0.4]
+    @testset "$name, $order" for (name, body) in pairs(bodies), order in ((:(x[1]), :d), (:d, :(x[2])))
+        f = Symbol(:ac_model_, name)
+        Core.eval(A, :(@deffun @juliacompat @inline $f(z, u) = $body))
+        model = Core.eval(A, :(@slic (; d=1.5, y=0.2) begin x::vector[2] ~ normal(0.0, 1.0); y ~ normal($f($(order...)), 1.0) end))
+        p = Base.invokelatest(() -> A.instantiate(A.stan_model(model)))
+        value(a) = a === :d ? 1.5 : draw[a.args[2]]
+        want = -0.5 * sum(abs2, draw) - 0.5 * abs2(0.2 - Base.invokelatest(getproperty(A, f), map(value, order)...))
+        @test A.BridgeStan.log_density(p.model, draw; propto=true) ≈ want
+    end
+    # Stan takes only data in the size of what the closure holds.
+    Core.eval(A, :(@deffun @inline ac_model_size(z, u) = begin j = 1; w = [1.0, 2.0, 3.0] * z; h = ac_sum_times(w[j:3]); if u > 0.0; j = 2; end; h(1.0) + j end))
+    @test_throws "`j` is in the size of `source`" A.StanBlocks.stan_code(Core.eval(A, :(@slic (; d=1.5, y=0.2) begin x ~ normal(0.0, 1.0); y ~ normal(ac_model_size(d, x), 1.0) end)))
+end
+
+@testitem "slic: closures that are made by functions don't slow down the translation" tags=[:slic, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    Core.eval(A, :(@deffun @inline ac_level_0(z) = begin z + 1.0 end))
+    for d in 1:10
+        inner = Symbol(:ac_level_, d - 1)
+        Core.eval(A, :(@deffun @inline $(Symbol(:ac_level_, d))(z) = begin t = z; h = ac_times(t); t = $inner(t); h(1.0) + t end))
+    end
+    work(statements) = begin
+        code() = Base.invokelatest(A.StanBlocks.stan_code,
+            Core.eval(A, :(@slic (; y=1.0) begin x ~ normal(0.0, 1.0); $(statements...); y ~ normal(x, 1.0) end)))
+        code()
+        @allocated code()
+    end
+    # Each level once more for each level around it would be 32 times the work.
+    @test work([:(a = ac_level_10(x))]) < 6 * work([:(a = ac_level_5(x))])
+    # A loop that calls the closure and changes its value, around another such loop.
+    Core.eval(A, :(@deffun @inline ac_rounds_0(z) = begin 1.0 * z end))
+    for d in 1:8
+        inner = Symbol(:ac_rounds_, d - 1)
+        Core.eval(A, :(@deffun @inline $(Symbol(:ac_rounds_, d))(z) = begin t = 1.0 * z; h = ac_times(t); for i in 1:2; t = $inner(t) + h(1.0); end; t + h(2.0) end))
+    end
+    for d in (4, 8)
+        Core.eval(A, :(@deffun $(Symbol(:ac_rounds_of_, d))(z::real)::real = begin $(Symbol(:ac_rounds_, d))(z) end))
+    end
+    @test work([:(a = ac_rounds_of_8(x))]) < 6 * work([:(a = ac_rounds_of_4(x))])
+    calls(n) = [:($(Symbol(:a, i)) = ac_times_via(x)($(1.0 * i))) for i in 1:n]
+    @test work(calls(80)) < 8 * work(calls(20))
+    # Many closures in one loop, each called through another closure.
+    for n in (15, 60)
+        body = [s for i in 1:n for s in (:($(Symbol(:h, i)) = ac_times(t)), :(e = e + ac_both(v -> begin $(Symbol(:h, i))(v) end, v -> begin v end)), :(t = t + 1.0))]
+        Core.eval(A, :(@deffun $(Symbol(:ac_many_, n))(z::real)::real = begin t = z; e = 0.0; for i in 1:2; $(body...); end; e end))
+    end
+    @test work([:(a = ac_many_60(x))]) < 8 * work([:(a = ac_many_15(x))])
 end
 
 @testitem "@juliacompat: a loop over an argument's entries leaves them alone" tags=[:slic, :juliacompat, :regression] setup=[ArgumentCopies] begin

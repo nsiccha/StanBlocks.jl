@@ -852,6 +852,9 @@ _julia_writes_itself(f, at::Val) = _julia_named_writer(f) && !_julia_noted(f)
 _julia_noted(f) = false
 _julia_any_writes_itself(::Tuple{}) = false
 _julia_any_writes_itself(deciders::Tuple) = _julia_writes_itself(first(deciders)...) || _julia_any_writes_itself(Base.tail(deciders))
+# A local function that isn't bound yet, which can turn out to write.
+struct _JuliaUnbound end
+_julia_writes(::_JuliaUnbound, ::Val) = true
 # A tuple or an array of functions, for one of which `fs[i]` stands.
 _julia_writes(fs::Union{Tuple,NamedTuple}, at::Val) = _julia_any_writes(map(f -> (f, at), values(fs)))
 _julia_writes_itself(fs::Union{Tuple,NamedTuple}, at::Val) = _julia_any_writes_itself(map(f -> (f, at), values(fs)))
@@ -5572,7 +5575,8 @@ begin
         stored(base, write) = rebinds(base) ? :($base = $write) : :($stan._deffun_julia_in_place($base, $write))
         # A local a closure reads holds a mutable copy of a static value, and so does one that is
         # handed to a function that writes into it.
-        decider(by) = by in locals ? by : _deffun_julia_if_defined(_plain_spelling(by))
+        # `o = v -> h(v)` can stand before `h = put`, and a copy before the function that needs it.
+        decider(by) = by in locals ? Expr(:if, Expr(:isdefined, by), by, :($stan._JuliaUnbound())) : _deffun_julia_if_defined(_plain_spelling(by))
         decides(deciders) = Expr(:tuple, (Expr(:tuple, decider(by), :($Val{$(QuoteNode(at))}())) for (by, at) in deciders)...)
         # The functions that must all give something back (`_gives_back`).
         asks(needs) = Expr(:tuple, (:(($(decider(by)), $Val{$(QuoteNode(at))}(), $Val{$n}())) for (by, at, n) in needs)...)

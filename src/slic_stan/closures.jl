@@ -155,6 +155,7 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
     # A variable that the function assigns only after the closure (`_with_later_values`).
     later = Symbol[n for n in _outer_names(body, bound) if n isa Symbol && !(n in keys(info))]
     captures = _closure_scope_captures(body, bound; info)
+    variables = Set{Symbol}(keys(captures))
     body = _capture_spliced!(captures, body, bound)
 
     id = _next_closure_id(info)
@@ -168,6 +169,8 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
         source     = source,
         id         = id,
         later      = later,
+        # The captures that are values, not variables (`_given_captures`).
+        given      = Symbol[n for n in keys(captures) if !(n in variables)],
         # Snapshot the model's module so the lifted-closure `fundef` path
         # (phase 2-deeper, used when a closure flows directly to a Stan
         # builtin like `ode_rk45`) can resolve user-module names while
@@ -176,6 +179,161 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
     )
     _closure_stan_expr(record)
 end
+# `mk(z) = v -> v * z` gives a closure that holds the value which `mk` got. In Stan code it stands
+# for what the caller wrote, `s` or `x[1]`, which another statement can change before the closure is
+# called (`_forward_noting!`). A closure written in place, `v -> v * s`, reads the variable itself.
+# A captured closure can hold such a value as well.
+_given_captures(f::StanExpr2{<:types.closure}) = begin
+    cl = type(f).info.value
+    given = get(cl, :given, ())
+    [(n, v) for (n, v) in pairs(cl.captures) if n in given || v isa StanExpr2{<:types.closure}]
+end
+_reads_changed(f::StanExpr2{<:types.closure}, changes) = _given_changed(f, changes)
+# In Julia, `w'`, `c ? w : v` and `to_vector(w)` of a vector stand for the array `w` itself, so a
+# closure that was given one of them sees what is written into `w` afterwards, and `(w, 1.0)` holds
+# `w`. Each such part counts for itself, and anything else is a value (`_is_whole`).
+_given_parts(v) = ()
+_given_parts(v::StanExpr) = _given_parts(v, expr(v))
+_given_parts(v, x) = v isa StanExpr2{<:types.closure} ? map(last, _given_captures(v)) : ()
+_given_parts(v, x::CanonicalExpr) = _is_whole(v) ? () : x isa KwExpr ? x.args[2:2] : x.args
+_is_whole(v) = true
+_is_whole(v::StanExpr) = _is_whole(v, expr(v))
+_is_whole(v, x) = !(v isa StanExpr2{<:types.closure})
+_is_whole(v, x::Union{TupleExpr,NamedTupleExpr,KwExpr}) = false
+_is_whole(v, x::TernaryExpr) = _is_number(v) || all(_is_value, x.args[2:3]) && _same_sizes(map(type, x.args[2:3])...)
+_same_sizes(a, b) = map(_template_key, stan_size(a)) == map(_template_key, stan_size(b))
+_is_whole(v, x::CanonicalExpr) = !(head(x) in (adjoint, transpose)) &&
+    !(head(x) in (builtin.to_vector, builtin.to_row_vector) && !_is_scalar_array(type(x.args[1])))
+_is_value(v) = _is_whole(v) && _array_entry(v) === nothing && !_is_refused(v)
+# Whether `test` holds for a part, and `v` with `g(part)` for each.
+_any_given(test, v) = _is_whole(v) ? test(v) : any(a -> _any_given(test, a), _given_parts(v))
+_map_given(g, v; info) = _is_whole(v) ? g(v) : _map_parts(a -> _map_given(g, a; info), v; info)
+_map_parts(g, v; info) = _map_parts(g, v, expr(v); info)
+_map_parts(g, v, x::CanonicalExpr; info) =
+    _trace_stan_expr(remake(x, (x isa KwExpr ? (x.args[1], g(x.args[2])) : map(g, x.args))...), info)
+_map_parts(g, f, x; info) = begin
+    cl = type(f).info.value
+    captures = copy(cl.captures)
+    for (n, v) in _given_captures(f)
+        captures[n] = g(v)
+    end
+    _closure_stan_expr(merge(cl, (; captures)))
+end
+_given_changed(v, changes) = _any_given(a -> _reads_changed(a, changes), v)
+_held_before(f::StanExpr2{<:types.closure}, changes; info) = _check_refused(_held_captures(f, changes, Dict{String,Any}(); info))
+# Closures that hold the same array still do so afterwards (`held`). In `i > 0 ? a[i] : w`, only the
+# case itself can tell whether a side exists, so nothing of a side is read outside the `?:`: what
+# has to be copied is held as the whole of it (`around`), and an index with a 1 for the other case.
+# So what is held for a side is right only under the conditions that lead to it (`path`).
+# A closure with a part that can't be held is never called, so nothing is held for it.
+_held_captures(v, changes, held; info, around=nothing, guard=identity, path="") = begin
+    _given_changed(v, changes) && !_any_given(_is_refused, v) || return v
+    _is_whole(v) && return get!(held, string(expr(v) isa Symbol ? "" : path, _template_key(v))) do
+        why = _one_array_error(v, changes)
+        why === nothing || return _refused(v, why)
+        around === nothing || expr(v) isa Symbol ? _held_before(_with_declared_sizes(v; info), changes; info) : _held_place(v, changes; info, guard)
+    end
+    v isa StanExpr{<:TernaryExpr} || return _map_parts(a -> _held_captures(a, changes, held; info, around, guard, path), v; info)
+    x, whole = expr(v), something(around, v)
+    cond = x.args[1]
+    side(k) = begin
+        a, there = x.args[k], string(path, k == 2 ? "if " : "unless ", _template_key(cond), ": ")
+        # What is read only where this side is chosen, and `other` elsewhere.
+        here(i, other=_literal_expr(1)) = begin
+            only_here = _trace_stan_expr(k == 2 ? remake(x, cond, i, other) : remake(x, cond, other, i), info)
+            guard === identity ? only_here : guard(only_here, other)
+        end
+        _is_copied(a, changes) && _with_side_sizes(a; info) !== nothing ||
+            return _held_captures(a, changes, held; info, around=whole, guard=here, path=there)
+        whys = Any[]
+        _any_given(b -> (why = _one_array_error(b, changes); why === nothing || push!(whys, why); false), a)
+        isempty(whys) || return _refused(a, first(whys))
+        sized = _with_side_sizes(whole; info)
+        filler = sized === nothing ? _side_filler(a; info) : nothing
+        hold(value) = _hold_source(_with_declared_sizes(value; info); info)
+        filler === nothing ? get!(() -> hold(something(sized, whole)), held, _template_key(whole)) :
+            get!(() -> hold(here(a, filler)), held, string(there, "filled ", _template_key(a)))
+    end
+    sides = side(2), side(3)
+    _trace_stan_expr(remake(x, _reads_changed(cond, changes) ? _hold_source(guard(cond); info) : cond, sides...), info)
+end
+# `w[i:j]` is empty where `j` is below `i`, and a variable can't be declared with a size below 0.
+_with_declared_sizes(v; info) = v
+_with_declared_sizes(v::StanExpr{<:CanonicalExpr}; info) = begin
+    T = type(v)
+    StanExpr(expr(v), StanType(center_type(T), map(n -> _declared_size(n; info), stan_size(T)), T.info))
+end
+_declared_size(n; info) = n
+_declared_size(n::StanExpr; info) = _declared_size(n, expr(n); info)
+_declared_size(n, x; info) = n
+_declared_size(n, x::TernaryExpr; info) = _trace_stan_expr(remake(x, x.args[1], map(m -> _declared_size(m; info), x.args[2:3])...), info)
+_declared_size(n, x::CanonicalExpr; info) = _size_of_parameter(n, x; info)
+_declared_size(n, x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
+    something(_literal_size(n), -1) >= 0 ? n : _none_below_zero(_size_of_parameter(n, x; info); info)
+# Stan's `max(0, n)` doesn't compile where `n` comes from the length of an array.
+_none_below_zero(n; info) = _trace_stan_expr(CanonicalExpr(:ternary, _trace_stan_call(>, n, _literal_expr(0); info), n, _literal_expr(0)), info)
+# In a model, a size can't even read the length of a parameter, so that is written as it was declared,
+# unless a variable in there can have changed since. A loop may read the length.
+_size_of_parameter(n; info) = n
+_size_of_parameter(n::StanExpr; info) = _size_of_parameter(n, expr(n); info)
+_size_of_parameter(n, x; info) = n
+_size_of_parameter(n, x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
+    _trace_stan_expr(remake(x, map(m -> _size_of_parameter(m; info), x.args)...), info)
+_size_of_parameter(n, x::CanonicalExpr; info) = begin
+    _is_size_call(x) && nameof(head(x)) in (:length, :num_elements) && _is_model_decl_scope(info) &&
+        qual(x.args[1]) != :data && stan_ndim(type(x.args[1])) == 1 || return n
+    declared = only(stan_size(type(x.args[1])))
+    all(n -> !_is_inline_local_name(n) || !_in_compiler_loop(info) && !_is_reassigned(n; info), _read_names(declared)) ? declared : n
+end
+_literal_size(n) = nothing
+_literal_size(n::Integer) = n
+_literal_size(n::StanExpr) = _literal_size(expr(n))
+_literal_size(x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}) = (a = map(_literal_size, x.args); any(isnothing, a) ? nothing : head(x)(a...))
+# `c ? w[1:2] : u` has the size of the side that is chosen, and its type has that of the first one.
+# `nothing` where that can't be declared: in a model, a size can't depend on a parameter.
+_with_side_sizes(v; info) = v
+_with_side_sizes(v::StanExpr{<:TernaryExpr}; info) = begin
+    x = expr(v)
+    sides = map(s -> _with_side_sizes(s; info), x.args[2:3])
+    any(isnothing, sides) && return nothing
+    a, b = map(s -> stan_size(type(s)), sides)
+    length(a) == length(b) || return v
+    _same_sizes(map(type, sides)...) && return v
+    _is_model_decl_scope(info) && qual(x.args[1]) != :data && return nothing
+    size = map((m, n) -> _template_key(m) == _template_key(n) ? m : _trace_stan_expr(remake(x, x.args[1], m, n), info), a, b)
+    StanExpr(x, StanType(center_type(type(v)), size, type(v).info))
+end
+# Then each side is held for itself, with zeros of its size where the other one is chosen. Without
+# them (`nothing`), both get the size of the first side, as in `z = c ? w[1:2] : u`, and Stan stops
+# where the other one has another size.
+_side_filler(a; info) = begin
+    T = type(a)
+    f = center_type(T) === types.vector ? rep_vector : center_type(T) === types.row_vector ? rep_row_vector :
+        center_type(T) === types.matrix ? rep_matrix : nothing
+    f === nothing || l_ndim(T) != 0 ? nothing : _trace_stan_call(f, _literal_expr(0.0), map(n -> _declared_size(n; info), stan_size(T))...; info)
+end
+# Whether something in a side is copied that only exists where that side is chosen.
+_is_copied(a, changes) = _is_whole(a) ? _reads_changed(a, changes) && !(expr(a) isa Symbol) &&
+        (entry = _array_entry(a); entry === nothing || _replaces(a, entry, changes)) :
+    any(b -> _is_copied(b, changes), a isa StanExpr{<:TernaryExpr} ? expr(a).args[2:3] : _given_parts(a))
+# What a closure was given and Stan code can't hold. A call of the closure stops with the reason.
+struct _Refused
+    why::String
+end
+_refused(v, why) = StanExpr(_Refused(why), type(v))
+_check_refused(v) = v
+_check_refused(f::StanExpr2{<:types.closure}) = (_any_given(_check_part, f); f)
+_is_refused(v) = v isa StanExpr && expr(v) isa _Refused
+_check_part(v) = _is_refused(v) && error(expr(v).why)
+_forward_called(trace, f::StanExpr2{<:types.closure}; info) = begin
+    called = Any[_check_refused(f)]
+    traced = _trace_after!(trace, (_, value, changes) -> _held_before(value, changes; info), called; info)
+    only(called), traced
+end
+_same_closure(f, g) = false
+_same_closure(f::StanExpr2{<:types.closure}, g::StanExpr2{<:types.closure}) = type(f).info.value.id == type(g).info.value.id
+_holds_given(f) = false
+_holds_given(f::StanExpr2{<:types.closure}) = !isempty(get(type(f).info.value, :given, ())) || any(((_, v),) -> _holds_given(v), _given_captures(f))
 # The closure's qual must reflect its captures' quals — at any HOF
 # call site, `stan_expr(::CanonicalExpr)` computes its qual via
 # `maximum(qual, x.args)`, which decides which Stan block the call
@@ -220,7 +378,7 @@ _collect_captures!(acc, f::StanExpr2{<:types.closure}) = begin
     acc
 end
 _collect_capture!(acc, name, v) =
-    (always_inline(v) || get!(acc, _capture_id(name, v), v); nothing)
+    (_check_part(v); always_inline(v) || get!(acc, _capture_id(name, v), v); nothing)
 _collect_capture!(acc, name, f::StanExpr2{<:types.closure}) = (_collect_captures!(acc, f); nothing)
 _captures(f) = _collect_captures!(OrderedDict{Tuple{Symbol,String},Any}(), f)
 # `f` with `g(id, value)` in place of each of those captures.
@@ -495,6 +653,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:Union{types.func,types.closure}}
         "bound to a name is a SLIC-side compile-time alias, not a Stan variable. Bind it to a new name."
     )
     info[name] = rhs
+    _holds_given(rhs) && _note_closure!(name; info)
     nothing
 end
 _is_inert_block_stmt(::Nothing) = true

@@ -249,6 +249,9 @@ backward!(x::AssignmentExpr; info) = begin
             )
         end
     end
+    # A variable of a branch is known here only if something after it reads it. An unread one is
+    # computed with the branch, and what it reads has to exist there.
+    slice || key in keys(info) || return remake(x, lhs, backward!(x.args[2]; info))
     if lqual(info[key]) == :affects_likelihood
         lhs2, rhs = x.args
         # Symbol LHS: swap in the updated info entry. Slice LHS: keep the getindex
