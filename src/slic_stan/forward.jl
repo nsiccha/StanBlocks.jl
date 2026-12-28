@@ -215,7 +215,7 @@ _reads_changed(value, changes) = false
 _reads_changed(values::Union{Tuple,AbstractVector}, changes) = any(v -> _reads_changed(v, changes), values)
 _reads_changed(value::StanExpr, changes) = begin
     entry = _array_entry(value)
-    entry === nothing && return any(c -> _reads_value(value, c.name), changes)
+    entry === nothing && return any(c -> _reads_value(value, c, changes), changes)
     _replaces(value, entry, changes) || _reads_changed(entry, changes)
 end
 # Whether the changes put another array in the place of an entry, or of the array itself, and
@@ -246,6 +246,21 @@ _reads_value(xs::Union{Tuple,AbstractVector}, name) = any(a -> _reads_value(a, n
 _reads_value(x::StanExpr, name) = _reads_value(expr(x), name)
 _reads_value(x::CanonicalExpr, name) = !_is_size_call(x) &&
     (_reads_value(x.args, name) || _reads_value(Tuple(values(x.kwargs)), name))
+# The same for what a change reaches: a write into `w[2]` leaves `w[1]` as it is.
+_reads_value(x, c::_Change, changes) = false
+_reads_value(x::Union{Symbol,Expr}, c::_Change, changes) = _reads_value(x, c.name)
+_reads_value(xs::Union{Tuple,AbstractVector}, c::_Change, changes) = any(a -> _reads_value(a, c, changes), xs)
+_reads_value(x::StanExpr, c::_Change, changes) = _reads_value(expr(x), c, changes)
+_reads_value(x::CanonicalExpr, c::_Change, changes) = !_is_size_call(x) &&
+    (_reads_value(x.args, c, changes) || _reads_value(Tuple(values(x.kwargs)), c, changes))
+_reads_value(x::CanonicalExpr{typeof(getindex)}, c::_Change, changes) = begin
+    base, index = x, ()
+    while base isa CanonicalExpr{typeof(getindex)}
+        base, index = expr(base.args[1]), (base.args[2:end]..., index...)
+    end
+    base === c.name && c.index !== nothing && _other_entry(index, c.index, changes) || return _reads_value(x.args, c, changes)
+    _reads_value(index, c, changes)
+end
 _is_size_call(x) = head(x) isa Function && nameof(head(x)) in _SIZE_CALLS
 const _SIZE_CALLS = (:length, :size, :num_elements, :rows, :cols, :dims, :eachindex, :axes, :_array_entries)
 # The index of the entry `a[i]` that is the array's own, `()` for an array itself, and `nothing`
@@ -431,8 +446,10 @@ _in_braces(trace; info) = begin
     end
     traced
 end
-# Traces the branches of an `if` with `trace`. What one of them changes is held before the `if`.
-_in_branches(trace; info) = begin
+# Traces the branches of the `if` in `x` with `trace`. What one of them changes is held before the
+# `if`, and that goes for an `elseif` too, which is one of the branches (`_in_braces`).
+_in_branches(trace, x::ElseIfExpr; info) = trace()
+_in_branches(trace, x; info) = begin
     noted, pending = _trace_field(info, :changes), _get_inline_pending(info)
     (noted === nothing || pending === nothing) && return trace()
     start, place = length(noted), length(pending)
@@ -473,14 +490,14 @@ _names_in!(names, x::CanonicalExpr) = _names_in!(_names_in!(_names_in!(names, he
 _names_in!(names, x::StanExpr) = _names_in!(_names_in!(names, expr(x)), type(x))
 _names_in!(names, x::StanType) = _names_in!(_names_in!(names, stan_size(x)), x.info)
 # `stmts` without the variables that hold a value for a closure (`_hold_closures!`) and that neither
-# they nor `value` read. A closure that can still be called reads what it holds.
-_drop_unread(stmts, value=nothing; info) = begin
+# they nor `value` read. Before the end of the function, a closure can still be called (`callable`).
+_drop_unread(stmts, value=nothing; info, callable=_given_now(info)) = begin
     held = Set{Symbol}(_trace_field(info, :held_names, ()))
     isempty(held) && return stmts
     read, through = Set{Symbol}(), Dict{Symbol,Set{Symbol}}()
     foreach(s -> _held_reads!(read, through, held, s), stmts)
     _names_in!(read, value)
-    foreach(((_, f),) -> _names_in!(read, _given_parts(f)), _given_now(info))
+    foreach(((_, f),) -> _names_in!(read, _given_parts(f)), callable)
     queue = collect(intersect(read, keys(through)))
     while !isempty(queue)
         for n in intersect(through[pop!(queue)], keys(through))
@@ -1257,9 +1274,13 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
     # gets substituted into the body just like a positional arg. Skip names
     # the body locally shadows — those land in `rename` and the literal
     # `name = ...` LHS keeps its meaning.
+    values_given = Symbol[]
     for (k, v) in get(meta, :captures, ())
         k in locals && continue
-        subst[k] = _current_variable(v; info)
+        # A statement of the body can change what a closure that has a name holds (`_hold_closures!`).
+        named = _same_closure(v, k in keys(info) ? info[k] : nothing)
+        subst[k] = named ? k : _current_variable(v; info)
+        !named && (k in get(meta, :given, ()) || v isa StanExpr2{<:types.closure}) && push!(values_given, k)
     end
     names = merge!(Dict{Symbol,Any}(rename), subst)
     # A closure in the body of a closure reads the same variable, so it gets its name.
@@ -1270,6 +1291,7 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
     end
     haskey(meta, :captures) || _definition_names!(names, stmts, reader, default; info)
     kept, made, assigned = _kept_arguments!(names, stmts, rename, arg_set; info)
+    append!(kept, (k for k in values_given if any(s -> _read_count(k, s) > 0, stmts)))
     # How much was noted before the assignment of each statement.
     noted = Int[]
     is_view(n) = haskey(rename, n) && rename[n] in keys(info) && _is_view(info[rename[n]])
@@ -1291,6 +1313,8 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
         end
     end
 end
+_same_closure(f, g) = false
+_same_closure(f::StanExpr2{<:types.closure}, g::StanExpr2{<:types.closure}) = type(f).info.value.id == type(g).info.value.id
 # The last statement that reads `name`, itself or through a closure or a view of it
 # (`RaggedVector(v, ends)`) that the statements bind to a name of their own.
 _last_use(name, stmts, is_view) = begin
@@ -1913,7 +1937,7 @@ _forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
             end
         end
     end
-    remake(x, (whole ? _drop_unread(new_args; info) : new_args)...)
+    remake(x, (whole ? _drop_unread(new_args; info, callable=()) : new_args)...)
 end
 # A call that ends with an assignment, a loop or an `if` statement has no value in Stan code. A
 # function that doesn't read this argument would leave the statement out.
@@ -2343,13 +2367,13 @@ end
 _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
     cond = _forward_condition!(x.args[1]; info)
     _branch_conditions!(conds, cond)
-    branches = _in_branches(; info) do
+    branches = _in_branches(x; info) do
         then = _forward_model_branch!(x.args[2]; info)
         length(x.args) == 3 ? (then, _forward_model_else!(x.args[3], conds; info)) : (then,)
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
-_forward_model_else!(x::Union{IfExpr,ElseIfExpr}, conds; info) = _forward_model_if!(x, conds; info)
+_forward_model_else!(x::Union{IfExpr,ElseIfExpr}, conds; info) = _in_braces(() -> _forward_model_if!(x, conds; info); info)
 _forward_model_else!(x, conds; info) = _forward_model_branch!(x; info)
 _forward_model_branch!(branch; info) = begin
     fresh = filter!(name -> !(name in keys(info)), _branch_bound_names!(Symbol[], branch))
@@ -2370,7 +2394,7 @@ end
 # block, ahead of the condition, so they run only where Julia evaluates it
 # (show.jl `_elseif_branch`); an `if` condition's go before the `if`.
 _forward_condition!(x; info) = forward!(x; info)
-_forward_condition!(x::BlockExpr; info) = _in_braces(; info) do; _with_trace_state(info, :inline_pending, Any[]) do
+_forward_condition!(x::BlockExpr; info) = _with_trace_state(info, :inline_pending, Any[]) do
     pending, seen = _get_inline_pending(info), length(_trace_field(info, :changes, ()))
     args = Any[]
     for arg in x.args
@@ -2380,7 +2404,7 @@ _forward_condition!(x::BlockExpr; info) = _in_braces(; info) do; _with_trace_sta
     end
     _close_changes!(seen; info)
     remake(x, args...)
-end; end
+end
 _branch_conditions!(acc, x::StanExpr) = push!(acc, x)
 # The statements before the condition only compute what it reads.
 _branch_conditions!(acc, x::BlockExpr) = begin
@@ -2415,13 +2439,13 @@ _forward_if!(x, info::AbstractDict) = begin
 end
 _forward_if_chain!(x::Union{IfExpr,ElseIfExpr}, scope; info) = begin
     cond = _forward_condition!(x.args[1]; info)
-    branches = _in_branches(; info) do
+    branches = _in_branches(x; info) do
         then = _forward_branch!(x.args[2], scope; info)
         length(x.args) == 3 ? (then, _forward_else!(x.args[3], scope; info)) : (then,)
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
-_forward_else!(x::Union{IfExpr,ElseIfExpr}, scope; info) = _forward_if_chain!(x, scope; info)
+_forward_else!(x::Union{IfExpr,ElseIfExpr}, scope; info) = _in_braces(() -> _forward_if_chain!(x, scope; info); info)
 _forward_else!(x, scope; info) = _forward_branch!(x, scope; info)
 _forward_branch!(x, scope; info) = begin
     scope.branch += 1

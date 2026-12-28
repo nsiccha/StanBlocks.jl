@@ -1,7 +1,8 @@
 """
 Programs that are put together at random: functions make closures from numbers, arrays, tuples and
 `c ? w : v`, and blocks, branches and loops assign or write into what the closures were given. Some
-closures are called by one that is written before them, and some take the name of one that ended. Stan
+closures are called by one that is written before them, some assign a variable and call another one,
+and some take the name of one that ended. Stan
 code and the Julia method have to give what the same statements give in plain Julia (todo 1g9d281).
 """
 @testmodule ClosurePrograms begin
@@ -26,6 +27,8 @@ code and the Julia method have to give what the same statements give in plain Ju
     end
     one_of(p, xs...) = rand(p.rng, xs)
     condition(p) = one_of(p, :(s > 0.0), :(t > 2.0), :(x[1] > 0.0), :(x[1] > 5.0), :(w[1] > 1.5))
+    # Outside of `c ? a : b`, a condition can call a closure that assigns something.
+    called_condition(p) = rand(p.rng) < 0.7 ? condition(p) : :($(call(p, number(p, true))) > $(one_of(p, 1.0, 4.0)))
     call(p, z) = isempty(p.closures) ? :s : :($(rand(p.rng, p.closures))($z))
     number(p, simple=false) = begin
         plain() = one_of(p, 0.5, 2.0, 3.0, :s, :s, :t, :t, :(x[$(rand(p.rng, 1:3))]), :(w[1]), :(u[2]))
@@ -41,39 +44,67 @@ code and the Julia method have to give what the same statements give in plain Ju
     made(p) = one_of(p, :(mk($(number(p)))), :(mk($(number(p)))), :(mkc($(array(p)))), :(mkc($(array(p)))), :(mkq((; a=$(array(p)), b=$(number(p))))),
         :(mktu(($(array(p)), $(number(p))))), :($(p.writes ? :mkw : :mkc)($(one_of(p, :w, :u)))), :(mkk($(number(p)))($(number(p)))),
         :(mk2($(array(p)), $(array(p)))), isempty(p.closures) ? :(mk(s)) : :(via($(rand(p.rng, p.closures)))))
-    name!(p) = begin
-        ended = one_of(p, p.loops, p.branches)
+    name!(p, ended=one_of(p, p.loops, p.branches)) = begin
         isempty(ended) ? Symbol(:h, p.count += 1) : popat!(ended, rand(p.rng, eachindex(ended)))
     end
     bind!(p, value) = (name = name!(p); push!(p.closures, name); :($name = $value))
     # `$early` calls the closure that is only made after it.
     bind_early!(p, value) = begin
-        early, name = name!(p), name!(p)
+        # The branch that bound a name keeps it for `early`, so that is no name to take here.
+        name = name!(p, p.loops)
+        early = name!(p)
         push!(p.closures, early, name)
         [:($early = v -> begin $name(v) + t end), :($(one_of(p, :s, :t)) = $(one_of(p, 0.5, :s, :(w[1])))), :($name = $value)]
+    end
+    # A closure that assigns a variable and calls another closure.
+    changing(p) = begin
+        number_name, f = one_of(p, :s, :t), isempty(p.closures) ? :abs : rand(p.rng, p.closures)
+        one_of(p, :(v -> begin $number_name = v; $f(v) + $number_name end), :(v -> begin $number_name = 0.5 * $number_name + v; $f(1.0) end),
+            :(v -> begin if v > 1.0; $number_name = v; end; $f(v) + $number_name end), :(v -> begin e1 = $f(v); w = v * x; e1 + $f(1.0) end))
     end
     statement(p, depth) = begin
         kind = rand(p.rng, 1:(depth > 0 ? 20 : 16))
         number_name, array_name = one_of(p, :s, :t), one_of(p, :w, :u)
         kind == 5 ? bind_early!(p, made(p)) : kind < 5 ? bind!(p, made(p)) :
-        kind == 6 && !isempty(p.closures) ? bind!(p, one_of(p, rand(p.rng, p.closures), :(v -> begin $(rand(p.rng, p.closures))(v) + s end))) :
+        kind == 6 && !isempty(p.closures) ? bind!(p, one_of(p, rand(p.rng, p.closures), :(v -> begin $(rand(p.rng, p.closures))(v) + s end), changing(p), changing(p))) :
         kind == 7 && rand(p.rng, Bool) ? :(j = $(one_of(p, 1, 2, 5))) : kind <= 9 ? :($number_name = $(number(p))) : kind == 10 ? :($number_name += $(number(p, true))) :
         kind == 11 ? :($array_name = $(rand(p.rng, (0.5, 2.0))) * $(one_of(p, :w, :u, :x))) :
         kind == 12 ? (p.writes ? :($array_name[$(rand(p.rng, 1:2))] = $(number(p))) : :($array_name = $(number(p)) * x)) :
+        kind == 13 ? :(e = 0.7 * e + $(one_of(p, :(sum([$(call(p, :(0.5 * m))) for m in 1:2])), :($(call(p, 0.5)) * $(call(p, :s)))))) :
         kind <= 15 ? :(e = 0.7 * e + $(call(p, number(p, true)))) :
         kind == 16 ? :(e = 0.7 * e + $(one_of(p, p.writes ? :(put($array_name, $(number(p, true)))) : :(u[1] + t), isempty(p.closures) ? :t : :(ap($(rand(p.rng, p.closures)), 2.0))))) :
         block(p, kind, depth - 1)
     end
-    block(p, kind, depth) = begin
+    # The statements of a branch or a loop. Nothing else knows its closures.
+    inside!(p, depth, ended) = begin
         outside, branches = copy(p.closures), p.branches
         p.branches = Symbol[]
         body = list(p, depth, rand(p.rng, 2:4))
         p.branches = branches
-        kind == 17 && return Expr(:block, body...)
-        # Only the statements of the branch or the loop know its closures.
-        append!(kind == 20 ? p.loops : p.branches, setdiff(p.closures, outside))
+        append!(ended, setdiff(p.closures, outside, ended))
         p.closures = outside
-        kind == 20 ? :(for i in 1:2; $(body...); end) : Expr(:if, one_of(p, :(x[1] > 0.0), condition(p)), Expr(:block, body...))
+        Expr(:block, body...)
+    end
+    block(p, kind, depth) = begin
+        if kind == 17
+            branches, p.branches = p.branches, Symbol[]
+            body = Expr(:block, list(p, depth, rand(p.rng, 2:4))...)
+            p.branches = branches
+            return body
+        elseif kind == 20
+            # In a model, the name of a closure stays taken after the loop.
+            ended = p.writes ? p.loops : Symbol[]
+            rand(p.rng, Bool) && return :(for i in 1:2; $(inside!(p, depth, ended).args...); end)
+            n = Symbol(:n, p.count += 1)
+            more = one_of(p, :($n < 2), :($n < 2 && $(condition(p))))
+            return Expr(:block, :($n = 0), :(while $more; $n = $n + 1; $(inside!(p, depth, ended).args...); end))
+        end
+        first_condition, ended = one_of(p, :(x[1] > 0.0), called_condition(p)), Symbol[]
+        branches = Any[inside!(p, depth, ended)]
+        # The branches bind different names, since a name after them would be one of several closures.
+        rand(p.rng) < 0.4 && push!(branches, Expr(:elseif, Expr(:block, called_condition(p)), inside!(p, depth, ended), inside!(p, depth, ended)))
+        append!(p.branches, ended)
+        Expr(:if, first_condition, branches...)
     end
     list(p, depth, n) = reduce(vcat, (statement(p, depth) for _ in 1:n); init=Any[])
     statements(seed; writes=true) = begin
@@ -98,7 +129,7 @@ code and the Julia method have to give what the same statements give in plain Ju
         f(); false
     catch err
         message = sprint(showerror, err)
-        occursin("Give the new one another name", message) || rethrow()
+        occursin(r"Give the (new one|changed value|new array) another name", message) || rethrow()
         true
     end
     model_code(model) = Base.invokelatest(StanBlocks.stan_code, model)

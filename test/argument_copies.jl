@@ -83,6 +83,8 @@ too (todo 1n39cpj).
         @inline ac_times_later(z) = begin a -> begin (b -> begin a * b * z end) end end
         @inline ac_times_via(z) = begin g = ac_times(z); g end
         @inline ac_times_early(z) = begin o = v -> begin h(v) end; h = ac_times(z); o end
+        @inline ac_add_after(z, p) = begin v -> begin p(v) + 10.0 * z end end
+        @inline ac_sum_times(v) = begin z -> begin sum(v) * z end end
         @inline ac_put_sum(v) = begin z -> begin v[1] = z; sum(v) end end
         @inline ac_two_of(q) = begin z -> begin q.a[1] + 10.0 * q.b[1] end end
         @inline ac_both(f, g) = begin e = g(5.0); f(1.0) + 10.0 * e end
@@ -292,6 +294,22 @@ too (todo 1n39cpj).
         given_in_elements = (765.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = s + z; s end; v = [h(1.0) + p(1.0) for i in 1:3]; v[1] + 10.0 * v[2] + 100.0 * v[3] end)),
         given_elseif = (4220.0, :(begin s = 2.0; e = 0.0; h = ac_times(s); if x[1] > 5.0; s = 3.0; e = h(1.0); elseif x[2] > 1.0; s = 4.0; e = 10.0 * h(1.0); else; e = h(3.0); end; e + 100.0 * h(1.0) + 1000.0 * s end)),
         given_else_call = (2203.0, :(begin s = 2.0; e = 0.0; h = ac_times(s); p = z -> begin s = z; z end; if x[1] > 5.0; e = p(7.0) + h(1.0); else; e = h(1.5); end; e + 100.0 * h(1.0) + 1000.0 * s end)),
+        given_elseif_call = (622.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; e = 0.0; if x[1] > 5.0; e = 1.0; elseif p(6.0) > 1.0; e = h(1.0); end; e + 10.0 * h(1.0) + 100.0 * s end)),
+        given_elseif_else = (622.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; e = 0.0; if x[1] > 5.0; e = 1.0; elseif p(6.0) > 7.0; e = 3.0; else; e = h(1.0); end; e + 10.0 * h(1.0) + 100.0 * s end)),
+        # Another closure changes the value and calls the closure that was given it.
+        given_then_changed = (52.0, :(begin s = 2.0; h = ac_times(s); g = v -> begin s = v; h(1.0) + 10.0 * s end; g(5.0) end)),
+        given_then_changed_call = (525.0, :(begin s = 2.0; h = ac_times(s); p = z -> begin s = z; z end; g = v -> begin p(v) + 10.0 * h(1.0) end; g(5.0) + 100.0 * s end)),
+        given_then_changed_early = (502.0, :(begin s = 2.0; o = v -> begin h(v) end; h = ac_times(s); p = z -> begin s = z; o(1.0) end; p(5.0) + 100.0 * s end)),
+        given_then_changed_branch = (104.0, :(begin s = 2.0; h = ac_times(s); g = v -> begin if v > 1.0; s = v; end; h(1.0) + 10.0 * s end; g(5.0) + g(0.5) end)),
+        given_then_changed_loop = (124.0, :(begin s = 2.0; h = ac_times(s); g = v -> begin e = 0.0; for i in 1:2; s = s + v; e = e + h(1.0); end; e + 10.0 * s end; g(5.0) end)),
+        given_then_changed_array = (51.0, :(begin w = 1.0 * x; h = ac_times(w[1]); g = v -> begin w = v * x; h(1.0) + 10.0 * w[1] end; g(5.0) end)),
+        # The closure's own call changes it.
+        given_and_changing = (2725.0, :(begin s = 2.0; p = z -> begin s = z; z end; g = ac_add_after(s, p); g(5.0) + 100.0 * g(7.0) end)),
+        # The two sides have different sizes, and `w[5:2]` doesn't exist.
+        given_side_sizes = (6.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : u); w = 4.0 * x; h(1.0) end)),
+        given_side_range = (6.0, :(begin w = 1.0 * x; u = 2.0 * x; i = 5; h = ac_sum_times(i <= 2 ? w[i:2] : u); w = 4.0 * x; h(1.0) end)),
+        # A write into another entry changes nothing.
+        given_other_entry = (1.0, :(begin w = 1.0 * x; if x[1] > 0.0; h = ac_times(w[1]); w[2] = 9.0; end; h(1.0) end)),
         # The closure holds the array `w` itself, so a write into it counts.
         shared_vector = (7.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
@@ -385,7 +403,7 @@ end
     @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_vector,
         :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); for i in 1:2; w[1] = 5.0 * i; w = 2.0 * x; end; h(1.0)[1] end))
     # The write is in a function, and only the new array is seen by its name.
-    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_called,
+    @test_throws "`w` can get a new array and is written into afterwards" code(:ac_copy_both_called,
         :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; e += ac_put(w, 5.0) + h(1.0)[1]; w = 2.0 * x; end; e end))
     # A variable of the branch or the loop would hold the value.
     for (name, body) in (:ac_copy_branch => :(begin s = 2.0; if x[1] > 0.0; h = ac_times(s); s = 3.0; end; h(1.0) + s end),
@@ -397,6 +415,12 @@ end
         :(begin w = 1.0 * x; h = ac_keeper(w); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; h(1.0)[1] end))
     @test_throws "`w` can get a new array and is written into afterwards" code(:ac_copy_either_inside,
         :(begin w = 1.0 * x; h = ac_keeper(w); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; ac_both(v -> begin h(v)[1] end, v -> begin v end) end))
+    # The argument of the call changes the array.
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_argument,
+        :(begin w = 1.0 * x; h = ac_sum_times(w); p = z -> begin w[1] = z; w = 2.0 * x; z end; h(p(5.0)) + w[1] end))
+    @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_sides,
+        :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 0.0 ? w : w); p = z -> begin w[1] = z; w = 2.0 * x; z end; h(p(5.0)) + w[1] end))
+    @test !copies(:ac_copy_other, :(begin w = 1.0 * x; h = ac_times(w[1]); w[2] = 9.0; h(1.0) + w[2] end))
     # The same, but nothing calls the closure.
     @test !copies(:ac_copy_neither, :(begin w = 1.0 * x; h = ac_keeper(w); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; w[2] end))
     @test !copies(:ac_copy_neither_loop, :(begin w = 1.0 * x; h = ac_keeper(w); o = v -> begin h(v) end; for i in 1:2; w[1] = 5.0 * i; w = 2.0 * x; end; w[1] end))
