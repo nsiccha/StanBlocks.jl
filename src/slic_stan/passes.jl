@@ -1085,10 +1085,13 @@ validate_sampled_rhs(lhs, rhs; info) = nothing
 # this marker inert during backward analysis avoids making a latent response
 # likelihood-relevant merely because a predictive alias was requested.
 backward!(x::CanonicalExpr{typeof(_unbound_ragged_twin)}; info) = x
+# Only a draw has a twin. Without data, a response that a likelihood reads is a parameter.
+distribution_blocks(x::CanonicalExpr{typeof(_unbound_ragged_twin)}; info) =
+    qual(info[expr(x.args[2])]) == :quantities ? (:generated_quantities,) : ()
 distribute!(x::CanonicalExpr{typeof(_unbound_ragged_twin)}; info) = begin
+    isempty(distribution_blocks(x; info)) && return nothing
     name, memory = x.args
     memory = info[expr(memory)]
-    qual(memory) == :quantities || return nothing
     gen = _assert_twin_free(name, _gen_twin_name(name), info)
     twin = StanExpr(gen, remake(type(memory); value=missing))
     info[gen] = twin
@@ -1100,12 +1103,13 @@ end
 # declared as a model-block local and recorded: every generated-quantities
 # statement that reads it carries its own copy in a local scope (`_ragged_scoped`).
 _ragged_scratch(info) = _trace_field(info, :ragged_scratch)
+_in_model_block(x; info) = false
+_in_model_block(x::CanonicalExpr{typeof(_ragged_scratch_assign)}; info) =
+    qual(info[_base_lhs_symbol(only(x.args).args[1])]) == :parameter && _ragged_scratch(info) !== nothing
 distribute!(x::CanonicalExpr{typeof(_ragged_scratch_assign)}; info) = begin
     stmt = only(x.args)
-    key = _base_lhs_symbol(stmt.args[1])
-    scratch = _ragged_scratch(info)
-    (qual(info[key]) == :parameter && scratch !== nothing) || return distribute!(stmt; info)
-    scratch[key] = stmt
+    _in_model_block(x; info) || return distribute!(stmt; info)
+    _ragged_scratch(info)[_base_lhs_symbol(stmt.args[1])] = stmt
     _push_expr!(info, stmt)
     push!(block(info, :model), stmt; info)
     _pop_expr!(info)
