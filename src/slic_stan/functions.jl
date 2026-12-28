@@ -2882,7 +2882,8 @@ begin
     # return type through the resolution table instead of the call args.
     _resolve_return_size_type(tt::StanType, table, fname) = begin
         sz = stan_size(tt)
-        nsz = map(s -> _resolve_return_size(s, table, fname, ()), sz)
+        # A direct return has no binding where maybe_lazy_size could recover the count.
+        nsz = map(s -> _resolve_return_size(_data_count(s), table, fname, ()), sz)
         at = get(info(tt), :arg_types, nothing)
         nat = _resolve_return_size_arg_types(at, table, fname)
         sz == nsz && nat === at && return tt

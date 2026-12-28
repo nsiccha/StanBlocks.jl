@@ -194,3 +194,68 @@ It is now `lev`'s declared count `n`: the program is the one `outer=(n,)` emits.
     @test occursin("num_elements(y3)", stan_code(data_first))
     @test stanc_compiles(data_first)
 end
+
+@testitem "slic: ragged draws count a parameter-dependent local by its data shape" tags=[:slic, :plate, :ragged, :descriptor, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block
+
+    @deffun begin
+        @lhs @lpxf pair_draw_lpmf(y::int[n], left::vector[n], right::vector[n])::real =
+            bernoulli_logit_lpmf(y, left - right)
+        pair_draw_rng(left::vector[n], right::vector[n])::int[n] = begin
+            out::int[n]
+            for j in 1:n
+                out[j] = bernoulli_logit_rng(left[j] - right[j])
+            end
+            out
+        end
+        pair_draw_rng(int[n], left::vector[n], right::vector[n])::int[n] = pair_draw_rng(left, right)
+        selected_count(x::vector[n])::int = sum(x) > 0.0 ? n : 0
+    end
+    data = (; xs=[[1.5, 2.5], Float64[], [-0.75]], y=0.25)
+    output(m, name) = only(o for o in stan_descriptor(m).outputs if o.name === name)
+
+    # Both vectors set the same n for the missing integer response. Only
+    # the values of shifted depend on b, so each draw has length(xs[i]).
+    model = @slic data begin
+        b ~ normal(0.0, 1.0)
+        y ~ normal(b, 1.0)
+        @plate for i in eachindex(xs)
+            shifted = xs[i] .+ b
+            baseline = rep_vector(0.0, length(shifted))
+            flags[i] ~ pair_draw(shifted, baseline)
+        end
+    end
+    traced = stan_model(model)
+    code = stan_code(traced)
+    @test stanc_check(code; warn_pedantic=false).ok
+    @test occursin("pair_draw_int_rng(", stan_block(code, "generated quantities"))
+    flags = output(traced, :flags)
+    @test flags.kind === :generated_quantity
+    @test flags.type === :int
+    @test flags.segments == [2, 2, 3]
+    rebound = traced(; xs=[Float64[], [0.2, 0.3, 0.1], [0.2]])
+    @test output(rebound, :flags).segments == [0, 3, 4]
+
+    # A direct cell result has no intermediate binding for the sized vector.
+    direct = @slic data begin
+        b ~ normal(0.0, 1.0)
+        y ~ normal(b, 1.0)
+        fitted ~ plate(xs) do x
+            shifted = x .+ b
+            rep_vector(b, num_elements(shifted))
+        end
+    end
+    @test stanc_check(stan_code(direct); warn_pedantic=false).ok
+    @test output(direct, :fitted).segments == [2, 2, 3]
+
+    # Transformed data must allocate the ragged storage before b is known.
+    dependent = @slic data begin
+        b ~ normal(0.0, 1.0)
+        y ~ normal(b, 1.0)
+        fitted ~ plate(xs) do x
+            shifted = x .+ b
+            rep_vector(b, length(rep_vector(0.0, selected_count(shifted))))
+        end
+    end
+    @test_throws "parameter-qualified size expression" stan_code(dependent)
+end

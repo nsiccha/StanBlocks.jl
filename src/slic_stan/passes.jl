@@ -49,28 +49,42 @@ _deanon_size_expr(_, s, _, tok) = s
 # `_array_entries`) is read off that argument's declared sizes at the call: `K`
 # for a `vector[K] theta`, not `num_elements(theta)`. Stan sizes a `transformed
 # parameters` or `model` declaration by data only, so the call-site spelling of
-# a parameter argument was rejected, while declared sizes are always data. An
+# a parameter argument was rejected even when its size came from data. An
 # argument without such sizes (a tuple, a ragged view, an array under
 # `rows`/`cols`) keeps the call-site spelling.
 _deanon_element_count(e::CanonicalExpr, x, tok) = begin
-    h = head(e)
-    count = h === length || h === builtin.num_elements
-    entries = h === _array_entries
-    (count || entries || h === builtin.rows || h === builtin.cols) && length(e.args) == 1 || return nothing
-    a = e.args[1]
-    a isa StanExpr && expr(a) isa Symbol || return nothing
+    _is_count_query(e) || return nothing
+    a = only(e.args)
+    a isa StanExpr{Symbol} || return nothing
     arg = _deanon_size_expr(expr(a), a, x, tok)
-    arg === a && return nothing
+    arg === a ? nothing : _declared_count(head(e), arg)
+end
+# A size can also count a local directly, as in rep_vector(0.0, length(x)).
+# Use its declared count only in size metadata. The values of x can depend
+# on parameters, and inside a loop even its size can depend on them.
+_data_count(s) = s
+_data_count(s::StanExpr{<:CanonicalExpr}) = begin
+    e = expr(s)
+    qual(s) in (:parameter, :quantities) && _is_count_query(e) || return s
+    n = _declared_count(head(e), only(e.args))
+    n !== nothing && qual(n) === :data ? n : s
+end
+_is_count_query(e) = begin
+    h = head(e)
+    length(e.args) == 1 && (h === length || h === builtin.num_elements ||
+        h === _array_entries || h === builtin.rows || h === builtin.cols)
+end
+_declared_count(h, arg::StanExpr) = begin
     T = type(arg)
     ct = center_type(T)
     # One size per axis (`index_shape`: a square `cholesky_factor_corr[K]` is
-    # `K × K`), each a data int or a literal.
+    # `K × K`), each an integer expression or a literal.
     sizes = collect(Any, index_shape(arg))
     (ct <: types.any_vector || ct <: types.matrix || ct === types.real || ct === types.int) &&
         !isempty(sizes) && length(sizes) == stan_ndim(T) + (ct <: types.square_matrix) &&
         all(s -> s isa Integer || s isa StanExpr2{<:types.int,0}, sizes) || return nothing
-    entries && return first(sizes)
-    count && return foldl(sizes) do p, q
+    h === _array_entries && return first(sizes)
+    (h === length || h === builtin.num_elements) && return foldl(sizes) do p, q
         StanExpr(CanonicalExpr(*, p, q), StanType(types.int; qual=_promote_qual(qual(p), qual(q))))
     end
     l_ndim(T) == 0 || return nothing
