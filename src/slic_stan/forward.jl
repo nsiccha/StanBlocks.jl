@@ -660,6 +660,10 @@ inline_body(x::CanonicalExpr) = begin
     isnothing(meta) || _ordinary_method_wins(x) ? nothing : meta
 end
 inline_body_by_head(_, x::CanonicalExpr) = nothing
+# An `@inline` function has no Stan definition to mark it (`udf_backed`), only its body.
+_has_inline_body(f) = any(methods(inline_body_by_head, Tuple{typeof(f),CanonicalExpr})) do m
+    Base.unwrap_unionall(m.sig).parameters[2] !== Any
+end
 # A call that leaves out a default is a method of its own in Julia, `f(a)` beside
 # `f(a, b = 2.0)`, and it is kept in the table above. An ordinary method `f(a)` is kept in
 # another one, so Julia's choice between the two is made here: the more special signature

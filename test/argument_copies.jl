@@ -1,0 +1,242 @@
+"""
+An assignment copies in Stan and in StanBlocks. The Julia method of a `@deffun` function left the
+copy out where only a function that it called wrote into the array, so the caller's vector changed
+too (todo 1n39cpj).
+"""
+@testmodule ArgumentCopies begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun, instantiate, stan_model
+    import BridgeStan
+    using StanBlocks.StaticArrays: SVector
+    const X = [1.0, 2.0]
+    @deffun @juliacompat begin
+        @inline ac_put(v, z) = begin v[1] = z; sum(v) end
+        @inline ac_outer(v, z) = begin e = ac_put(v, z); e end
+        @inline ac_keep(v) = begin v[1] = 5.0; v end
+        @inline ac_two(a, b) = begin a[1] = 5.0; b[1] end
+        @inline ac_corner(m, z) = begin m[1, 1] = z; z end
+        ac_store!(v, z) = begin v[1] = z; z end
+        @inline ac_make(z) = begin v -> begin v[1] = z; z end end
+        # The Julia method handed `vs` on as one more tuple.
+        @inline ac_tail(h, vs...; e = h(1.0)) = begin e + sum(+(vs...)) end
+        @inline ac_calls(h, v) = begin h(1.0) + sum(v) end
+        # They write into an entry, or store a vector in an array.
+        @inline ac_entry(a, z) = begin a[1][1] = z; z end
+        @inline ac_through(a, z) = begin ac_put(a[1], z) end
+        @inline ac_set(a, v) = begin a[1] = v; v[1] end
+        # An argument that is assigned as well is a variable of its own in Stan code.
+        @inline ac_assigned(v, z) = begin if z > 100.0; v = 2.0 * v; end; v[1] = z; sum(v) end
+        @inline ac_give(f, v) = begin f(v, 5.0) end
+        # The mean of a matrix and another one, which can be its own transpose.
+        @inline ac_even(m, t) = begin m[1, 2] = 0.5 * (m[1, 2] + t[1, 2]); m[2, 1] = 0.5 * (m[2, 1] + t[2, 1]); m[2, 1] end
+        ac_apply(f, x::vector[k])::real = begin w = 1.0 * x; e = f(w, 5.0); x[1] + 10.0 * w[1] + 100.0 * e end
+        ac_reads(v::vector[k], z::real)::real = begin sum(v) + z end
+    end
+    # They give back their argument itself, or an entry of it, and `ac_vec` a value.
+    @deffun @juliacompat begin
+        @inline ac_same(v) = begin v end
+        @inline ac_first(a) = begin a[1] end
+        @inline ac_vec(v) = begin to_vector(v) end
+        ac_fill!(v, z) = begin v[1] = z; v end
+        ac_double!(v) = begin v .= 2.0 * v; v end
+        # Its closure calls a function of an earlier block.
+        @inline ac_maker(z) = begin v -> begin ac_put(v, z) end end
+        ac_reader(t) = begin v -> begin ac_same(t) * sum(v) end end
+        # A default, a field and a variable from outside are given back too.
+        @inline ac_default(v, u = v) = begin u end
+        @inline ac_field(q) = begin q.a end
+        @inline ac_captured(v) = begin p = u -> begin v end; p(1.0) end
+        # Only the method with two arguments gives one back.
+        @inline ac_methods(v) = begin to_vector(v) end
+        @inline ac_methods(v, z) = begin v end
+        ac_plain(v::vector[n])::vector[n] = begin v end
+        @inline ac_curried(a) = begin d -> begin v -> begin v[1] = a * d; a end end end
+        # What `f` gives back, only its type tells.
+        @inline ac_beside(f, w) = begin ac_two(w, f(w)) end
+    end
+    # These call functions that are defined after them.
+    @deffun @juliacompat begin
+        @inline ac_early(v, z) = begin ac_early_put(v, z) end
+        @inline ac_early_bang(m) = begin ac_early_store!(m[1], 50.0) end
+        @inline ac_early_beside(w) = begin ac_two(w, ac_early_plain(w)) end
+    end
+    @deffun @juliacompat begin
+        @inline ac_early_put(v, z) = begin v[1] = z; sum(v) end
+        ac_early_store!(v, z) = begin ac_put(v, z) end
+        ac_early_plain(v::vector[n])::vector[n] = begin v end
+    end
+    @deffun @juliacompat @inline ac_early_maker(z) = begin v -> begin ac_early(v, z) end end
+    # A second method in a later block leaves the first as it is.
+    @deffun @juliacompat @inline ac_later(v, z) = begin v[1] = z; z end
+    @deffun @juliacompat @inline ac_later(v, z, u) = begin u[1] = z; z end
+    # `x = [1, 2]`. Without the copy, `x[1]` was 5 afterwards.
+    const CASES = (
+        inline = (51.0, :(begin w = x; e = ac_put(w, 5.0); x[1] + 10.0 * w[1] end)),
+        inline_entry = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_put(a[1], 5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        nested = (51.0, :(begin w = x; e = ac_outer(w, 5.0); x[1] + 10.0 * w[1] end)),
+        bang = (51.0, :(begin w = x; e = ac_store!(w, 5.0); x[1] + 10.0 * w[1] end)),
+        bang_entry = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_store!(a[1], 5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        closure = (51.0, :(begin w = x; p = (v, z) -> begin v[1] = z; z end; e = p(w, 5.0); x[1] + 10.0 * w[1] end)),
+        closure_entry = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; p = (v, z) -> begin v[1] = z; z end; e = p(a[1], 5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        closure_around = (51.0, :(begin w = x; p = z -> begin w[1] = z; z end; e = p(5.0); x[1] + 10.0 * w[1] end)),
+        closure_field = (151.0, :(begin q = (; a = x, b = x); p = (v, z) -> begin v[1] = z; z end; e = p(q.a, 5.0); x[1] + 10.0 * q.a[1] + 100.0 * q.b[1] end)),
+        closure_second = (51.0, :(begin w = x; p = (v, z) -> begin v[1] = z; z end; r = p; e = r(w, 5.0); x[1] + 10.0 * w[1] end)),
+        made_at_once = (51.0, :(begin w = x; e = ac_make(5.0)(w); x[1] + 10.0 * w[1] end)),
+        # Each `v` is the entry itself.
+        comprehension = (1415.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 5.0) for v in a]); a[1][1] + 10.0 * x[1] + 100.0 * e end)),
+        part = (51.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; b = a[1:2]; e = ac_put(b[1], 5.0); a[1][1] + 10.0 * b[1][1] end)),
+        in_round = (35.0, :(begin s = 0.0; for i in 1:2; u = x; e = ac_put(u, 5.0 * i); s += u[1] + 10.0 * x[1]; end; s end)),
+        old_in_round = (156.0, :(begin w = 1.0 * x; s = 0.0; for i in 1:2; u = w; e = ac_put(w, 5.0 * i); s += u[1] + 10.0 * w[1]; end; s end)),
+        closure_in_round = (135.0, :(begin w = x; p = (v, z) -> begin v[1] = z; z end; s = 0.0; for i in 1:2; u = w; e = p(u, 5.0 * i); s += u[1] + 10.0 * w[1]; end; s + 100.0 * x[1] end)),
+        in_branch = (51.0, :(begin w = x; if x[1] > 0.0; e = ac_put(w, 5.0); end; x[1] + 10.0 * w[1] end)),
+        from_branch = (51.0, :(begin w = 2.0 * x; if x[1] > 0.0; w = x; end; e = ac_put(w, 5.0); x[1] + 10.0 * w[1] end)),
+        in_sum = (16.0, :(begin w = x; w[1] + ac_store!(w, 5.0) + 10.0 * x[1] end)),
+        given_back = (9251.0, :(begin w = x; u = ac_keep(w); u[2] = 9.0; x[1] + 10.0 * w[1] + 100.0 * w[2] + 1000.0 * u[2] end)),
+        # Both arguments are one array here, as in Julia.
+        same_twice = (15.0, :(begin w = x; e = ac_two(w, w); e + 10.0 * x[1] end)),
+        beside = (51.0, :(begin w = x; e = ac_two(w, x); e + 10.0 * w[1] end)),
+        matrix = (51.0, :(begin M = x * x'; N = M; e = ac_corner(N, 5.0); M[1, 1] + 10.0 * N[1, 1] end)),
+        # The Julia method holds such a vector as a static one, which a function can write into too.
+        literal = (55.0, :(begin w = [x[1], x[2]]; e = ac_put(w, 5.0); w[1] + 10.0 * (e - 2.0) end)),
+        literal_bang = (55.0, :(begin w = [x[1], x[2]]; e = ac_store!(w, 5.0); w[1] + 10.0 * e end)),
+        tail = (8.0, :(begin ac_tail(z -> 2.0 * z, x, x) end)),
+        tail_given = (11.0, :(begin ac_tail(z -> 2.0 * z, x, x; e = 5.0) end)),
+        called = (5.0, :(begin ac_calls(z -> 2.0 * z, x) end)),
+        entry_inside = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_entry(a, 5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        entry_through = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_through(a, 5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        entry_closure = (151.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; p = z -> begin a[1][1] = z; z end; e = p(5.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        stored_inside = (772.0, :(begin a::vector[2, k]; a[2] = x; w = 1.0 * x; e = ac_set(a, w); w[1] = 77.0; a[1][1] + 10.0 * w[1] + e end)),
+        stored_closure = (772.0, :(begin a::vector[2, k]; a[2] = x; w = 1.0 * x; p = v -> begin a[1] = v; v[1] end; e = p(w); w[1] = 77.0; a[1][1] + 10.0 * w[1] + e end)),
+        assigned_inside = (18.0, :(begin w = x; e = ac_assigned(w, 5.0); x[1] + 10.0 * w[1] + e end)),
+        assigned_closure = (18.0, :(begin w = x; p = (v, z) -> begin if z > 100.0; v = 2.0 * v; end; v[1] = z; sum(v) end; e = p(w, 5.0); x[1] + 10.0 * w[1] + e end)),
+        assigned_passed = (18.0, :(begin w = x; e = ac_give(ac_assigned, w); x[1] + 10.0 * w[1] + e end)),
+        # The function's own argument.
+        own_same = (75.0, :(begin x = to_vector(x); e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        own_choice = (75.0, :(begin x = x[1] > 0.0 ? x : 2.0 * x; e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        own_given = (75.0, :(begin x = x; e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        own_updated = (95.0, :(begin x *= 2.0; e = ac_put(x, 5.0); x[1] + 10.0 * e end)),
+        later_method = (51.0, :(begin w = x; e = ac_later(w, 5.0); x[1] + 10.0 * w[1] end)),
+        later_second = (51.0, :(begin w = x; u = x; e = ac_later(x, 5.0, w); u[1] + 10.0 * w[1] end)),
+        row_place = (62.0, :(begin M = x * x'; N = M; e = ac_put(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + N[1, 2] end)),
+        # Stan writes into a row that is given to the function itself, not to one that passes it on.
+        row_in_entry = (70.0, :(begin M = x * x'; a::matrix[2, k, k]; a[1] = M; a[2] = M; e = ac_put(a[1][2], 50.0); a[1][2, 1] + 10.0 * a[2][2, 1] end)),
+        row_passed = (63.0, :(begin M = x * x'; N = M; e = ac_outer(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + e end)),
+        row_given = (71.0, :(begin N = x * x'; e = ac_give(ac_put, N[1]); N[1, 1] + 10.0 * e end)),
+        row_maker = (53.0, :(begin N = x * x'; p = ac_maker(50.0); e = p(N[1]); N[1, 1] + e end)),
+        row_curried = (53.0, :(begin N = x * x'; h = a -> begin d -> begin v -> begin ac_put(v, a * d) end end end; e = h(50.0)(1.0)(N[1]); N[1, 1] + e end)),
+        row_closure = (100.0, :(begin N = x * x'; p = (v, z) -> begin v[1] = z; z end; e = p(N[1], 50.0); N[1, 1] + e end)),
+        # A call that gives back its argument stands for it.
+        same_bang = (20.0, :(begin w = x; ac_double!(ac_fill!(w, 3.0)); sum(w) + 10.0 * x[1] end)),
+        same_inline = (71.0, :(begin w = x; e = ac_put(ac_same(w), 7.0); x[1] + 10.0 * w[1] end)),
+        same_closure = (71.0, :(begin w = x; p = v -> begin v end; e = ac_put(p(w), 7.0); x[1] + 10.0 * w[1] end)),
+        same_outer = (71.0, :(begin w = x; p = z -> begin w end; e = ac_put(p(1.0), 7.0); x[1] + 10.0 * w[1] end)),
+        same_entry = (171.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_put(ac_first(a), 7.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        same_beside = (5.0, :(begin w = x; ac_two(w, ac_same(w)) end)),
+        value_beside = (1.0, :(begin w = x; ac_two(w, ac_vec(w)) end)),
+        same_index = (171.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = ac_put(ac_same(a)[1], 7.0); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        same_field = (71.0, :(begin w = x; q = (; a = w, z = 1.0); e = ac_put(ac_same(q).a, 7.0); x[1] + 10.0 * q.a[1] end)),
+        same_field_inside = (71.0, :(begin w = x; q = (; a = w, z = 1.0); e = ac_put(ac_field(q), 7.0); x[1] + 10.0 * q.a[1] end)),
+        same_comprehension = (771.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 7.0) for v in ac_same(a)]); x[1] + 10.0 * a[1][1] + 100.0 * a[2][1] end)),
+        same_default = (71.0, :(begin w = x; e = ac_put(ac_default(w), 7.0); x[1] + 10.0 * w[1] end)),
+        same_captured = (71.0, :(begin w = x; e = ac_put(ac_captured(w), 7.0); x[1] + 10.0 * w[1] end)),
+        # What an unknown function gives back beside the array that is written.
+        unknown_same = (5.0, :(begin w = x; ac_beside(ac_same, w) end)),
+        unknown_same_closure = (5.0, :(begin w = x; ac_beside(v -> begin v end, w) end)),
+        unknown_value = (1.0, :(begin w = x; ac_beside(ac_plain, w) end)),
+        unknown_value_closure = (1.0, :(begin w = x; ac_beside(v -> begin to_vector(v) end, w) end)),
+        unknown_method = (1.0, :(begin w = x; ac_beside(ac_methods, w) end)),
+        method_value = (1.0, :(begin w = x; ac_two(w, ac_methods(w)) end)),
+        later_put = (501.0, :(begin w = x; p = ac_early_maker(50.0); e = p(w); x[1] + 10.0 * w[1] end)),
+        later_bang = (53.0, :(begin N = x * x'; e = ac_early_bang(N); N[1, 1] + e end)),
+        later_value = (1.0, :(begin w = x; ac_early_beside(w) end)),
+        row_curried_writes = (100.0, :(begin N = x * x'; e = ac_curried(50.0)(1.0)(N[1]); N[1, 1] + e end)),
+        # The second argument is computed from the first, before the function writes.
+        transposed = (4.0, :(begin N = x * x'; N[1, 2] = 6.0; ac_even(N, N') end)),
+        converted = (1.0, :(begin w = x; ac_two(w, to_vector(w)) end)),
+        chosen = (1.0, :(begin w = x; ac_two(w, x[1] > 0.0 ? w : x) end)),
+        comprehension_part = (141.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 5.0) for v in a[1:2]]); a[1][1] + 10.0 * e end)),
+        passed = (751.0, :(ac_apply(ac_put, x))), passed_reads = (811.0, :(ac_apply(ac_reads, x))),
+        given = (751.0, :(begin w = x; e = ac_give(ac_put, w); x[1] + 10.0 * w[1] + 100.0 * e end)),
+        given_closure = (551.0, :(begin w = x; e = ac_give((v, z) -> begin v[1] = z; z end, w); x[1] + 10.0 * w[1] + 100.0 * e end)),
+        literal_closure = (55.0, :(begin w = [x[1], x[2]]; p = (v, z) -> begin v[1] = z; z end; e = p(w, 5.0); w[1] + 10.0 * e end)),
+    )
+    for (name, (_, call)) in pairs(CASES)
+        Core.eval(@__MODULE__, :(@deffun @juliacompat $(Symbol(:ac_call_, name))(x::vector[k])::real = begin $call end))
+    end
+    # The generated quantities `v_i`, one for each case.
+    stan_values() = begin
+        model = Core.eval(@__MODULE__, :(@slic (; K=2, obs=0.2) begin
+            x::vector[K] ~ normal(0.0, 1.0)
+            obs ~ normal(x[1], 1.0)
+            $([:($(Symbol(:v_, i)) = $(Symbol(:ac_call_, name))(x)) for (i, name) in enumerate(keys(CASES))]...)
+        end))
+        p = Base.invokelatest(() -> instantiate(stan_model(model)))
+        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
+        [only(draw[names .== "v_$i"]) for i in eachindex(collect(keys(CASES)))]
+    end
+end
+
+@testitem "@juliacompat: a function that writes into a copy leaves the caller's array alone" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    @testset "$name" for (name, (want, _), stan) in zip(keys(A.CASES), A.CASES, A.stan_values())
+        f, x = getproperty(A, Symbol(:ac_call_, name)), copy(A.X)
+        @test f(x) ≈ want
+        @test x == A.X
+        @test f(A.SVector(A.X...)) ≈ want
+        @test stan ≈ want
+    end
+end
+
+@testitem "@juliacompat: a loop over an argument's entries leaves them alone" tags=[:slic, :juliacompat, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    Core.eval(A, :(@deffun @juliacompat ac_over(a) = begin s = 0.0; for v in a; s += ac_put(v, 5.0); end; s end))
+    Core.eval(A, :(@deffun @juliacompat ac_over_two(a) = begin s = 0.0; for (i, v) in enumerate(a); s += i * ac_put(v, 5.0); end; s end))
+    entries = [[1.0, 2.0], [3.0, 4.0]]
+    @test Base.invokelatest(A.ac_over, entries) == 16.0
+    @test Base.invokelatest(A.ac_over_two, entries) == 25.0
+    @test entries == [[1.0, 2.0], [3.0, 4.0]]
+end
+
+@testitem "@juliacompat: only a function that writes gets a copy" tags=[:slic, :juliacompat, :regression] setup=[ArgumentCopies] begin
+    using StanBlocks.StaticArrays
+    A = ArgumentCopies
+    Core.eval(A, :(@deffun @juliacompat begin
+        ac_total(f, a) = begin s = 0.0; for i in eachindex(a); w = a[i]; s += f(w, 0.0); end; s end
+        # The function is in a variable, or another one made it.
+        ac_total_held(f, a) = begin g = f; s = 0.0; for i in eachindex(a); w = a[i]; s += g(w, 0.0); end; s end
+        ac_scaled(t) = begin v -> begin t * sum(v) end end
+        ac_total_made(t, a) = begin g = ac_scaled(t); s = 0.0; for i in eachindex(a); w = a[i]; s += g(w); end; s end
+        # Closures that give something back or write, and call one another.
+        ac_total_entry(a, j) = begin f = v -> begin v[j] end; g = v -> begin f(v) end; s = 0.0; for i in eachindex(a); s += g(a[i]); end; s end
+        ac_total_writes(x, t) = begin w = 1.0 * x; f = v -> begin v[1] = t; t end; g = v -> begin f(v) end; s = 0.0; for i in 1:1000; s += g(w); end; s end
+        ac_total_earlier(t, a) = begin g = ac_reader(t); s = 0.0; for i in eachindex(a); w = a[i]; s += g(w); end; s end
+        ac_steps(f, u0::vector[n])::vector[n] = begin g = f; u = u0; for i in 1:2; u = u + g(u); end; u end
+        ac_fresh(x::vector[n])::real = begin x = 2.0 * x; x[1] = 0.0; sum(x) end
+        @inline ac_type(v) = begin v end
+        ac_kept(x::vector[k])::vector[k] = begin w = x; ac_type(w) end
+        ac_written(x::vector[k])::vector[k] = begin w = x; e = ac_put(w, 5.0); w end
+    end))
+    entries = [rand(200) for _ in 1:50]
+    total(f) = (Base.invokelatest(A.ac_total, f, entries); @allocated Base.invokelatest(A.ac_total, f, entries))
+    @test total(A.ac_reads) < 1000
+    @test total(A.ac_put) > 50 * 200 * 8
+    allocated(f, args...) = (Base.invokelatest(f, args...); @allocated Base.invokelatest(f, args...))
+    @test allocated(A.ac_total_held, A.ac_reads, entries) < 1000
+    @test allocated(A.ac_total_held, A.ac_put, entries) > 50 * 200 * 8
+    @test allocated(A.ac_total_made, 0.5, entries) < 1000
+    @test allocated(A.ac_total_earlier, 0.5, entries) < 1000
+    @test allocated(A.ac_total_entry, entries, 2) < 1000
+    @test allocated(A.ac_total_writes, rand(3), 0.5) < 1000
+    # `2.0 * x` is new, so nothing else can hold it.
+    @test allocated(A.ac_fresh, rand(10_000)) < 1.5 * 10_000 * 8
+    # A copy would be an `MVector`, which this function doesn't take.
+    @test Base.invokelatest(A.ac_steps, (u::SVector{2,Float64}) -> -0.5 * u, SVector(1.0, 2.0)) === SVector(0.25, 0.5)
+    # The kind of vector and of number stays.
+    for x in (SVector(1.0, 2.0), MVector(1.0, 2.0), BigFloat[1.0, 2.0], SVector(big"1.0", big"2.0"), Float32[1.0, 2.0])
+        @test Base.invokelatest(A.ac_kept, x) == [1.0, 2.0]
+        @test eltype(Base.invokelatest(A.ac_written, x)) == eltype(x)
+        @test Base.invokelatest(A.ac_written, x) == [5.0, 2.0]
+        @test x == [1.0, 2.0]
+    end
+end

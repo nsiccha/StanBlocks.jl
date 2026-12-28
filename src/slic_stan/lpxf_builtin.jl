@@ -131,10 +131,6 @@ _own_combinator(x, builtin_head; info) = begin
     i = spec.family_arg
     i <= length(x.args) && _names_family(x.args[i]; info) ? nothing : own
 end
-# An `@inline` function has no Stan definition to mark it (`udf_backed`), only its body.
-_has_inline_body(f) = any(methods(inline_body_by_head, Tuple{typeof(f),CanonicalExpr})) do m
-    Base.unwrap_unionall(m.sig).parameters[2] !== Any
-end
 _names_family(x; info) = _family_value_token(x) !== nothing
 _names_family(x::StanExpr2{<:types.func}; info) = true
 _names_family(x::Union{Symbol,GlobalRef,Function}; info) = begin

@@ -4,6 +4,33 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.150
+
+- **The Julia method of a `@deffun` function no longer changes its caller's vector** where it copies
+  an argument and hands the copy to a function that writes into it. After `w = x`, an `@inline`
+  function, a closure or a function `f!` that writes into `w` also wrote into `x`, without a
+  message, so the function gave another value than Stan: 55 instead of 51 in one example. The same
+  went for an entry (`a[1] = x`, then `a[1]` given to such a function), a field of a named tuple,
+  a loop variable (`for v in a`) and an argument that gets a value (`x = to_vector(x)`, then
+  `x` given to such a function). In `even(N, N')`, where `even` writes into its first argument, the
+  second one changed as well. Stan code was right. **Check results that a Julia method of such a function
+  gave.** A function that only reads its arguments gets no copy, so it is as fast as before.
+  A few rare forms still differ from Stan, without a message: `x = keep(x)` where the `@inline`
+  function `keep` writes into its argument, a write into a matrix row or a captured vector that a
+  function gave back, `p(to_vector(w))` where the closure `p` writes into `w`, a writing method that
+  is added after its caller, `a[1][2]` of an array `a::vector[2, 2, k]`, and a comprehension that
+  writes into the vector it goes through.
+  Three of these differences are new. In `two(w, f(g(w)))`, where `two` writes into its first argument
+  and `f` and `g` are passed functions that give back their argument itself, the second argument is now
+  a copy. In Stan code it is `w`, which `two` has changed. The other two are new for static arrays only:
+  `a[1][2]` for an `SVector` or `MVector`, and for an `SVector` a comprehension over `enumerate(w)` that
+  writes into `w`.
+- `w = [x[1], x[2]]` and a matrix row, `N[1]` or `a[1][2]`, can go to a function that writes into
+  them, also with static arrays. The write was lost, or stopped with an `ArgumentError`.
+- In the Julia method of a function with a variable number of arguments and a keyword, such as
+  `f(h, vs...; e = 2.0)`, `g(vs...)` passes these arguments on one by one, as in Stan. They
+  were passed on as one tuple.
+
 ## v0.2.149
 
 - **A function that you define under the name of a Stan function, such as `square`, is the one that
