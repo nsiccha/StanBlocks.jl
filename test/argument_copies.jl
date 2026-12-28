@@ -310,6 +310,12 @@ too (todo 1n39cpj).
         given_side_range = (6.0, :(begin w = 1.0 * x; u = 2.0 * x; i = 5; h = ac_sum_times(i <= 2 ? w[i:2] : u); w = 4.0 * x; h(1.0) end)),
         # A write into another entry changes nothing.
         given_other_entry = (1.0, :(begin w = 1.0 * x; if x[1] > 0.0; h = ac_times(w[1]); w[2] = 9.0; end; h(1.0) end)),
+        given_other_slice = (10.0, :(begin w = 1.0 * x; if x[1] > 0.0; h = ac_sum_times(w[1:1]); w[2] = 9.0; end; h(1.0) + w[2] end)),
+        given_slice = (12.0, :(begin w = 1.0 * x; h = ac_sum_times(w[1:2]); w[2] = 9.0; h(1.0) + w[2] end)),
+        given_slice_entry = (11.0, :(begin w = 1.0 * x; h = ac_times(w[1:2][2]); w[2] = 9.0; h(1.0) + w[2] end)),
+        given_slice_moved = (18.0, :(begin w = 1.0 * x; i = 1; h = ac_sum_times(w[i:i]); i = 2; w[i - 1] = 8.0; h(1.0) + w[1] + 9.0 end)),
+        given_side_values = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
+        given_side_nested = (6.0, :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 5.0 ? w[1:1] : x[2] > 5.0 ? w[2:1] : 2.0 * w); w = 4.0 * x; h(1.0) end)),
         # The closure holds the array `w` itself, so a write into it counts.
         shared_vector = (7.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
@@ -439,6 +445,11 @@ end
         loop = :(begin t = z; h = ac_times(t); for i in 1:2; b = t * 0.5; t = b + u; end; h(1.0) + 10.0 * t end),
         branch = :(begin t = z; h = ac_times(t); if u > -100.0; b = t + u; t = b * h(1.0); end; h(1.0) + 10.0 * t end),
         block = :(begin t = z; h = ac_times(t); begin n = 2; t = u; end; h(1.0) * n + t end),
+        changed_inside = :(begin t = z; h = ac_times(t); g = v -> begin t = v * u; h(1.0) + 10.0 * t end; g(2.0) end),
+        # The sides have different sizes, and a parameter can choose one.
+        sides = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_sum_times(u > 0.0 ? w[1:1] : 2.0 * w); w = 3.0 * w; h(1.0) + w[1] end),
+        # The array that the closure holds gets a new value after the name has a new array.
+        writes = :(begin w::vector[2]; w[1] = z; w[2] = u; h = ac_put_sum(w); e = h(5.0); w = 2.0 * w; e + h(7.0) + w[2] end),
     )
     draw = [0.3, -0.4]
     @testset "$name, $order" for (name, body) in pairs(bodies), order in ((:(x[1]), :d), (:d, :(x[2])))

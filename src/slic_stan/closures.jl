@@ -200,7 +200,8 @@ _is_whole(v) = true
 _is_whole(v::StanExpr) = _is_whole(v, expr(v))
 _is_whole(v, x) = !(v isa StanExpr2{<:types.closure})
 _is_whole(v, x::Union{TupleExpr,NamedTupleExpr,KwExpr}) = false
-_is_whole(v, x::TernaryExpr) = _is_number(v) || all(_is_value, x.args[2:3])
+_is_whole(v, x::TernaryExpr) = _is_number(v) || all(_is_value, x.args[2:3]) && _same_sizes(map(type, x.args[2:3])...)
+_same_sizes(a, b) = map(_template_key, stan_size(a)) == map(_template_key, stan_size(b))
 _is_whole(v, x::CanonicalExpr) = !(head(x) in (adjoint, transpose)) &&
     !(head(x) in (builtin.to_vector, builtin.to_row_vector) && !_is_scalar_array(type(x.args[1])))
 _is_value(v) = _is_whole(v) && _array_entry(v) === nothing && !(v isa StanExpr && expr(v) isa _Refused)
@@ -232,30 +233,49 @@ _held_captures(v, changes, held; info, around=nothing, guard=identity) = begin
     end
     v isa StanExpr{<:TernaryExpr} || return _map_parts(a -> _held_captures(a, changes, held; info, around, guard), v; info)
     x, whole = expr(v), something(around, v)
-    cond, one = x.args[1], _literal_expr(1)
+    cond = x.args[1]
     side(k) = begin
         a = x.args[k]
-        _is_copied(a, changes) || return _held_captures(a, changes, held; info, around=whole,
-            guard=i -> guard(_trace_stan_expr(k == 2 ? remake(x, cond, i, one) : remake(x, cond, one, i), info)))
+        # What is read only where this side is chosen, and `other` elsewhere.
+        here(i, other=_literal_expr(1)) = begin
+            only_here = _trace_stan_expr(k == 2 ? remake(x, cond, i, other) : remake(x, cond, other, i), info)
+            guard === identity ? only_here : guard(only_here, other)
+        end
+        _is_copied(a, changes) && _with_side_sizes(a; info) !== nothing ||
+            return _held_captures(a, changes, held; info, around=whole, guard=here)
         whys = Any[]
         _any_given(b -> (why = _one_array_error(b, changes); why === nothing || push!(whys, why); false), a)
-        isempty(whys) ? get!(() -> _hold_source(_with_side_sizes(whole; info); info), held, _template_key(whole)) : _refused(a, first(whys))
+        isempty(whys) || return _refused(a, first(whys))
+        sized = _with_side_sizes(whole; info)
+        filler = sized === nothing ? _side_filler(a; info) : nothing
+        filler === nothing ? get!(() -> _hold_source(something(sized, whole); info), held, _template_key(whole)) :
+            get!(() -> _hold_source(here(a, filler); info), held, string("side ", _template_key(a)))
     end
     sides = side(2), side(3)
     _trace_stan_expr(remake(x, _reads_changed(cond, changes) ? _hold_source(guard(cond); info) : cond, sides...), info)
 end
 # `c ? w[1:2] : u` has the size of the side that is chosen, and its type has that of the first one.
-# A model can't declare a size that depends on a parameter. There the size stays that of the first
-# side, as in `z = c ? w[1:2] : u`, and Stan stops where the other side has another one.
+# `nothing` where that can't be declared: in a model, a size can't depend on a parameter.
 _with_side_sizes(v; info) = v
 _with_side_sizes(v::StanExpr{<:TernaryExpr}; info) = begin
     x = expr(v)
-    a, b = map(s -> stan_size(type(_with_side_sizes(s; info))), x.args[2:3])
+    sides = map(s -> _with_side_sizes(s; info), x.args[2:3])
+    any(isnothing, sides) && return nothing
+    a, b = map(s -> stan_size(type(s)), sides)
     length(a) == length(b) || return v
-    all(map((m, n) -> _template_key(m) == _template_key(n), a, b)) && return v
-    _is_model_decl_scope(info) && qual(x.args[1]) != :data && return v
+    _same_sizes(map(type, sides)...) && return v
+    _is_model_decl_scope(info) && qual(x.args[1]) != :data && return nothing
     size = map((m, n) -> _template_key(m) == _template_key(n) ? m : _trace_stan_expr(remake(x, x.args[1], m, n), info), a, b)
     StanExpr(x, StanType(center_type(type(v)), size, type(v).info))
+end
+# Then each side is held for itself, with zeros of its size where the other one is chosen. Without
+# them (`nothing`), both get the size of the first side, as in `z = c ? w[1:2] : u`, and Stan stops
+# where the other one has another size.
+_side_filler(a; info) = begin
+    T = type(a)
+    f = center_type(T) === types.vector ? rep_vector : center_type(T) === types.row_vector ? rep_row_vector :
+        center_type(T) === types.matrix ? rep_matrix : nothing
+    f === nothing || l_ndim(T) != 0 ? nothing : _trace_stan_call(f, _literal_expr(0.0), stan_size(T)...; info)
 end
 # Whether something in a side is copied that only exists where that side is chosen.
 _is_copied(a, changes) = _is_whole(a) ? _reads_changed(a, changes) && !(expr(a) isa Symbol) &&

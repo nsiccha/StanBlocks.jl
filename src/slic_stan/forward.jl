@@ -170,7 +170,10 @@ _hold_array(value, entry, changes; info) = begin
     gone = any(c -> c.name === name && c.replaced && c.certain && !c.old && (c.index === nothing ||
         length(c.index) <= length(entry) && _same_entry(c.index, entry, changes)), changes)
     arrays !== nothing && expr(held) isa Symbol && (arrays[expr(held)] = (name, entry, gone))
-    held
+    # In a model, only an array that was declared can be written into, and so can the one that holds it.
+    now = expr(value) isa Symbol && expr(held) isa Symbol ? _current_variable(value; info) : value
+    _is_fill_target(now) && expr(held) in keys(info) || return held
+    info[expr(held)] = remake(info[expr(held)]; fresh_decl=true, decl_role=:fill)
 end
 _check_held_array(name, gone) = gone || error(
     "A function or closure changes an argument that stands for `", name, "`, and a call or statement before that ",
@@ -254,13 +257,17 @@ _reads_value(x::StanExpr, c::_Change, changes) = _reads_value(expr(x), c, change
 _reads_value(x::CanonicalExpr, c::_Change, changes) = !_is_size_call(x) &&
     (_reads_value(x.args, c, changes) || _reads_value(Tuple(values(x.kwargs)), c, changes))
 _reads_value(x::CanonicalExpr{typeof(getindex)}, c::_Change, changes) = begin
-    base, index = x, ()
+    base, index, all_indices = x, (), ()
     while base isa CanonicalExpr{typeof(getindex)}
-        base, index = expr(base.args[1]), (base.args[2:end]..., index...)
+        own = base.args[2:end]
+        # `w[2:3][1]` is no entry `[2:3, 1]` of `w`.
+        base, index, all_indices = expr(base.args[1]), (own..., (any(_is_slice, own) ? () : index)...), (own..., all_indices...)
     end
     base === c.name && c.index !== nothing && _other_entry(index, c.index, changes) || return _reads_value(x.args, c, changes)
-    _reads_value(index, c, changes)
+    _reads_value(all_indices, c, changes)
 end
+_is_slice(i) = !(i isa Integer)
+_is_slice(i::StanExpr) = !(center_type(type(i)) <: types.int && stan_ndim(type(i)) == 0)
 _is_size_call(x) = head(x) isa Function && nameof(head(x)) in _SIZE_CALLS
 const _SIZE_CALLS = (:length, :size, :num_elements, :rows, :cols, :dims, :eachindex, :axes, :_array_entries)
 # The index of the entry `a[i]` that is the array's own, `()` for an array itself, and `nothing`
@@ -283,11 +290,17 @@ _array_entry(x::CanonicalExpr{typeof(getindex)}, whole=true) = begin
     around = _array_entry(x.args[1], false)
     around === nothing ? nothing : (around..., x.args[2:end]...)
 end
-# Two entries are others for certain where their indices tell: `1` and `2`, or `i` and `i - 1`
-# where nothing changes `i`.
+# Two entries are others for certain where their indices tell: `1` and `2`, `3` and `1:2`, or `i`
+# and `i - 1` where nothing changes `i`.
 _other_entry(I, J, changes) = any(zip(I, J)) do (i, j)
-    (a, m), (b, n) = _entry_offset(i), _entry_offset(j)
-    a === b && m != n && _keeps_index(a, changes)
+    (a, m), (b, n) = _entry_span(i), _entry_span(j)
+    a === b && isdisjoint(m, n) && _keeps_index(a, changes)
+end
+_entry_span(x) = ((a, m) = _entry_offset(x); (a, (m,)))
+_entry_span(x::StanExpr) = _entry_span(expr(x))
+_entry_span(x::CanonicalExpr{Colon}) = begin
+    (a, m), (b, n) = map(_entry_offset, x.args)
+    a === b ? (a, m:n) : (x, (0,))
 end
 _keeps_index(a, changes) = false
 _keeps_index(::Union{Nothing,Val}, changes) = true
