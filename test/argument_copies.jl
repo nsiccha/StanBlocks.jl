@@ -368,6 +368,8 @@ end
             :ac_copy_inner => :(begin s = 2.0; e = 0.0; for i in 1:3; if i > 0; begin h = ac_times(s); s = s + 1.0; end; end; e = e + h(1.0); end; e + s end))
         @test_throws "`h` is called after the branch or the loop that makes it" code(name, body)
     end
+    # Nothing calls the closures after it here, although `t` and `e` were computed with them.
+    @test !copies(:ac_copy_ended, :(begin s = 2.0; t = 1.0; e = 0.0; if x[1] > 0.0; h = ac_times(s); g = v -> begin h(v) + 1.0 end; t = h(2.0); e = g(t); s = 3.0; end; e + t + s end))
     @test_throws "changes an argument that stands for `w`" code(:ac_copy_maybe,
         :(begin w = 1.0 * x; h = ac_writer(w); if x[1] > 5.0; w = 3.0 * x; end; e = h(x); w[1] + e end))
 end

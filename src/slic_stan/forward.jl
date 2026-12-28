@@ -352,8 +352,8 @@ _bindings(info) = info
 _bindings(info::StanModel) = vars(info)
 _bindings(info::SubModel) = locals(info)
 # The last statement after the present one that mentions `name`, itself or through a closure that
-# was written before (`o = v -> h(v)`).
-_last_mention(list, name) = begin
+# was written before (`o = v -> h(v)`). One that is written later is noted itself.
+_last_mention(list, name; info) = begin
     named = list.named
     isempty(named) && for (i, s) in enumerate(list.stmts), n in _mentioned!(Set{Symbol}(), s)
         push!(get!(() -> Int[], named, n), i)
@@ -361,12 +361,15 @@ _last_mention(list, name) = begin
     readers, last_use = Symbol[name], nothing
     for reader in readers, i in get(named, reader, ())
         _mentions(list.stmts[i], reader) || continue
-        i > list.at[] && (last_use = max(i, something(last_use, i)))
+        i > list.at[] && (last_use = max(i, something(last_use, i)); continue)
         s = _statement_syntax(list.stmts[i])
-        _in_closure(reader, s) && append!(readers, setdiff(_changed_names!(_no_changes(), s).assigned, readers))
+        _in_closure(reader, s) && append!(readers, (n for n in _changed_names!(_no_changes(), s).assigned
+            if !(n in readers) && n in keys(info) && _holds_function(info[n])))
     end
     last_use
 end
+_holds_function(v) = false
+_holds_function(v::StanExpr) = any(T -> center_type(T) <: Union{types.func,types.closure}, (type(v), get(type(v).info, :arg_types, ())...))
 # A closure bound in an `if` can be called after it, so the lists around it look after the name too.
 _note_closure!(name; info) = begin
     context = _trace_context(info)
@@ -374,7 +377,7 @@ _note_closure!(name; info) = begin
     lists, bindings, inside = context.closure_lists, _bindings(info), _StatementList[]
     for list in Iterators.reverse(lists)
         list.bindings === bindings || break
-        last_use = _last_mention(list, name)
+        last_use = _last_mention(list, name; info)
         if last_use !== nothing
             list.closures[name] = last_use
             # The whole of each list inside counts then.
