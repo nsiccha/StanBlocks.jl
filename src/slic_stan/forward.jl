@@ -1313,8 +1313,6 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
         end
     end
 end
-_same_closure(f, g) = false
-_same_closure(f::StanExpr2{<:types.closure}, g::StanExpr2{<:types.closure}) = type(f).info.value.id == type(g).info.value.id
 # The last statement that reads `name`, itself or through a closure or a view of it
 # (`RaggedVector(v, ends)`) that the statements bind to a name of their own.
 _last_use(name, stmts, is_view) = begin

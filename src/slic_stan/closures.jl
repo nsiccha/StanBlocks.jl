@@ -274,6 +274,8 @@ _forward_called(trace, f::StanExpr2{<:types.closure}; info) = begin
     traced = _trace_after!(trace, (_, value, changes) -> _held_before(value, changes; info), called; info)
     only(called), traced
 end
+_same_closure(f, g) = false
+_same_closure(f::StanExpr2{<:types.closure}, g::StanExpr2{<:types.closure}) = type(f).info.value.id == type(g).info.value.id
 _holds_given(f) = false
 _holds_given(f::StanExpr2{<:types.closure}) = !isempty(get(type(f).info.value, :given, ())) || any(((_, v),) -> _holds_given(v), _given_captures(f))
 # The closure's qual must reflect its captures' quals — at any HOF
