@@ -135,7 +135,7 @@ code and the Julia method have to give what the same statements give in plain Ju
         f(); false
     catch err
         message = sprint(showerror, err)
-        occursin(r"Give the (new one|changed value|new array) another name", message) || rethrow()
+        occursin(r"Give the (new one|changed value|new array) another name|give the value that it changes to another name", message) || rethrow()
         true
     end
     model_code(model) = Base.invokelatest(StanBlocks.stan_code, model)

@@ -273,7 +273,7 @@ _declared_size(n, x::CanonicalExpr{<:Union{typeof(+),typeof(-)}}; info) =
 # Stan's `max(0, n)` doesn't compile where `n` comes from the length of an array.
 _none_below_zero(n; info) = _trace_stan_expr(CanonicalExpr(:ternary, _trace_stan_call(>, n, _literal_expr(0); info), n, _literal_expr(0)), info)
 # In a model, a size can't even read the length of a parameter, so that is written as it was declared,
-# where that is a number or a variable of the model, which nothing changes.
+# unless a variable in there can have changed since. A loop may read the length.
 _size_of_parameter(n; info) = n
 _size_of_parameter(n::StanExpr; info) = _size_of_parameter(n, expr(n); info)
 _size_of_parameter(n, x; info) = n
@@ -283,8 +283,7 @@ _size_of_parameter(n, x::CanonicalExpr; info) = begin
     _is_size_call(x) && nameof(head(x)) in (:length, :num_elements) && _is_model_decl_scope(info) &&
         qual(x.args[1]) != :data && stan_ndim(type(x.args[1])) == 1 || return n
     declared = only(stan_size(type(x.args[1])))
-    name = declared isa StanExpr ? expr(declared) : declared
-    _literal_size(declared) !== nothing || name isa Symbol && !_is_inline_local_name(name) ? declared : n
+    all(n -> !_is_inline_local_name(n) || !_in_compiler_loop(info) && !_is_reassigned(n; info), _read_names(declared)) ? declared : n
 end
 _literal_size(n) = nothing
 _literal_size(n::Integer) = n
