@@ -206,6 +206,85 @@ end
 end
 
 """
+A missing ragged observation in a model with an array that an `@inline` function
+fills (snag split-model-has-362a2c14). The pass that looks for values that change
+after Stan code reads them, `_split_model`, asks each statement for its Stan block.
+The statement that copies the finished draw to `y_gen` had no answer, so such a
+model stopped with a `MethodError`. Neither half did that alone.
+"""
+@testmodule ChangedArrayObservations begin
+    using StanBlocks
+    import StanBlocks.stan: @deffun
+    const RaggedVector = StanBlocks.RaggedVector
+    @deffun @inline cao_start!(w, s) = begin w[1] = s; w[2] = 2.0 * s; w end
+    @deffun @inline cao_set!(w, x) = begin w[1] = x; w end
+    @deffun @inline cao_exp(x::RaggedVector) = RaggedVector(exp(x.mem), x.ends)
+    const DATA = (; mu=[[1.0, 2.0], [3.0]], z=[0.1, 0.2])
+    # `w` is `[sigma, 2 * sigma]` first and `[3 * sigma, 2 * sigma]` after the change.
+    const START = [:(sigma ~ exponential(1.0)), :(w::vector[2]), :(cao_start!(w, sigma))]
+    const CHANGE = :(cao_set!(w, 3.0 * sigma))
+    const OBSERVED = :(z ~ normal(w, 1.0))
+    model(data, observations, steps...) =
+        StanBlocks.SlicModel(Expr(:block, START..., steps...), Dict{Symbol,Any}(pairs(data)), @__MODULE__, observations)
+    # The density of `sigma` and `z` at `log(sigma) = u`, without constants.
+    density(u) = u - exp(u) - 0.5 * ((0.1 - 3.0 * exp(u))^2 + (0.2 - 2.0 * exp(u))^2)
+end
+
+@testitem "slic: a missing ragged observation in a model with an array that a function fills" tags=[:slic, :descriptor, :regression] setup=[StanBlocksImports, StanBlocksTestSetup, ChangedArrayObservations] begin
+    using .StanBlocksTestSetup: stan_block
+    C = ChangedArrayObservations
+    probabilities = (; p=[[0.3, 0.7], [1.0]], z=C.DATA.z)
+    cell = :(f ~ plate(mu) do m; q ~ normal(m, sigma); m end)
+    @testset "$name" for (name, data, observation, steps) in (
+            ("no change", C.DATA, :y, (C.OBSERVED, :(y ~ normal(mu, sigma)))),
+            ("real", C.DATA, :y, (C.CHANGE, C.OBSERVED, :(y ~ normal(mu, sigma)))),
+            ("integer", C.DATA, :y, (C.CHANGE, C.OBSERVED, :(y ~ poisson(mu)))),
+            ("one draw per group", probabilities, :y, (C.CHANGE, C.OBSERVED, :(y ~ categorical(p)))),
+            ("plate cell", C.DATA, :f_q, (C.CHANGE, C.OBSERVED, cell)),
+            ("reads the changed array", C.DATA, :y, (C.CHANGE, C.OBSERVED, :(y ~ normal(mu, w[1])))))
+        traced = stan_model(C.model(data, (observation,), steps...))
+        code = stan_code(traced)
+        gen = Symbol(observation, :_gen)
+        @test count("$gen = ", code) == 1
+        @test occursin("$gen = ", stan_block(code, "generated quantities"))
+        @test gen in stan_operation(stan_descriptor(traced), :predict).outputs
+    end
+    # A likelihood reads this `y`, so it is a parameter and has no draw of its own.
+    latent = stan_code(C.model(merge(C.DATA, (; x=[[1.1, 2.1], [3.1]])), (:y,), C.CHANGE, C.OBSERVED,
+        :(y ~ exponential(mu)), :(x ~ normal(y, 1.0))))
+    @test !occursin("y_gen", latent)
+
+    # Stan code makes all changes of `w` before it draws `y` or adds the likelihood of `y`, so both
+    # would read the last value. The result of `cao_exp` is computed once, in the model block, and
+    # read the last `w[1]` without a message.
+    observed = merge(C.DATA, (; y=[[1.1, 2.1], [3.1]]))
+    for (data, observations) in ((C.DATA, (:y,)), (observed, ())),
+            step in (:(y ~ normal(mu, w[1])), :(y ~ normal(0.0, cao_exp(w[1] * mu))))
+        @test_throws "`w` changes after `y ~ …` has read it" stan_code(C.model(data, observations, step, C.CHANGE, C.OBSERVED))
+    end
+end
+
+@testitem "slic: a missing ragged observation in a model with an array that a function fills executes" tags=[:slic, :bridgestan] setup=[StanBlocksImports, ChangedArrayObservations] begin
+    C = ChangedArrayObservations
+    p = instantiate(stan_model(C.model(C.DATA, (:y,), C.CHANGE, C.OBSERVED, :(y ~ normal(mu, sigma)))))
+    @test BridgeStan.param_unc_num(p.model) == 1
+    @test BridgeStan.log_density(p.model, [0.3]; propto=true) ≈ C.density(0.3)
+    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+    draw = BridgeStan.param_constrain(p.model, [0.3]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 17))
+    of(name) = draw[startswith.(names, name)]
+    @test length(of("y_gen")) == 3
+    @test of("y_gen") == of("y__obs_mem_")
+    @test of("w.") ≈ [3.0, 2.0] .* exp(0.3)
+
+    # An observed law whose memory reads `w` after the change.
+    observed = merge(C.DATA, (; y=[[1.1, 2.1], [3.1]]))
+    q = instantiate(stan_model(C.model(observed, (), C.CHANGE, C.OBSERVED, :(y ~ normal(0.0, cao_exp(0.1 * w[1] * mu))))))
+    scale = exp.(0.3 * exp(0.3) .* [1.0, 2.0, 3.0])
+    @test BridgeStan.log_density(q.model, [0.3]; propto=true) ≈
+        C.density(0.3) - sum(log, scale) - 0.5 * sum(abs2, [1.1, 2.1, 3.1] ./ scale)
+end
+
+"""
 Per-cell unbound INTEGER responses (snag omitted-integer-f59f449a, a prior-only
 downstream model): a `~`-defined `int[K]` plate cell is a sampled response, not an
 ephemeral index array — it promotes to an outer collection and

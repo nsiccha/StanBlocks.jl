@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.152
+## v0.2.153
 
 - **A closure that another function made keeps the value it was given.** With
   `mk(z) = v -> v * z`, the statements `h = mk(s); s = 3.0; h(x)` used the new `s` in Stan code,
@@ -26,6 +26,17 @@ breaking digit).
 - On Julia 1.12 and later, a module can export a name of Stan's before it defines a function of that
   name: `export square` above `@deffun square(…) = …` stopped with ``UndefVarError: `square` not
   defined`` since 0.2.149.
+
+## v0.2.152
+
+- A model can again have both a missing ragged observation and an array that an `@inline` function
+  fills. Since 0.2.146 `stan_model` stopped with
+  `no method matching distribution_blocks(…_unbound_ragged_twin…)`.
+- **A ragged observation whose law is a computed ragged value no longer reads a changed array's
+  last value.** In `y ~ normal(0.0, s)`, where `s` comes from an `@inline` function that returns a
+  `RaggedVector` computed from `w[1]`, a later change of `w[1]` also changed `s`, without a message.
+  Such a model now stops, as it did for `y ~ normal(mu, w[1])`: "`w` changes after `y ~ …` has read
+  it". Give the changed value another name.
 
 ## v0.2.151
 
