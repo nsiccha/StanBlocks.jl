@@ -27,6 +27,8 @@ too (todo 1n39cpj).
         # An argument that is assigned as well is a variable of its own in Stan code.
         @inline ac_assigned(v, z) = begin if z > 100.0; v = 2.0 * v; end; v[1] = z; sum(v) end
         @inline ac_give(f, v) = begin f(v, 5.0) end
+        # The mean of a matrix and another one, which can be its own transpose.
+        @inline ac_even(m, t) = begin m[1, 2] = 0.5 * (m[1, 2] + t[1, 2]); m[2, 1] = 0.5 * (m[2, 1] + t[2, 1]); m[2, 1] end
         ac_apply(f, x::vector[k])::real = begin w = 1.0 * x; e = f(w, 5.0); x[1] + 10.0 * w[1] + 100.0 * e end
         ac_reads(v::vector[k], z::real)::real = begin sum(v) + z end
     end
@@ -82,6 +84,15 @@ too (todo 1n39cpj).
         later_method = (51.0, :(begin w = x; e = ac_later(w, 5.0); x[1] + 10.0 * w[1] end)),
         later_second = (51.0, :(begin w = x; u = x; e = ac_later(x, 5.0, w); u[1] + 10.0 * w[1] end)),
         row_place = (62.0, :(begin M = x * x'; N = M; e = ac_put(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + N[1, 2] end)),
+        # Stan writes into a row that is given to the function itself, not to one that passes it on.
+        row_in_entry = (70.0, :(begin M = x * x'; a::matrix[2, k, k]; a[1] = M; a[2] = M; e = ac_put(a[1][2], 50.0); a[1][2, 1] + 10.0 * a[2][2, 1] end)),
+        row_passed = (63.0, :(begin M = x * x'; N = M; e = ac_outer(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + e end)),
+        row_given = (71.0, :(begin N = x * x'; e = ac_give(ac_put, N[1]); N[1, 1] + 10.0 * e end)),
+        # The second argument is computed from the first, before the function writes.
+        transposed = (4.0, :(begin N = x * x'; N[1, 2] = 6.0; ac_even(N, N') end)),
+        converted = (1.0, :(begin w = x; ac_two(w, to_vector(w)) end)),
+        chosen = (1.0, :(begin w = x; ac_two(w, x[1] > 0.0 ? w : x) end)),
+        comprehension_part = (141.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 5.0) for v in a[1:2]]); a[1][1] + 10.0 * e end)),
         passed = (751.0, :(ac_apply(ac_put, x))), passed_reads = (811.0, :(ac_apply(ac_reads, x))),
         given = (751.0, :(begin w = x; e = ac_give(ac_put, w); x[1] + 10.0 * w[1] + 100.0 * e end)),
         given_closure = (551.0, :(begin w = x; e = ac_give((v, z) -> begin v[1] = z; z end, w); x[1] + 10.0 * w[1] + 100.0 * e end)),
@@ -130,6 +141,12 @@ end
     A = ArgumentCopies
     Core.eval(A, :(@deffun @juliacompat begin
         ac_total(f, a) = begin s = 0.0; for i in eachindex(a); w = a[i]; s += f(w, 0.0); end; s end
+        # The function is in a variable, or another one made it.
+        ac_total_held(f, a) = begin g = f; s = 0.0; for i in eachindex(a); w = a[i]; s += g(w, 0.0); end; s end
+        ac_scaled(t) = begin v -> begin t * sum(v) end end
+        ac_total_made(t, a) = begin g = ac_scaled(t); s = 0.0; for i in eachindex(a); w = a[i]; s += g(w); end; s end
+        ac_steps(f, u0::vector[n])::vector[n] = begin g = f; u = u0; for i in 1:2; u = u + g(u); end; u end
+        ac_fresh(x::vector[n])::real = begin x = 2.0 * x; x[1] = 0.0; sum(x) end
         @inline ac_type(v) = begin v end
         ac_kept(x::vector[k])::vector[k] = begin w = x; ac_type(w) end
         ac_written(x::vector[k])::vector[k] = begin w = x; e = ac_put(w, 5.0); w end
@@ -138,6 +155,14 @@ end
     total(f) = (Base.invokelatest(A.ac_total, f, entries); @allocated Base.invokelatest(A.ac_total, f, entries))
     @test total(A.ac_reads) < 1000
     @test total(A.ac_put) > 50 * 200 * 8
+    allocated(f, args...) = (Base.invokelatest(f, args...); @allocated Base.invokelatest(f, args...))
+    @test allocated(A.ac_total_held, A.ac_reads, entries) < 1000
+    @test allocated(A.ac_total_held, A.ac_put, entries) > 50 * 200 * 8
+    @test allocated(A.ac_total_made, 0.5, entries) < 1000
+    # `2.0 * x` is new, so nothing else can hold it.
+    @test allocated(A.ac_fresh, rand(10_000)) < 1.5 * 10_000 * 8
+    # A copy would be an `MVector`, which this function doesn't take.
+    @test Base.invokelatest(A.ac_steps, (u::SVector{2,Float64}) -> -0.5 * u, SVector(1.0, 2.0)) === SVector(0.25, 0.5)
     # The kind of vector and of number stays.
     for x in (SVector(1.0, 2.0), MVector(1.0, 2.0), BigFloat[1.0, 2.0], SVector(big"1.0", big"2.0"), Float32[1.0, 2.0])
         @test Base.invokelatest(A.ac_kept, x) == [1.0, 2.0]
