@@ -799,6 +799,28 @@ const _JuliaRowScope = _JuliaCallScope{<:Any,true}
 const _JuliaOrientedScope = Union{Module,_JuliaRowScope}
 _jcall_callee(mod::Module, ::Val{name}) where {name} = getglobal(mod, name)
 _jcall_callee(::_JuliaCallScope{M}, ::Val{name}) where {M,name} = getglobal(M, name)
+# Names a function of the author's module that has the name of one of Stan's, such as
+# `square`, for which `jcall` has methods. The lowering calls it `_own_spelling(:square)`.
+struct _JuliaOwn{name} end
+_jcall_callee(::_JuliaCallScope{M}, ::Val{_JuliaOwn{name}}) where {M,name} = getglobal(M, name)
+const _OWN_MARK = "'own"
+_own_spelling(name::Symbol) = Symbol(name, _OWN_MARK)
+_is_own_spelling(name::Symbol) = endswith(string(name), _OWN_MARK)
+_plain_spelling(name::Symbol) = _is_own_spelling(name) ? Symbol(chopsuffix(string(name), _OWN_MARK)) : name
+# To ask a module for `Base.exp` gives the name that meaning there for good, and the block of
+# definitions that asks could not define an `exp` of its own any more. So a name that the module
+# hasn't used yet is looked up in the modules that it uses. Julia 1.12 has no such rule.
+@static if VERSION < v"1.12-"
+    _module_of(mod, name::Symbol) = Base.isbindingresolved(mod, name) ? mod : begin
+        used = ccall(:jl_module_usings, Any, (Any,), mod)
+        at = findfirst(m -> Base.isexported(m, name) && isdefined(m, name), used)
+        at === nothing ? nothing : used[at]
+    end
+else
+    _module_of(mod, name::Symbol) = mod
+end
+_module_binds(mod, name::Symbol) = (name = _plain_spelling(name); m = _module_of(mod, name); m !== nothing && isdefined(m, name))
+_module_global(mod, name::Symbol) = (name = _plain_spelling(name); getglobal(something(_module_of(mod, name), mod), name))
 # In a body's own scope another helper's result is a row again when that helper
 # declares a `row_vector` result: its method hands its caller a plain vector, as
 # it hands every caller, and `@juliacompat` defines `_julia_result_kind` for
@@ -1007,6 +1029,43 @@ end
         _julia_called(scope, f, args, kwargs)
     end
 end
+# A call of such a function. Stan's is called where that one does not take the arguments.
+@inline _julia_own_call(tag::Val{_JuliaOwn{name}}, scope::_JuliaRowScope, args::Vararg{Any,N}) where {name,N} =
+    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_held_call(tag, scope, args...) : jcall(Val{name}(), _julia_stan_scope(scope), args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_own_call), tag::Val{_JuliaOwn{name}}, scope::_JuliaRowScope, args::Vararg{Any,N}) where {name,N} =
+    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_held_call(tag, scope, args...; kwargs...) : jcall(Val{name}(), _julia_stan_scope(scope), args...; kwargs...)
+_julia_stan_scope(::_JuliaCallScope{M,Rows}) where {M,Rows} = _JuliaCallScope{builtin,Rows}()
+# The same function where a body writes `square.(x)`: each entry decides which one is called.
+struct _JuliaOwnFunction{T,S} <: Function end
+@inline (::_JuliaOwnFunction{T,S})(args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::_JuliaOwnFunction{T,S}, args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...; kwargs...)
+_julia_own_function(name::Symbol, mod) = _JuliaOwnFunction{Val{_JuliaOwn{_plain_spelling(name)}},_JuliaCallScope{mod,true}}()
+# What `inv(x)` calls where `inv` is a variable and also one's own function (`_held_or_own`). The
+# type of the variable tells, so nothing is left of the choice in the compiled code.
+const _JuliaValue = Union{Number,AbstractArray,Tuple,NamedTuple,AbstractString,Symbol,Nothing,Missing}
+@inline _julia_held_or_own(held, own) = held
+@inline _julia_held_or_own(::_JuliaValue, own) = own
+@inline _julia_either_call(held, own, args::Vararg{Any,N}) where {N} = _julia_held_apply(_julia_held_or_own(held, own), args...)
+@inline _julia_either_call(::_JuliaValue, own, args::Vararg{Any,N}) where {N} = own(args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_either_call), held, own, args::Vararg{Any,N}) where {N} =
+    _julia_held_apply(held, args...; kwargs...)
+@inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_either_call), ::_JuliaValue, own, args::Vararg{Any,N}) where {N} = own(args...; kwargs...)
+# The same in the recorded source, where a variable is called as it is written.
+@inline _julia_source_either(held, own, args::Vararg{Any,N}) where {N} = _julia_held_or_own(held, own)(args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::typeof(_julia_source_either), held, own, args::Vararg{Any,N}) where {N} =
+    _julia_held_or_own(held, own)(args...; kwargs...)
+@inline _julia_either_broadcast(held, own, args::Vararg{Any,N}) where {N} = _julia_held_broadcast(_julia_held_or_own(held, own), args...)
+# A row and a column are no arguments of each other's methods there, as in Stan (`_julia_row_places`).
+@inline _julia_takes(f::F, args::Tuple) where {F} = begin
+    rows = typeof(map(_julia_array_entries, args)) !== typeof(args)
+    _julia_declares(f) && (rows || _julia_declares_row(f)) || return _julia_mode(_julia_choice(f, args)) !== :given || hasmethod(f, typeof(args))
+    _julia_declared(f, map(_julia_row_argument, args), _julia_row_places) !== nothing ||
+        rows && _julia_declared(f, map(_julia_entry_argument, args), _julia_row_places) !== nothing
+end
+_julia_takes_value(f, args) = _julia_takes(f, args) ? Val(true) : Val(false)
+_julia_takes_types(@nospecialize(f), @nospecialize(types)) =
+    Core.Compiler.return_type(_julia_takes_value, Tuple{typeof(f),Tuple{types...}}) === Val{true}
+@inline _julia_own_broadcast(::T, ::S, args::Vararg{Any,N}) where {T,S,N} = _julia_broadcast(_JuliaOwnFunction{T,S}(), args...)
 # The same call in the recorded source. ReactiveKernels takes the type of its result from here,
 # and the value from the source that `StanBlocksReactiveKernelsExt` gives.
 @inline _julia_source_call(tag::Val, scope::_JuliaRowScope, args::Vararg{Any,N}) where {N} = _julia_held_call(tag, scope, args...)
@@ -1336,6 +1395,11 @@ function _julia_size_call(tag::Val, scope::_JuliaScope, args::Vararg{Any,N}) whe
     size === nothing || return size
     scope isa _JuliaRowScope && _julia_needs(choice) !== :unknown ? _julia_held_call(tag, scope, args...) : jcall(tag, scope, args...)
 end
+# The same for a function of one's own under a name of Stan's.
+_julia_own_size_call(tag::Val{_JuliaOwn{name}}, scope::_JuliaScope, args::Vararg{Any,N}) where {name,N} =
+    _julia_takes(_jcall_callee(scope, tag), args) ? _julia_size_call(tag, scope, args...) :
+        _julia_size_call(Val{name}(), _julia_stan_scope(scope), args...)
+_julia_size_callee(scope::_JuliaCallScope, tag::Val{<:_JuliaOwn}) = _jcall_callee(scope, tag)
 # A container of `x` with the given sizes: static when every size is static and
 # the result is small, otherwise dense. A static vector or matrix is built from
 # `ntuple(f, Val(n))`: StaticArrays' own `fill` over static axes counts its
@@ -2800,11 +2864,12 @@ begin
     _throw_return_size_local(s::Symbol, fname, reason::Symbol) = begin
         if fname == "plate cell"
             error(
-                "plate: inferred cell size references local `$s`, ",
+                "plate: inferred cell size references local `$(_plain_local(s))`, ",
                 reason === :reassigned ?
                     "which is reassigned in the body and cannot be expressed outside this cell. " :
                     "which cannot be expressed outside this cell (it is bound by a loop, a declaration, or an inner scope — not by a plain top-level `=` assignment). ",
-                "Spell the size in terms of the sliced inputs or plate index instead."
+                "Spell the size in terms of the sliced inputs or plate index instead",
+                reason === :reassigned ? ", or compute it in a function without `@inline`." : "."
             )
         end
         error(
@@ -3660,7 +3725,7 @@ begin
     # A call in a method's own body whose callee can have a `_julia_held` method: a function
     # that is none of Julia's or ours, or that is not defined yet.
     _deffun_julia_may_hold(f::Symbol, def_mod) = _deffun_julia_generic_call(f, def_mod) &&
-        (!isdefined(def_mod, f) || (callee = getglobal(def_mod, f); callee isa Function && !(callee isa Core.Builtin) &&
+        (!_module_binds(def_mod, f) || (callee = _module_global(def_mod, f); callee isa Function && !(callee isa Core.Builtin) &&
             !(Base.moduleroot(parentmodule(callee)) in (Base, Core, @__MODULE__))))
     _deffun_julia_call(f, args, locals, def_mod, fname, rows=false, static=nothing) = begin
         # A Julia range keeps its syntax in the emitted body. There is no
@@ -3670,16 +3735,17 @@ begin
         params = !isempty(args) && Meta.isexpr(args[1], :parameters) ? (args[1],) : ()
         positional = isempty(params) ? args : args[2:end]
         s = _syntax_name(f)
-        !isnothing(s) && _deffun_julia_unsupported_call(s) && error(
-            "@deffun ($fname): Julia emission does not implement `$s`. ",
+        !isnothing(s) && _deffun_julia_unsupported_call(_plain_spelling(s)) && error(
+            "@deffun ($fname): Julia emission does not implement `$(_plain_spelling(s))`. ",
             "Probability, RNG, ODE, and reduce_sum parity is outside the deterministic compatibility layer; ",
             "remove the explicit `@juliacompat` opt-in."
         )
         if f isa Symbol && !(f in locals)
-            tag = :($Val{$(QuoteNode(f))}())
+            own = _is_own_spelling(f)
+            tag = own ? :($Val{$_JuliaOwn{$(QuoteNode(_plain_spelling(f)))}}()) : :($Val{$(QuoteNode(f))}())
             held = _deffun_julia_may_hold(f, def_mod)
-            scope = :($stan._JuliaCallScope{$def_mod,$(rows || held)}())
-            called = isnothing(static) ? (held ? :_julia_source_call : :jcall) : held ? :_julia_held_call :
+            scope = :($stan._JuliaCallScope{$def_mod,$(rows || held || own)}())
+            called = own ? :_julia_own_call : isnothing(static) ? (held ? :_julia_source_call : :jcall) : held ? :_julia_held_call :
                 f in (:map, :jmap) && !isempty(positional) && _deffun_julia_passes(positional[1], locals, def_mod) ? :_julia_held_map : :jcall
             Expr(:call, :($stan.$called), params..., tag, scope, positional...)
         elseif !isnothing(static) && !Meta.isexpr(f, :curly)
@@ -3809,6 +3875,8 @@ begin
             elseif f in (:+, :-, :*) && length(args) >= 2
                 tag = :($Val{$(QuoteNode(f))}())
                 return foldl((a, b) -> :($stan._julia_size_op($tag, $scope, $a, $b)), map(size, args))
+            elseif _is_own_spelling(f)
+                return :($stan._julia_own_size_call($Val{$_JuliaOwn{$(QuoteNode(_plain_spelling(f)))}}(), $scope, $(map(recur, args)...)))
             elseif f !== :(:) && !_deffun_julia_unsupported_call(f)
                 return :($stan._julia_size_call($Val{$(QuoteNode(f))}(), $scope, $(map(recur, args)...)))
             end
@@ -4423,8 +4491,8 @@ begin
         :num_elements, :length, :to_vector, :to_row_vector, :to_array_1d)
     # Whether `f` is that function, and not one of the body or of its module.
     _deffun_julia_own_call(f, names) = f isa Symbol && !(f in names.locals) &&
-        (!_deffun_julia_generic_call(f, names) || !isdefined(names.def_mod, f) ||
-            isdefined(Base, f) && getglobal(names.def_mod, f) === getglobal(Base, f))
+        (!_deffun_julia_generic_call(f, names) || !_module_binds(names.def_mod, f) ||
+            isdefined(Base, f) && _module_global(names.def_mod, f) === getglobal(Base, f))
     # What the body tells about its names, from everything it binds to each of them:
     # `containers`, the tuples and literals, whose entries can be rows, and `orientations`.
     _deffun_julia_source_facts(body, names) = begin
@@ -4609,7 +4677,7 @@ begin
     end
     _deffun_julia_result_dims(f, classes, names) = begin
         dims = Int[method.dims for method in get(names.peers.results, f, ()) if _deffun_julia_selects(method.classes, classes)]
-        isdefined(names.def_mod, f) &&
+        _module_binds(names.def_mod, f) &&
             append!(dims, Int[isnothing(traits) ? 0 : traits.dims for (_, traits) in _deffun_julia_methods(f, classes, names)])
         !isempty(dims) && allequal(dims) ? dims[1] : 0
     end
@@ -4784,15 +4852,15 @@ begin
     end
     # Whether `f` is a function that `@juliacompat` defines or can still define.
     _deffun_julia_function(f::Symbol, names) = get!(names.functions, f) do
-        haskey(names.peers.results, f) || !isdefined(names.def_mod, f) ||
-            Base.invokelatest(_julia_source_recorded, getglobal(names.def_mod, f))
+        haskey(names.peers.results, f) || !_module_binds(names.def_mod, f) ||
+            Base.invokelatest(_julia_source_recorded, _module_global(names.def_mod, f))
     end
     # What the methods of `f` that these arguments can select give.
     _deffun_julia_result_kinds(f, args, names) = begin
         classes = _deffun_julia_classes(args, names)
         kinds = _deffun_julia_method_kinds(f, classes, names)
         # The results of functions that the call passes.
-        found = isdefined(names.def_mod, f) ? _deffun_julia_methods(f, classes, names) : Any[]
+        found = _module_binds(names.def_mod, f) ? _deffun_julia_methods(f, classes, names) : Any[]
         for i in Int[i for (_, traits) in found if !isnothing(traits) for i in traits.of]
             a = isnothing(classes) ? nothing : args[i]
             push!(kinds, a isa Symbol && (haskey(names.closures, a) || a in names.parameters || !(a in names.locals)) ?
@@ -4807,7 +4875,7 @@ begin
             _deffun_julia_selects(method.classes, classes) || continue
             push!(kinds, method.kind === :unknown ? Expr(:__deffun_julia_pending__, f) : method.kind === :row ? nothing : method.kind)
         end
-        isdefined(names.def_mod, f) || return isempty(kinds) ? Any[Expr(:__deffun_julia_pending__, f)] : kinds
+        _module_binds(names.def_mod, f) || return isempty(kinds) ? Any[Expr(:__deffun_julia_pending__, f)] : kinds
         for (_, traits) in _deffun_julia_methods(f, classes, names)
             given = isnothing(traits) ? () : _julia_source_given(traits)
             push!(kinds, !isnothing(traits) && !isnothing(traits.kind) ? traits.kind :
@@ -4822,7 +4890,7 @@ begin
     _deffun_julia_source_takes(f, i, classes, names) = begin
         peers = filter(method -> _deffun_julia_selects(method.classes, classes), get(names.peers.results, f, []))
         any(method -> isnothing(method.classes) || !(method.classes[i] in (Number, AbstractArray{<:Any,1})), peers) && return -2
-        isdefined(names.def_mod, f) || return isempty(peers) ? -2 : 0
+        _module_binds(names.def_mod, f) || return isempty(peers) ? -2 : 0
         f in (:size, :axes) && return length(classes) == 2 ? 0 : 2
         _deffun_julia_function(f, names) || return 2
         found = _deffun_julia_methods(f, classes, names)
@@ -4838,7 +4906,7 @@ begin
     end
     # The methods of `f` that arguments of these classes can select, with their traits.
     _deffun_julia_methods(f, classes, names) = begin
-        g = getglobal(names.def_mod, f)
+        g = _module_global(names.def_mod, f)
         traits = Base.invokelatest(_julia_source_all_traits, Core.Typeof(g))
         out = Any[]
         for m in Base.invokelatest(methods, g)
@@ -5043,23 +5111,25 @@ begin
     _deffun_julia_gives_row(f::Symbol, def_mod, peers) =
         f in (:row, :rep_row_vector, :to_row_vector, :columns_dot_product, :columns_dot_self, :transpose) ||
         _deffun_julia_generic_call(f, def_mod) && (any(method -> method.kind === :row, get(peers.results, f, ())) ||
-            (isdefined(def_mod, f) ? length(methods(_julia_result_kind, Tuple{Core.Typeof(getglobal(def_mod, f)),Type})) > 1 :
+            (_module_binds(def_mod, f) ? length(methods(_julia_result_kind, Tuple{Core.Typeof(_module_global(def_mod, f)),Type})) > 1 :
                 !haskey(peers.results, f)))
     # The functions of a `@deffun` block, by name: for each method what it declares to return
     # (`kind`: `:row`, or that of `_deffun_julia_kind`, or `:unknown`), and the types of its
     # arguments (`classes`). And whether the block can meet an array of vectors at all.
     _deffun_julia_peers(x, def_mod, is_juliacompat) = begin
         results = Dict{Symbol,Vector{Any}}()
-        is_juliacompat || _deffun_julia_marks(x) || return (; results, arrays=false)
-        _deffun_julia_peers!(results, x)
-        (; results, arrays=isnothing(def_mod) || _deffun_julia_meets_arrays(x, def_mod, results))
+        own = _own_names(x, def_mod)
+        is_juliacompat || _deffun_julia_marks(x) || return (; results, arrays=false, own)
+        _deffun_julia_peers!(results, x, own)
+        x = _plain_callees(x, def_mod, own)
+        (; results, own, arrays=isnothing(def_mod) || _deffun_julia_meets_arrays(x, def_mod, results))
     end
     _deffun_julia_marks(x) = false
     _deffun_julia_marks(x::Expr) = x.head in (:block, :macrocall) &&
         (_is_juliacompat_macrocall(x) || any(_deffun_julia_marks, x.args))
-    _deffun_julia_peers!(results, x) = nothing
-    _deffun_julia_peers!(results, x::Expr) = begin
-        x.head in (:block, :macrocall) && return foreach(a -> _deffun_julia_peers!(results, a), x.args)
+    _deffun_julia_peers!(results, x, own) = nothing
+    _deffun_julia_peers!(results, x::Expr, own) = begin
+        x.head in (:block, :macrocall) && return foreach(a -> _deffun_julia_peers!(results, a, own), x.args)
         signature = x.head in (:(=), :function) ? x.args[1] : x
         call, rv = Meta.isexpr(signature, :(::), 2) ? signature.args : (signature, nothing)
         Meta.isexpr(call, :call) && call.args[1] isa Symbol || return nothing
@@ -5073,7 +5143,7 @@ begin
             isnothing(given) ? nothing : given.args[2] == 0 ? Number : AbstractArray{<:Any,given.args[2]}
         end
         classes = _deffun_julia_plain_args(call.args[2:end]) ? Any[class(a) for a in call.args[2:end]] : nothing
-        push!(get!(Vector{Any}, results, call.args[1]), (; kind, dims, classes))
+        push!(get!(Vector{Any}, results, call.args[1] in own ? _own_spelling(call.args[1]) : call.args[1]), (; kind, dims, classes))
         nothing
     end
     # Whether one is declared there, or can come out of a function. In a function, `closures`
@@ -5094,8 +5164,8 @@ begin
             (f in given || f in (:rep_array, :to_array_2d)) && return true
             if !Base.isoperator(f) && _deffun_julia_generic_call(f, def_mod)
                 # One that is defined later can give one.
-                isdefined(def_mod, f) || haskey(results, f) || return true
-                isdefined(def_mod, f) && Base.invokelatest(_julia_source_gives_array, getglobal(def_mod, f)) && return true
+                _module_binds(def_mod, f) || haskey(results, f) || return true
+                _module_binds(def_mod, f) && Base.invokelatest(_julia_source_gives_array, _module_global(def_mod, f)) && return true
             end
         elseif x.head === :call && x.args[1] isa Expr
             f = _deffun_julia_qualified(x.args[1], (; locals=Set{Symbol}(), def_mod))
@@ -5119,7 +5189,7 @@ begin
         (isnothing(names.def_mod) || x.head in (:quote, :inert)) && return out
         foreach(a -> _deffun_julia_assumptions!(out, a, names), x.args)
         f = x.head === :call ? x.args[1] : nothing
-        f isa Symbol && !haskey(names.closures, f) && !(f in names.locals) && !Base.isoperator(f) && isdefined(names.def_mod, f) &&
+        f isa Symbol && !haskey(names.closures, f) && !(f in names.locals) && !Base.isoperator(f) && _module_binds(names.def_mod, f) &&
             _deffun_julia_generic_call(f, names) && _deffun_julia_function(f, names) || return out
         classes = _deffun_julia_classes(x.args[2:end], names)
         # The arguments of this function that the call hands on.
@@ -5148,7 +5218,7 @@ begin
         least < 0 ? nothing : least == 0 ? typemax(Int) : least
     end
     _deffun_julia_assuming(def_mod, handed) =
-        (; def_mod, peers=(; results=Dict{Symbol,Vector{Any}}(), arrays=true), functions=Dict{Symbol,Bool}(), handed)
+        (; def_mod, peers=(; results=Dict{Symbol,Vector{Any}}(), arrays=true, own=Set{Symbol}()), functions=Dict{Symbol,Bool}(), handed)
     _deffun_julia_holds(f, classes, i, before, names) = begin
         now = _deffun_julia_assumed(f, classes, i, names)
         i == 0 ? now === before || isnothing(now) : !isnothing(now) && now >= before
@@ -5300,6 +5370,19 @@ begin
             Meta.isexpr(lowered, :call) && length(lowered.args) >= 3 && lowered.args[1] == :($stan.jcall) ||
                 error("@deffun ($fname): internal error lowering the destination fill `$call`.")
             return Expr(:call, :($stan._julia_into), cache, lowered.args[2:end]...)
+        elseif x.head === :__deffun_julia_either__
+            return :($stan._julia_held_or_own($(recur(x.args[1])), $(x.args[2])))
+        elseif (x.head === :call || _is_dotted_call(x)) && Meta.isexpr(x.args[1], :__deffun_julia_either__)
+            # `_plain_callees`: the variable, or one's own function.
+            held, own = x.args[1].args
+            args = map(recur, x.head === :call ? x.args[2:end] : x.args[2].args)
+            n = count(a -> Meta.isexpr(a, :parameters), args)
+            called = x.head !== :call ? :_julia_either_broadcast : isnothing(static) ? :_julia_source_either : :_julia_either_call
+            return Expr(:call, :($stan.$called), args[1:n]..., recur(held), own, args[n+1:end]...)
+        elseif x.head === :. && x.args[1] isa Symbol && _is_own_spelling(x.args[1])
+            name = _plain_spelling(x.args[1])
+            return :($stan._julia_own_broadcast($Val{$stan._JuliaOwn{$(QuoteNode(name))}}(), $stan._JuliaCallScope{$def_mod,true}(),
+                $(map(recur, x.args[2].args)...)))
         elseif !isnothing(static) && x.head === :. && length(x.args) == 2 &&
                 Meta.isexpr(x.args[2], :tuple) && _deffun_julia_plain_args(x.args[2].args)
             # `f.(x...)`: a broadcast over rows is a row (`_julia_broadcast`).
@@ -5449,7 +5532,8 @@ begin
                 "@deffun ($fname): Julia emission cannot allocate computed local type `$t`; remove `@juliacompat`."
             )
         elseif x.head === :call
-            f = x.args[1]
+            # In `(v -> square(v))(x)`, the function is written there itself.
+            f = _deffun_julia_written_function(x.args[1]) || Meta.isexpr(x.args[1], :call) ? recur(x.args[1]) : x.args[1]
             positions = isnothing(static) || !_deffun_julia_plain_args(x.args[2:end]) || f in locals ? () :
                 _deffun_julia_size_positions(f, length(x.args) - 1)
             args = [i in positions ? size(a) : recur(a) for (i, a) in enumerate(x.args[2:end])]
@@ -5810,7 +5894,8 @@ begin
         _deffun_julia_written_function(f) && return true
         name = _syntax_name(f)
         name === :jcall || return f isa Symbol && f !== :(:) || name in (
-            :_deffun_julia_validate, :_julia_source_call, :_julia_source_stored, :_julia_row_entries, :_julia_row, :_julia_external)
+            :_deffun_julia_validate, :_julia_source_call, :_julia_own_call, :_julia_source_either, :_julia_source_stored,
+            :_julia_row_entries, :_julia_row, :_julia_external)
         at = findfirst(a -> Meta.isexpr(a, :call, 1) && Meta.isexpr(a.args[1], :curly, 2) && a.args[1].args[1] === Val, x.args)
         isnothing(at) && return true
         tag = x.args[at].args[1].args[2].value
@@ -6088,7 +6173,7 @@ begin
         ismissing(body) && return nothing
         f = fcall.args[1]
         f isa Symbol || return nothing
-        body = _plain_callees(body, def_mod)
+        body = _plain_callees(body, def_mod, peers.own)
         _deffun_julia_excluded_definition(f) && return nothing
         all_args = Any[fcall.args[2:end]...]
         any(_is_type_token, all_args) && return nothing
@@ -7751,12 +7836,23 @@ function _emission_names(functions)
     for (stem, group) in groups
         # A word of the Stan language, such as `parameters`, names no function there. Stan's own
         # `print` has no definition here.
-        word = Symbol(stem) in _STAN_RESERVED_IDENTIFIERS && any(f -> f in defined && string(func_name(f)) == stem, Iterators.flatten(values(group)))
+        word = any(Iterators.flatten(values(group))) do f
+            name = Symbol(func_name(f))
+            # Nor does one's own function that has the name of one of Stan's. One that only
+            # StanBlocks has, such as `density`, can be a variable's too: `density = density(x)`.
+            f in defined && string(name) == stem && name in _STAN_RESERVED_IDENTIFIERS ||
+                _is_builtin_name(name) && f !== getproperty(builtin, name) && !occursin(_STAN_SUFFIX, string(name)) ||
+                # `+` is `add` in the name of a helper, and no function of one's own.
+                name in _STAN_FUNCTION_NAMES && (_is_builtin_name(name) || nameof(f) === name) &&
+                    !(isdefined(builtin, name) && f === getproperty(builtin, name)) && !_keeps_stan_name(f)
+        end
         length(group) > 1 || word || continue
         # Native functions, and Julia functions spelled as one (`length` is
         # `num_elements`), must keep Stan's name. Otherwise the first module
         # keeps the old spelling, so unrelated model output remains unchanged.
-        native = Set(mod for (mod, fs) in group if any(_keeps_stan_name, fs))
+        # `exp` of Julia is Stan's, and keeps the name beside one's own `exp` too.
+        meant(f) = (name = Symbol(func_name(f)); _is_known_name(name) && f === getproperty(builtin, name))
+        native = Set(mod for (mod, fs) in group if any(f -> _keeps_stan_name(f) || word && meant(f), fs))
         keep = isempty(native) && !word ? first(keys(group)) : nothing
         i = 2
         for mod in keys(group)

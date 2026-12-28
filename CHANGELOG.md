@@ -4,6 +4,46 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.149
+
+- **A function that you define under the name of a Stan function, such as `square`, is the one that
+  your `@deffun` and `@slic` code calls**, as in Julia. Stan's was called before, or stanc refused
+  the program: after `square(v::vector[k])::vector[k] = begin 3.0 * v end`, `square(x)` was Stan's
+  square, without a message. **Check models with such a function: their density can change.**
+  - Stan's function is still called where yours doesn't take the arguments: `square(2.0)` is 4 in
+    this example. A call in another module, and one that StanBlocks writes itself, mean Stan's.
+  - A function or a model that is defined before yours keeps calling Stan's. Define yours first. A
+    warning says so, but not for a function that arrives with `using`. If such a function only hands
+    `square` on, as in `jmap(square, x)`, that is yours, as in Julia. Its Julia method also calls
+    yours in `square.(x)` and in a default such as `g = v -> square(v)`, as before.
+  - `square.(x)` and a function in the same `@deffun` block mean yours too. So does `h = square`,
+    also as the default of an argument, and `h` is only yours then: `h(2.0)` stops with a message,
+    as in Julia.
+  - A variable or an argument that holds a function, as after `square = v -> v + 1.0`, hides
+    yours. One that holds a number does not: `sd = sd(x)` works.
+  - To the right of `~`, the name of a distribution stays the distribution: with a function
+    `gamma` of your own, `s ~ gamma(2.0, 1.0)` is Stan's, also if you define `gamma_lpdf`.
+  - If your `@juliacompat` function takes a vector and gets an array of numbers, or the other way
+    round, the model stops with a message: Julia would call yours, and Stan code Stan's.
+  - A function of a package under such a name counts as yours after `using ThePackage`. The model
+    stops with a message if two packages export the name, as Julia does.
+  - The same holds for functions that only StanBlocks has, such as `truncated_normal_lpdf`.
+  - In the Stan program, your function gets a name of its own, such as `square__2`, where the name
+    is taken.
+- **An array in a plate gets the right number of entries in each round, or the model stops with a
+  message.** After `n = more(ns[i], u[i])` with an `@inline` function that changes its count, as in
+  `n = k; if x < 2.0; n += 1; end`, `@plate for j in 1:n; g[j] = …; end` gave `g` the first count, and
+  each round wrote into the entries of the next one, without a message. Compute such a count in a
+  function without `@inline`. **Check models that take the length of a nested plate from an
+  `@inline` function: their density can be wrong.**
+- **A sub-model whose input reads its own parameter has each prior once.** In
+  `m ~ sub(a; k = m_z + 1.0)`, where `sub` declares `z`, the prior of `m_z` was counted twice,
+  without a message. **Check models with such an input: their density was wrong.** It was right if
+  another statement worked out the input before.
+- **`b = 2.0 * v` stops with a message if the count that gave `v` its size has changed since.** The
+  program stopped when it was built. A call without a value, as in `check(w[1])`, works before a
+  change of `w` that depends on a parameter; stanc refused it.
+
 ## v0.2.148
 
 - A ragged plate can now size a generated response using `length(shifted)`

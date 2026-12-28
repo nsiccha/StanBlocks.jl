@@ -159,6 +159,13 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_part_size(d, z) = begin w::vector[2]; ia_start!(w, d); n = 1; e = length(w[1:n]) * z; n = 2; e + n end
         @inline ia_overwrite(d, z) = begin v::vector[3]; t = 0.0; for i in 1:2; v[i] = d; v[i + 1] = 10.0 * d; t += v[i + 1] * z; end; t end
         @inline ia_declared(z) = begin n = 2; v::vector[n]; v[1] = z; v[2] = z; n = 3; length(v) * v[1] + n end
+        # A count that changes after its first value.
+        @inline ia_more(k, x) = begin n = k; if x < 2.0; n += 1; end; n end
+        @inline ia_from_two(x) = begin n = 2; for i in 1:2; if x > 1.0 * i; n -= 1; end; end; n end
+        ia_more_fun(k::int, x::real)::int = begin n = k; if x < 2.0; n += 1; end; return n end
+        @inline ia_indices(u, k, z) = begin idx::int[k]; for j in 1:k; idx[j] = k + 1 - j; end; z * u[idx] end
+        @inline ia_outdated(u, z) = begin n = 2; v = u[1:n]; n += 1; b = 2.0 * v; sum(b) * z + n end
+        @inline ia_outdated_loop(u, z) = begin n = 1; v = u[1:n]; t = 0.0; for r in 1:2; b = 2.0 * v; t += sum(b) * z; n += 1; end; t end
         @inline ia_sized(z) = begin n = 1; t = n * z; n = 3; w = rep_vector(t, n); sum(w[1:n]) end
     end
     # The statements about the arrays `v` and `w`, what a likelihood reads, and the values at `d = 0.5` and `m = 1`.
@@ -230,7 +237,10 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         value(i, n) = draw[[startswith(name, "$(n)_$i.") || name == "$(n)_$i" for name in names]]
         value, BridgeStan.log_density(p.model, [1.0]; propto=true)
     end
-    code(data, body...) = string(Base.invokelatest(stan_code, Core.eval(@__MODULE__, :(@slic (; $data...) begin m ~ normal(0.0, 1.0); $(body...) end))))
+    model(data, body...) = Core.eval(@__MODULE__, :(@slic (; $data...) begin m ~ normal(0.0, 1.0); $(body...) end))
+    code(data, body...) = string(Base.invokelatest(stan_code, model(data, body...)))
+    # At `m = 1`.
+    density(data, body...) = Base.invokelatest(() -> BridgeStan.log_density(instantiate(stan_model(model(data, body...))).model, [1.0]; propto=true))
 end
 
 @testitem "slic: an array of the model is read before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
@@ -342,6 +352,48 @@ end
     end
     @test_throws "The loop changes `k`, and the size of" A.code((; y = 0.2), :(k::int[1]), :(ia_count(k, 1)), cell_size, :(y ~ normal(sum(h), 1.0)))
     @test_throws "`n` is in the size of `w`" A.code((; y = 0.2), :(a = ia_sized(m)), :(y ~ normal(a, 1.0)))
+    counted = :(@plate for i in 1:k[1]; b[i] ~ normal(0.0, 1.0); end)
+    @test_throws "after the head of a loop has read it" A.code((; y = 0.2), :(k::int[1]), :(ia_count(k, 3)), counted, :(ia_count(k, 2)), :(y ~ normal(m, 1.0)))
+    # `b` gets its size from `v`, which got it from the count before the change.
+    @test_throws "`k` changes after `v` got its size from it, and `b` gets its size from `v`" A.code((; u = [2.0, 2.0, 3.0], y = 0.2),
+        :(k::int[1]), :(ia_count(k, 3)), :(v = u[1:k[1]]), :(ia_count(k, 2)), :(b = 2.0 * v), :(y ~ normal(sum(b) * m, 1.0)))
+    for f in (:ia_outdated, :ia_outdated_loop)
+        @test_throws "`n` changes after `v` got its size from it" A.code((; u = [2.0, 2.0, 3.0], y = 0.2), :(a = $f(u, m)), :(y ~ normal(a, 1.0)))
+    end
+    # The changed count gives a new size to what is computed from it.
+    @test occursin("b = ", A.code((; u = [2.0, 2.0, 3.0], y = 0.2),
+        :(k::int[1]), :(ia_count(k, 3)), :(v = u[1:k[1]]), :(ia_count(k, 2)), :(b = u[1:k[1]] * sum(v)), :(y ~ normal(sum(b) * m, 1.0))))
+end
+
+@testitem "slic: a plate takes the size of a round's array from the last value of its count" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    data = (; u = [0.5, 1.5, 2.5], ns = [2, 2, 2], cf = [1.0, 3.0, 11.0], y = 0.2)
+    in_round(count, inner, value) = :(@plate for i in 1:3; n = $count; $inner; h[i] = $value; end)
+    filled = :(@plate for j in 1:n; g[j] = u[j] * m; end)
+    drawn = :(@plate for j in 1:n; g[j] ~ normal(0.0, 1.0); end)
+    observed = :(y ~ normal(dot_product(h, cf), 1.0))
+    # With the first value, each round wrote into the entries of the next one.
+    for count in (:(ia_more(ns[i], u[i])), :(ia_from_two(u[i]))), (inner, value) in ((filled, :(sum(g) * m)), (filled, :(length(g) * m)), (drawn, :(sum(g))))
+        @test_throws "local `n`, which is reassigned in the body and cannot be expressed outside this cell" A.code(data, in_round(count, inner, value), observed)
+    end
+    density(h) = -0.5 - 0.5 * (0.2 - sum(h .* data.cf))^2
+    # The same count from a function without `@inline`, and one that never changes.
+    @test A.density(data, in_round(:(ia_more_fun(ns[i], u[i])), filled, :(sum(g) * m)), observed) ≈ density([4.5, 4.5, 2.0])
+    @test A.density(data, in_round(:(ns[i] + 1), filled, :(sum(g) * m)), observed) ≈ density([4.5, 4.5, 4.5])
+    # A changing count that is in no size, and indices that a loop fills.
+    @test A.density(data, in_round(:(ia_more(ns[i], u[i])), :(q = 1.0), :(n * m)), observed) ≈ density([3.0, 3.0, 2.0])
+    @test A.density(data, in_round(:(ns[i]), :(v = ia_indices(u, n, m)), :(sum(v))), observed) ≈ density([2.0, 2.0, 2.0])
+    # No array keeps `q` of every round, so it can have the changed size.
+    @test A.density(data, in_round(:(ia_more(ns[i], u[i])), :(q = rep_vector(m, n)), :(sum(q) + length(q))), observed) ≈ density([6.0, 6.0, 4.0])
+end
+
+@testitem "slic: a call without a value comes with the array that it reads" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    data, observed = (; d = 0.5, y = 0.2), :(y ~ normal(w[1], 1.0))
+    in_loop = :(@plate for i in 1:2; ia_check(w[i]); end)
+    for check in (:(ia_check(w[1])), :(ia_check(w[2])), in_loop)
+        @test A.density(data, :(w::vector[2]), :(ia_start!(w, d)), check, :(ia_set!(w, m)), observed) ≈ -0.5 - 0.5 * (0.2 - 1.0)^2
+    end
 end
 
 @testitem "slic: what changes no value stays in its block" tags=[:slic, :deffun, :regression] setup=[InlineModelArrays] begin

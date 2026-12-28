@@ -31,6 +31,33 @@ _is_tilde_stmt(s) = Meta.isexpr(s, :call, 3) && s.args[1] === :~
 # `x.name` has a `QuoteNode` there. A walk that renames reads visits the arguments
 # of the first and only the object of the second.
 _is_dotted_call(x) = Meta.isexpr(x, :., 2) && Meta.isexpr(x.args[2], :tuple)
+# `_held_or_own(sd, Main.sd, x)` is a call `sd(x)` where `sd` is a variable and also one's own function,
+# and the text doesn't tell what the variable holds. If that is a function, the call means it. This is
+# known when the statement is translated (`_decide_calls`), and when Julia runs it. `sd.(x)` has the same form.
+function _held_or_own end
+_held_or_own_call(head, held, own, args) = begin
+    is_options(a) = Meta.isexpr(a, :parameters)
+    given = head === :call ? args : only(args).args
+    given = (filter(is_options, given)..., held, own, filter(!is_options, given)...)
+    head === :call ? Expr(:call, _held_or_own, given...) : Expr(:., _held_or_own, Expr(:tuple, given...))
+end
+_is_held_or_own(x) = false
+_is_held_or_own(x::Expr) = (x.head === :call || _is_dotted_call(x)) && x.args[1] === _held_or_own
+# Its variable, one's own function, and what makes the call of one of them.
+_held_or_own_parts(x::Expr) = begin
+    given = x.head === :call ? x.args[2:end] : x.args[2].args
+    options = filter(a -> Meta.isexpr(a, :parameters), given)
+    held, own, args... = filter(a -> !Meta.isexpr(a, :parameters), given)
+    held, own, f -> x.head === :call ? Expr(:call, f, options..., args...) : Expr(:., f, Expr(:tuple, options..., args...))
+end
+# The call as its author wrote it.
+_written_calls(x) = x
+_written_calls(x::Expr) = begin
+    x = Expr(x.head, map(_written_calls, x.args)...)
+    _is_held_or_own(x) || return x
+    held, _, call = _held_or_own_parts(x)
+    call(held)
+end
 # The two sides of a `lhs ~ rhs` or `lhs = rhs` statement. Any other statement has
 # no left-hand side and is its own right-hand side.
 _stmt_lhs(s) = _is_tilde_stmt(s) ? s.args[2] : Meta.isexpr(s, :(=)) ? s.args[1] : nothing
@@ -49,7 +76,7 @@ _lhs_root(x, through=(:(::), :ref)) = nothing
 # it into a name and one list of sizes, so `vector[n][m]` was read as `vector[m]` and
 # declared the wrong shape (todo `071c8e8`).
 _check_type_brackets(T, name=nothing) = begin
-    root, pairs = T, Vector{Any}[]
+    root, pairs = _written_calls(T), Vector{Any}[]
     while Meta.isexpr(root, :ref)
         pushfirst!(pairs, root.args[2:end])
         root = root.args[1]

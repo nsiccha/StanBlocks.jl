@@ -25,7 +25,28 @@ end
 # recorded, and a row it gives as a plain vector is one again. A function with keywords has no
 # recorded source, so its compiled code is read.
 const HELD_CALLS = (StanBlocks._julia_held_call, StanBlocks._julia_source_call, StanBlocks._julia_held_apply,
-    StanBlocks._julia_held_broadcast, StanBlocks._julia_held_map, StanBlocks._julia_source_picked)
+    StanBlocks._julia_held_broadcast, StanBlocks._julia_held_map, StanBlocks._julia_source_picked,
+    StanBlocks._julia_own_call, StanBlocks._julia_own_broadcast)
+# Where a body calls a variable that has the name of one's own function, its type tells which one is
+# meant. One's own is a value of a type that has its name and module.
+const EITHER_CALLS = (StanBlocks._julia_held_or_own, StanBlocks._julia_either_call, StanBlocks._julia_source_either,
+    StanBlocks._julia_either_broadcast)
+function either_source(f, argument_types)
+    types = argument_types.parameters
+    names = Tuple(Symbol(:argument_, i) for i in eachindex(types))
+    own = types[1] <: StanBlocks._JuliaValue
+    f === StanBlocks._julia_held_or_own && return TraceableSource(names, own ? names[2] : names[1], StanBlocks)
+    dotted, args = f === StanBlocks._julia_either_broadcast, names[3:end]
+    call = if own && types[2] <: StanBlocks._JuliaOwnFunction
+        T, scope = types[2].parameters
+        :($(dotted ? :_julia_own_broadcast : :_julia_own_call)($(T()), $(scope()), $(args...)))
+    else
+        called = own ? names[2] : names[1]
+        dotted ? :(_julia_held_broadcast($called, $(args...))) :
+            f === StanBlocks._julia_either_call ? :(_julia_held_apply($called, $(args...))) : :($called($(args...)))
+    end
+    TraceableSource(names, call, StanBlocks)
+end
 function held_source(f, argument_types)
     types = argument_types.parameters
     names = Tuple(Symbol(:argument_, i) for i in eachindex(types))
@@ -33,7 +54,18 @@ function held_source(f, argument_types)
     f === StanBlocks._julia_held_broadcast && return TraceableSource(names, :(_julia_broadcast($(names...))), StanBlocks)
     call = :(jcall($(names...)))
     f === StanBlocks._julia_held_map && return TraceableSource(names, call, StanBlocks)
-    recorded = f === StanBlocks._julia_source_call
+    if f === StanBlocks._julia_own_broadcast
+        entries = map(T -> T <: AbstractArray ? eltype(T) : T, types[3:end])
+        return TraceableSource(names, Expr(:., own_or_stan(types[2], only(types[1].parameters), entries), Expr(:tuple, names[3:end]...)), StanBlocks)
+    end
+    # A call of the author's function under a name of Stan's, which means Stan's where that one
+    # doesn't take the arguments.
+    owned = types[1] <: Val && only(types[1].parameters) isa Type
+    if f === StanBlocks._julia_own_call && !StanBlocks._julia_takes_types(StanBlocks._jcall_callee(types[2].instance, types[1].instance), types[3:end])
+        plain = Val(only(only(types[1].parameters).parameters))
+        return TraceableSource(names, :(jcall($plain, $(StanBlocks._julia_stan_scope(types[2].instance)), $(names[3:end]...))), StanBlocks)
+    end
+    recorded = f === StanBlocks._julia_source_call || f === StanBlocks._julia_own_call
     called = recorded || f === StanBlocks._julia_held_call
     callee = called ? StanBlocks._jcall_callee(types[2].instance, types[1].instance) :
         types[1] <: Function && isdefined(types[1], :instance) ? types[1].instance : nothing
@@ -42,7 +74,7 @@ function held_source(f, argument_types)
     # the result is a row, so nothing of `jcall` is needed. That one hands its arguments on as a
     # tuple, for which ReactiveKernels has no C++ where it holds an array.
     called && callee isa Function &&
-        (call = Expr(:call, GlobalRef(types[2].parameters[1], only(types[1].parameters)), names[3:end]...))
+        (call = Expr(:call, GlobalRef(types[2].parameters[1], owned ? only(only(types[1].parameters).parameters) : only(types[1].parameters)), names[3:end]...))
     # A method that Julia's dispatch would not take is called by its source.
     if callee isa Function
         given = called ? 3 : 2
@@ -53,6 +85,12 @@ function held_source(f, argument_types)
     # code doesn't.
     refused = kind === :unsure || kind === :rows && !recorded
     TraceableSource(names, kind === :row ? :(_julia_row($call)) : refused ? :(_julia_held_unsure()) : call, StanBlocks)
+end
+
+own_or_stan(scope, own, types) = begin
+    name = only(own.parameters)
+    mod = StanBlocks._julia_takes_types(getglobal(scope.parameters[1], name), types) ? scope.parameters[1] : StanBlocks.builtin
+    GlobalRef(mod, name)
 end
 
 function picked_source(f, types)
@@ -95,6 +133,12 @@ function deffun_source(f, argument_types::Type{<:Tuple})
             return slice_source(argument_types)
         elseif f in HELD_CALLS
             return held_source(f, argument_types)
+        elseif f in EITHER_CALLS
+            return either_source(f, argument_types)
+        elseif f isa StanBlocks._JuliaOwnFunction
+            names = Tuple(Symbol(:argument_, i) for i in 1:length(argument_types.parameters))
+            T, scope = typeof(f).parameters
+            return TraceableSource(names, :(_julia_own_call($(T()), $(scope()), $(names...))), StanBlocks)
         end
         recorded_source(which(f, argument_types), argument_types)
     end

@@ -84,7 +84,7 @@ _slic_fn(model, mod) = begin
         (Meta.isexpr(a, :(::)) && a.args[1] isa Symbol) && return a.args[1]
         error("@slic ", fname, "(...): unsupported argument form `", a, "` — use `name` or `name::type`.")
     end
-    expanded = lower_string_interp(slic_macroexpand(mod, body))
+    expanded = lower_string_interp(slic_macroexpand(mod, body; arguments=argspecs))
     doc, stripped = extract_leading_docstring(expanded)
     qbody = Meta.quot(stripped)
     data_pairs = [:($(QuoteNode(nm)) => $nm) for nm in argnames]
@@ -197,7 +197,7 @@ the enclosing block.
 """
 macro deffun(x)
     expanded = _inherit_source_file(
-        lower_string_interp(slic_macroexpand(__module__, x)), __source__)
+        lower_string_interp(slic_macroexpand(__module__, x; definitions=true)), __source__)
     _slic_definition_expr(__module__, deffun(expanded; source=__source__, def_mod=__module__))
 end
 

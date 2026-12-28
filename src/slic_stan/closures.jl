@@ -517,31 +517,288 @@ const _SYNTAX_HEADS = (
     :kw, :vect, :braces, :call, :ref, :block, :parameters, :comprehension, :macrocall, :nt, :ternary,
     :plate_loop, :scan_block, :scan_setup_plate, :scan_slice_step, :scan_lag_read,
 )
-_own_callees(mod::Module, x) = Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) ? x : _own_callees(mod, x, _bound_names!(Set{Symbol}(), x))
-_own_callees(mod, x, bound) = x
-_own_callees(mod, x::Expr, bound) = begin
-    recur(a) = _own_callees(mod, a, bound)
-    x.head in (:quote, :inert) && return x
-    # The function that is defined here keeps its name.
-    if _is_definition(x)
-        inner = _bound_names!(_binding_names!(copy(bound), x.args[1]), x.args[2])
-        return Expr(x.head, _own_signature(mod, x.args[1], inner), _own_callees(mod, x.args[2], inner))
+# So is a function that `@deffun` defines under a name of Stan's: the author's calls mean it
+# (decision `0osud4e`), and those that the lowering writes by that name mean Stan's.
+_own_callees(mod::Module, x, definitions, arguments=()) = begin
+    Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) && return x
+    own = definitions ? _own_names(x, mod) : ()
+    definitions ? _warn_late_own(mod, x, own) : _note_model_calls!(mod, x, arguments)
+    owned(f; reject=false) = f in own || _own_deffun(f, mod; reject) !== nothing
+    # An `@inline` function can give a function back. The others give a value.
+    value(f) = f in own ? false : (g = _own_deffun(f, mod; reject=false)) !== nothing ? !_has_inline_body(g) : _is_known_name(f) ||
+        _module_binds(mod, f) && (g = _module_global(mod, f)) isa Function && udf_backed(g) && !_has_inline_body(g)
+    outside(f) = definitions && owned(f) ? :function : :unknown
+    _change_callees(x; value, outside, inside=!definitions && !_is_definition(x)) do f, kind
+        owned(f; reject=kind === :value) || return f in _SYNTAX_HEADS && kind === :value ? GlobalRef(mod, f) : f
+        GlobalRef(mod, f)
     end
-    args = Any[recur(a) for a in x.args]
-    (x.head === :call || _is_dotted_call(x)) && args[1] isa Symbol && args[1] in _SYNTAX_HEADS && !(args[1] in bound) && (args[1] = GlobalRef(mod, args[1]))
-    Expr(x.head, args...)
+end
+# A function that is defined before one's own `square` has Stan's in its body for good, where
+# plain Julia would call one's own. For each module, Stan's functions that its definitions call.
+const _STAN_CALLS = IdDict{Module,Dict{Any,Set{Symbol}}}()
+_warn_late_own(mod, x, own) = begin
+    calls = get!(Dict{Any,Set{Symbol}}, _STAN_CALLS, mod)
+    _note_stan_calls!(calls, mod, x, own)
+    for f in own
+        before = [signature for (signature, called) in calls if f in called]
+        isempty(before) && continue
+        foreach(signature -> delete!(calls[signature], f), before)
+        callers = join(sort!(unique(signature === :model ? "a model" : string("`", only(_signature_name!(Set{Symbol}(), signature)), "`") for signature in before)), ", ")
+        @warn string("`", f, "` is defined after ", callers, ", where a call of `", f, "` means Stan's function. Define `", f,
+            "` first if yours is meant there.") _module = mod _file = nothing _line = nothing
+    end
+end
+_note_stan_calls!(calls, mod, x, own) = nothing
+_note_stan_calls!(calls, mod, x::Expr, own) = begin
+    x.head in (:block, :macrocall) && return foreach(a -> _note_stan_calls!(calls, mod, a, own), x.args)
+    _is_definition(x) && !isempty(_signature_name!(Set{Symbol}(), x.args[1])) || return
+    called = calls[x.args[1]] = Set{Symbol}()
+    _add_stan_calls!(called, mod, x, own)
+end
+_note_model_calls!(mod, x, arguments) =
+    _add_stan_calls!(get!(Set{Symbol}, get!(Dict{Any,Set{Symbol}}, _STAN_CALLS, mod), :model), mod, x, (), arguments)
+_add_stan_calls!(called, mod, x, own, arguments=()) = _change_callees(x; arguments) do f, kind
+    kind === :value && _is_known_name(f) && !(f in own) && _own_deffun(f, mod) === nothing && push!(called, f)
+    f
+end
+# The functions among the definitions in `x` that are the module's own under a name of
+# StanBlocks': not those that add a method to an imported one.
+_own_names(x, mod) = Set{Symbol}()
+_own_names(x::Expr, mod::Module) = begin
+    names = Set{Symbol}()
+    Base.moduleroot(mod) === Base.moduleroot(@__MODULE__) || _defined_names!(names, x)
+    filter!(f -> _is_known_name(f) && !(_imports_name(mod, f) && getproperty(mod, f) === getproperty(builtin, f)), names)
+end
+_defined_names!(names, x) = names
+_defined_names!(names, x::Expr) = begin
+    x.head in (:block, :macrocall) && foreach(a -> _defined_names!(names, a), x.args)
+    _is_definition(x) && _signature_name!(names, x.args[1])
+    names
+end
+_signature_name!(names, x) = names
+_signature_name!(names, x::Expr) = x.head === :call ? (x.args[1] isa Symbol ? push!(names, x.args[1]) : names) : _signature_name!(names, x.args[1])
+# `change(f, kind)` for each callee `f` in `x`, unless it is a variable that holds a function.
+# `held` tells what the names that are bound where `x` stands hold: a `:function`, a `:value`, which
+# is none, so that a call of the name means the function outside, or something `:unknown`. As in
+# Julia, what a statement assigns holds for those after it, and what a loop's body assigns to a new
+# name for that round alone. A closure reads what the function around it assigns later, too (`later`).
+#
+# `value(f)`: whether a call of `f` gives a value. `outside(name)`: what a name holds that is bound
+# outside. `inside`: whether `x` is a body, so that a definition in it is a local function.
+# `signature`: whether it is one. There, a call of an argument means what is given for it.
+_change_callees(change, x; value=_ -> true, outside=_ -> :unknown, inside=true, arguments=()) = begin
+    to = (; change, value, outside, inside, signature=false, later=Dict{Symbol,Symbol}())
+    held = Dict{Symbol,Symbol}()
+    foreach(a -> _hold_argument!(held, a), arguments)
+    inside ? _change_body(to, x, held) : _change_callees(to, x, held)
+end
+_change_body(to, x, held) = _change_callees((; to..., inside=true, signature=false, later=_assigned_names!(copy(held), x, to)), x, held)
+_change_callees(to, x, held) = x
+_change_callees(to, x::Expr, held) = begin
+    recur(a, held=held) = _change_callees(to, a, held)
+    # `break` and an empty block have no parts.
+    (x.head in (:quote, :inert) || isempty(x.args)) && return x
+    if _is_function(x)
+        _is_definition(x) && to.inside && _hold_definition!(held, x)
+        inner = mergewith(_either_kind, to.later, held)
+        # The function that is defined here keeps its name.
+        signature = _is_definition(x) ? _change_signature(to, x.args[1], inner) : _change_arguments(to, x.args[1], inner)
+        return Expr(x.head, signature, _change_body(to, x.args[2], inner))
+    elseif x.head in (:for, :while, :let) && length(x.args) == 2
+        return _change_loop(to, x, held)
+    elseif x.head === :generator
+        # Julia works out each source outside. The condition and the entry are inside.
+        inner = copy(held)
+        source(s) = Meta.isexpr(s, :(=), 2) ? (rhs = recur(s.args[2]); _hold_entry!(inner, s, held, to); Expr(:(=), s.args[1], rhs)) :
+            Meta.isexpr(s, :filter) ? (sources = map(source, s.args[2:end]); Expr(:filter, recur(s.args[1], inner), sources...)) : recur(s)
+        sources = map(source, x.args[2:end])
+        return Expr(:generator, recur(x.args[1], inner), sources...)
+    elseif x.head in (:if, :elseif)
+        condition = recur(x.args[1])
+        branches = [copy(held) for _ in x.args[2:end]]
+        args = map(recur, x.args[2:end], branches)
+        length(branches) == 1 && push!(branches, copy(held))
+        empty!(held)
+        foreach(branch -> mergewith!(_either_kind, held, branch), branches)
+        return Expr(x.head, condition, args...)
+    elseif x.head === :(=) && length(x.args) == 2
+        rhs, target = recur(x.args[2]), recur(x.args[1])
+        _hold!(held, x.args[1], x.args[2], to)
+        return Expr(:(=), target, rhs)
+    elseif x.head === :tuple
+        return Expr(:tuple, (Meta.isexpr(a, :(=), 2) ? Expr(:(=), a.args[1], recur(a.args[2])) : recur(a) for a in x.args)...)
+    elseif x.head === :call && x.args[1] === :~ && length(x.args) == 3
+        target, family = recur(x.args[2]), _change_family(to, x.args[3], held)
+        _hold!(held, x.args[2], x.args[3], to)
+        return Expr(:call, :~, target, family)
+    elseif x.head === :do && Meta.isexpr(x.args[1], :call) && get(held, x.args[1].args[1], :value) === :unknown
+        # `sd(x) do v … end` is `sd(v -> …, x)`.
+        f, args... = x.args[1].args
+        n = count(a -> Meta.isexpr(a, :parameters), args)
+        return recur(Expr(:call, f, args[1:n]..., x.args[2], args[n+1:end]...))
+    end
+    called = (x.head === :call || _is_dotted_call(x)) && x.args[1] isa Symbol
+    kind = called ? get(held, x.args[1], :value) : :function
+    slot = kind === :function ? 0 : _family_place(x)
+    callee = !called ? recur(x.args[1]) : kind === :function || kind === :unknown && to.signature ? x.args[1] : to.change(x.args[1], kind)
+    args = Any[i == slot ? _change_family(to, a, held) : recur(a) for (i, a) in Iterators.drop(enumerate(x.args), 1)]
+    # `sd::real` declares a value.
+    x.head === :(::) && length(x.args) == 2 && x.args[1] isa Symbol && _type_kind(x.args[2]) === :value && (held[x.args[1]] = :value)
+    kind === :unknown && callee isa GlobalRef ? _held_or_own_call(x.head, x.args[1], callee, args) : Expr(x.head, callee, args...)
+end
+# The names from outside that the body assigns hold the new value in the next round and afterwards.
+_change_loop(to, x, held) = begin
+    recur(a, held) = _change_callees(to, a, held)
+    inner, own = copy(held), Set{Symbol}()
+    header = x.args[1]
+    if x.head !== :while
+        entry(s) = Meta.isexpr(s, :(=), 2) ? begin
+            rhs = recur(s.args[2], inner)
+            x.head === :for ? _hold_entry!(inner, s, copy(inner), to) : _hold!(inner, s.args[1], s.args[2], to)
+            _binding_names!(own, s.args[1])
+            Expr(:(=), s.args[1], rhs)
+        end : recur(s, inner)
+        header = Meta.isexpr(header, :block) ? Expr(:block, map(entry, header.args)...) : entry(header)
+    end
+    later = _assigned_names!(copy(inner), x.args[2], to)
+    x.head === :let || foreach(name -> name in own || (inner[name] = later[name]), collect(keys(inner)))
+    x.head === :while && (header = recur(header, inner))
+    body = _change_callees((; to..., later=mergewith(_either_kind, to.later, later)), x.args[2], inner)
+    foreach(name -> name in own || (held[name] = x.head === :let ? inner[name] : later[name]), collect(keys(held)))
+    Expr(x.head, header, body)
+end
+_either_kind(a, b) = a === b ? a : :unknown
+# What `f[1]` or `f.a` holds.
+_entry_kind(kind) = kind === :value ? :value : :unknown
+_type_kind(x) = begin
+    root = Meta.isexpr(x, :ref) ? x.args[1] : x
+    root in (:func, :closure) ? :function : root isa Symbol && root !== :anything && isdefined(types, root) ? :value : :unknown
+end
+# What a name holds once `x` is assigned to it.
+_held_kind(x, held, to) = :value
+_held_kind(x::Symbol, held, to) = get(() -> to.outside(x), held, x)
+_held_kind(x::Expr, held, to) = begin
+    isempty(x.args) && return :value
+    recur(a) = _held_kind(a, held, to)
+    f = x.args[1]
+    if x.head in (:->, :function)
+        :function
+    elseif x.head in (:if, :elseif) && length(x.args) == 3
+        _either_kind(recur(x.args[2]), recur(x.args[3]))
+    elseif x.head in (:block, :let)
+        inner = copy(held)
+        foreach(a -> _assigned_names!(inner, a, to), x.args)
+        _held_kind(x.args[end], inner, to)
+    elseif x.head in (:(=), :kw)
+        recur(x.args[end])
+    elseif x.head === :(::)
+        (kind = _type_kind(x.args[end])) === :unknown ? recur(f) : kind
+    elseif x.head in (:tuple, :parameters, :vect, :...)
+        all(a -> recur(a) === :value, x.args) ? :value : :unknown
+    elseif x.head in (:ref, :.) && !_is_dotted_call(x)
+        _entry_kind(recur(f))
+    elseif x.head === :call
+        f === :∘ ? :function : f isa Symbol && get(held, f, :value) === :value && (Base.isoperator(f) || to.value(f)) ? :value : :unknown
+    else
+        x.head === :macrocall ? :unknown : :value
+    end
+end
+_hold!(held, target, x, to) = held
+_hold!(held, target::Symbol, x, to) = (held[target] = _held_kind(x, held, to); held)
+_hold!(held, target::Expr, x, to) = begin
+    if target.head === :(::) && target.args[1] isa Symbol
+        kind = _type_kind(target.args[end])
+        held[target.args[1]] = kind === :unknown ? _held_kind(x, held, to) : kind
+    elseif target.head === :tuple
+        if Meta.isexpr(x, :tuple, length(target.args)) && !any(a -> Meta.isexpr(a, (:parameters, :...)), (target.args..., x.args...))
+            before = copy(held)
+            foreach((t, a) -> mergewith!((_, new) -> new, held, _only_names(_hold!(copy(before), t, a, to), t)), target.args, x.args)
+        else
+            kind = _entry_kind(_held_kind(x, held, to))
+            foreach(name -> (held[name] = kind), _binding_names!(Set{Symbol}(), target))
+        end
+    end
+    held
+end
+_only_names(held, target) = filter(((name, _),) -> name in _binding_names!(Set{Symbol}(), target), held)
+# A variable of the loop or comprehension over `s`.
+_hold_entry!(inner, s, held, to) = begin
+    kind = _entry_kind(_held_kind(s.args[2], held, to))
+    foreach(name -> (inner[name] = kind), _binding_names!(Set{Symbol}(), s.args[1]))
+end
+_hold_definition!(held, x) = foreach(name -> (held[name] = :function), _signature_name!(Set{Symbol}(), x.args[1]))
+# A default is worked out with the arguments before it, and the sizes of a result with all.
+_change_signature(to, x, held) = begin
+    to = (; to..., signature=true)
+    if Meta.isexpr(x, (:(::), :where))
+        signature = _change_signature(to, x.args[1], held)
+        Expr(x.head, signature, (_change_callees(to, a, held) for a in x.args[2:end])...)
+    else
+        Meta.isexpr(x, :call) ? Expr(:call, x.args[1], _change_arguments(to, Expr(:tuple, x.args[2:end]...), held).args...) : _change_callees(to, x, held)
+    end
+end
+_change_arguments(to, x, held) = (_hold_argument!(held, x); x)
+_change_arguments(to, x::Expr, held) = begin
+    to = (; to..., signature=true)
+    if x.head in (:tuple, :parameters)
+        args = Vector{Any}(undef, length(x.args))
+        # The keywords after a `;` are the first argument, and are worked out last.
+        foreach(i -> args[i] = _change_arguments(to, x.args[i], held), sort(eachindex(args); by=i -> Meta.isexpr(x.args[i], :parameters)))
+        return Expr(x.head, args...)
+    end
+    changed = Meta.isexpr(x, (:kw, :(=)), 2) ? Expr(x.head, x.args[1], _change_callees(to, x.args[2], held)) : x
+    _hold_argument!(held, x)
+    changed === x ? _change_callees(to, x, held) : changed
+end
+# What an argument holds is only known if its type tells.
+_hold_argument!(held, x) = begin
+    if Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol
+        held[x.args[1]] = _type_kind(x.args[2])
+    elseif Meta.isexpr(x, (:kw, :(=)), 2)
+        _hold_argument!(held, x.args[1])
+    else
+        foreach(name -> (held[name] = :unknown), _binding_names!(Set{Symbol}(), x))
+    end
+    held
+end
+# In `y ~ gamma(a, b)`, `gamma` names a distribution. One's own function of that name is none.
+# So it is in the slot for one of `truncated(gamma(a, b); lower)`.
+_change_family(to, x, held) = x
+_change_family(to, x::Expr, held) = begin
+    f = x.head === :call || _is_dotted_call(x) ? x.args[1] : nothing
+    f isa Symbol && get(held, f, :value) !== :function || return _change_callees(to, x, held)
+    slot = _family_place(x)
+    slot > 0 || _names_distribution(f) || return _change_callees(to, x, held)
+    Expr(x.head, (i == 1 ? a : i == slot ? _change_family(to, a, held) : _change_callees(to, a, held) for (i, a) in enumerate(x.args))...)
+end
+_names_distribution(f::Symbol) = _is_builtin_name(f) && _sampling_family(getproperty(builtin, f))
+# Where the call `truncated(f, …; lower)` has its distribution, 0 in other calls. The keywords after
+# a `;` are the call's first argument.
+_family_place(x) = begin
+    spec = x.head === :call && _is_builtin_name(x.args[1]) ? _distribution_hof(getproperty(builtin, x.args[1])) : nothing
+    spec === nothing ? 0 : 1 + spec.family_arg + (length(x.args) > 1 && Meta.isexpr(x.args[2], :parameters))
 end
 _is_definition(x) = x.head in (:(=), :function) && length(x.args) == 2 && _is_signature(x.args[1])
 _is_signature(x) = Meta.isexpr(x, :call) || Meta.isexpr(x, (:(::), :where)) && _is_signature(x.args[1])
-_own_signature(mod, x, bound) = Meta.isexpr(x, :call) ? Expr(:call, x.args[1], (_own_callees(mod, a, bound) for a in x.args[2:end])...) :
-    Meta.isexpr(x, (:(::), :where)) ? Expr(x.head, _own_signature(mod, x.args[1], bound), x.args[2:end]...) : _own_callees(mod, x, bound)
-# The names that assignments, loops and closures in `x` bind. A definition in it has its own.
-_bound_names!(names, x) = names
-_bound_names!(names, x::Expr) = begin
-    _is_definition(x) && return names
-    x.head in (:(=), :function, :->) && !isempty(x.args) && _binding_names!(names, x.args[1])
-    foreach(a -> _bound_names!(names, a), x.args)
-    names
+_is_function(x) = _is_definition(x) || length(x.args) == 2 && (x.head === :-> || x.head === :function && Meta.isexpr(x.args[1], :tuple))
+# What the names hold at some point that `x` assigns, but not in a function in it. A loop assigns to
+# the names from outside only.
+_assigned_names!(held, x, to) = held
+_assigned_names!(held, x::Expr, to) = begin
+    if _is_function(x)
+        _is_definition(x) && _hold_definition!(held, x)
+    elseif x.head in (:for, :while, :let) && length(x.args) == 2
+        own = Set{Symbol}()
+        x.head === :while || foreach(s -> Meta.isexpr(s, :(=), 2) && _binding_names!(own, s.args[1]), _block_statements(x.args[1]))
+        inner = _assigned_names!(copy(held), x.args[2], to)
+        foreach(name -> name in own || (held[name] = inner[name]), collect(keys(held)))
+    elseif x.head === :(=) && length(x.args) == 2
+        _assigned_names!(held, x.args[2], to)
+        mergewith!(_either_kind, held, _only_names(_hold!(copy(held), x.args[1], x.args[2], to), x.args[1]))
+    elseif !(x.head in (:quote, :inert, :generator, :tuple))
+        foreach(a -> _assigned_names!(held, a, to), x.args)
+    end
+    held
 end
 _binding_names!(names, x) = names
 _binding_names!(names, x::Symbol) = push!(names, x)
@@ -551,12 +808,76 @@ _binding_names!(names, x::Expr) = begin
     x.head in (:tuple, :parameters, :..., :block) && foreach(a -> _binding_names!(names, a), x.args)
     names
 end
-# The Julia method of a function calls it by its name again.
-_plain_callees(x, mod) = x
-_plain_callees(x::GlobalRef, mod) = x.mod === mod && x.name in _SYNTAX_HEADS ? x.name : x
-_plain_callees(x::Expr, mod) = Expr(x.head, Any[_plain_callees(a, mod) for a in x.args]...)
+# The Julia method of a function calls it by its name again, or by the spelling for one's own
+# function under a name of Stan's.
+_plain_callees(x, mod, own) = x
+_plain_callees(x::GlobalRef, mod, own) = x.mod !== mod ? x : x.name in _SYNTAX_HEADS ? x.name :
+    x.name in own || _own_deffun(x.name, mod) !== nothing ? _own_spelling(x.name) : x
+_plain_callees(x::Expr, mod, own) = begin
+    x = Expr(x.head, (_plain_callees(a, mod, own) for a in x.args)...)
+    _is_held_or_own(x) || return x
+    held, mine, call = _held_or_own_parts(x)
+    call(Expr(:__deffun_julia_either__, held, mine isa Symbol ? _julia_own_function(mine, mod) : mine))
+end
 
-slic_macroexpand(mod::Module, x) = _own_callees(mod, _slic_macroexpand(mod, x))
+# The calls `_held_or_own(…)` of a statement are decided before anything else reads it. A closure
+# would capture the number whose name it calls, and a plate lifts only the call of a function. The
+# names that the statement binds itself are left to the statements in it.
+_decide_calls(x; info) = _has_held_or_own(x) ? _decide_calls(x, _bound_within(x), info) : x
+_has_held_or_own(x) = x === _held_or_own
+_has_held_or_own(x::Expr) = any(_has_held_or_own, x.args)
+_has_held_or_own(x::CanonicalExpr) = head(x) === _held_or_own || any(_has_held_or_own, x.args) || any(_has_held_or_own, values(x.kwargs))
+_decide_calls(x, bound, info) = x
+_decide_calls(x::Expr, bound, info) = begin
+    x = Expr(x.head, (_decide_calls(a, bound, info) for a in x.args)...)
+    _is_held_or_own(x) || return x
+    held, own, call = _held_or_own_parts(x)
+    held in bound || !_is_decided(held, info) ? x : call(_decided_callee(held, own; info))
+end
+_decide_calls(x::CanonicalExpr, bound, info) = begin
+    _has_held_or_own(x) || return x
+    args = Any[_decide_calls(a, bound, info) for a in x.args]
+    kwargs = map(a -> _decide_calls(a, bound, info), x.kwargs)
+    called, dotted = head(x) === _held_or_own, head(x) === :. && args[1] === _held_or_own
+    called || dotted || return CanonicalExpr(head(x), args...; kwargs...)
+    held, own, rest... = called ? args : args[2].args
+    (held in bound || !_is_decided(held, info)) && return CanonicalExpr(head(x), args...; kwargs...)
+    f = _decided_callee(held, own; info)
+    called ? CanonicalExpr(f, rest...; kwargs...) : CanonicalExpr(:., f, CanonicalExpr(:tuple, rest...))
+end
+# In an inlined body the argument itself stands there.
+_is_decided(held, info) = held isa Union{Function,StanExpr,SlicModel,SubmodelFn}
+_is_decided(held::Symbol, info) = held in keys(info)
+_bound_within(x) = begin
+    names = Set{Symbol}()
+    # What the statement assigns to is bound once its right side is worked out.
+    _is_binding(x) ? foreach(a -> _bound_within!(names, a), x.args) : _bound_within!(names, x)
+    names
+end
+_is_binding(x) = Meta.isexpr(x, (:(=), :~)) || Meta.isexpr(x, :call, 3) && x.args[1] === :~ || x isa Union{AssignmentExpr,SamplingExpr}
+_bound_within!(names, x) = names
+_bound_within!(names, x::Union{Expr,CanonicalExpr}) = begin
+    kind = x isa Expr ? x.head : head(x)
+    _is_binding(x) && _syntax_names!(names, kind === :call ? x.args[2] : x.args[1])
+    kind in (:->, :function) && _syntax_names!(names, x.args[1])
+    foreach(a -> _bound_within!(names, a), x.args)
+    x isa Expr || foreach(a -> _bound_within!(names, a), values(x.kwargs))
+    names
+end
+
+# An input of a model can hold a function, as in `sub(x; mean = v -> sum(v))`. A call of that name in
+# the model's body means it then, and not one's own function.
+_call_inputs(x, info, mod) = x
+_call_inputs(x::Expr, info, mod) = begin
+    args = Any[_call_inputs(a, info, mod) for a in x.args]
+    f = x.head === :call || _is_dotted_call(x) ? x.args[1] : nothing
+    f isa GlobalRef && f.mod === mod && f.name in keys(info) && (info[f.name] isa _SubmodelInput || _is_callable(info[f.name])) ?
+        _held_or_own_call(x.head, f.name, f, args[2:end]) : Expr(x.head, args...)
+end
+
+# `definitions`: `x` defines functions of the module, which its bodies can call.
+# `arguments`: those of a sub-model whose body `x` is.
+slic_macroexpand(mod::Module, x; definitions=false, arguments=()) = _own_callees(mod, _slic_macroexpand(mod, x), definitions, arguments)
 _slic_macroexpand(mod::Module, x) = x
 _slic_macroexpand(mod::Module, x::Expr) = if x.head === :macrocall
     head = x.args[1]

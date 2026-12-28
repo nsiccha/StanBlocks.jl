@@ -159,9 +159,24 @@ _own_callees(x, resolved; info) = begin
     for i in passed.slots
         args[i] isa StanExpr2{<:types.func} || continue
         bv = _family_function(args[i])
+        called = passed.args(resolved)
+        # One's own function comes first, and Stan's where that one does not fit.
+        name = x.args[i]
+        if name isa Symbol && bv === _own_deffun(name, get_module(info)) || name isa GlobalRef && bv === _called_own(name)
+            _defines(bv, called, passed.inline; info) && continue
+            known = name isa Symbol ? name : name.name
+            bv = getproperty(builtin, known)
+            token = forward!(bv; info)
+            # StanBlocks writes `abs2` of Julia and Stan's own without a definition.
+            defines = udf_backed(bv) || _has_inline_body(bv) || _distribution_hof(bv) !== nothing
+            !defines || known in _STAN_FUNCTION_NAMES || _defines(token, called, passed.inline; info) ||
+                _neither_fits_error(known, bv, CanonicalExpr(args[i], called...); info)
+            args[i] = token
+            changed = true
+            continue
+        end
         own = _own_function(x.args[i], bv; info)
         own === nothing && continue
-        called = passed.args(resolved)
         (native_backed(bv) || _defines(bv, called, passed.inline; info)) && continue
         token = forward!(own; info)
         _defines(token, called, passed.inline; info) ||

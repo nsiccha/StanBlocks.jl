@@ -40,7 +40,7 @@ _globalref_value(x::GlobalRef; info, callee::Bool=false) = begin
     )
     getproperty(x.mod, x.name)
 end
-forward!(x::GlobalRef; info) = forward!(_globalref_value(x; info); info)
+forward!(x::GlobalRef; info) = (own = _called_own(x); forward!(own === nothing ? _globalref_value(x; info) : own; info))
 # `callee=true` is the call-head lookup of `_forward_callee` (tracing.jl): a
 # value binding does not shadow a callable, and no later `~` is demanded.
 _try_symbol_lookup(x::Symbol; info, callee::Bool=false) = begin
@@ -449,7 +449,10 @@ _forward_head(v::SubmodelFn, info) = v
 # as before. A dotted `Mod.name(…)` written in a body is not a `GlobalRef`: it
 # reads the Module binding `Mod`, which a body does not resolve (decision `3bbtrv`).
 # Snag `globalref-submod-4e508e79`, reported by BayesianRegressionModels.
-_forward_head(v::GlobalRef, info) = _forward_head(_globalref_value(v; info, callee=true), info)
+# One's own function is asked first (`_called_own`), so the head is Stan's, also under a name of
+# Base's such as `exp`, where the lookup would find one's own.
+_forward_head(v::GlobalRef, info) = _forward_head(_called_own(v) === nothing ? _globalref_value(v; info, callee=true) :
+    getproperty(builtin, v.name), info)
 # Julia's built-in constants (`pi`, `ℯ`, …) are `Irrational`s that RESOLVE to a
 # scalar real literal (decision `3bbtrv`, `_resolve_module_value`),
 # so the bare constant already works: `pi` emits `3.141592653589793`. Written
@@ -507,6 +510,7 @@ _retry_shadowed_builtin_call(sym, resolved, rv; info) = begin
 end
 # The function the author's module defines under the name of the builtin `bv`, if any.
 _own_function(f::Function, bv; info) = _own_function(nameof(f), bv; info)
+_own_function(f::GlobalRef, bv; info) = _own_function(f.name, bv; info)
 _own_function(sym, bv; info) = begin
     sym isa Symbol && bv isa Function && _is_builtin_name(sym) || return nothing
     bv === getproperty(builtin, sym) || return nothing
@@ -515,6 +519,55 @@ _own_function(sym, bv; info) = begin
     mv = getproperty(mod, sym)
     mv isa Function && mv !== bv ? mv : nothing
 end
+# The same, for a call that means it wherever it takes the arguments, as in Julia (decision
+# `0osud4e`): one that `@deffun` defines. A function of another package under that name, such
+# as `Statistics.mean`, is none.
+# Julia refuses a call of a name that two packages export, and so do we (`reject`), but not a call
+# that StanBlocks itself writes.
+_own_deffun(sym::Symbol, mod::Module; reject=true) = begin
+    Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && _is_known_name(sym) || return nothing
+    own(f) = f isa Function && f !== getproperty(builtin, sym) && (udf_backed(f) || _has_inline_body(f)) ? f : nothing
+    _uses_name(mod, sym) && return own(getglobal(mod, sym))
+    used = filter(m -> Base.isexported(m, sym) && isdefined(m, sym), ccall(:jl_module_usings, Any, (Any,), mod))
+    exported = unique(getglobal(m, sym) for m in used)
+    at = findfirst(f -> own(f) !== nothing, exported)
+    at === nothing && return nothing
+    reject && length(exported) > 1 && error("slic: both `", join(nameof.(used), "` and `"), "` export `", sym,
+        "`. Write `using ", nameof(first(used)), ": ", sym, "` for the one that you mean.")
+    exported[at]
+end
+# Whether a module has a meaning for a name. Before Julia 1.12, to read `Base.reverse` there gives it
+# that meaning for good, and the module couldn't define a `reverse` of its own any more.
+# `_imports_name`: whether a definition of the name adds a method to another module's function.
+@static if VERSION < v"1.12-"
+    _uses_name(mod::Module, name::Symbol) = Base.isbindingresolved(mod, name) && isdefined(mod, name)
+    _imports_name(mod::Module, name::Symbol) = _uses_name(mod, name)
+else
+    _uses_name(mod::Module, name::Symbol) = isdefined(mod, name)
+    _imports_name(mod::Module, name::Symbol) = name in names(mod; all=true, imported=true)
+end
+# The author's calls name it with its module (`_own_callees`).
+_called_own(f) = nothing
+_called_own(f::GlobalRef) = _own_deffun(f.name, f.mod)
+# What a call `_held_or_own(sd, Main.sd, x)` calls: the variable if it holds a function, else one's own.
+_decided_callee(held, own; info) = begin
+    # An inlined body has the argument itself there.
+    held isa Symbol || return (value = forward!(held; info); _is_callable(value) ? value : own)
+    _resolve_submodel_input!(info, held)
+    held in keys(info) && _is_callable(info[held]) ? held : own
+end
+_is_callable(x) = x isa Union{Function,SlicModel,SubmodelFn} || x isa StanExpr && !_uncallable_value(x)
+forward!(x::CanonicalExpr{typeof(_held_or_own)}; info) = begin
+    held, own, args... = x.args
+    call = CanonicalExpr(_decided_callee(held, own; info), args...; x.kwargs...)
+    _forward_as(x, call; info)
+end
+# `call` in the place of `x`. What the caller returns can be this call (`:returned_call`).
+_forward_as(x, call; info) = begin
+    returned = _trace_field(info, :returned_call)
+    _with_trace_state(() -> forward!(call; info), info, :returned_call, returned === x ? call : returned)
+end
+_neither_fits_error(sym::GlobalRef, bv, call; info) = _neither_fits_error(sym.name, bv, call; info)
 _neither_fits_error(sym, bv, call; info) = begin
     mod = get_module(info)
     error(
@@ -527,6 +580,27 @@ _neither_fits_error(sym, bv, call; info) = begin
         "Fix: match a registered signature in one of the two modules — or add a `@deffun` ",
         "overload for this shape.",
     )
+end
+# In Julia, an array of numbers and a vector are the same, and so are a two-dimensional array and a
+# matrix, and a vector of any kind. So the Julia method can call a `@juliacompat` function of the
+# author's where Stan code, for which it isn't defined, would call Stan's.
+_reject_julia_match(own, call; info) = begin
+    _julia_declares(own) && isempty(call.kwargs) || return
+    given = map(a -> a isa StanExpr ? _julia_type(type(a)) : nothing, call.args)
+    any(isnothing, given) && return
+    Base.invokelatest(_julia_takes_types, own, given) || return
+    name = nameof(own)
+    error("slic: `", short_expr(call), "` is Stan's `", name, "` in Stan code, since your function `", name,
+        "` doesn't take these types. Julia can't tell them from the ones it takes and would call yours. Define `", name,
+        "` for them too, or convert the argument, for example with `to_vector` or `to_array_1d`.")
+end
+# The type that a Julia method gets for a value of type `t`, or `nothing` if that isn't clear. A row
+# has a scope of its own there (`_JuliaRowScope`).
+_julia_type(t::StanType) = begin
+    T, n = center_type(t), l_ndim(t)
+    entry = T <: types.int ? Int : T <: types.real ? Float64 : T <: types.row_vector ? nothing : T <: types.any_vector ? Vector{Float64} :
+        T <: Union{types.matrix,types.square_matrix,types.stochastic_matrix} ? Matrix{Float64} : nothing
+    entry === nothing || n == 0 ? entry : entry <: Number ? (n <= 2 ? Array{entry,n} : nothing) : n == 1 ? Vector{entry} : nothing
 end
 _retried_call_resolves(retried, rv2; info) = begin
     rv2 isa StanExpr || return true
@@ -550,6 +624,18 @@ forward!(x::CanonicalExpr; info) = begin
     kwargs = _forward_call_kwargs(x, resolved_head, before; info)
     resolved = _own_callees(x, CanonicalExpr(resolved_head, args...; kwargs...); info)
     s = _expr_stack(info)
+    first_own = own === nothing && _hof_spec_of(builtin_head) === nothing ? _called_own(sym) : nothing
+    if first_own !== nothing
+        call = CanonicalExpr(forward!(first_own; info), resolved.args...; resolved.kwargs...)
+        isnothing(s) || (s[end] = (call, s[end][2]))
+        returned = _trace_field(info, :returned_call)
+        rv = _with_trace_state(() -> expand_inline_or_trace(call; info), info, :returned_call, returned === x ? call : returned)
+        if _retried_call_resolves(call, rv; info)
+            _pop_expr!(info)
+            return rv
+        end
+        _reject_julia_match(first_own, call; info)
+    end
     isnothing(s) || (s[end] = (resolved, s[end][2]))
     returned = _trace_field(info, :returned_call)
     rv = _with_trace_state(info, :returned_call, returned === x ? resolved : returned) do
@@ -780,6 +866,9 @@ end
 # (e.g. `accumulate!`), which would mask user-defined SLIC UDFs that share
 # Base's name. Restrict to bindings actually owned by the `builtin` module.
 _is_builtin_name(x::Symbol) = isdefined(builtin, x) && Base.which(builtin, x) === builtin
+# Those and the functions of Base that Stan code can call by the same name (`exp`, `sum`): the
+# lowering to Julia has rules for some of them too, which are not for one's own function.
+_is_known_name(x::Symbol) = _is_builtin_name(x) || isdefined(builtin, x) && !endswith(string(x), "!")
 # Guardrail against the silent `@deffun`/`@builtin_module` drift. A bare-symbol
 # `@deffun name(...)` registered inside StanBlocks's own builtin context emits
 # its dispatch stub (`function name end`) into the *StanBlocks* module — which
@@ -1089,7 +1178,8 @@ _definition_names!(names, stmts, reader, default; info) = begin
         (Base.isoperator(k) || k in (:end, :begin) || k in _SYNTAX_CALLEES && !(k in reads)) && continue
         seen = k in reads ? _caller_binds(k, info) : k in keys(info) && !_uncallable_value(info[k])
         seen || k in held || default && k in reads || continue
-        value = _definition_value(k, default || !seen; info)
+        # A call by the plain name means Stan's function, also if one's own was defined later.
+        value = _definition_value(k, default || !seen, !(k in calls); info)
         value === nothing && !default && seen && continue
         value === nothing && error(
             reader, " reads `", k, "`, which is neither an argument", default ? " before it" : "",
@@ -1107,9 +1197,11 @@ _caller_binds(name, info) = begin
     scope = _parameter_scope(info)
     scope !== nothing && haskey(scope.definitions, name)
 end
-_definition_value(name, main; info) = begin
-    _is_builtin_name(name) && return getproperty(builtin, name)
+_definition_value(name, main, own=true; info) = begin
     mod = get_module(info)
+    mine = own ? _own_deffun(name, mod) : nothing
+    mine === nothing || return mine
+    _is_builtin_name(name) && return getproperty(builtin, name)
     for m in (main ? (mod, Main) : (mod,))
         isdefined(m, name) || continue
         value = getproperty(m, name)
@@ -1152,8 +1244,9 @@ _do_retrace_inline_body(rewritten; info, noted=Int[], returned=false) = begin
         end
         _at_stmt!(frame, lastindex(stmts))
         # What the caller returns is the value of the last statement, so that can be such a call too.
-        last_call = returned ? stmts[end] : _trace_field(info, :returned_call)
-        result = _with_trace_state(() -> _forward_statement!(stmts[end]; info), info, :returned_call, last_call)
+        final = _decide_calls(stmts[end]; info)
+        last_call = returned ? final : _trace_field(info, :returned_call)
+        result = _with_trace_state(() -> _forward_statement!(final; info), info, :returned_call, last_call)
         push!(noted, length(changes))
         _note_statement!(stmts[end]; info)
         result
@@ -1531,7 +1624,7 @@ forward!(x::BlockExpr; info) = begin
     traced
 end
 # A statement `begin … end` runs where it stands, unlike the block of a branch or a loop.
-_forward_statement!(x; info) = forward!(x; info)
+_forward_statement!(x; info) = forward!(_decide_calls(x; info); info)
 _forward_statement!(x::BlockExpr; info) = _forward_block!(x; info)
 _forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
     new_args = Any[]
@@ -3058,6 +3151,10 @@ forward!(x::SamplingExpr{Symbol}; info) = begin
     end
     raw = rhs
     rhs = forward!(rhs; info)::Union{StanExpr,SlicModel}
+    # An input that reads a parameter of this sub-model, as in `m ~ sub(; k = m_z)`, has traced a
+    # statement of it already.
+    embedded = _forward_prepared_submodel(name, info, _is_started)
+    embedded === nothing || return embedded
     rhs isa SlicModel && _note_returnless_call!(info, name, raw, rhs)
     forward!(remake(x, name, rhs); info)
 end
@@ -6082,6 +6179,22 @@ _plate_size_defs!(defs, x::AssignmentExpr) = begin
     nothing
 end
 
+# The first name without a single definition (`nothing` in `table`) that a size goes with.
+_changing_count(x, table, seen=()) = nothing
+_changing_count(x::StanType, table, seen=()) = _changing_count((stan_size(x), get(info(x), :arg_types, ())), table, seen)
+_changing_count(x::StanExpr, table, seen=()) = _changing_count(expr(x), table, seen)
+_changing_count(x::CanonicalExpr, table, seen=()) = _changing_count(x.args, table, seen)
+_changing_count(xs::Union{Tuple,NamedTuple,AbstractVector}, table, seen=()) = begin
+    for x in xs
+        n = _changing_count(x, table, seen)
+        n === nothing || return n
+    end
+end
+_changing_count(x::Symbol, table, seen=()) = begin
+    (x in seen || !haskey(table, x)) && return nothing
+    table[x] === nothing ? x : _changing_count(expr(table[x]), table, (seen..., x))
+end
+
 _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanModel,SubModel}, hide_owner=nothing) =
     _plate_discard_probe_names(info) do; _with_trace_state(info, :inline_pending, Any[]) do
         probe = _plate_probe(info)
@@ -6147,7 +6260,13 @@ _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanM
         traced = isempty(body_stmts) ? nothing :
             forward!(canonical(Expr(:block, body_stmts...)); info=probe)
         defs = OrderedDict{Symbol,Any}()
-        traced === nothing || _plate_size_defs!(defs, traced)
+        if traced !== nothing
+            _plate_size_defs!(defs, traced)
+            # A count that changes, as in `if x < 2; n += 1; end`, has no single definition.
+            for w in _written_entries(traced)
+                haskey(defs, w.name) && center_type(type(root[w.name])) <: types.int && (defs[w.name] = nothing)
+            end
+        end
         merge!(size_table, defs)
         # A nested plate's flattened tables are declared at the root before this
         # loop (`_forward_flat_nested!`): a size may name them as they are.
@@ -6168,7 +6287,10 @@ _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanM
             # scratch, never a cell binding (`_is_trace_scratch_name`); its size
             # may name another such local, which no cell size can.
             _is_trace_scratch_name(k) && continue
-            push!(fresh, k => _resolve_return_size_type(type(root[k]), size_table, "plate cell"))
+            # A local variable of the round can have such a size, but no array that keeps every round.
+            changing = _changing_count(type(root[k]), size_table)
+            push!(fresh, k => changing === nothing ? _resolve_return_size_type(type(root[k]), size_table, "plate cell") :
+                remake(type(root[k]); changing_count=changing))
         end
         (fresh=fresh, ret_type=ret === nothing ? nothing :
             _resolve_return_size_type(type(ret), size_table, "plate cell"))
@@ -6463,13 +6585,14 @@ _split_model(x; info) = begin
             # A statement before a change was traced when the variable had an earlier block than it
             # has now, and the last pass sees the changes after a statement before the statement.
             if !(n in written) && any(r -> first(r) === n, read) && (to === :likelihood ? here === :quantities && :model in blocks : to < here)
-                here === :quantities ? push!(pinned, n) : foreach(t -> raised[t] = (here, false), written)
+                # A call without a value, as in `check(w[1])`, goes where the array it reads is from its first value on.
+                here === :quantities ? push!(pinned, n) : foreach(t -> raised[t] = (here, false), isempty(written) && _is_void_call(final) ? (n,) : written)
             end
             (to === :data || here === :quantities) && continue
             split = n in written ? kind === :whole : _changes_later(n, read, after, again) >= 2
             split || continue
             to === :likelihood && error(
-                "`", _plain_local(n), "` changes after ", _statement_name(final), " has read it. Stan code makes all changes of a variable ",
+                "`", _plain_local(n), "` changes after ", kind === :head ? "the head of a loop" : _statement_name(final), " has read it. Stan code makes all changes of a variable ",
                 "before that, so the statement would read the last value. ", final === s ? "Give the changed value another name." :
                 "Store what it reads in an array of the model first, as in `e[i] = …`.")
             late = Symbol[t for t in written if home(t) === :quantities]
@@ -6483,10 +6606,50 @@ _split_model(x; info) = begin
         end
     end
     _visit_split!(visit, Any[x], _Write[])
+    _check_outdated_sizes(x)
     _check_changed_sizes(x, changed; info)
     _check_cell_sizes(x, changed; info)
     (; raised, pinned)
 end
+# `b = 2.0 * v` takes its size from `v`, and Stan code declares it with the count that gave `v` its
+# size. That is another number if the count has changed since.
+_check_outdated_sizes(x) = begin
+    counts = Set{Symbol}(w.name for w in _written_entries(x))
+    # How often each count has changed so far, and how often it had when a variable was declared.
+    isempty(counts) || _check_outdated_sizes!(Dict{Symbol,Int}(), Dict{Symbol,Dict{Symbol,Int}}(), x, counts)
+    nothing
+end
+_check_outdated_sizes!(times, declared, x, counts) = nothing
+_check_outdated_sizes!(times, declared, x::StanExpr, counts) = _check_outdated_sizes!(times, declared, expr(x), counts)
+_check_outdated_sizes!(times, declared, x::CanonicalExpr, counts) = foreach(a -> _check_outdated_sizes!(times, declared, a, counts), x.args)
+# The second round finds the changes that the first one makes.
+_check_outdated_sizes!(times, declared, x::Union{ForExpr,WhileExpr}, counts) =
+    foreach(_ -> _check_outdated_sizes!(times, declared, x.args[2], counts), 1:2)
+_check_outdated_sizes!(times, declared, x::DeclExpr, counts) = _note_size!(times, declared, x.args[1], counts)
+_check_outdated_sizes!(times, declared, x::Union{AssignmentExpr,UpdatingExpr,SamplingExpr}, counts) = begin
+    target = x.args[1]
+    name, sized = _base_lhs_symbol(target), _size_counts(target, counts)
+    binds = x isa AssignmentExpr && expr(target) isa Union{Symbol,DeclExpr}
+    binds && _note_size!(times, declared, target, counts)
+    if !isempty(sized)
+        own = get(declared, name, times)
+        for v in _size_sources!(Set{Symbol}(), x.args[2], sized, counts), n in sized
+            seen = get(declared, v, nothing)
+            seen === nothing || get(seen, n, 0) == get(own, n, 0) || error(
+                "`", _plain_local(n), "` changes after `", _plain_local(v), "` got its size from it, and `", _plain_local(name), "` gets its size from `",
+                _plain_local(v), "`. Stan code would declare `", _plain_local(name), "` with the changed `", _plain_local(n), "`. Give the changed value another name.")
+        end
+    end
+    binds || name in counts && (times[name] = get(times, name, 0) + 1)
+    nothing
+end
+_note_size!(times, declared, target, counts) = isempty(_size_counts(target, counts)) || (declared[_base_lhs_symbol(target)] = copy(times))
+_size_counts(x, counts) = x isa StanExpr ? intersect!(_read_names(stan_size(type(x))), counts) : Set{Symbol}()
+# The variables that an expression gets its size from.
+_size_sources!(acc, x, sized, counts) = acc
+_size_sources!(acc, x::StanExpr, sized, counts) = isdisjoint(_size_counts(x, counts), sized) ? acc :
+    expr(x) isa Symbol ? push!(acc, expr(x)) : _size_sources!(acc, expr(x), sized, counts)
+_size_sources!(acc, x::CanonicalExpr, sized, counts) = (foreach(a -> _size_sources!(acc, a, sized, counts), x.args); acc)
 # Stan code declares the array that a plate or a scan fills once, before the loop.
 _check_cell_sizes(x, changed; info) = _visit_nodes!(x) do s
     s isa ForExpr || return
@@ -6559,7 +6722,7 @@ _check_changed_sizes(x::Union{AssignmentExpr,DeclExpr,SamplingExpr}, changed; in
     for (n, _) in _read_entries(stan_size(target))
         n in changed && qual(info[n]) !== :data && error(
             "`", _plain_local(n), "` is in the size of `", _plain_local(_base_lhs_symbol(target)), "`, but Stan code computes `", _plain_local(n),
-            "` together with parameters, since it changes after another value has read it. Stan takes only data in a size. Give the changed value another name.")
+            "` together with parameters. Stan takes only data in a size. If no parameter decides `", _plain_local(n), "`, give the value that it changes to another name.")
     end
 end
 _loop_variables!(acc, x) = acc
@@ -6618,7 +6781,7 @@ _written_entries!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
     target = x.args[1]
     fresh = x isa AssignmentExpr && (target isa Symbol || target isa StanExpr && expr(target) isa Union{Symbol,DeclExpr})
     k = _base_lhs_symbol(target)
-    fresh || !(k isa Symbol) && return acc
+    (fresh || !(k isa Symbol)) && return acc
     index = _entry_index(target)
     push!(acc, _Write(k, index, x isa UpdatingExpr || (k, index) in _read_entries(x.args[2]), (), ()))
     acc
@@ -7250,6 +7413,10 @@ _forward_loop_core!(;
         end
         body_stmts = Any[_subst_syms(s, inline_map) for s in kept]
         ret_expr = _subst_syms(ret_expr, inline_map)
+    end
+    for (_, T) in fresh
+        n = get(T.info, :changing_count, nothing)
+        n === nothing || _throw_return_size_local(n, "plate cell", :reassigned)
     end
 
     # `cell_types`/`fresh` are keyed by the GLOBAL (root-namespace) name of each
@@ -9462,6 +9629,10 @@ _is_broadcast_call(x::GetPropertyExpr) = x.args[2] isa TupleExpr
 _broadcast_call_iterated(a) = a isa StanExpr && stan_ndim(type(a)) >= 1
 _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     f, call_args = x.args[1], x.args[2].args
+    if f === _held_or_own
+        held, own, args... = call_args
+        return forward!(CanonicalExpr(:., _decided_callee(held, own; info), CanonicalExpr(:tuple, args...)); info)
+    end
     # Forward each arg once (splat-expanding, exactly like `:call` arg
     # handling) and reuse the forwarded values below — re-tracing the raw
     # args in the rebuilt call would double-trace side-effecting args.
@@ -9471,6 +9642,9 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     any(_broadcast_call_iterated, fwd) ||
         return forward!(CanonicalExpr(f, fwd...); info)
     _reject_broadcast_call_density(f)
+    # One's own function is called with the entries, and Stan's where it doesn't take one.
+    own = _called_own(f)
+    own === nothing || _takes_entries(own, fwd; info) || (own = nothing; f = f.name)
     # Arguments of different native container kinds expand to their common
     # matrix shape first, as Julia broadcasts them (`fmax.(M, v)`).
     shape = _container_broadcast_shape(fwd)
@@ -9482,13 +9656,20 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # container's shape. In Julia the undotted `exp(M)` is the matrix
     # exponential, so the dotted spelling is the only one both backends read as
     # elementwise (snag `dotted-call-over-fc81a4d9`).
-    _broadcast_call_is_native(f, fwd; info) &&
+    own === nothing && _broadcast_call_is_native(f, fwd; info) &&
         return forward!(CanonicalExpr(f, fwd...); info)
     # Any other `f` (a user `@deffun`, a closure, a builtin without a container
     # overload): the generalised `jbroadcasted` element loop — the same
     # construct scalar-array operator lowering uses — applies `f` per element
     # and infers the output container from its return type.
     _lower_broadcast_call(Val(kind), f, fwd; info)
+end
+_takes_entries(f, fwd; info) = begin
+    # A matrix goes through the loop as a vector of its entries (`_lower_broadcast_call`).
+    entries(a) = _broadcast_call_iterated(a) && _broadcast_call_kind(type(a)) === :matrix ? forward!(CanonicalExpr(builtin.to_vector, a); info) : a
+    call = CanonicalExpr(builtin.jbroadcasted, forward!(f; info), map(entries, fwd)...)
+    passed = _passed_callees(call)
+    _defines(call.args[1], passed.args(call), passed.inline; info)
 end
 # The container a dotted call broadcasts over: `:flat` (a `vector` or a 1-D
 # scalar array, which the element loop indexes alike), `:row_vector`, or
