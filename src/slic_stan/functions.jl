@@ -2322,7 +2322,10 @@ _julia_jb_elem(x, i) = x
 function jcall(::Val{:jbroadcasted}, ::_JuliaScope, f, args...)
     k = findfirst(a -> a isa AbstractArray, args)
     k === nothing && return f(args...)
-    [f(map(a -> _julia_jb_elem(a, i), args)...) for i in _julia_jb_rounds(args[k])]
+    rounds = _julia_jb_rounds(args[k])
+    all(a -> !(a isa AbstractArray) || length(_julia_jb_rounds(a)) == length(rounds), args) ||
+        throw(DimensionMismatch("dotted call: the containers have different lengths"))
+    [f(map(a -> _julia_jb_elem(a, i), args)...) for i in rounds]
 end
 jcall(::Val{:reject}, ::_JuliaScope, args...) = throw(ArgumentError(join(string.(args))))
 

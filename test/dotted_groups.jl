@@ -32,6 +32,30 @@ closures did the same, and most other functions were refused (snag
             sum(sum.(r)) + sum(((g, x) -> sum(g) * x).(rv, sum.(r)))
         end
         @juliacompat dg_size(v::vector[n], k::int)::int = n + k
+        dg_add(x::real, y::real)::real = x + 10.0 * y
+        dg_int(x::int, y::int)::int = x + 10 * y
+        dg_first(v::vector[n])::real = v[1]
+        dg_both(s::real) = (s, 2.0 * s)
+        dg_tuple_inside(v::vector[n], s::real)::real = begin
+            t = dg_shifted_sum.((v, 2.0 * v), s)
+            t[1] + 100.0 * t[2]
+        end
+        dg_shifted_sum(v::vector[n], s::real)::real = sum(v) + s
+        # One compiled model for all of these, since each stops at run time or doesn't.
+        dg_lengths(pick::int, v::vector[n], w::vector[m], js::int[n], ks::int[m], M::matrix[r, c], L::matrix[r, c], N::matrix[k, l])::real = begin
+            if pick == 1; return sum(dg_add.(v, 2.0 * v)); end
+            if pick == 2; return sum(dg_add.(v, w)); end
+            if pick == 3; return sum(dg_add.(w, v)); end
+            if pick == 4; return sum(dg_int.(js, ks)); end
+            if pick == 5; return sum(js .* ks); end
+            if pick == 6; return sum(dg_add.(to_row_vector(v), to_row_vector(w))); end
+            if pick == 7; return sum(dg_add.(M, L)); end
+            if pick == 8; return sum(dg_add.(M, N)); end
+            if pick == 9; return sum(dg_add.(M, v)); end
+            if pick == 10; return sum(dg_add.(M, w)); end
+            if pick == 11; return sum(normal_lpdfs(v, w, 1.0)); end
+            0.0
+        end
     end
     @deffun @inline dg_inline(g) = sum(g) + 1.0
     @deffun @inline dg_twice(g) = 2.0 * g
@@ -45,9 +69,12 @@ closures did the same, and most other functions were refused (snag
     model(body, data=data) = StanBlocks.stan.SlicModel(body, Dict{Symbol,Any}(pairs(data)), @__MODULE__)
     normlp(y, mu) = sum(@. -0.5 * (y - mu)^2 - 0.5 * log(2pi))
     lp(m, θ) = BridgeStan.log_density(instantiate(m).model, θ; propto=false)
-    # The values of the spellings at `a`, read from one compiled model.
-    values_at(a, spellings) = begin
-        outs = [:($(Symbol(:o, i)) = to_vector($s) * one_) for (i, s) in enumerate(spellings)]
+    # The values of the spellings at `a`, read from one compiled model. With `entries`, each is a
+    # tuple of two.
+    values_at(a, spellings; entries=false) = begin
+        value(i, s) = entries ? [:($(Symbol(:t, i)) = $s), :($(Symbol(:o, i)) = [$(Symbol(:t, i))[1], $(Symbol(:t, i))[2]] * one_)] :
+            [:($(Symbol(:o, i)) = to_vector($s) * one_)]
+        outs = reduce(vcat, [value(i, s) for (i, s) in enumerate(spellings)])
         p = instantiate(model(:(begin a ~ std_normal(); one_ = a / $a; $(outs...); y ~ normal(a, 1.0) end))).model
         names = BridgeStan.param_names(p; include_tp=true, include_gq=true)
         vals = BridgeStan.param_constrain(p, [a]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p, 1))
@@ -157,4 +184,64 @@ end
     @test_throws "has no definition" stan_code(weighted(:(dot_product.(un, v))))
     # Stan sizes a model's variables by data, and only a function knows these lengths.
     @test_throws "Make the dotted call in a `@deffun` function" stan_code(weighted(:(sum.(dg_shift.(dg_shifted(un, a), a)))))
+end
+
+@testitem "slic: a dotted call needs vectors of the same length" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
+    using .DottedGroups: model, normlp, lp
+    # The loop took the length of the first one, and left the other entries of a longer one out.
+    v, w, js, ks = [1.0, 2.0], [10.0, 20.0, 30.0], [1, 2], [1, 2, 3]
+    # `M` and `N` have six entries each.
+    M, L, N = [1.0 2.0 3.0; 4.0 5.0 6.0], [2.0 2.0 3.0; 4.0 5.0 7.0], [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    add(x, y) = x + 10 * y
+    body = :(begin a ~ std_normal(); y ~ normal(a + dg_lengths(pick, v, w, js, ks, M, L, N), 1.0) end)
+    at(pick) = lp(model(body, (; pick, v, w, js, ks, M, L, N, y=[0.1, 0.2])), [0.7])
+    shifted(s) = normlp(0.7, 0.0) + normlp([0.1, 0.2], 0.7 + s)
+    @test at(1) ≈ shifted(sum(add.(v, 2 .* v)))
+    @test at(7) ≈ shifted(sum(add.(M, L)))
+    @test at(9) ≈ shifted(sum(add.(M, v)))
+    for (pick, julia) in (2 => () -> add.(v, w), 3 => () -> add.(w, v), 4 => () -> add.(js, ks), 5 => () -> js .* ks,
+            6 => () -> add.(v', w'), 8 => () -> add.(M, N), 10 => () -> add.(M, w))
+        @testset "$pick" begin
+            @test_throws DimensionMismatch julia()
+            @test_throws "the containers have different lengths" at(pick)
+        end
+    end
+    @test_throws "the containers have different lengths" at(11)
+    # The Julia method of the loop does the same.
+    @test StanBlocks.jcall(Val(:jbroadcasted), StanBlocks, add, v, v) == add.(v, v)
+    @test_throws DimensionMismatch StanBlocks.jcall(Val(:jbroadcasted), StanBlocks, add, v, w)
+end
+
+@testitem "slic: a dotted call goes through the entries of a tuple" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
+    using .DottedGroups: data, model, values_at
+    a = 0.7
+    (; v, w3, un) = data
+    # The dot was dropped: `f` got the whole tuple.
+    cases = [
+        :((t -> t[1]).((v, w3))) => (t -> t[1]).((v, w3)), :(sum.((v, w3))) => sum.((v, w3)),
+        :(dg_first.((w3, v))) => first.((w3, v)), :(exp.((a, 2.0))) => exp.((a, 2.0)),
+        :((g -> sum(g) * a).((v, w3))) => (g -> sum(g) * a).((v, w3)),
+        # a number goes to every call, and so does the entry of a tuple with one
+        :(dg_shifted_sum.((v, w3), a)) => (sum(v) + a, sum(w3) + a), :(dg_int.((1, 2), 3)) => (31, 32),
+        :(dg_add.((a, 2.0), (3.0, 4.0))) => (a + 30, 42.0), :(dg_add.((a, 2.0), (3.0,))) => (a + 30, 32.0),
+        # over what a function returns, a tuple of tuples, and a ragged value
+        :(exp.(dg_both(a))) => exp.((a, 2a)), :((t -> t[2]).(((1.0, a), (3.0, 4.0)))) => (a, 4.0),
+        :(sum.((un[1], un[2]))) => (sum(un[1]), sum(un[2])),
+    ]
+    for ((spelling, want), got) in zip(cases, values_at(a, first.(cases); entries=true))
+        @testset "$(Base.remove_linenums!(deepcopy(spelling)))" begin
+            @test got ≈ collect(Float64, want) atol = 1e-6
+        end
+    end
+    @test only(values_at(a, [:(dg_tuple_inside(v, a) * v)])) ≈ (sum(v) + a + 100 * (2 * sum(v) + a)) .* v
+
+    traced(x) = stan_code(model(:(begin a ~ std_normal(); y ~ normal(a, 1.0); z = $x; end)))
+    # Julia throws a DimensionMismatch here, and makes a vector of the calls here.
+    @test_throws "tuples of different lengths (2 and 3)" traced(:(dg_add.((1.0, 2.0), (1.0, 2.0, 3.0))))
+    for f in (:dg_add, :((x, t) -> x * t))
+        @test_throws "Write the calls out" traced(:($f.(v, (3.0, 4.0))))
+        @test_throws "mixes a `matrix" traced(:($f.(M, to_array_1d(v))))
+    end
+    # What the message says gives every call the whole tuple.
+    @test only(values_at(a, [:((x -> x * (3.0, 4.0)[2]).(v))])) ≈ 4 .* v
 end

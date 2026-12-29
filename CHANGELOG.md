@@ -4,6 +4,19 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.157
+
+- **A dotted call of one's own function over vectors of different lengths stops the model.** The
+  generated loop took the length of the first one. With 2 and 3 entries, `f.(v, w)` left the third
+  out without a message, where Julia throws a `DimensionMismatch`. The same went for arrays, as in
+  `js .* ks`, for rows, for matrices of different shapes with as many entries, and for the log
+  density of each observation, as in `normal_lpdfs(y, mu, sigma)`.
+- **A dotted call goes through the entries of a tuple, as in Julia.** `f.((a, b), s)` is
+  `(f(a, s), f(b, s))`. The dot was dropped before, so `f` got the whole tuple. **Check models that
+  give a tuple to a function called with a dot: their result changes.** A tuple beside a vector, as
+  in `f.(x, t)`, is refused now. To give every call the whole tuple, call `f` in a closure:
+  `(x_i -> f(x_i, t)).(x)`.
+
 ## v0.2.156
 
 - **`(; r, s) = t` takes the fields of `t` by name in Stan code too.** The emitted code went by

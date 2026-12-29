@@ -10051,6 +10051,7 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # handling) and reuse the forwarded values below — re-tracing the raw
     # args in the rebuilt call would double-trace side-effecting args.
     f, fwd = _forward_called(() -> collect(Any, _forward_in_order(x.args[2]; info)), _dotted_callee(f; info); info)
+    any(_is_plain_tuple, fwd) && return _forward_tuple_broadcast!(f, fwd; info)
     # All-scalar broadcast is exactly the undotted call — re-trace as one, so
     # inline UDFs, module shadowing, and every other call-lane rule applies.
     any(_broadcast_call_iterated, fwd) ||
@@ -10115,13 +10116,15 @@ _forward_group_broadcast!(f, fwd; info) = begin
         "from a parameter or a draw, so Stan can't size the result in a model. Make the dotted call in a ",
         "`@deffun` function that returns what the model needs of it.")
     _get_inline_pending(info) === nothing || (fwd = Any[_is_computed_argument(a) ? _hold_source(a; info) : a for a in fwd])
-    n = foldl(Any[_broadcast_count(a) for a in fwd if _broadcast_call_iterated(a)]) do n, m
-        _template_key(n) == _template_key(m) ? n : _trace_stan_call(builtin.dotted_call_count, n, m; info)
-    end
+    n = _common_count(Any[_broadcast_count(a) for a in fwd if _broadcast_call_iterated(a)]; info)
     i = _fresh_value_index(info)
     call = CanonicalExpr(f, (_broadcast_call_iterated(a) ? CanonicalExpr(getindex, a, i) : a for a in fwd)...)
     forward!(CanonicalExpr(:comprehension, CanonicalExpr(:generator, call,
         CanonicalExpr(:(=), i, CanonicalExpr(Colon(), 1, n)))); info)
+end
+# The one count that all of them are, which Stan checks where their types don't tell.
+_common_count(counts; info) = foldl(counts) do n, m
+    _template_key(n) == _template_key(m) ? n : _trace_stan_call(builtin.dotted_call_count, n, m; info)
 end
 _is_ragged_result(a) = false
 _is_ragged_result(a::StanExpr) = center_type(a) <: _RaggedContainer && expr(a) isa CanonicalExpr && !_is_construction(a)
@@ -10141,6 +10144,39 @@ end
 _is_computed_argument(a) = false
 _is_computed_argument(a::StanExpr) = expr(a) isa CanonicalExpr && !always_inline(a) &&
     head(expr(a)) !== getindex && !is_simple_size(a) && !(center_type(a) <: _PairedContainer)
+# --- Dotted calls over a tuple ---
+# Julia goes through the entries of a tuple too: `f.((a, b), s)` is `(f(a, s), f(b, s))`. A tuple
+# has no dimensions in Stan and counted as a scalar, so the dot was dropped and `f` got all of it.
+# How many entries there are is known here, so the calls are written out.
+_is_plain_tuple(a) = false
+_is_plain_tuple(a::StanExpr) = _is_plain_tuple(type(a))
+_is_plain_tuple(t::StanType) = center_type(t) <: types.tup && !(center_type(t) <: types.ntup) && stan_ndim(t) == 0
+_forward_tuple_broadcast!(f, fwd; info) = begin
+    beside = findfirst(a -> _broadcast_call_iterated(a) && !_is_plain_tuple(a), fwd)
+    beside === nothing || error(
+        "SLIC: the dotted call `", _dotted_label(f), "` goes through the entries of a tuple, as in Julia, and has a `",
+        sigtype(type(fwd[beside])), "` beside it. Write the calls out, as in `[f(t[1], x[1]), f(t[2], x[2])]`. ",
+        "To give every call the whole tuple, call `f` in a closure: `(x_i -> f(x_i, t)).(x)`.")
+    counts = [length(type(a).info.arg_types) for a in fwd if _is_plain_tuple(a)]
+    n = maximum(counts)
+    # Julia repeats the entry of a tuple that has only one.
+    all(in((1, n)), counts) || error(
+        "SLIC: the dotted call `", _dotted_label(f), "` has tuples of different lengths (", join(counts, ", ", " and "),
+        "). `f.(a, b)` calls `f` once with each pair of entries, so they must have the same number of them.")
+    f = _tuple_callee(f; info)
+    hold(a) = _is_computed_argument(a) ? _hold_source(a; info) : a
+    entries = map(fwd) do a
+        _is_plain_tuple(a) || return (a = hold(a); _ -> a)
+        length(type(a).info.arg_types) == n || (only_entry = hold(_tuple_entry(a, 1; info)); return _ -> only_entry)
+        a = expr(a) isa TupleExpr ? a : hold(a)
+        k -> _tuple_entry(a, k; info)
+    end
+    forward!(CanonicalExpr(:tuple, (CanonicalExpr(f, (entry(k) for entry in entries)...) for k in 1:n)...); info)
+end
+_tuple_entry(a, k; info) = expr(a) isa TupleExpr ? expr(a).args[k] : forward!(CanonicalExpr(getindex, a, k); info)
+# A closure that is written in the call is one closure for all the calls.
+_tuple_callee(f; info) = f
+_tuple_callee(f::CanonicalExprV{:->}; info) = forward!(f; info)
 # Julia computes the function of a dotted call, as in `mk(s).(x)`, once and before the arguments.
 _dotted_callee(f; info) = f
 _dotted_callee(f::Symbol; info) = f in keys(info) && _holds_given(info[f]) ? _forward_head(f, info) : f
@@ -10166,12 +10202,14 @@ _broadcast_call_kind(t::StanType) = begin
     l_ndim(t) == 0 && ct <: types.row_vector && return :row_vector
     stan_ndim(t) == 1 ? :flat : nothing
 end
+_dotted_label(f) = string(short_expr(f), ".(...)")
+_dotted_label(::CanonicalExprV{:->}) = "(... -> ...).(...)"
 _broadcast_call_container(f, fwd) = begin
     iterated = filter(_broadcast_call_iterated, fwd)
     for a in iterated
         t = type(a)
         isnothing(_broadcast_call_kind(t)) && error(
-            "SLIC: dotted call `", short_expr(f), ".(...)` over `", sigtype(t),
+            "SLIC: dotted call `", _dotted_label(f), "` over `", sigtype(t),
             "` is not supported — elementwise lowering handles `vector`, `row_vector`, ",
             "`matrix` and 1-D scalar-array arguments; each element of `", sigtype(t),
             "` is itself a container. Index down to one of those first.",
@@ -10181,7 +10219,7 @@ _broadcast_call_container(f, fwd) = begin
     for a in iterated
         _broadcast_call_kind(type(a)) === kind && continue
         error(
-            "SLIC: dotted call `", short_expr(f), ".(...)` mixes a `",
+            "SLIC: dotted call `", _dotted_label(f), "` mixes a `",
             sigtype(type(first(iterated))), "` and a `", sigtype(type(a)), "` argument — ",
             "Julia broadcasting would expand them to a common shape, which SLIC lowers ",
             "for `vector`, `row_vector` and `matrix` arguments but not for a scalar ",
@@ -10221,14 +10259,18 @@ end
 # `to_matrix` for a real element, `reshape` (an `array[m, n] int`) for an int
 # one, as Julia's `f.(M)` keeps the element type. Linear in the element count.
 _lower_broadcast_call(::Val{:matrix}, f, fwd; info) = begin
-    m, n = stan_size(type(fwd[findfirst(_broadcast_call_iterated, fwd)]))
+    sizes = [stan_size(type(a)) for a in fwd if _broadcast_call_iterated(a)]
+    m, n = first(sizes)
     flat = Any[
         _broadcast_call_iterated(a) ? forward!(CanonicalExpr(builtin.to_vector, a); info) : a
         for a in fwd
     ]
     rv = forward!(CanonicalExpr(builtin.jbroadcasted, f, flat...); info)
     fold = center_type(type(rv)) <: types.int ? builtin.reshape : builtin.to_matrix
-    _trace_stan_call(fold, rv, m, n; info)
+    # The loop compares the numbers of entries, and a 2×3 matrix has as many as a 3×2 one.
+    folded = _trace_stan_call(fold, rv, m, n; info)
+    rows, cols = (_common_count(Any[s[d] for s in sizes]; info) for d in 1:2)
+    rows === m && cols === n ? folded : StanExpr(expr(_trace_stan_call(fold, rv, rows, cols; info)), type(folded))
 end
 # Stan requires a user-defined function whose name ends `_lpdf`/`_lpmf` (and the
 # `_lupdf`/`_lupmf`/`_lcdf`/`_lccdf`/`_cdf`/`_ccdf` siblings) to return `real` —

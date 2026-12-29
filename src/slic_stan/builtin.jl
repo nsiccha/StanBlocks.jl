@@ -6261,8 +6261,7 @@ _fundef_by_head(::typeof(jbroadcasted), x::CanonicalExpr{typeof(jbroadcasted)}, 
     counts = [string(expr(_broadcast_count(args[argnames[j]]))) for j in 1:k if _jb_iterated(inf.dargs[j])]
     n_decl = string("int n = ", first(counts), ";")
     # Julia refuses containers of different lengths, where the loop would stop at the first one's.
-    checks = !any(_holds_groups, inf.dargs) ? String[] : [
-        string("if (", count, " != n) reject(\"", _DOTTED_LENGTHS, "\");") for count in counts[2:end]]
+    checks = [string("if (", count, " != n) reject(\"", _DOTTED_LENGTHS, "\");") for count in counts[2:end]]
     StanFunction3(
         "", StanType(inf.container, (n_expr,)), _jb_parent(inf.f), args,
         [n_decl, checks..., forward!(canonical(ensure_xreturn(body_ast)); info)],
