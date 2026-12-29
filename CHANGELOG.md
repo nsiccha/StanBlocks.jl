@@ -4,6 +4,34 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.161
+
+- **A submodel reads what it was given, also after it has written into an array.** With
+  `r ~ sub(; v=w[1], w=w)`, a submodel that calls `set!(w, x)` first and then reads `v` got the new
+  `w[1]` in Stan code, without a message. Julia passes the old one. The same went for a closure that
+  holds such a value, as `f=mk(w[1])`, for one that the model calls after the submodel, and for one
+  written in the submodel, as `h = z -> z + v`. **Check models with a submodel that writes into an
+  array it was given: their result can change.** The array itself is still the caller's, also inside
+  `RaggedVector(w, ends)`, `reshape(w, 1, 2)` or a type of your own.
+- **A submodel that writes into an array can give back a closure.** The Stan code read a variable
+  that it didn't declare. A closure made with `mk(w[1])` after the write keeps the new value,
+  even if the caller writes into `w` again.
+- **A check in a `@plate` cell runs when the cell reaches it.** With an `@inline` function like
+  `f(k, x) = begin if k > 1; t = 3.0 * x; check(t); end; 2.0 * x end`, where `check` returns nothing
+  and calls `reject`, a cell with `a[i] = f(k, e[i])` left the whole `if` out of the Stan code,
+  without a message, since nothing else reads `t`. If only generated quantities read the result, the
+  check ran there, where it doesn't stop the density. **Check models with such a check: they can
+  reject points now that they accepted before.**
+- **A check also stops the density if only its condition depends on a parameter,** as in
+  `if x > 5.0; stop(); end`, or if `reject` or `@stan_assert` stands there itself. It ran only in
+  generated quantities where nothing else in the branch or loop was read. `print` counts the same way.
+- **Such a check can stand in an `if`, a `while` or a loop of an `@inline` function.** Stan refused
+  `if k > 1; check(x); end` for a parameter `x`, and StanBlocks refused a loop that only calls
+  `check` in a `@plate` cell. A check inside an inlined `elseif` condition now runs when that
+  condition is reached.
+- **An inlined check or print in a part of `&&`, `||` or `? :` that Julia can skip now gives an
+  error.** Stan could run it even when Julia skipped it. Use an `if` statement instead.
+
 ## v0.2.160
 
 - **Two methods that differ only in a constrained type both reach Stan code.** Stan's signatures have

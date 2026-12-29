@@ -155,7 +155,8 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
     # A variable that the function assigns only after the closure (`_with_later_values`).
     later = Symbol[n for n in _outer_names(body, bound) if n isa Symbol && !(n in keys(info))]
     captures = _closure_scope_captures(body, bound; info)
-    variables = Set{Symbol}(keys(captures))
+    # What a submodel was given is a value, not a variable of it.
+    variables = Set{Symbol}(n for n in keys(captures) if !_is_input(n; info))
     body = _capture_spliced!(captures, body, bound)
 
     id = _next_closure_id(info)
@@ -191,7 +192,8 @@ end
 _reads_changed(f::StanExpr2{<:types.closure}, changes) = _given_changed(f, changes)
 # In Julia, `w'`, `c ? w : v` and `to_vector(w)` of a vector stand for the array `w` itself, so a
 # closure that was given one of them sees what is written into `w` afterwards, and `(w, 1.0)` holds
-# `w`. Each such part counts for itself, and anything else is a value (`_is_whole`).
+# `w`, as `RaggedVector(w, ends)`, `reshape(w, 1, 2)` and a user's type do. Each such part counts for
+# itself, and anything else is a value (`_is_whole`).
 _given_parts(v) = ()
 _given_parts(v::StanExpr) = _given_parts(v, expr(v))
 _given_parts(v, x) = v isa StanExpr2{<:types.closure} ? map(last, _given_captures(v)) : ()
@@ -200,9 +202,23 @@ _is_whole(v) = true
 _is_whole(v::StanExpr) = _is_whole(v, expr(v))
 _is_whole(v, x) = !(v isa StanExpr2{<:types.closure})
 _is_whole(v, x::Union{TupleExpr,NamedTupleExpr,KwExpr}) = false
+# A field of a construction passes only the selected part. Even in `c ? (w, w[1])[1] : w`,
+# the read of the second field must not turn the first one into a copy of the array.
+const _FieldRead = CanonicalExpr{<:Union{typeof(getfield),typeof(getindex)}}
+_selected_part(v) = v
+_selected_part(v::StanExpr{<:_FieldRead}) = begin
+    x = expr(v)
+    _is_field(x) || return v
+    source = _selected_part(x.args[1])
+    expr(source) isa Union{TupleExpr,NamedTupleExpr} || _is_construction(source, types.usertype) || return v
+    _selected_part(_part(expr(source).args[expr(x.args[2])]))
+end
+_is_whole(v, x::_FieldRead) = _selected_part(v) === v
+_given_parts(v, x::_FieldRead) = _is_whole(v, x) ? () : (_selected_part(v),)
+_map_parts(g, v, x::_FieldRead; info) = g(_selected_part(v))
 _is_whole(v, x::TernaryExpr) = _is_number(v) || all(_is_value, x.args[2:3]) && _same_sizes(map(type, x.args[2:3])...)
 _same_sizes(a, b) = map(_template_key, stan_size(a)) == map(_template_key, stan_size(b))
-_is_whole(v, x::CanonicalExpr) = !(head(x) in (adjoint, transpose)) &&
+_is_whole(v, x::CanonicalExpr) = !(head(x) in (adjoint, transpose, builtin.reshape)) && !(head(x) isa StanExpr2{<:types.tokenof}) &&
     !(head(x) in (builtin.to_vector, builtin.to_row_vector) && !_is_scalar_array(type(x.args[1])))
 _is_value(v) = _is_whole(v) && _array_entry(v) === nothing && !_is_refused(v)
 # Whether `test` holds for a part, and `v` with `g(part)` for each.
@@ -316,13 +332,13 @@ end
 _is_copied(a, changes) = _is_whole(a) ? _reads_changed(a, changes) && !(expr(a) isa Symbol) &&
         (entry = _array_entry(a); entry === nothing || _replaces(a, entry, changes)) :
     any(b -> _is_copied(b, changes), a isa StanExpr{<:TernaryExpr} ? expr(a).args[2:3] : _given_parts(a))
-# What a closure was given and Stan code can't hold. A call of the closure stops with the reason.
+# What a closure or submodel was given and Stan code can't hold. Report it only on a read.
 struct _Refused
     why::String
 end
 _refused(v, why) = StanExpr(_Refused(why), type(v))
 _check_refused(v) = v
-_check_refused(f::StanExpr2{<:types.closure}) = (_any_given(_check_part, f); f)
+_check_refused(v::StanExpr) = (_any_given(_check_part, v); v)
 _is_refused(v) = v isa StanExpr && expr(v) isa _Refused
 _check_part(v) = _is_refused(v) && error(expr(v).why)
 _forward_called(trace, f::StanExpr2{<:types.closure}; info) = begin

@@ -185,7 +185,7 @@ _forward_prepared_submodel(name, info, wanted=_ -> true) = begin
     # Ordinary calls keep their established eager-input path. Only a body
     # already opened by a forward reference owns deferred inputs to finish.
     child = get(scope.children, i, false)
-    child isa _ParameterScope && wanted(child) ? _forward_scope_body(child) : nothing
+    child isa _ParameterScope && wanted(child) ? _holding_before(() -> _forward_scope_body(child); info) : nothing
 end
 _is_started(child) = false
 _is_started(scope::_ParameterScope) = any(!iszero, scope.states) || any(_is_started, values(scope.children))
