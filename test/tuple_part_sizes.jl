@@ -113,7 +113,8 @@ ragged-value-in-23d58c57).
         block = r.u.X[2]
         column = r.u.c[2]
         head = r.p.mem[1:r.n]
-        y ~ normal(sum(cell) + a * fixed[2] + 3 * picked[2][3] + a * block[3, 1] + column[2] + head[2] + length(r.p), 1.0)
+        share = softmax.(r.p)
+        y ~ normal(sum(cell) + a * fixed[2] + 3 * picked[2][3] + a * block[3, 1] + column[2] + head[2] + length(r.p) + share[2][1], 1.0)
     end
     plain = @slic data begin
         a ~ std_normal()
@@ -127,7 +128,8 @@ ragged-value-in-23d58c57).
         block = X[2]
         column = c[2]
         head = p.mem[1:n]
-        y ~ normal(sum(cell) + a * fixed[2] + 3 * picked[2][3] + a * block[3, 1] + column[2] + head[2] + length(p), 1.0)
+        share = softmax.(p)
+        y ~ normal(sum(cell) + a * fixed[2] + 3 * picked[2][3] + a * block[3, 1] + column[2] + head[2] + length(p) + share[2][1], 1.0)
     end
     # The tuples `r` and `r2` keep the first `n`, also in a loop that changes `n`, and in each branch
     # `r` is another tuple.
@@ -188,7 +190,7 @@ ragged-value-in-23d58c57).
         lp, gp = BridgeStan.log_density_gradient(mp, [a]; propto=false)
         @test lt ≈ lp
         @test gt ≈ gp
-        mu = 11a + 6a + 3 * 4a + 9a + 5a + 3a + 3
+        mu = 11a + 6a + 3 * 4a + 9a + 5a + 3a + 3 + exp(2a) / (exp(2a) + exp(5a) + exp(4a))
         @test lt ≈ std_lpdf(a) + std_lpdf(data.y - mu)
         at, ap = generated(mt, a), generated(mp, a)
         for k in ("cell.1", "cell.2", "cell.3", "column.1", "column.2", "head.1", "head.2", "y_likelihood")

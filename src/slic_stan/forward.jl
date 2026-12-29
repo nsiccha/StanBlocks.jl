@@ -10115,6 +10115,8 @@ _forward_group_broadcast!(f, fwd; info) = begin
     center_type(result) === types.anything && error(
         "SLIC: a dotted call goes through the ", _groups_label(fwd), ", and `", short_expr(CanonicalExpr(f, (_broadcast_call_iterated(a) ? _jb_elem(a, _trace_context(info)) : a for a in fwd)...)),
         "` has no definition.")
+    # The group lengths of a value in a tuple are the data that the tuple was made from.
+    fwd = Any[a isa StanExpr2{<:_PairedContainer} ? _open_container(a; info) : a for a in fwd]
     # Stan needs data for the size of what the calls return, and the lengths of such a value aren't.
     _is_model_decl_scope(info) && any(a -> _is_ragged_result(a) && qual(a) !== :data, fwd) && error(
         "SLIC: a dotted call returns a vector for each of the ", _groups_label(fwd), ", which a function computes ",
