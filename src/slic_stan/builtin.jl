@@ -3694,13 +3694,102 @@ end
 # ragged values (`getfield(t, k)`, from a sub-model's `return (; a = rv_a, rv)` kept
 # per cell), is bound like a Symbol, so `t.a.mem` reads `t.1.1`, not the tuple
 # (snag `return-two-per-r-eae6be9c`).
-_is_construction(c::StanExpr) = begin
+_is_construction(c::StanExpr, T=_PairedContainer) = begin
     e = expr(c)
     e isa CanonicalExpr || return false
     h = head(e)
-    h isa StanExpr && expr(h) isa Type && expr(h) <: _PairedContainer
+    h isa StanExpr && expr(h) isa Type && expr(h) <: T
 end
 _trace_container_read(x; info) = fold_shape_query(_trace_stan_expr(x, info))
+
+# --- A tuple's parts that are data --------------------------------------------
+# Stan keeps a tuple in one variable, and all of it depends on a parameter as soon as one part does.
+# A declared size can't read any part of it then: `s = r.p[2]` with `r = (; q, p = a .* t)` was
+# declared with the ends `r.2.2`, which stanc rejects, although they are the data `t.2` (snag
+# ragged-value-in-23d58c57). So where a model reads an integer part that is data, or a container
+# with such tables, it reads what the tuple was made from. In a `@deffun` body a size can read
+# anything, so nothing changes there.
+#
+# What the new variable `target` was made from, if that is a tuple.
+_note_tuple!(target, value; info) = nothing
+_note_tuple!(target::StanExpr{Symbol}, value; info) = begin
+    notes = _is_model_decl_scope(info) ? _trace_field(info, :tuple_values) : nothing
+    notes === nothing && return
+    # Another branch of an inlined body can have had a variable of this name.
+    delete!(notes, expr(target))
+    center_type(value) <: types.tup && !_in_compiler_loop(info) || return
+    source = _tuple_source(value; info)
+    source === nothing && return
+    versions = something(source.versions, Dict{Symbol,Int}(n => _version(n; info) for n in _read_names(source.value)))
+    notes[expr(target)] = (; source.value, versions, own=_version(expr(target); info), hoisted=IdDict{Any,Any}())
+    nothing
+end
+# The traced value of a tuple, or of a part of one, where it can be told and still is the same. With
+# it the `versions` of what it reads, or `nothing` for a value that is traced just now.
+_tuple_source(x; info) = nothing
+_tuple_source(x::StanExpr; info) = _tuple_source(x, expr(x); info)
+_tuple_source(x, e; info) = nothing
+_tuple_source(x, ::Union{TupleExpr,NamedTupleExpr}; info) = (; value=x, versions=nothing)
+_tuple_source(x, e::Symbol; info) = begin
+    note = _tuple_note(e; info)
+    note === nothing || !_same_versions((e,), Dict(e => note.own); info) ? nothing : (; note.value, note.versions)
+end
+_tuple_source(x, e::CanonicalExpr; info) = begin
+    _is_field(e) || return _is_construction(x, types.usertype) ? (; value=x, versions=nothing) : nothing
+    around = _tuple_source(e.args[1]; info)
+    around === nothing && return nothing
+    part = _tuple_part(around.value, expr(around.value), e.args[2]; info)
+    part isa StanExpr && _same_versions(_read_names(part), around.versions; info) || return nothing
+    source = _tuple_source(part; info)
+    source === nothing || source.versions === nothing ? (; value=part, around.versions) : source
+end
+# Part `k` of a tuple: what stands there if it is written out, else a read of it.
+_tuple_part(x, ::Union{Symbol,CanonicalExpr}, k; info) = _is_construction(x, types.usertype) ?
+    expr(x).args[expr(k)] : _trace_stan_expr(CanonicalExpr(Base.getfield, x, k), info)
+_tuple_part(x, e::Union{TupleExpr,NamedTupleExpr}, k; info) = begin
+    part = e.args[expr(k)]
+    part isa StanExpr{<:KwExpr} ? expr(part).args[2] : part
+end
+_tuple_note(n; info) = (notes = _trace_field(info, :tuple_values); notes === nothing ? nothing : get(notes, n, nothing))
+_version(n; info) = get(_trace_field(info, :versions), n, 0)
+# In a loop of an inlined body, a statement that comes later can have changed any variable in the
+# round before.
+_same_versions(names, before; info) = _trace_field(info, :inlined, 0) < 2 &&
+    all(n -> before === nothing || _version(n; info) == get(before, n, 0), names)
+# The data that the integer part `x` of a tuple is, or `nothing`. What takes time to compute gets a
+# variable in transformed data, one for all reads in the same block of statements. In a loop it is
+# read from the tuple.
+_data_part(x; info) = begin
+    _is_model_decl_scope(info) && qual(x) != :data && center_type(x) <: types.int || return nothing
+    source = _tuple_source(x; info)
+    source === nothing && return nothing
+    part = source.value
+    center_type(part) <: types.int && qual(part) == :data && !cv(part) || return nothing
+    _is_cheap_read(part) && return part
+    pending, note = _get_inline_pending(info), _tuple_note(_written_variable(x); info)
+    (pending === nothing || note === nothing || _plate_context(info) !== nothing || _in_compiler_loop(info)) && return nothing
+    block, held = get(note.hoisted, part, (nothing, nothing))
+    block === pending && expr(held) in keys(info) && return held
+    held = _hoist_index(part, :tuple_part_; info)
+    note.hoisted[part] = (pending, held)
+    held
+end
+_is_cheap_read(x) = x isa Union{Symbol,Integer}
+_is_cheap_read(x::StanExpr) = _is_cheap_read(expr(x))
+_is_cheap_read(x::CanonicalExpr) = (_is_size_call(x) || _is_field(x) || head(x) in (+, -, *, ÷) ||
+    head(x) === getindex && all(i -> stan_ndim(type(i)) == 0, x.args[2:end])) && all(_is_cheap_read, x.args)
+_or_data_part(read; info) = something(_data_part(read; info), read)
+expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:types.tup},<:StanExpr2{<:types.int}}}; info) =
+    _or_data_part(_trace_container_read(x; info); info)
+# A container in a tuple as a construction over the tuple's memory and the data tables, if its
+# tables are data.
+_open_container(c; info) = begin
+    (_is_construction(c) || !_is_model_decl_scope(info) || qual(c) == :data) && return c
+    memory, tables... = [_trace_stan_expr(CanonicalExpr(Base.getfield, c, stan_expr(k, k)), info)
+        for k in eachindex(values(type(c).info.arg_types))]
+    parts = map(t -> _data_part(t; info), tables)
+    any(isnothing, parts) ? c : forward!(CanonicalExpr(center_type(c), memory, parts...); info)
+end
 # A construction is no variable, but its components are (`_hold_value`).
 _hold_value(x::CanonicalExpr, value::StanExpr2{<:_PairedContainer}; info) = _is_construction(value) ?
     forward!(remake(x, map(a -> _hold_source(a; info), x.args)...); info) : _hold_source(value; info)
@@ -3710,11 +3799,11 @@ _view_matrix(v::StanExpr) = expr(v).args[1]
 # `rv.mem` / `rv.ends` / `EachCol(X).X` → the stored component; field access lowers
 # to `getfield(rv, position)`, resolved against the constructor arguments here.
 expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:_PairedContainer},<:StanExpr2{<:types.int}}}; info) =
-    _is_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : _trace_container_read(x; info)
+    _is_construction(x.args[1]) ? expr(x.args[1]).args[expr(x.args[2])] : _or_data_part(_trace_container_read(x; info); info)
 # `length(rv)` / `lastindex(rv)` → the number of groups, columns or rows, read off
 # one component.
 expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)},<:Tuple{<:StanExpr2{<:_PairedContainer}}}; info) = begin
-    c = only(x.args)
+    c = _open_container(only(x.args); info)
     _is_construction(c) ? _construction_length(c; info) : _trace_container_read(x; info)
 end
 _construction_length(rv::StanExpr2{<:RaggedVector}; info) = begin
@@ -4091,7 +4180,7 @@ end
 # never needs a tuple-taking UDF or a materialised tuple. A container whose groups
 # only its bound tuple holds reads through the `getindex_<container>` UDF.
 expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_RaggedContainer},<:StanExpr2{<:types.int}}}; info) = begin
-    rv, i = x.args
+    rv, i = _open_container(x.args[1]; info), x.args[2]
     _is_group_selection(i) && return _select_groups(rv, i; info)
     group = _read_group(rv, i; info)
     group === nothing ? _trace_container_read(x; info) : group
@@ -4112,9 +4201,9 @@ end
 # references the DATA `ends` symbol directly (never the param-containing tuple, which
 # stanc rejects in a size declaration). The runtime uniform-width `reject` lives in
 # that impl. Snag plate-return-tup-5c3fa1c8.
-expand_inline_or_trace(x::CanonicalExpr{typeof(as_matrix),<:Tuple{<:StanExpr2{<:RaggedVector}}}; info) =
-    if _is_construction(x.args[1])
-        rv = x.args[1]
+expand_inline_or_trace(x::CanonicalExpr{typeof(as_matrix),<:Tuple{<:StanExpr2{<:RaggedVector}}}; info) = begin
+    rv = _open_container(x.args[1]; info)
+    if _is_construction(rv)
         _trace_stan_call(builtin.as_matrix, _ragged_mem(rv), _ragged_ends(rv); info)
     else
         error(
@@ -4123,6 +4212,7 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(as_matrix),<:Tuple{<:StanExpr2{<:
             "(`as_matrix(pred)`), not on a name rebound from one."
         )
     end
+end
 # `rm[i]` → reconstruct the selected flat slice with its data-only dimensions: a
 # `matrix` from real memory, an `array[rows[i], cols[i]] int` from integer memory
 # (integer matrix data, snag pass-a-vector-ma-b68fc7c9). A bound real RaggedMatrix (a
@@ -4284,7 +4374,8 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(getindex)}; info) = begin
     gather !== nothing && _is_index_array(gather.args[2]) && return forward!(canonical(
         Expr(:ref, gather.args[1], Expr(:ref, gather.args[2], t))
     ); info)
-    invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
+    rv = invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
+    _is_field(x) ? _or_data_part(rv; info) : rv
 end
 expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex),typeof(builtin.num_elements)}}; info) = begin
     g = length(x.args) == 1 ? _ragged_group(x.args[1]; info) : nothing
@@ -4423,7 +4514,7 @@ end
 _view_read(::StanExpr2{<:EachCol}) = builtin.col
 _view_read(::StanExpr2{<:EachRow}) = builtin.row
 expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2{<:_MatrixView},<:StanExpr2{<:types.int}}}; info) = begin
-    v, i = x.args
+    v, i = _open_container(x.args[1]; info), x.args[2]
     _is_construction(v) ? _trace_stan_call(_view_read(v), _view_matrix(v), i; info) : _trace_container_read(x; info)
 end
 
