@@ -1496,11 +1496,12 @@ _declared_data(x::StanExpr) = get(type(x).info, :declared_data, false)
 # builtin adds its own log-Jacobian to the target. The builtins take arrays of
 # vectors too, so a plate's `array[n] ordered[k]` carrier lowers the same way.
 Base.push!(b::ParametersBlock, x::StanExpr{Symbol}; info) = begin
-    # A data-only count computed alongside a parameter check can be local
-    # to the model block, even through a second binding used as the size.
+    # A data-only count computed alongside a parameter check can end up
+    # in the model block. A second binding of it may only be emitted in
+    # generated quantities. Neither is available to size a parameter.
     for (n, _) in _read_entries(stan_size(type(x)))
-        n in get(meta(info), :_model_local_transforms, ()) && error(
-            "`", _plain_local(n), "` sizes parameter `", expr(x), "` but is computed in the model block. ",
+        n in keys(info) && info[n] isa StanExpr && qual(info[n]) in (:parameter, :quantities) && error(
+            "`", _plain_local(n), "` sizes parameter `", expr(x), "` but is computed after the parameters block. ",
             "Compute the size from data separately from any check that reads a parameter.")
     end
     center_type(x) === types.circular ? _declare_circular!(b, x; info) :
