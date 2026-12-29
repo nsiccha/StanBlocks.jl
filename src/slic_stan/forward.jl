@@ -348,11 +348,13 @@ _note_statement!(x::CanonicalExpr; info) = begin
             name === argument && length(at) == length(entry) && _same_entry(at, entry, ())
         end
         push!(noted, _Change(name, index, replaced, true, handed, false))
+        _is_model_decl_scope(info) && (index !== nothing || name in _trace_field(info, :reassigned)) && _new_version!(name; info)
     end
     foreach(n -> note(n, nothing, true), acc.assigned)
     foreach(((n, index, replaced),) -> note(n, Tuple(index), replaced), acc.stores)
     nothing
 end
+_new_version!(name; info) = (_trace_field(info, :versions)[name] = _version(name; info) + 1; nothing)
 # `h = mk(s)` binds a closure that holds the `s` that `mk` got (closures.jl `_given_captures`). Before
 # a statement changes `s`, the value goes into a variable, and `h` reads that from then on. Whether
 # `h` is called afterwards only shows later, so each such value is held, and those that nothing
@@ -489,18 +491,19 @@ _in_rounds(trace, x; info) = begin
     end
 end
 _in_held_rounds(trace, x; info) = begin
+    round() = _with_trace_state(trace, info, :inlined, min(2, 2 * _trace_field(info, :inlined, 0)))
     noted, given = _trace_field(info, :changes), _given_now(info)
-    (noted === nothing || isempty(given) || _get_inline_pending(info) === nothing) && return trace()
+    (noted === nothing || isempty(given) || _get_inline_pending(info) === nothing) && return round()
     start, undo! = length(noted), _undo_statement(info)
     known = _assigned_inside(x; info)
     _hold_closures!(known; info)
-    traced = trace()
+    traced = round()
     changes = noted[start+1:end]
     refused(v) = _one_array_error(v, changes) !== nothing && _one_array_error(v, known) === nothing
     isempty(_closures_changed(changes; info)) && !any(((_, f),) -> _any_given(refused, f), given) && return traced
     undo!()
     _hold_closures!(changes; info)
-    trace()
+    round()
 end
 _assigned_inside(x; info) = begin
     found = _changed_names!(_no_changes(), _statement_syntax(x))
@@ -1335,8 +1338,10 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
             foreach((n, v) -> n in made.assigned || (names[n] = v), kept, held)
             rewritten = [_outer_assignments(_subst_syms(s, names, meta.vararg_name); info) for s in stmts]
             _with_trace_state(info, :assigned_arguments, assigned) do
-                _trace_unsplit(values(rename); info) do
-                    _do_retrace_inline_body(rewritten; info, noted=empty!(noted), returned)
+                _with_trace_state(info, :inlined, max(1, _trace_field(info, :inlined, 0))) do
+                    _trace_unsplit(values(rename); info) do
+                        _do_retrace_inline_body(rewritten; info, noted=empty!(noted), returned)
+                    end
                 end
             end
         end
@@ -3327,6 +3332,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
         maybe_lazy_size(name, i, sizei, type(rhs); info)
         for (i, sizei) in enumerate(stan_size(type(rhs)))
     ]...; value=missing, decl_role=:derived))
+    _note_tuple!(info[name], rhs; info)
     rv
 end
 # Fallback: a compiler-injected slice/element fill `out[i] = rhs` (getindex LHS —
@@ -10120,6 +10126,8 @@ _forward_group_broadcast!(f, fwd; info) = begin
     center_type(result) === types.anything && error(
         "SLIC: a dotted call goes through the ", _groups_label(fwd), ", and `", short_expr(CanonicalExpr(f, (_broadcast_call_iterated(a) ? _jb_elem(a, _trace_context(info)) : a for a in fwd)...)),
         "` has no definition.")
+    # The group lengths of a value in a tuple are the data that the tuple was made from.
+    fwd = Any[a isa StanExpr2{<:_PairedContainer} ? _open_container(a; info) : a for a in fwd]
     # Stan needs data for the size of what the calls return, and the lengths of such a value aren't.
     _is_model_decl_scope(info) && any(a -> _is_ragged_result(a) && qual(a) !== :data, fwd) && error(
         "SLIC: a dotted call returns a vector for each of the ", _groups_label(fwd), ", which a function computes ",

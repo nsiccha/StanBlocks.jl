@@ -4,6 +4,24 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.158
+
+- **A model can read cells of a ragged value that it keeps in a tuple.** With
+  `r = (; q = 2.0 .* t, p = a .* t)` and a parameter `a`, the statements `s = r.p[2]` and
+  `s = r.p[idx]` gave Stan code that stanc rejects: "Non-data variables are not allowed in top level
+  size declarations". The size read the group ends from the tuple, which depends on `a`. It now
+  reads them from the data that the tuple was made from. This also goes for the tuple of a submodel
+  or an `@inline` function, a tuple in a tuple, ragged matrices, a column `s = r.p[2]` of
+  `p = EachCol(a * X)`, `length(r.p)`, `as_matrix(r.p)` and `softmax.(r.p)` of a ragged `r.p`, and
+  an integer `r.n` in a size.
+- **A column or row of a matrix view that a function returns can get a name.** With
+  `f(a::real, X::matrix[m, n]) = EachCol(a * X)` and a parameter `a`, `v = f(a, X); s = v[2]` failed
+  with the same message. Such a read is now `col(f(a, X), 2)` in Stan code, or `row(...)` for
+  `EachRow`.
+- The length of a vector or matrix that depends on a parameter still can't stand in a size there, in
+  a tuple or not. An `@inline` function that makes a tuple from `n` and then assigns `n` a new value
+  can't use the old `r.n` in a size either: give the new value another name.
+
 ## v0.2.157
 
 - **A dotted call of one's own function over vectors of different lengths stops the model.** The

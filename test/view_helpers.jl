@@ -32,9 +32,23 @@ end
     code = stan_code(model)
     @test occursin("matrix make_columns(real a, matrix X)", code)
     @test occursin("matrix make_rows(real a, matrix X)", code)
-    @test occursin("getindex_EachCol(make_columns(a, X), 2)", code)
-    @test occursin("getindex_EachRow(make_rows(a, X), 1)", code)
+    @test occursin("col(make_columns(a, X), 2)", code)
+    @test occursin("row(make_rows(a, X), 1)", code)
     @test stanc_compiles(model)
+    # A column or row under a name takes its size from the data. It was `rows(make_columns(a, X))`,
+    # which stanc rejects there because `a` is a parameter.
+    named = @slic (; X=[0.2 -0.4 0.7; 0.9 0.3 -0.1], y=0.6) begin
+        a ~ normal(0, 1)
+        columns = make_columns(a, X)
+        rows = make_rows(a, X)
+        s = columns[2]
+        w = rows[1]
+        y ~ normal(sum(s) + sum(w), 0.8)
+    end
+    code = stan_code(named)
+    @test occursin("vector[X_m] s = col(make_columns(a, X), 2);", code)
+    @test occursin("row_vector[X_n] w = row(make_rows(a, X), 1);", code)
+    @test stanc_compiles(named)
 end
 
 @testitem "slic: matrix views cross ordinary helper boundaries" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup, ViewHelpers] begin
