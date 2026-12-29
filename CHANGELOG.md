@@ -4,6 +4,14 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.163
+
+- **Regenerate JAX exports that use `end` in a nested `getindex` or `view` call.**
+  Older versions could silently use the length of `q` for `end` in
+  `w[getindex(q, end - 1)]`, where Julia uses the length of `w`. StanBlocks now
+  requires ReactiveKernelsJAX 0.1.20 or newer when installed. That version requires
+  ReactiveKernels 0.2.445 or newer. Without JAX the minimum remains 0.2.438.
+
 ## v0.2.162
 
 - **A whole entry of an array of simplexes now selects the `simplex` method.**

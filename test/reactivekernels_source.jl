@@ -56,6 +56,42 @@
     @test isnothing(ext.deffun_source(source_loop, Tuple{Float32,Int}))
 end
 
+@testitem "ReactiveKernelsJAX keeps end relative to the enclosing brackets" tags=[:reactivekernels] begin
+    using ReactiveKernels, ReactiveKernelsJAX
+
+    @deffun @juliacompat combine_entries(a::real, b::real, c::real)::real = a + 10.0 * b + 100.0 * c
+    @kernel nested_indices(w::Vector{Float64}, q::Vector{Int}) = begin
+        # A call inside w[...] still uses w's end. Only q[...] changes it to q's end.
+        a = w[getindex(q, end - 1)]
+        b = w[q[end - 1]]
+        c = w[sum(view(q, 1:end-4))]
+        result = combine_entries(a, b, c)
+        return result
+    end
+    src = jax_source(nested_indices; have=(:w, :q), want=:result)
+    python = get(ENV, "RK_JAX_PYTHON", "")
+    if isempty(python)
+        @test_skip "Set RK_JAX_PYTHON to check nested indices"
+    else
+        mktempdir() do dir
+            write(joinpath(dir, "nested_indices.py"), src)
+            check = joinpath(dir, "check.py")
+            write(check, """
+            import jax
+            import jax.numpy as jnp
+            import numpy as np
+            from nested_indices import kernel
+            w = jnp.array([2., 4., 8., 16., 32., 64.])
+            q = jnp.array([1, 2, 3, 4, 5, 6, 1, 1])
+            value, grad = jax.jit(jax.value_and_grad(lambda x: kernel(w=x, q=q)))(w)
+            assert value == 32. + 10. * 2. + 100. * 8.
+            np.testing.assert_array_equal(grad, [10., 0., 100., 0., 1., 0.])
+            """)
+            @test success(pipeline(`$python $check`; stdout=stdout, stderr=stderr))
+        end
+    end
+end
+
 @testitem "ReactiveKernels scalar extrema preserve NaN semantics" tags=[:reactivekernels] begin
     using ReactiveKernels, ReactiveKernelsJAX
     @deffun @juliacompat source_extrema(x::real, y::real, maximum::int)::real = begin
