@@ -11,6 +11,7 @@ closures did the same, and most other functions were refused (snag
     using StanBlocks
     import BridgeStan
     import StanBlocks.stan: @deffun, stan_code, stan_model, stanc_check, instantiate
+    using StanBlocks: @usertype
     const RaggedVector = StanBlocks.RaggedVector
     @deffun begin
         dg_total(v::vector[n])::real = sum(v) + 1.0
@@ -57,9 +58,25 @@ closures did the same, and most other functions were refused (snag
             0.0
         end
     end
+    # A method of one's own for a function of Julia, whose matrix has another shape in each `return`.
+    @usertype struct DgPick
+        a::matrix
+        b::matrix
+    end
+    @deffun begin
+        Base.getindex(x::DgPick, k::int) = begin
+            if k == 1; return x.a; end
+            x.b
+        end
+        dg_picked(M::matrix[r, c], N::matrix[k, l], j::int)::real = begin
+            p = DgPick(M, N)
+            sum(dg_add.(N, p[j]))
+        end
+    end
     @deffun @inline dg_bump!(w, x) = begin w[1] = w[1] + x; w[1] end
     @deffun begin
         dg_pair_rng(s::real) = (normal_rng(s, 1.0), 5.0)
+        dg_pair(s::real) = (exp(s), 2.0 * s)
         dg_scaled(M::matrix[r, c], j::int) = begin
             if j > 1; return M; end
             2.0 * M
@@ -310,7 +327,60 @@ end
     end
     drawn = values_at(a, [:(dg_add.((1.0, 1.0), dg_pair_rng(a)[1])), :(dg_add.((1.0, 1.0), (dg_pair_rng(a)[1],)))]; entries=true)
     @test all(t -> t[1] == t[2], drawn)
-    # An argument is computed only where the call is made.
+    # A simple number is computed only where the call is made.
     @test only(values_at(a, [:(dg_skipped(v, 0) + v)])) ≈ v
     @test only(values_at(a, [:(dg_skipped(v, 1) * v)])) ≈ (2 + 10 * (v[1] + 1)) .* v
+end
+
+@testitem "slic: a dotted call holds its arguments in the cell of a plate or a scan" tags=[:slic, :plate, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
+    using .DottedGroups: data, model, normlp, lp
+    (; v, un) = data
+    a, th = 0.7, [0.3, -0.4]
+    y = data.y
+    add(x, y) = x + 10 * y
+    # What is computed before the calls was declared in another block than the calls.
+    cell(mean) = model(:(begin
+        a ~ std_normal()
+        @plate for i in 1:2
+            th[i] ~ normal($mean, 1.0)
+        end
+        y ~ normal(th, 1.0)
+    end))
+    for (mean, julia) in (
+        :(dg_add.((v[i], a), dg_pair(a)[1])[1]) => i -> add(v[i], exp(a)),
+        :(dg_add.((v[i], a), exp(a * v[i]))[2]) => i -> add(a, exp(a * v[i])),
+        :(sum(dg_shift.(un, dg_pair(a * v[i])[1])[1])) => i -> sum(un[1] .+ exp(a * v[i])),
+    )
+        @test lp(cell(mean), [a; th]) ≈ normlp(a, 0.0) + normlp(th, julia.(1:2)) + normlp(y, th)
+    end
+    # The value of a cell that the likelihood reads, too.
+    m = model(:(begin
+        a ~ std_normal()
+        @plate for i in 1:2
+            t = dg_add.((v[i], a), exp(a * v[i]))
+            y[i] ~ normal(t[1] + t[2], 1.0)
+        end
+    end))
+    @test lp(m, [a]) ≈ normlp(a, 0.0) + normlp(y, [add(v[i], exp(a * v[i])) + add(a, exp(a * v[i])) for i in 1:2])
+
+    scanned = model(:(begin
+        a ~ std_normal()
+        @scan begin
+            th[1] ~ normal(0.0, 1.0)
+            for i in 2:2
+                th[i] ~ normal(dg_add.((v[i], a), exp(th[i-1]))[2], 1.0)
+            end
+        end
+        y ~ normal(th, 1.0)
+    end))
+    @test lp(scanned, [a; th]) ≈ normlp([a, th[1]], 0.0) + normlp(th[2], add(a, exp(th[1]))) + normlp(y, th)
+end
+
+@testitem "slic: a dotted call checks a matrix that one's own method gives" tags=[:slic, :usertype, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
+    using .DottedGroups: DottedGroups, model, lp
+    M, N = [1.0 2.0 3.0; 4.0 5.0 6.0], [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    # `Base.getindex` is Julia's, but this method isn't, and its type is that of one `return`.
+    own(k) = model(:(begin a ~ std_normal(); y ~ normal(a + dg_picked(M, N, k), 1.0) end), (; M, N, k, y=[0.1, 0.2]))
+    @test_throws "the matrices have different shapes" lp(own(1), [0.7])
+    @test isfinite(lp(own(2), [0.7]))
 end

@@ -1423,7 +1423,7 @@ _bind_draw(name, value, x; info) = begin
         "`$(head(x))` reads its argument `$name` more than once, and that is a random draw here. ",
         "Assign the draw to a variable and pass that, so that it is drawn once.")
     own = _inline_local_name(name, _next_inline_id(info))
-    _emit!(pending, :($own = $value); info)
+    _emit_local!(pending, :($own = $value); info)
     forward!(own; info)
 end
 # What a loop or a comprehension goes through is read in every round, so a draw there would be
@@ -1438,7 +1438,7 @@ _hold_source(source; info) = begin
     pending = _get_inline_pending(info)
     pending === nothing && return source
     own = _inline_local_name(:source, _next_inline_id(info))
-    _emit!(pending, :($own = $source); info)
+    _emit_local!(pending, :($own = $source); info)
     forward!(own; info)
 end
 # What a loop goes through, where the statements of its body change a variable that `x` reads
@@ -1567,6 +1567,8 @@ _emit!(pending, s; info) = begin
     pending === nothing || push!(pending, emitted)
     emitted
 end
+# The same for a compiler local. In a plate's cell it belongs to each block that reads it.
+_emit_local!(pending, s; info) = push!(pending, _trace_scratch_wrap(forward!(canonical(s); info); info))
 _get_inline_pending(info) = _trace_field(info, :inline_pending)
 
 # Ragged informative priors are emitted as compiler-owned indexed sampling
@@ -10293,10 +10295,9 @@ _rows_and_columns(t::StanType) = (s = stan_size(t); length(s) == 1 ? (only(s), o
 # returns have the type of one side or one `return`, and another shape where the other one counts.
 _has_sure_shape(x) = true
 _has_sure_shape(x::StanExpr) = _has_sure_shape(expr(x))
-_has_sure_shape(x::CanonicalExpr) = !(x isa TernaryExpr) && _is_library_function(head(x)) && all(_has_sure_shape, x.args)
-_is_library_function(f) = false
-_is_library_function(::Val) = true
-_is_library_function(f::Function) = Base.moduleroot(parentmodule(f)) in (Base, Core, Base.moduleroot(@__MODULE__), LinearAlgebra, Statistics)
+_has_sure_shape(x::CanonicalExpr) = !(x isa TernaryExpr) && _is_library_call(x) && all(_has_sure_shape, x.args)
+# Whether the method is StanBlocks' own. One's own can also belong to a function of Julia, as `Base.getindex`.
+_is_library_call(x) = Base.moduleroot(which(tracetype_by_head, Tuple{typeof(head(x)),typeof(x)}).module) === Base.moduleroot(@__MODULE__)
 # Stan requires a user-defined function whose name ends `_lpdf`/`_lpmf` (and the
 # `_lupdf`/`_lupmf`/`_lcdf`/`_lccdf`/`_cdf`/`_ccdf` siblings) to return `real` —
 # but the `jbroadcasted` loop over such an `f` would return a `vector`, which

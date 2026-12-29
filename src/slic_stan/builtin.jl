@@ -1419,7 +1419,7 @@ import Statistics
     end
     "Return the entries of a matrix argument of a dotted call column by column, after checking that it has m rows and n columns."
     @juliacompat dotted_entries(x::matrix[r, c], m::int, n::int)::vector[m * n] = begin
-        @stan_assert r == m && c == n "dotted call: the matrices have different shapes. f.(A, B) calls f once with each pair of entries, so A and B must have the same number of rows and of columns."
+        @stan_assert r == m && c == n "dotted call: the matrices have different shapes, or one that `c ? A : B` or a function gives has not the shape that StanBlocks expects. f.(A, B) calls f once with each pair of entries, so A and B must have the same number of rows and of columns."
         to_vector(x)
     end
     "Read element i of a container used in elementwise broadcasting."

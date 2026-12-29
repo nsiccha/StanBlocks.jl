@@ -12,6 +12,9 @@ breaking digit).
   `js .* ks`, for rows, for matrices of different shapes with as many entries, and for the log
   density of each observation, as in `normal_lpdfs(y, mu, sigma)`. A vector with one entry beside a
   longer one stops the model too, while Julia repeats the entry. Give a number for that.
+- **A dotted call in a `@plate` or `@scan` cell can compute its arguments**, as in
+  `f.(groups, exp(a * x[i]))`. With a parameter `a`, the argument was computed in another block than the
+  call, and stanc refused the code.
 - **A dotted call takes a Cholesky factor.** `f.(L)` with a `cholesky_factor_corr[K]`, or another
   square matrix type, stopped with a `BoundsError` when the model was built.
 - **A dotted call goes through the entries of a tuple, as in Julia.** `f.((a, b), s)` is
