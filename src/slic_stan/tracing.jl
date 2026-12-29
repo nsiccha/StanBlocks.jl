@@ -388,6 +388,9 @@ maybedata!(x::SubModel, key, value) = begin
         end
     end
     locals(x)[key] = bound
+    # What the caller passed (`_note_input!`, forward.jl).
+    own || _note_input!(x, key)
+    bound
 end
 # A caller's keyword is an expression traced in the caller's scope, so a name
 # it reads is the binding the root holds under that name. A `maybecv(:k, v)` the

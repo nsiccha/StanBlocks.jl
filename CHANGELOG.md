@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.161
+
+- **A submodel reads what it was given, also after it has written into an array.** With
+  `r ~ sub(; v=w[1], w=w)`, a submodel that calls `set!(w, x)` first and then reads `v` got the new
+  `w[1]` in Stan code, without a message. Julia passes the old one. The same went for a closure that
+  holds such a value, as `f=mk(w[1])`, and for one that the model calls after the submodel. **Check
+  models with a submodel that writes into an array it was given: their result can change.** The array
+  itself is still the caller's.
+
 ## v0.2.160
 
 - **Two methods that differ only in a constrained type both reach Stan code.** Stan's signatures have

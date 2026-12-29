@@ -381,6 +381,16 @@ _note_closure!(name; info) = begin
     name in closures.names || push!(closures.names, name)
     nothing
 end
+# A submodel reads what it was given as the caller wrote it, `f` as a closure that holds `w[1]` and
+# `v` as `w[1]` itself. Julia has computed that before the submodel's first statement, so it is held
+# like what a closure was given.
+_note_input!(info::SubModel, name) = info[name] isa StanExpr && _note_closure!(name; info)
+# Binds the name `n` of a closure or an input to its value as it is now. An input is no variable of
+# the submodel, so it gets no name of its own in Stan code.
+_set_given!(info, n, value) = (info[n] = value)
+_set_given!(info::SubModel, n, value) = value isa StanExpr2{<:types.closure} && supname(info, n) in keys(parent(info)) ?
+    (info[n] = value) : (locals(info)[n] = value)
+_held_parts(v) = _is_whole(v) ? (v,) : _given_parts(v)
 _closure_count(info) = (closures = _given_closures(info); closures === nothing ? 0 : length(closures.names))
 # Forgets those that came after the first `count`.
 _forget_closures!(count; info) = _closure_count(info) > count && (resize!(_given_closures(info).names, count); nothing)
@@ -397,7 +407,7 @@ _closures_changed(changes; info) = begin
         value = info[n]
         known = get(closures.reads, n, nothing)
         if known === nothing || known[1] !== value
-            read = _names_in!(Set{Symbol}(), _given_parts(value))
+            read = _names_in!(Set{Symbol}(), _held_parts(value))
             known = closures.reads[n] = (value, union!(read, (arrays[r][1] for r in read if haskey(arrays, r) && !arrays[r][3])))
         end
         any(c -> c.name in known[2], changes) && (_given_changed(value, changes) || _any_given(v -> _maybe_written(v, changes; info), value))
@@ -421,7 +431,7 @@ _hold_closures!(changes; info, place=nothing) = begin
             _refused(v, string("`", arrays[_written_variable(v)][1], "` can get a new array and is written into afterwards. A closure that was given ",
                 "the array sees that only if it is still the same one, and Stan can't tell. Give the new one another name."))
         end
-        info[n] = _held_captures(value, changes, held; info)
+        _set_given!(info, n, _held_captures(value, changes, held; info))
     end
     for s in view(pending, start+1:length(pending))
         name = _assigned_variable(s)
@@ -446,25 +456,26 @@ _in_braces(trace; info) = begin
     before, held = _given_now(info), _trace_field(info, :held_names, ())
     start = length(held)
     traced = trace()
-    for (n, value) in before
-        info[n] = value
-    end
+    foreach(((n, value),) -> _set_given!(info, n, value), before)
     length(held) == start && return traced
     ended = Set{Symbol}(view(held, start+1:length(held)))
     for (n, value) in _given_now(info)
         any(b -> first(b) === n, before) && continue
-        info[n] = _map_given(value; info) do v
+        _set_given!(info, n, _map_given(value; info) do v
             isdisjoint(ended, _names_in!(Set{Symbol}(), v)) ? v : _refused(v, string(
                 "`", _plain_local(n), "` is called after the branch or the loop that makes it, and a variable that it was given ",
                 "changes in there. Stan has no variable of a branch or a loop after it. Give the changed value another name."))
-        end
+        end)
     end
     traced
 end
 # Traces the branches of the `if` in `x` with `trace`. What one of them changes is held before the
 # `if`, and that goes for an `elseif` too, which is one of the branches (`_in_braces`).
 _in_branches(trace, x::ElseIfExpr; info) = trace()
-_in_branches(trace, x; info) = begin
+_in_branches(trace, x; info) = _holding_before(trace; info)
+# Holds before what `trace` traces the values that it changes. The body of a submodel holds only its
+# own closures and inputs, so its call is traced with this too.
+_holding_before(trace; info) = begin
     noted, pending = _trace_field(info, :changes), _get_inline_pending(info)
     (noted === nothing || pending === nothing) && return trace()
     start, place = length(noted), length(pending)
@@ -528,7 +539,7 @@ _drop_unread(stmts, value=nothing; info, callable=_given_now(info)) = begin
     read, through = Set{Symbol}(), Dict{Symbol,Set{Symbol}}()
     foreach(s -> _held_reads!(read, through, held, s), stmts)
     _names_in!(read, value)
-    foreach(((_, f),) -> _names_in!(read, _given_parts(f)), callable)
+    foreach(((_, f),) -> _names_in!(read, _held_parts(f)), callable)
     queue = collect(intersect(read, keys(through)))
     while !isempty(queue)
         for n in intersect(through[pop!(queue)], keys(through))
@@ -606,7 +617,7 @@ _undo_trace(info, own) = begin
         for n in (names === nothing ? own : setdiff(keys(info), names))
             n in keys(info) && pop!(info, n)
         end
-        foreach(((n, value),) -> info[n] = value, given)
+        foreach(((n, value),) -> _set_given!(info, n, value), given)
         held === nothing || resize!(held, held_before)
         _forget_closures!(closures_before; info)
     end
@@ -1407,8 +1418,12 @@ _current_variable(v; info) = (key = _variable_key(v; info); key === nothing ? v 
 _variable_key(v; info) = nothing
 _variable_key(v::StanExpr; info) = expr(v) isa Symbol ? _variable_key(info, expr(v)) : nothing
 _variable_key(info, name::Symbol) = name in keys(info) && info[name] isa StanExpr && expr(info[name]) === name ? name : nothing
-# A submodel knows its variables by another name than Stan.
-_variable_key(info::SubModel, name::Symbol) = findfirst(v -> v isa StanExpr && expr(v) === name, locals(info))
+# A submodel knows its variables by another name than Stan. An input that holds one is no variable.
+_variable_key(info::SubModel, name::Symbol) = begin
+    names = [k for (k, v) in locals(info) if v isa StanExpr && expr(v) === name]
+    i = findfirst(k -> _plate_global_name(info, k) === name, names)
+    isempty(names) ? nothing : names[something(i, 1)]
+end
 _written_variable(x) = nothing
 _written_variable(x::Symbol) = x
 _written_variable(x::StanExpr) = _written_variable(expr(x))
@@ -1981,7 +1996,7 @@ _check_has_value(value, x) = _is_statement(value) && error(
     "is an assignment, a loop or an `if` statement. Write the value as the last line of that function or closure.")
 _is_statement(x) = false
 _is_statement(x::StanExpr) = _is_statement(expr(x))
-_is_statement(x::Union{AssignmentExpr,UpdatingExpr,IfExpr,ForExpr,WhileExpr,BlockExpr,CanonicalExprV{:(.=)}}) = true
+_is_statement(x::Union{AssignmentExpr,UpdatingExpr,IfExpr,ElseIfExpr,ForExpr,WhileExpr,BlockExpr,CanonicalExprV{:(.=)}}) = true
 _is_inert_block_stmt(x) = false
 _is_inert_block_stmt(x::StanExpr) = _is_inert_expr(expr(x))
 _is_inert_expr(::Symbol) = true
@@ -3930,7 +3945,7 @@ forward!(x::SamplingExpr{Symbol,<:SlicModel}; info) = begin
         return _forward_observation_submodel!(name, rhs; info)
     end
     _note_returnless_call!(info, name, nothing, rhs)
-    forward!(rhs; info=SubModel(info, name, Dict()))
+    _holding_before(() -> forward!(rhs; info=SubModel(info, name, Dict())); info)
 end
 # Embed an observation submodel: bind the outer DATA to the submodel's
 # return-connected sampling LHS (so that `~` becomes the data-likelihood) and
@@ -3940,7 +3955,7 @@ end
 _forward_observation_submodel!(name, rhs; info) = begin
     slot = _submodel_observation_slot(rhs)
     stripped = _strip_submodel_returns(rhs)
-    forward!(stripped; info=SubModel(info, name, Dict{Any,Any}(slot => info[name])))
+    _holding_before(() -> forward!(stripped; info=SubModel(info, name, Dict{Any,Any}(slot => info[name]))); info)
 end
 # Identify the OBSERVATION SLOT of a submodel embedded on a data LHS: the bare
 # name its `return` names, which must be the LHS of exactly one `~` statement.
