@@ -10,7 +10,10 @@ breaking digit).
   generated loop took the length of the first one. With 2 and 3 entries, `f.(v, w)` left the third
   out without a message, where Julia throws a `DimensionMismatch`. The same went for arrays, as in
   `js .* ks`, for rows, for matrices of different shapes with as many entries, and for the log
-  density of each observation, as in `normal_lpdfs(y, mu, sigma)`.
+  density of each observation, as in `normal_lpdfs(y, mu, sigma)`. A vector with one entry beside a
+  longer one stops the model too, while Julia repeats the entry. Give a number for that.
+- **A dotted call takes a Cholesky factor.** `f.(L)` with a `cholesky_factor_corr[K]`, or another
+  square matrix type, stopped with a `BoundsError` when the model was built.
 - **A dotted call goes through the entries of a tuple, as in Julia.** `f.((a, b), s)` is
   `(f(a, s), f(b, s))`. The dot was dropped before, so `f` got the whole tuple. **Check models that
   give a tuple to a function called with a dot: their result changes.** A tuple beside a vector, as

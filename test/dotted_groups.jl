@@ -57,6 +57,36 @@ closures did the same, and most other functions were refused (snag
             0.0
         end
     end
+    @deffun @inline dg_bump!(w, x) = begin w[1] = w[1] + x; w[1] end
+    @deffun begin
+        dg_pair_rng(s::real) = (normal_rng(s, 1.0), 5.0)
+        dg_scaled(M::matrix[r, c], j::int) = begin
+            if j > 1; return M; end
+            2.0 * M
+        end
+        # A call that writes into what the next one reads, or into a variable around it.
+        dg_writes(pick::int, w0::vector[n], s0::real)::real = begin
+            w = w0
+            s = s0
+            t = (0.0, 0.0)
+            if pick == 1; t = dg_bump!.((w, w), w[1]); end
+            if pick == 2; t = dg_bump!.((w, w), (w[1], w[1])); end
+            if pick == 3; t = dg_bump!.((w, w), (w[1],)); end
+            if pick == 4; t = (x -> (s = s + x; s)).((s, s)); end
+            if pick == 5; t = ((x, y) -> (s = s + x; s + y)).((1.0, 2.0), s); end
+            if pick == 6; t = ((p, q) -> (w[1] = 5.0; p + q)).((w[1], w[1]), 0.0); end
+            t[1] + 100.0 * t[2]
+        end
+        # `v[k]` is there only if the call is made.
+        dg_skipped(v::vector[n], k::int)::real = k > 0 ? dg_add.((1.0, 2.0), v[k] + 1.0)[2] : 0.0
+        # The type of `j > 1 ? M : N` has the size of one of the two.
+        dg_shapes(pick::int, j::int, M::matrix[r, c], N::matrix[k, l])::real = begin
+            if pick == 1; return sum(dg_add.(M, j > 1 ? M : N)); end
+            if pick == 2; return sum(dg_add.(N, j > 1 ? M : N)); end
+            if pick == 3; return sum(dg_add.(j > 1 ? M : N, N)); end
+            sum(dg_add.(M, dg_scaled(M, j)))
+        end
+    end
     @deffun @inline dg_inline(g) = sum(g) + 1.0
     @deffun @inline dg_twice(g) = 2.0 * g
 
@@ -199,17 +229,38 @@ end
     @test at(1) ≈ shifted(sum(add.(v, 2 .* v)))
     @test at(7) ≈ shifted(sum(add.(M, L)))
     @test at(9) ≈ shifted(sum(add.(M, v)))
-    for (pick, julia) in (2 => () -> add.(v, w), 3 => () -> add.(w, v), 4 => () -> add.(js, ks), 5 => () -> js .* ks,
-            6 => () -> add.(v', w'), 8 => () -> add.(M, N), 10 => () -> add.(M, w))
+    lengths, shapes = "the containers have different lengths", "the matrices have different shapes"
+    for (pick, message, julia) in ((2, lengths, () -> add.(v, w)), (3, lengths, () -> add.(w, v)), (4, lengths, () -> add.(js, ks)),
+            (5, lengths, () -> js .* ks), (6, lengths, () -> add.(v', w')), (8, shapes, () -> add.(M, N)), (10, shapes, () -> add.(M, w)))
         @testset "$pick" begin
             @test_throws DimensionMismatch julia()
-            @test_throws "the containers have different lengths" at(pick)
+            @test_throws message at(pick)
         end
     end
     @test_throws "the containers have different lengths" at(11)
     # The Julia method of the loop does the same.
     @test StanBlocks.jcall(Val(:jbroadcasted), StanBlocks, add, v, v) == add.(v, v)
     @test_throws DimensionMismatch StanBlocks.jcall(Val(:jbroadcasted), StanBlocks, add, v, w)
+
+    # The matrices themselves are compared, not the sizes in their types.
+    shaped(pick, j) = lp(model(:(begin a ~ std_normal(); y ~ normal(a + dg_shapes(pick, j, M, N), 1.0) end), (; pick, j, M, N, y=[0.1, 0.2])), [0.7])
+    @test_throws shapes shaped(1, 1)
+    @test_throws shapes shaped(2, 2)
+    for (pick, j, want) in ((1, 2, add.(M, M)), (2, 1, add.(N, N)), (3, 1, add.(N, N)), (4, 1, add.(M, 2 .* M)), (4, 2, add.(M, M)))
+        @test shaped(pick, j) ≈ shifted(sum(want)) rtol = 1e-10
+    end
+    # A Cholesky factor's type has one size for its rows and columns.
+    chol = StanBlocks.stan.instantiate(model(:(begin
+        F::cholesky_factor_corr[3] ~ lkj_corr_cholesky(2.0)
+        before = dg_add.(F, 2.0)
+        after = dg_add.(rep_matrix(0.5, 3, 3), F)
+        y ~ normal(F[2, 1], 1.0)
+    end))).model
+    names = BridgeStan.param_names(chol; include_tp=true, include_gq=true)
+    vals = BridgeStan.param_constrain(chol, [0.3, -0.2, 0.5]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(chol, 1))
+    F, before, after = (vals[startswith.(names, string(n, "."))] for n in ("F", "before", "after"))
+    @test before ≈ add.(F, 2.0)
+    @test after ≈ add.(0.5, F)
 end
 
 @testitem "slic: a dotted call goes through the entries of a tuple" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
@@ -240,8 +291,26 @@ end
     @test_throws "tuples of different lengths (2 and 3)" traced(:(dg_add.((1.0, 2.0), (1.0, 2.0, 3.0))))
     for f in (:dg_add, :((x, t) -> x * t))
         @test_throws "Write the calls out" traced(:($f.(v, (3.0, 4.0))))
-        @test_throws "mixes a `matrix" traced(:($f.(M, to_array_1d(v))))
     end
+    @test_throws "mixes a `matrix" traced(:(((x, t) -> x * t).(M, to_array_1d(v))))
     # What the message says gives every call the whole tuple.
     @test only(values_at(a, [:((x -> x * (3.0, 4.0)[2]).(v))])) ≈ 4 .* v
+
+    # Julia computes the arguments once, before the first call.
+    bump!(w, x) = (w[1] += x; w[1])
+    writes = [
+        (w, s) -> bump!.((w, w), w[1]), (w, s) -> bump!.((w, w), (w[1], w[1])), (w, s) -> bump!.((w, w), (w[1],)),
+        (w, s) -> (x -> (s = s + x; s)).((s, s)), (w, s) -> ((x, y) -> (s = s + x; s + y)).((1.0, 2.0), s),
+        (w, s) -> ((p, q) -> (w[1] = 5.0; p + q)).((w[1], w[1]), 0.0),
+    ]
+    got = values_at(a, [:(dg_writes($i, v, 1.0) * v) for i in eachindex(writes)])
+    for (i, julia) in enumerate(writes)
+        t = julia(copy(v), 1.0)
+        @test got[i] ≈ (t[1] + 100 * t[2]) .* v
+    end
+    drawn = values_at(a, [:(dg_add.((1.0, 1.0), dg_pair_rng(a)[1])), :(dg_add.((1.0, 1.0), (dg_pair_rng(a)[1],)))]; entries=true)
+    @test all(t -> t[1] == t[2], drawn)
+    # An argument is computed only where the call is made.
+    @test only(values_at(a, [:(dg_skipped(v, 0) + v)])) ≈ v
+    @test only(values_at(a, [:(dg_skipped(v, 1) * v)])) ≈ (2 + 10 * (v[1] + 1)) .* v
 end

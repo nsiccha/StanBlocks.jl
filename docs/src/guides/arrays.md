@@ -114,7 +114,8 @@ of vectors (from v0.2.155). `sum.(y)` is one sum for each group, a vector, where
 function that returns a vector gives a ragged value: `softmax.(y)`. Beside the
 groups, a vector gives one entry to each call and a number goes to all of them.
 `EachCol(X)` and `EachRow(X)` have the columns and rows of a matrix as groups.
-Vectors of different lengths stop the model, as Julia's `DimensionMismatch` does.
+Vectors of different lengths stop the model, as Julia's `DimensionMismatch` does. So
+does a vector with one entry beside a longer one, which Julia would repeat.
 The entries of a tuple are groups as well (from v0.2.157): `sum.((v, w))` is
 `(sum(v), sum(w))`.
 

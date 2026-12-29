@@ -10143,7 +10143,13 @@ end
 # Julia computes an argument once, before the calls. The loop would compute it for every group.
 _is_computed_argument(a) = false
 _is_computed_argument(a::StanExpr) = expr(a) isa CanonicalExpr && !always_inline(a) &&
-    head(expr(a)) !== getindex && !is_simple_size(a) && !(center_type(a) <: _PairedContainer)
+    !_is_plain_entry(a) && !is_simple_size(a) && !(center_type(a) <: _PairedContainer)
+# An entry of a variable is read where it stands. One of a call's result (`draw_rng(s)[1]`) is not.
+_is_plain_entry(a) = head(expr(a)) === getindex && !_draws_random(a) && _is_variable_read(expr(a).args[1])
+_is_variable_read(a) = false
+_is_variable_read(a::StanExpr) = _is_variable_read(expr(a))
+_is_variable_read(::Symbol) = true
+_is_variable_read(x::CanonicalExpr) = head(x) in (getindex, getfield) && _is_variable_read(x.args[1])
 # --- Dotted calls over a tuple ---
 # Julia goes through the entries of a tuple too: `f.((a, b), s)` is `(f(a, s), f(b, s))`. A tuple
 # has no dimensions in Stan and counted as a scalar, so the dot was dropped and `f` got all of it.
@@ -10164,16 +10170,23 @@ _forward_tuple_broadcast!(f, fwd; info) = begin
         "SLIC: the dotted call `", _dotted_label(f), "` has tuples of different lengths (", join(counts, ", ", " and "),
         "). `f.(a, b)` calls `f` once with each pair of entries, so they must have the same number of them.")
     f = _tuple_callee(f; info)
-    hold(a) = _is_computed_argument(a) ? _hold_source(a; info) : a
-    entries = map(fwd) do a
-        _is_plain_tuple(a) || return (a = hold(a); _ -> a)
-        length(type(a).info.arg_types) == n || (only_entry = hold(_tuple_entry(a, 1; info)); return _ -> only_entry)
-        a = expr(a) isa TupleExpr ? a : hold(a)
-        k -> _tuple_entry(a, k; info)
+    # What every call gets is computed once. Where that costs nothing it stays where it is read, so
+    # `k > 0 ? f.((a, b), v[k] + 1.0)[1] : 0.0` reads `v[k]` only if there is one.
+    once(a) = _is_computed_argument(a) && !_is_cheap_number(a) ? _hold_source(a; info) : a
+    spread = [_is_plain_tuple(a) && length(type(a).info.arg_types) == n for a in fwd]
+    args = Any[each ? (expr(a) isa TupleExpr ? a : once(a)) : once(_is_plain_tuple(a) ? _tuple_entry(a, 1; info) : a)
+        for (a, each) in zip(fwd, spread)]
+    # Julia computes the arguments before the first call, and a call can change what they read.
+    _trace_held(args; info) do args
+        calls = [CanonicalExpr(f, (each ? _tuple_entry(a, k; info) : a for (a, each) in zip(args, spread))...) for k in 1:n]
+        forward!(CanonicalExpr(:tuple, calls...); info)
     end
-    forward!(CanonicalExpr(:tuple, (CanonicalExpr(f, (entry(k) for entry in entries)...) for k in 1:n)...); info)
 end
 _tuple_entry(a, k; info) = expr(a) isa TupleExpr ? expr(a).args[k] : forward!(CanonicalExpr(getindex, a, k); info)
+_is_cheap_number(x) = true
+_is_cheap_number(x::StanExpr) = !(expr(x) isa CanonicalExpr) || stan_ndim(type(x)) == 0 && _is_cheap_number(expr(x))
+_is_cheap_number(x::CanonicalExpr) = _is_size_call(x) ||
+    (x isa TernaryExpr || head(x) in (+, -, *, /, ^, getindex, getfield)) && all(_is_cheap_number, x.args)
 # A closure that is written in the call is one closure for all the calls.
 _tuple_callee(f; info) = f
 _tuple_callee(f::CanonicalExprV{:->}; info) = forward!(f; info)
@@ -10259,19 +10272,31 @@ end
 # `to_matrix` for a real element, `reshape` (an `array[m, n] int`) for an int
 # one, as Julia's `f.(M)` keeps the element type. Linear in the element count.
 _lower_broadcast_call(::Val{:matrix}, f, fwd; info) = begin
-    sizes = [stan_size(type(a)) for a in fwd if _broadcast_call_iterated(a)]
-    m, n = first(sizes)
+    matrices = filter(_broadcast_call_iterated, fwd)
+    first_sized = matrices[something(findfirst(_has_sure_shape, matrices), 1)]
+    m, n = _rows_and_columns(type(first_sized))
+    # The loop only compares the numbers of entries, and a 2×3 matrix has as many as a 3×2 one.
+    same_shape(a) = _has_sure_shape(a) && all(((s, k),) -> _template_key(s) == _template_key(k), zip(_rows_and_columns(type(a)), (m, n)))
     flat = Any[
-        _broadcast_call_iterated(a) ? forward!(CanonicalExpr(builtin.to_vector, a); info) : a
+        !_broadcast_call_iterated(a) ? a :
+            same_shape(a) ? forward!(CanonicalExpr(builtin.to_vector, a); info) :
+            _trace_stan_call(builtin.dotted_entries, a, m, n; info)
         for a in fwd
     ]
     rv = forward!(CanonicalExpr(builtin.jbroadcasted, f, flat...); info)
     fold = center_type(type(rv)) <: types.int ? builtin.reshape : builtin.to_matrix
-    # The loop compares the numbers of entries, and a 2×3 matrix has as many as a 3×2 one.
-    folded = _trace_stan_call(fold, rv, m, n; info)
-    rows, cols = (_common_count(Any[s[d] for s in sizes]; info) for d in 1:2)
-    rows === m && cols === n ? folded : StanExpr(expr(_trace_stan_call(fold, rv, rows, cols; info)), type(folded))
+    _trace_stan_call(fold, rv, m, n; info)
 end
+# The square matrix families declare one size for both axes.
+_rows_and_columns(t::StanType) = (s = stan_size(t); length(s) == 1 ? (only(s), only(s)) : (s[1], s[2]))
+# Whether a matrix has the shape that its type says. `c ? M : N` and what one's own function
+# returns have the type of one side or one `return`, and another shape where the other one counts.
+_has_sure_shape(x) = true
+_has_sure_shape(x::StanExpr) = _has_sure_shape(expr(x))
+_has_sure_shape(x::CanonicalExpr) = !(x isa TernaryExpr) && _is_library_function(head(x)) && all(_has_sure_shape, x.args)
+_is_library_function(f) = false
+_is_library_function(::Val) = true
+_is_library_function(f::Function) = Base.moduleroot(parentmodule(f)) in (Base, Core, Base.moduleroot(@__MODULE__), LinearAlgebra, Statistics)
 # Stan requires a user-defined function whose name ends `_lpdf`/`_lpmf` (and the
 # `_lupdf`/`_lupmf`/`_lcdf`/`_lccdf`/`_cdf`/`_ccdf` siblings) to return `real` —
 # but the `jbroadcasted` loop over such an `f` would return a `vector`, which
