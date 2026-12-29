@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.162
+
+- **A whole entry of an array of simplexes now selects the `simplex` method.**
+  With `ps::simplex[2, 3]` and methods of `f` for both a `simplex` and a `vector`,
+  `f(ps[1])` silently ran the `vector` method. Recheck models that use such calls,
+  including `f.(ps)`, loops, comprehensions and plate results. The same fix applies
+  to `ordered` and `positive_ordered` entries. A slice such as `ps[1][1:2]` still
+  selects the `vector` method.
+
 ## v0.2.161
 
 - **A submodel reads what it was given, also after it has written into an array.** With
