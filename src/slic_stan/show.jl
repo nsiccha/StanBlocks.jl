@@ -40,9 +40,14 @@ _emitted_func_name(io::StanIO, f, args) = haskey(io.info, :callable_names) ?
 _names_by_record(io::StanIO, f) = haskey(io.info, :callable_names) &&
     !isempty(io.info[:callable_names].records) &&
     haskey(io.info[:callable_names].records, _name_family(f))
-_sampled_func_name(io::StanIO, f, lhs, args) = begin
+_sampled_func_name(io::StanIO, lhs, rhs) = begin
     names = io.info[:callable_names]
-    _specialized_func_name(_named_receiver(f, (lhs, args...), names), _named_fragment(args, names))
+    f, args = head(rhs), rhs.args
+    lpmf = _dual_lpmf_call(lhs, rhs)
+    density = expr(isnothing(lpmf) ? lpxf_expr(lhs, rhs; validate=false) : lpmf)
+    # Only the density tells which one is meant. `f(s, p)` alone is also the head of another statement.
+    stans = density isa CanonicalExpr && _stans_call(head(density), density.args) in names.stans
+    _specialized_func_name(stans ? _named_fragment(f, names) : _own_receiver(f, (lhs, args...), names), _named_fragment(args, names))
 end
 current_indent(io) = repeat("    ", get(io, :_autoprint_indent, 0))
 current_indent(io::StanIO) = repeat("    ", current_indent_level(io))
@@ -148,9 +153,12 @@ Base.show(io::StanIO, x::Union{Float16,Float32,Float64}) =
 # this `StanIO` method and the explicit `stan_code(model)` entry point.
 Base.show(io::IO, x::StanBlock) = begin
     print(io, name(x), " {\n")
-    map(stmt->block_print(maybe_indent(io, x), x, stmt), collect(values(content(x))))
+    map(stmt->block_print(maybe_indent(io, x), x, stmt), _block_statements(io, x))
     print(io, current_indent(io), "}")
 end
+_block_statements(io, x) = collect(values(content(x)))
+_block_statements(io::StanIO, x::FunctionsBlock) = haskey(io.info, :callable_names) ?
+    _emitted_definitions(content(x), io.info[:callable_names]) : collect(values(content(x)))
 line_terminator(x::StanExpr) = line_terminator(expr(x))
 line_terminator(x) = ";\n"
 line_terminator(x::String) = endswith(rstrip(x), ";") ? "\n" : ";\n"
@@ -285,9 +293,10 @@ Base.show(io::IO, x::CanonicalExpr{<:AlgebraSolver}) = autoprint(io, head(x), "(
 # Torsten's functor solvers take the right-hand side by name in the first slot
 # like the ODE solvers above, but call it with a fixed signature, so there are
 # no closure captures to thread: a capturing closure has already been replaced
-# by its capture-free adapter (`_pmx_adapter_call`, builtin.jl).
+# by its capture-free adapter (`_pmx_adapter_call`, builtin.jl). The name is that of
+# the method for the signature Torsten calls, not for the solver's own arguments.
 Base.show(io::IO, x::CanonicalExpr{<:PMXFunctorSolver}) = autoprint(io, head(x), "(", Join(
-    (_emitted_func_name(io, x.args[1], x.args[2:end]), stan_call_args(x.args[2:end])...), ", "
+    (_emitted_func_name(io, x.args[1], _pmx_rhs_call(x, nothing).args), stan_call_args(x.args[2:end])...), ", "
 ), ")")
 commentstring(x::String) = "// " * replace(x, "\n"=>"\n    // ") * "\n"
 # A docstring arg can arrive traced (a `StanExpr` wrapping the String) rather
@@ -422,7 +431,7 @@ Base.show(io::StanIO, x::SamplingExpr) = begin
     # `~` selects, which also takes the left-hand side.
     by_record = !isnothing(rc) && _names_by_record(io, head(rc))
     name = isnothing(rc) ? nothing : by_record ?
-        _sampled_func_name(io, head(rc), lhs, rc.args) : _emitted_func_name(io, head(rc), rc.args)
+        _sampled_func_name(io, lhs, rc) : _emitted_func_name(io, head(rc), rc.args)
     parts = _companion_parts(name)
     if by_record || (parts !== nothing && parts.kind in (:density, :cdf))
         print(io, name, "(", Join(stan_call_args(rc.args), ", "), ")")

@@ -6523,14 +6523,16 @@ end
 
 # The partial sum as Stan calls it when an argument is a record: every record is passed
 # in its components. They no longer show which records they came from, so the function
-# carries that (`records`, a `_record_shape`). Otherwise `f(…, (; a, b))` and
+# carries that (`shape`, an `_arguments_shape`). Otherwise `f(…, (; a, b))` and
 # `f(…, (; b, a))` declared it twice with one signature (todo `1n3yi1y`).
 struct ReduceSumReconstruct <: Function
-    records::Tuple
+    shape::Tuple
 end
 func_name(::ReduceSumReconstruct) = "reduce_sum_reconstruct"
-_call_record_shape(r::ReduceSumReconstruct, args) = r.records
-_reduce_sum_reconstruct(x) = ReduceSumReconstruct(_record_shape(x.args[4:end]))
+_call_shape(r::ReduceSumReconstruct, args) = r.shape
+# Stan calls it without the function that its definition is collected with, so that call has none.
+_can_be_stans(::ReduceSumReconstruct) = false
+_reduce_sum_reconstruct(x) = ReduceSumReconstruct(_arguments_shape((x.args[2], x.args[4:end]...)))
 function reduce_sum_deconstruct end
 _is_tup_arg(arg::StanExpr2{<:types.tup}) = true
 _is_tup_arg(_) = false

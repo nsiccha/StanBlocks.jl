@@ -8607,18 +8607,13 @@ sig_expr(x::Vector) = map(sig_expr, x)
 Base.@nospecializeinfer sig_expr(@nospecialize(x::CanonicalExpr)) = remake(x, sig_expr(x.args)...)
 Base.@nospecializeinfer sig_expr(@nospecialize(x::StanExpr)) = StanExpr(:_, sig_expr(type(x)))
 sig_expr_size(x::StanExpr) = StanExpr(:_, StanType(types.int, ()))
-Base.@nospecializeinfer sig_expr(@nospecialize(x::StanType)) = StanType(sigtype(center_type(x)), map(sig_expr_size, stan_size(x)))
-# A constrained square matrix signs as `matrix` (`sigtype`) but is SIZED by one
-# trailing dim (`r_ndim(square_matrix) == 1`). Key it with a plain matrix's two
-# trailing dims, or `cov_matrix[K]` and `matrix[K, K]` arguments collect as two
-# definitions that render the same Stan signature ("already been declared"). An
-# UNSIZED one (a family's support type, e.g. `lkj_corr_cholesky(2.0)`) keys as an
-# unsized `matrix`.
+# A constrained type stays in the key, although Stan's signature has none: the call can mean
+# another method than one with a plain vector (`_record_names!`).
+Base.@nospecializeinfer sig_expr(@nospecialize(x::StanType)) = StanType(center_type(x), map(sig_expr_size, stan_size(x)))
 _square_matrix_sig_size(::Tuple{}) = ()
 _square_matrix_sig_size(size::Tuple) = (size..., last(size))
 # One size per index axis: the declared sizes, except that a constrained square
-# matrix's trailing size fills both of its matrix axes (the shape its signature
-# key uses). Colon desugaring and a `matrix[..., m, n]` formal read sizes here.
+# matrix's trailing size fills both of its matrix axes. Colon desugaring and a `matrix[..., m, n]` formal read sizes here.
 index_shape(x) = stan_size(x)
 index_shape(x::StanExpr2{<:types.square_matrix}) = _square_matrix_sig_size(stan_size(x))
 
@@ -8633,9 +8628,6 @@ stan_dim_index(::Type{<:types.row_vector}, ndims, i) = i == ndims ? i + 1 : i
 function _inline_formal_dim end
 expand_inline_or_trace(x::CanonicalExpr{typeof(_inline_formal_dim)}; info) =
     index_shape(x.args[1])[expr(x.args[2])]
-sig_expr(x::StanType{<:types.square_matrix}) = StanType(
-    types.matrix, map(sig_expr_size, _square_matrix_sig_size(stan_size(x)))
-)
 sig_expr(x::StanType{<:types.tup}) = StanType(center_type(x), map(sig_expr_size, stan_size(x)); arg_types=sig_expr(info(x).arg_types))
 sig_expr(x::StanType{<:types.func}) = StanType(center_type(x), map(sig_expr_size, stan_size(x)); value=sig_expr(info(x).value))
 # A closure arg's function-dedup key MUST preserve its per-site `id`.
@@ -8647,7 +8639,9 @@ sig_expr(x::StanType{<:types.func}) = StanType(center_type(x), map(sig_expr_size
 # losing the id: both keys collapsed to one, so only `f_closure_1` was defined
 # while the second call site still emitted `f_closure_2(...)` → stanc rejects
 # with "undeclared identifier". Keying on the id realigns dedup with naming.
-sig_expr(x::StanExpr2{<:types.closure}) = StanExpr(type(x).info.value.id, sig_expr(type(x)))
+# An argument of a collected call has its id already.
+sig_expr(x::StanExpr2{<:types.closure}) =
+    haskey(type(x).info, :value) ? StanExpr(type(x).info.value.id, sig_expr(type(x))) : x
 # A usertype argument adds its tag to the call's Stan name (`sum_RaggedVector(…)`),
 # a function only StanBlocks can define. With no definition behind it (a native
 # Stan function, or a signature-only stub reached through an untyped formal such as
@@ -8957,21 +8951,31 @@ _collect_name_callables!(acc, x::StanExpr) =
 # `_record_shape` is what Stan drops: each record argument's position, kind,
 # field names and component shapes. `()` without a record. Positions count from
 # the end, so a density and its family's draw, which has no left-hand side, agree.
-_record_shape(args) = begin
+_record_shape(args) = _shape(_type_record_shape, args)
+_shape(of, args) = begin
     shape = Any[]
     position = Ref(0)
-    foreach(a -> _record_shape!(shape, position, a), args)
+    foreach(a -> _shape!(of, shape, position, a), args)
     Tuple(position[] - i => s for (i, s) in shape)
 end
-# The record shape of a call to `f`. A generated function that is not passed the records
-# themselves carries it instead (`ReduceSumReconstruct`, builtin.jl).
-_call_record_shape(f, args) = _record_shape(args)
-_record_shape!(shape, position, xs::Union{Tuple,NamedTuple}) =
-    foreach(x -> _record_shape!(shape, position, x), xs)
-_record_shape!(shape, position, x) = (position[] += 1; nothing)
-_record_shape!(shape, position, x::StanExpr) = begin
+# Stan's signatures drop the constrained types as well: a `simplex` is a `vector` there. So this
+# is all that tells apart two calls with one Stan signature: their records and constrained types.
+_arguments_shape(args) = (_record_shape(args), _shape(_type_constraint, args))
+# A generated function that is not passed the records themselves carries the shape instead
+# (`ReduceSumReconstruct`, builtin.jl).
+_call_shape(f, args) = _arguments_shape(args)
+_type_constraint(T) = nothing
+_type_constraint(T::StanType) = (ct = center_type(T); sigtype(ct) === ct ? nothing : nameof(ct))
+_type_constraint(T::StanType{<:types.tup}) = begin
+    parts = Tuple(_type_constraint(t) for t in values(T.info.arg_types))
+    all(isnothing, parts) ? nothing : parts
+end
+_shape!(of, shape, position, xs::Union{Tuple,NamedTuple}) =
+    foreach(x -> _shape!(of, shape, position, x), xs)
+_shape!(of, shape, position, x) = (position[] += 1; nothing)
+_shape!(of, shape, position, x::StanExpr) = begin
     position[] += 1
-    s = _type_record_shape(type(x))
+    s = of(type(x))
     s === nothing || push!(shape, position[] => s)
     nothing
 end
@@ -8985,6 +8989,7 @@ end
 _name_family(f) = nothing
 _name_family(f::Function) = _callable_key(f)
 _name_family(x::StanExpr) = _name_family(_callee(x))
+_name_family(x::StanExpr2{<:types.closure}) = (types.closure, join(func_name(x), "_"))
 # The function a solver or `reduce_sum` holds as a token.
 _callee(x::StanExpr) = always_inline(x) && hasvalue(x) ? getvalue(x) : nothing
 # The Stan signature a definition prints: its name and its argument types. Each
@@ -8994,11 +8999,25 @@ _stan_signature(def, names) = (_named_func_name(def.parent, def.args, names),
 
 # The Stan names of one emission: `modules` renames a `(module, stem)` that
 # shares its stem with another module, `records` maps a family to the stem of
-# each record shape it is called with, for families whose methods would clash.
+# each shape (`_call_shape`) it is called with, for families whose methods would clash.
+# `repeated` has the calls whose definition is the same as an earlier one, which Stan gets once.
+# `stans` has the calls of such families that have no definition. They mean Stan's own function, whatever
+# name one's own has.
 struct _EmissionNames
     modules::Dict{Tuple{Module,String},String}
     records::Dict{Any,Dict{Any,String}}
+    repeated::Set{Any}
+    stans::Set{Any}
 end
+_EmissionNames(modules=Dict{Tuple{Module,String},String}()) =
+    _EmissionNames(modules, Dict{Any,Dict{Any,String}}(), Set{Any}(), Set{Any}())
+# A function that only the compiler makes is never Stan's.
+_can_be_stans(f) = true
+_stans_call(f, args) = (f, sig_expr(args))
+_stans_call(f::StanExpr, args) = _stans_call(_callee(f), args)
+# The definitions that Stan gets, in first-use order.
+_emitted_definitions(functions, names) =
+    [def for (call, def) in pairs(functions) if def !== nothing && (isempty(names.repeated) || !(call in names.repeated))]
 _fresh_stem!(reserved, stem, i=2) = begin
     while string(stem, "__", i) in reserved
         i += 1
@@ -9054,48 +9073,172 @@ function _emission_names(functions)
             names[(mod, stem)], i = _fresh_stem!(reserved, stem, i)
         end
     end
-    rv = _EmissionNames(names, Dict{Any,Dict{Any,String}}())
-    _record_names!(rv, functions, reserved)
+    _record_names!(_EmissionNames(names), functions, reserved)
 end
-# Give the record shapes of a family that share a Stan signature distinct stems.
-# The first one collected keeps the family's own, except that Stan's function
-# comes first. Every shape is listed, so a lookup that misses is a bug here.
+# Give the methods of a family that share a Stan signature distinct stems. The first one collected
+# keeps the family's own, except that Stan's function comes first. Every shape is listed, so a
+# lookup that misses is a bug here. Two sets of records always count as two methods. Two sets of
+# constrained types do only if their Stan code differs: `f(v::vector[n])` is one function for a
+# `simplex` and a `vector`, unless it calls another one that isn't. Definitions with the same code
+# are written once, also two for the same types, as a closure has them that two functions pass on.
 _record_names!(names, functions, reserved) = begin
     families = OrderedDict{Any,Vector{Any}}()
     for (call, def) in pairs(functions)
-        family = _name_family(head(call))
-        family === nothing || push!(get!(() -> Any[], families, family), (call, def, _call_record_shape(head(call), call.args)))
+        family = _definition_family(call, def)
+        family === nothing || push!(get!(() -> Any[], families, family), (call, def, _call_shape(head(call), call.args)))
     end
-    for (family, calls) in families
-        # Only definitions can clash. Other calls may have no Stan name to ask for.
-        defined = Set{Any}(shape for (_, def, shape) in calls if def !== nothing)
-        length(defined) > 1 || continue
-        signatures = Dict{Any,Set{Any}}()
-        for (_, def, shape) in calls
-            def === nothing || push!(get!(() -> Set{Any}(), signatures, _stan_signature(def, names)), shape)
-        end
-        clashing = union(Set{Any}(), (group for group in values(signatures) if length(group) > 1)...)
-        isempty(clashing) && continue
-        shapes = unique(last.(calls))
-        # A call without a definition is Stan's own function, except the head of
-        # `y ~ f(x)`, which stands for the density defined for the same records.
-        native = Set{Any}(shape for (call, def, shape) in calls
-                          if def === nothing && (_keeps_stan_name(head(call)) || !(shape in defined)))
-        keep = isempty(intersect(native, clashing)) ? first(filter(in(clashing), shapes)) : nothing
-        stem = get(names.modules, family, last(family))
-        stems = Dict{Any,String}()
-        i = 2
-        for shape in shapes
-            if shape in clashing && !(shape in native) && shape != keep
-                stems[shape], i = _fresh_stem!(reserved, stem, i)
-            else
-                stems[shape] = stem
-            end
-        end
-        names.records[family] = stems
+    foreach(_add_stans_own!, values(families))
+    # Only definitions can clash. Other calls may have no Stan name to ask for.
+    filter!(((_, calls),) -> count(x -> x[2] !== nothing, calls) > 1, families)
+    isempty(families) && return names
+    for calls in values(families), (call, def, _) in calls
+        def isa StanFunction3 || !_can_be_stans(head(call)) || push!(names.stans, _stans_call(head(call), call.args))
     end
-    names
+    methods = Dict{Any,Dict{Any,Any}}(family => Dict{Any,Any}(shape => first(shape) for (_, _, shape) in calls) for (family, calls) in families)
+    # A name that changes here changes the code of the functions that call it.
+    while true
+        taken = copy(reserved)
+        empty!(names.records)
+        # The signatures depend on no stem but the family's own.
+        shared = Dict(family => _by_signature(calls, names) for (family, calls) in families)
+        for (family, calls) in families
+            _family_stems!(names, family, calls, shared[family], methods[family], taken)
+        end
+        _tell_methods_apart!(methods, shared, names) && continue
+        union!(reserved, taken)
+        for groups in values(shared), group in groups, same in _by_method(group, methods)
+            union!(names.repeated, first.(same[2:end]))
+        end
+        return names
+    end
 end
+# Stan's own function, as one of the methods of one's own: `sum(v::simplex[n])` clashes with Stan's
+# `sum(vector)`. It stands for the calls that Stan would send to one's own function although that
+# isn't meant, such as `sum(o)` of an `ordered`, and for a plain call that the program doesn't have.
+# `parent` and `args` are those of the definition that it clashes with.
+struct _StansOwn
+    parent
+    args::NamedTuple
+end
+_add_stans_own!(calls) = begin
+    any(((_, _, shape),) -> !isempty(last(shape)), calls) || return
+    clashing = OrderedDict{Any,Any}()
+    for (call, def, _) in calls
+        def === nothing || get!(clashing, _plain_call(call), def)
+    end
+    for (i, (call, def, shape)) in pairs(calls)
+        own = def === nothing ? get(clashing, _plain_call(call), nothing) : nothing
+        own === nothing || (calls[i] = (call, _StansOwn(own.parent, own.args), shape))
+    end
+    for (plain, def) in clashing
+        f = head(plain)
+        f isa Function && _is_stans_own(f, plain) || continue
+        push!(calls, (plain, _StansOwn(def.parent, def.args), _call_shape(f, plain.args)))
+    end
+end
+# The methods are asked for first, since `_fundef` traces the body of a function that has one.
+# `hasmethod` is false if several fit equally well. Then these are one's own, or signatures of
+# Stan's, that a call of the program fits better.
+_is_stans_own(f, x) = begin
+    rule, trace = Tuple{typeof(f),typeof(x),Nothing}, Tuple{typeof(f),typeof(x)}
+    # The head of `y ~ f(x)` has a type as well, and is no function.
+    !_sampling_family(f) && hasmethod(_fundef_by_head, rule) && which(_fundef_by_head, rule) === which(_fundef_by_head, Tuple{Any,CanonicalExpr,Any}) || return false
+    fundef(x) === nothing && (!hasmethod(tracetype_by_head, trace) || center_type(tracetype(x)) !== types.anything)
+end
+# The call with the types that Stan sees.
+_plain_call(x::CanonicalExpr) = remake(x, Any[_without_constraint(a) for a in x.args]...)
+_without_constraint(x) = x
+_without_constraint(xs::Union{Tuple,NamedTuple}) = _anymap(_without_constraint, xs)
+_without_constraint(x::StanExpr) = _type_constraint(type(x)) === nothing ? x : StanExpr(expr(x), _without_constraint(type(x)))
+_without_constraint(T::StanType) = _type_constraint(T) === nothing ? T : StanType(sigtype(center_type(T)), index_shape(StanExpr(:_, T)))
+_without_constraint(T::StanType{<:types.tup}) = StanType(center_type(T), stan_size(T); arg_types=_anymap(_without_constraint, T.info.arg_types))
+_definition_family(call, def) = begin
+    family = _name_family(head(call))
+    family === nothing && def !== nothing ? _name_family(def.parent) : family
+end
+_by_signature(calls, names) = begin
+    groups = OrderedDict{Any,Vector{Any}}()
+    for x in calls
+        x[2] === nothing || push!(get!(() -> Any[], groups, _stan_signature(x[2], names)), x)
+    end
+    collect(values(groups))
+end
+_by_method(group, methods) = begin
+    rv = OrderedDict{Any,Vector{Any}}()
+    foreach(x -> push!(get!(() -> Any[], rv, methods[_definition_family(x[1], x[2])][x[3]]), x), group)
+    collect(values(rv))
+end
+_family_stems!(names, family, calls, groups, method, reserved) = begin
+    clashing = union(Set{Any}(), (ms for ms in (Set{Any}(method[x[3]] for x in group) for group in groups) if length(ms) > 1)...)
+    isempty(clashing) && return
+    ordered = unique(method[shape] for (_, def, shape) in calls if def !== nothing)
+    stans = Set{Any}(method[shape] for (_, def, shape) in calls if def isa _StansOwn)
+    keep = isempty(intersect(stans, clashing)) ? first(filter(in(clashing), ordered)) : nothing
+    stem = get(names.modules, family, last(family))
+    stems = Dict{Any,String}()
+    i = 2
+    for m in ordered
+        if m in clashing && !(m in stans) && m != keep
+            stems[m], i = _fresh_stem!(reserved, stem, i)
+        else
+            stems[m] = stem
+        end
+    end
+    # A call without a definition keeps the family's own stem (`names.stans`).
+    names.records[family] = Dict{Any,String}(shape => stem for (_, def, shape) in calls if def === nothing)
+    for (_, def, shape) in calls
+        def === nothing || (names.records[family][shape] = stems[method[shape]])
+    end
+end
+# Split the methods whose definitions have one name and signature and different code.
+_tell_methods_apart!(methods, shared, names) = begin
+    split = false
+    for groups in values(shared), group in groups, same in _by_method(group, methods)
+        length(same) > 1 || continue
+        sources = [_comparable_source(x[2], names) for x in same]
+        allequal(sources) && continue
+        split = true
+        _check_one_source_each(same, sources, names)
+        for (x, source) in zip(same, sources)
+            method = methods[_definition_family(x[1], x[2])]
+            i = findfirst(==(source), unique(sources))
+            i == 1 || (method[x[3]] = (method[x[3]], i))
+        end
+    end
+    split
+end
+# The code of a definition. The compiler's own locals (`comprehension_result__lc_3`) are numbered from
+# one in each, since their numbers count all functions of the program. Long lines stay whole: where
+# they break depends on these numbers too. A local has a declaration (`vector[n] x__lc_3`, `for (i__il_2
+# in 1:n)`); another name of that form is a function's.
+_comparable_source(::_StansOwn, names) = nothing
+_comparable_source(def, names) = begin
+    source = _definition_source(def, names; maybreak=false)
+    declared = Set(only(m.captures) for m in eachmatch(r"(?:[\w\]>)] |for \()(\w+__(?:il|lc)_\d+)\b(?!\()", source))
+    locals = Dict{String,Int}()
+    replace(source, r"\w+__(?:il|lc)_\d+\b" => name -> !(name in declared) ? name :
+        string(replace(name, r"\d+$" => ""), "#", get!(() -> length(locals) + 1, locals, String(name))))
+end
+# A call finds the name of its method by the types of its arguments, so two definitions for the same
+# types can't both have one.
+_check_one_source_each(same, sources, names) = begin
+    first_source = Dict{Any,Any}()
+    for ((_, def, shape), source) in zip(same, sources)
+        get!(first_source, shape, source) == source && continue
+        name, types = _stan_signature(def, names)
+        labels = unique(foldl(_family_labels!, first.(same); init=Symbol[]))
+        isempty(labels) || error("`", name, "` is needed for two value families with the label `", first(labels), "`, and what they do ",
+            "differs. Labels must be unique per definition. Rename one family.")
+        error("StanBlocks: the program needs two definitions of `", name, "(", join(types, ", "), ")` for arguments of the ",
+            "same types, and their Stan code differs, so a call can't tell which one it means. This is a bug in ",
+            "StanBlocks. Giving the functions that lead there different names, or writing the closure at each call, can avoid it.")
+    end
+end
+# The labels of the value families in the arguments of a call (`sig_expr`, valuefamily.jl).
+_family_labels!(labels, x) = labels
+_family_labels!(labels, x::StanExpr) = hasvalue(x) ? _family_labels!(labels, getvalue(x)) : labels
+_family_labels!(labels, x::CanonicalExpr) = foldl(_family_labels!, x.args; init=labels)
+_family_labels!(labels, x::Tuple) = !isempty(x) && x[1] === :valuefamily ? push!(labels, x[2]) : foldl(_family_labels!, x; init=labels)
 _named_fragment(x, names) = func_name(x)
 _named_fragment(f::Function, names) = begin
     key = _callable_key(f)
@@ -9107,21 +9250,29 @@ _with_stem(f, stem, alias) = begin
     alias * escaped[nextind(escaped, lastindex(stem)):end]
 end
 # A called function's own part of its Stan name. Only here are its arguments
-# known, so only here can a record shape select the stem.
+# known, so only here can their shape select the stem.
 _named_receiver(x::StanExpr, args, names) = _name_family(x) === nothing ?
     _named_fragment(x, names) : _named_receiver(_callee(x), args, names)
-_named_receiver(f, args, names) = begin
-    family = _name_family(f)
-    stems = family === nothing ? nothing : get(names.records, family, nothing)
-    stems === nothing && return _named_fragment(f, names)
-    shape = _call_record_shape(f, args)
+_named_receiver(f::StanExpr2{<:types.closure}, args, names) = begin
+    stems = get(names.records, _name_family(f), nothing)
+    stems === nothing ? _named_fragment(f, names) : _shape_stem(stems, f, args)
+end
+_shape_stem(stems, f, args) = begin
+    shape = _call_shape(f, args)
     haskey(stems, shape) || error(
-        "StanBlocks: `", last(family), "` has methods that share one Stan signature, and a call to it ",
-        "with the record arguments ", shape, " was not collected, so it cannot be told ",
+        "StanBlocks: `", last(_name_family(f)), "` has methods that share one Stan signature, and a call to it ",
+        "with the record arguments and constrained types ", shape, " was not collected, so it cannot be told ",
         "which one it means. This is a bug in StanBlocks; giving the methods different ",
         "function names avoids it."
     )
-    _with_stem(f, last(family), stems[shape])
+    stems[shape]
+end
+_named_receiver(f, args, names) =
+    _stans_call(f, args) in names.stans ? _named_fragment(f, names) : _own_receiver(f, args, names)
+_own_receiver(f, args, names) = begin
+    family = _name_family(f)
+    stems = family === nothing ? nothing : get(names.records, family, nothing)
+    stems === nothing ? _named_fragment(f, names) : _with_stem(f, last(family), _shape_stem(stems, f, args))
 end
 _named_fragment(x::StanExpr, names) =
     always_inline(x) && hasvalue(x) && getvalue(x) isa Function ?

@@ -382,8 +382,8 @@ _laplace_captures_tuple(f) = _LaplaceTuple(stan_call_args(collect(_closure_captu
 Base.show(io::IO, x::CanonicalExpr{<:LaplaceFunction}) = begin
     ll, hb, K = x.args[1], x.args[2], x.args[3]
     parts = Any[
-        func_name(ll, _laplace_ll_call(x).args), _laplace_captures_tuple(ll), hb,
-        func_name(K, _laplace_cov_call(x).args), _laplace_captures_tuple(K),
+        _emitted_func_name(io, ll, _laplace_ll_call(x).args), _laplace_captures_tuple(ll), hb,
+        _emitted_func_name(io, K, _laplace_cov_call(x).args), _laplace_captures_tuple(K),
     ]
     length(x.args) > 4 && push!(parts, _LaplaceTuple(x.args[5:end]))
     autoprint(io, head(x), "(", Join(parts, ", "), ")")

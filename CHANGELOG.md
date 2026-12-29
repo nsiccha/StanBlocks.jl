@@ -4,6 +4,36 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.160
+
+- **Two methods that differ only in a constrained type both reach Stan code.** Stan's signatures have
+  no constrained types: a `simplex` is a `vector` there. With `f(v::vector[n])` and
+  `f(v::simplex[n])`, a model that calls both got one Stan function, the one that was called first,
+  and all calls ran it, without a message. **Check models that call such methods with both types:
+  their result changes.** The same went for `ordered` and `positive_ordered`, for matrix types like
+  `cholesky_factor_corr`, for `bool` beside `int` and `circular` beside `real`, for arrays and tuples
+  of them, and where a function calls such methods. The second one is now named `f__2` in Stan code. A
+  method that takes both types stays one function if its Stan code is the same for both.
+- **An entry of an array of simplexes still counts as a `vector` in such a call.** With
+  `ps::simplex[2, 3]`, `f(ps[1])` runs the method for a `vector`.
+- **One's own method of a function that Stan has can take a constrained type.** With
+  `Base.prod(v::simplex[n])`, Stan refused the program, since it has a `prod` of a vector. A call with
+  another type, as `prod(o)` of an `ordered`, is still Stan's.
+- **Two value families with one label and different bodies stop the model also if one is written for a
+  `vector` and the other for a `simplex`.** Called with a `simplex`, both ran the body of the first.
+  The same went for two bodies with one text, if a size in it belongs to another argument, as `n` with
+  `v::vector[n], w::vector[m]` and `v::vector[m], w::vector[n]`, or if something that they call
+  differs: another overload, a companion such as the `lcdf`, a closure or a function of their modules.
+- **Two value families with one label stop the model also if their bodies are nearly the same.**
+  `-(v[1] - v[2])` beside `-v[1] - v[2]`, a last statement inside a loop beside the same one after
+  it, and `1` beside `1.0` were taken as equal, so both families ran the first body, without a
+  message. Two equal families from two modules share their functions now if both call a helper that
+  has a name of Stan's, such as `square`.
+- **A `ValueUDF` can be spliced into the definition of another one**, as in `:(g(v)::real = $f(v))`.
+  This stopped with "deepcopy of Modules not supported".
+- **Two functions can hand on one closure to an ODE solver.** The closure was written twice, and Stan
+  refused the program.
+
 ## v0.2.159
 
 - **ReactiveKernels 0.2.438 or later is required** if you load it beside StanBlocks. From 0.1.82 to

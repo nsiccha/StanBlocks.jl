@@ -383,8 +383,8 @@ stick_simplex_stan() = _with_slic_read() do
     end
     names = _emission_names(functions)
     sprint() do io
-        for f in values(functions)
-            isnothing(f) || println(io, _definition_source(f, names))
+        for f in _emitted_definitions(functions, names)
+            println(io, _definition_source(f, names))
         end
     end
 end
