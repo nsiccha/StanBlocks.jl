@@ -146,6 +146,7 @@ import{ht as e,kt as t,mt as r,n}from"./chunks/framework.BD7NUM3B.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    int x4</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">) {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    int n = dims(x1)[1];</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if (dims(x3)[1] != n) reject(&quot;dotted call: the containers have different lengths. f.(a, b) calls f once with each pair of elements, so a and b must have the same number of them.&quot;);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    vector[n] rv;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    for(i in 1:n) {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        rv[i] = student_t_lpdfs(broadcasted_getindex(x1, i), x2, broadcasted_getindex(x3, i), x4);</span></span>

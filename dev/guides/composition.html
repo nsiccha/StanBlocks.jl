@@ -9,12 +9,12 @@
     
     <link rel="preload stylesheet" href="/StanBlocks.jl/dev/assets/style.CkNRZHfe.css" as="style">
     <link rel="preload stylesheet" href="/StanBlocks.jl/dev/assets/vp-icons.139f4833.css" as="style">
-    <script type="module" src="/StanBlocks.jl/dev/assets/chunks/metadata.14468c63.js"></script>
-    <script type="module" src="/StanBlocks.jl/dev/assets/app.cK7iRAdh.js"></script>
+    <script type="module" src="/StanBlocks.jl/dev/assets/chunks/metadata.a7785570.js"></script>
+    <script type="module" src="/StanBlocks.jl/dev/assets/app.0225f_YD.js"></script>
     <link rel="preload" href="/StanBlocks.jl/dev/assets/inter-roman-latin.BGqfVNJZ.woff2" as="font" type="font/woff2" crossorigin="">
     <link rel="modulepreload" href="/StanBlocks.jl/dev/assets/chunks/framework.BD7NUM3B.js">
-    <link rel="modulepreload" href="/StanBlocks.jl/dev/assets/chunks/theme.CLrSqm0P.js">
-    <link rel="modulepreload" href="/StanBlocks.jl/dev/assets/guides_composition.md.Dgi3DE_8.lean.js">
+    <link rel="modulepreload" href="/StanBlocks.jl/dev/assets/chunks/theme.Dt1Uv6GB.js">
+    <link rel="modulepreload" href="/StanBlocks.jl/dev/assets/guides_composition.md.QupNeQVO.lean.js">
     <script src="/StanBlocks.jl/versions.js"></script>
     <script src="/StanBlocks.jl/dev/siteinfo.js"></script>
     <script src="/StanBlocks.jl/dev/aov/vega.min-8f6a3587cf8d4f42.js" data-aov-vendor="vega.min.js"></script>
@@ -175,6 +175,7 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    int x4</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">) {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    int n = dims(x1)[1];</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if (dims(x3)[1] != n) reject(&quot;dotted call: the containers have different lengths. f.(a, b) calls f once with each pair of elements, so a and b must have the same number of them.&quot;);</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    vector[n] rv;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    for(i in 1:n) {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        rv[i] = student_t_lpdfs(broadcasted_getindex(x1, i), x2, broadcasted_getindex(x3, i), x4);</span></span>
