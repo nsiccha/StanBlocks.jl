@@ -8,7 +8,7 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
 """
 @testmodule LocalBounds begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_code, stan_model
+    import StanBlocks.stan: @deffun, instantiate, stan_code, stan_descriptor, stan_model
     import BridgeStan
     # The same functions in plain Julia. `tau` and `b` are positive, `p` is a simplex, `o` is ordered.
     @deffun @juliacompat begin
@@ -36,9 +36,15 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         @inline lb_argument(a, c) = begin a = c; 2.0 * a end
         @inline lb_nested(tau, m) = begin s = tau; r = lb_argument(s, m); r + s end
         @inline lb_once(tau, m) = begin s = tau; 2.0 * s + m end
+        # Stan functions whose result gets its type from the values that they return.
+        lb_result_branches(tau, m) = begin if m > 0.0; s = tau; else; s = m; end; s end
+        lb_result_early(tau, m) = begin if m < 0.0; return m; end; tau end
+        lb_result_again(tau, m) = begin s = tau; s = m; s end
+        lb_result_pair(tau, m) = begin r = tau; s = 0.0; (s, r) = (m, 2.0 * m); r end
+        lb_result_names(tau, m) = begin r = tau; s = 0.0; t = (; s = m, r = 3.0 * m); (; s, r) = t; r end
     end
     const SCALARS = (:again, :plus, :copies, :copy_after, :gives, :branch, :fresh_in_branch, :loop, :loop_swap, :while, :held, :held_loop,
-        :closure, :closure_gives, :nested, :once)
+        :closure, :closure_gives, :nested, :once, :result_branches, :result_early, :result_again, :result_pair, :result_names)
     const ARRAYS = (vector=:b, dot=:b, simplex=:p, ordered=:o, cholesky=:L, tuple=:b)
     const NAMES = (SCALARS..., keys(ARRAYS)...)
     arguments(name) = name in SCALARS ? (:tau, :m) : (ARRAYS[name], :x)
@@ -60,9 +66,12 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         @inline lk_only_else(p, m) = begin s = p; if m > 5.0; t = 1.0; else; s = 2.0 * p; end; lb_kind(s) end
         @inline lk_closure(p, m) = begin s = p; g = z -> lb_kind(s); s = 2.0 * p; g(1.0) end
         @inline lk_tuple(p, m) = begin s = (p, m); s = (2.0 * p, m); lb_kind(s[1]) end
+        @inline lk_same_part(p, m) = begin s = (p, m); s = (p, 2.0 * m); lb_kind(s[1]) end
+        # The body is traced twice, since `z` is held, and starts with a `simplex` both times.
+        @inline lk_traced_twice(p, m) = begin s = p; g = z -> begin a = lb_kind(s); s = 2.0 * p; a + lb_kind(z) end; g(s) end
     end
     const KINDS = (after=1.0, before=101.0, simplex_again=100.0, rounds=2.0, same_rounds=200.0, inner_rounds=4.0, var"while"=2.0, var"else"=101.0,
-        var"elseif"=101.0, only_else=1.0, closure=1.0, tuple=1.0)
+        var"elseif"=101.0, only_else=1.0, closure=1.0, tuple=1.0, same_part=100.0, traced_twice=200.0)
 
     # Local variables of a Stan function have no constrained types.
     @deffun begin
@@ -74,9 +83,17 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         lf_branches(p::simplex[n])::real = begin if p[1] > 2.0; s = 2.0 * p; else; s = p; end; s[1] end
         lf_same_branches(p::simplex[n])::real = begin if p[1] > 2.0; s = p; else; s = p; end; s[1] end
         lf_sized_branches(p::simplex[n])::real = begin if p[1] > 2.0; s = 2.0 * p[1:n-1]; else; s = p[1:n-1]; end; r = 3.0 * s; r[1] end
+        lf_typed(p::simplex[n])::real = begin s::simplex[n] = p; s[1] end
+        lf_second_write(p::simplex[n])::real = begin if p[1] > 2.0; s = p; s = 2.0 * p; else; s = p; end; lb_kind(s) end
+        lf_second_in_loop(p::simplex[n])::real = begin if p[1] > 2.0; s = p; for i in 1:2; s = 2.0 * s; end; else; s = p; end; lb_kind(s) end
+        lf_pair(p::simplex[n])::real = begin r = p; s = 0.0; (s, r) = (1.0, 2.0 * p); lb_kind(r) end
+        lf_pair_keeps(p::simplex[n])::real = begin r = p; s = 0.0; (s, r) = (1.0, p); lb_kind(r) end
+        lf_early(p, m) = begin if m < 0.0; return 2.0 * p; end; p end
+        lf_same_result(p, m) = begin if m < 0.0; return p; end; p end
         lf_matrix(L::cholesky_factor_corr[n])::real = begin s = L; s[1, 2] = 7.0; s[1, 2] end
     end
-    const FUNCTIONS = (once=p -> 2p, again=p -> 3p, entry=p -> 5.0, add_entry=p -> p + 5.0, loop=p -> 4p, branches=identity, same_branches=identity, sized_branches=p -> 3p)
+    const FUNCTIONS = (once=p -> 2p, again=p -> 3p, entry=p -> 5.0, add_entry=p -> p + 5.0, loop=p -> 4p, branches=identity, same_branches=identity, sized_branches=p -> 3p, typed=identity,
+        second_write=p -> 1.0, second_in_loop=p -> 1.0, pair=p -> 1.0, pair_keeps=p -> 100.0)
 
     const PRIORS = quote
         tau ~ exponential(1.0); m ~ normal(0.0, 1.0); x::vector[2] ~ normal(0.0, 1.0)
@@ -168,13 +185,19 @@ end
 @testitem "slic: a parameter and a variable of the model keep their bounds" tags=[:slic, :deffun, :stanc, :regression] setup=[LocalBounds, StanBlocksTestSetup] begin
     using StanBlocks
     B = LocalBounds
-    code = B.stan_code(Core.eval(B, :(@slic (; y = 0.2) begin
+    model = Core.eval(B, :(@slic (; y = 0.2) begin
         tau ~ exponential(1.0); p::simplex[2] ~ dirichlet([1.0, 1.0]); w = tau; q = p
-        v = lb_once(tau, p[1]); y ~ normal(v + w + q[1], 1.0) end)))
-    for line in ("real<lower=0.0> tau;", "real<lower=0.0> w = tau;", "simplex[2] q = p;")
+        v = lb_once(tau, p[1]); e = lf_early(p, tau); f = lf_same_result(p, tau); y ~ normal(v + w + q[1] + e[1] + f[1], 1.0) end))
+    code = B.stan_code(model)
+    for line in ("real<lower=0.0> tau;", "real<lower=0.0> w = tau;", "simplex[2] q = p;", "vector[2] e = lf_early(p, tau);", "simplex[2] f = lf_same_result(p, tau);")
         @test occursin(line, code)
     end
     @test occursin(r"\n +real s__il_\d+ = tau;", code)
+    # The descriptor reports what the Stan code declares.
+    outputs = Dict(string(o.name) => o for o in B.stan_descriptor(model).outputs)
+    held = only(o for (n, o) in outputs if startswith(n, "s__il_"))
+    @test (held.type, held.constraints) == (:real, (;))
+    @test keys(outputs["w"].constraints) == (:lower,) && outputs["q"].type === :simplex
     # Stan can't write into an entry of what a model's variable is bound to, with or without a bound.
     for call in (:(begin s = b; s[1] = m; s[1] end), :(begin s = x; s[1] = m; s[1] end))
         name = gensym(:lb_entry)

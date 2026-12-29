@@ -469,7 +469,9 @@ _output_symbols(x::StanExpr{<:DeclExpr}, acc) = begin
 end
 _output_symbols(x::AssignmentExpr, acc) = begin
     b = _assigned_binding(x.args[1])
-    b === nothing || get!(acc, expr(b), b)
+    b === nothing && return acc
+    # A local of an inlined body is declared without the bound of its value.
+    get!(acc, expr(b), x.args[1] === b ? StanExpr(expr(b), _block_decl_type(expr(b), type(b))) : b)
     acc
 end
 # A TYPED assignment (`r::vector[3] = exp(z)`) is traced whole by the generic

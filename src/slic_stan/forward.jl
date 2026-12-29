@@ -594,8 +594,9 @@ _undo_trace(info, own) = begin
     given, closures_before, held = _given_now(info), _closure_count(info), _trace_field(info, :held_names)
     held_before = held === nothing ? 0 : length(held)
     claimed = _claimed_names(info)
-    saved = map(copy, claimed)
+    saved, tight = map(copy, claimed), _tight_types(info)
     function ()
+        foreach(n -> _set_shape!(n, tight[n]; info), keys(_loosened_since(tight; info)))
         resize!(noted, start)
         resize!(pending, place)
         foreach((s, before) -> union!(empty!(s), before), claimed, saved)
@@ -2487,6 +2488,13 @@ _forward_branch!(x, scope; info) = begin
             name in outer || name === RV_NAME || (introduced[name] = pop!(info, name))
         end
         push!(scope.introduced, introduced)
+        # A later write in the branch can have taken a bound off what the first one bound.
+        for (name, value) in introduced
+            records = get(scope.records, name, ())
+            for (i, (branch, T)) in enumerate(records)
+                branch == scope.branch && (records[i] = (branch, _common_type(T, type(value))))
+            end
+        end
     end
 end
 
@@ -2556,7 +2564,7 @@ _join_branch_types(scope, name, records; info) = begin
         size_b = stan_size(tb)
         same_size = length(size_b) == length(size_t) &&
             all(i -> _typed_assignment_dim_matches(size_t[i], size_b[i], aliases), eachindex(size_t))
-        (same_size && (!(joined <: types.tup) || string(tb) == string(t))) || error(
+        (same_size && (!(joined <: types.tup) || string(_local_decl_type(tb)) == string(_local_decl_type(t)))) || error(
             "@deffun `if`: `", name, "` is read after the `if`, so it is declared once before it, but its ",
             "branches bind it to `", t, "` and `", tb, "`. Bind values of one shape in every branch."
         )
@@ -2568,7 +2576,7 @@ _join_branch_types(scope, name, records; info) = begin
             "` there (e.g. `", name, " = 1.0`), or bind the name before the `if`."
         )
     end
-    remake(t; value=missing, decl_role=:derived)
+    remake(foldl(_common_type, types_; init=t); value=missing, decl_role=:derived)
 end
 
 # ── Destructuring iteration: `enumerate(c)` / `zip(a, b, …)` ──────────────────
@@ -3065,7 +3073,7 @@ _forward_updating_assignment!(x::CanonicalExpr; info) = begin
     rv = _trace_stan_expr(remake(x, args...), info)
     _tombstone_reassigned!(x.args[1]; info)
     _maybe_mark_reassigned!(x.args[1], rv; info)
-    _loosen!(_base_lhs_symbol(x.args[1]), args[1], x isa CanonicalExprV{:(.=)} ? args[2] : nothing; info)
+    _loosen!(_base_lhs_symbol(x.args[1]), args[1], x isa CanonicalExprV{:(.=)} && args[2] isa StanExpr ? type(args[2]) : nothing; info)
     rv
 end
 _is_model_entry(x; info) = _is_model_decl_scope(info) && _entry_index(x) !== nothing && !_is_inline_local_name(_base_lhs_symbol(x))
@@ -3105,15 +3113,39 @@ _maybe_mark_reassigned!(name::Symbol, rhs; info) =
         _mark_reassigned!(name, rhs; info) : nothing
 _maybe_mark_reassigned!(::Any, rhs; info) = nothing
 # `s = p` gives `s` the type of `p`, as `simplex` or with a bound. A later value needn't keep to that:
-# after `s = 2.0 * p`, `f(s)` is no call with a `simplex`, and `r = s` has no bound. The variable stays a
-# `simplex` where the new value is one. `target` is `s` or an entry of it, and `value` is `nothing` for
-# an update like `s += z`.
-_loosen!(name, target, value; info) = begin
+# after `s = 2.0 * p`, `f(s)` is no call with a `simplex`, and `r = s` has no bound. The variable keeps
+# what the new value has too. `target` is `s`, an entry of it or `(s, r)`, `name` its name in `info`,
+# and `U` the type of the value, or `nothing` for an update like `s += z`.
+_loosen!(name::Symbol, target, U; info) = begin
     name in keys(info) && _can_loosen(info[name]) || return
     T = type(info[name])
-    kept = value isa StanExpr && !(center_type(T) <: types.tup) && center_type(target) === center_type(T) && center_type(value) <: center_type(T)
-    _set_shape!(name, kept ? StanType(center_type(T), stan_size(T)) : _local_decl_type(T); info)
+    # An entry `s[1]` of an array of vectors can get another `simplex`.
+    whole = expr(target) isa Symbol
+    fits = U !== nothing && !(center_type(T) <: types.tup) && center_type(target) === center_type(T) && center_type(U) <: center_type(T)
+    _set_shape!(name, U !== nothing && whole ? _common_type(T, U) : fits ? _without_bounds(T) : _local_decl_type(T); info)
 end
+_loosen!(names::Union{TupleExpr,NamedTupleExpr}, target, U; info) = begin
+    parts = names isa TupleExpr && U !== nothing && center_type(U) <: types.tup ? values(U.info.arg_types) : ()
+    for (i, name) in enumerate(names.args)
+        name isa KwExpr && (name = name.args[2])
+        part = expr(target).args[i]
+        part isa StanExpr && expr(part) isa KwExpr && (part = expr(part).args[2])
+        _loosen!(name isa Union{TupleExpr,NamedTupleExpr} ? name : _base_lhs_symbol(name), part, get(parts, i, nothing); info)
+    end
+end
+# `T` as far as a value of type `U` has it too: without a bound that `U` hasn't, and without a
+# constrained type that it isn't.
+_common_type(T, U) = begin
+    center_type(U) <: center_type(T) || return _local_decl_type(T)
+    if center_type(T) <: types.tup
+        own, other = T.info.arg_types, U.info.arg_types
+        length(own) == length(other) || return _local_decl_type(T)
+        parts = map(_common_type, Tuple(values(own)), Tuple(values(other)))
+        return remake(T; arg_types=own isa NamedTuple ? NamedTuple{keys(own)}(parts) : parts)
+    end
+    string(constraints(T)) == string(constraints(U)) ? T : _without_bounds(T)
+end
+_without_bounds(T) = StanType(center_type(T), stan_size(T), _unconstrained_info(T))
 # What has its type from a value alone. An array that is filled has the type of its declaration.
 _can_loosen(x) = false
 _can_loosen(x::StanExpr) = _decl_role(x) in (:derived, :none) && !hasvalue(x) && _is_constrained(type(x))
@@ -3136,7 +3168,7 @@ _in_else(trace, tight; info) = begin
     then = _loosened_since(tight; info)
     foreach(n -> _set_shape!(n, tight[n]; info), keys(then))
     traced = trace()
-    foreach(((n, T),) -> center_type(info[n]) === center_type(tight[n]) && _set_shape!(n, T; info), then)
+    foreach(((n, T),) -> _set_shape!(n, _common_type(T, type(info[n])); info), then)
     traced
 end
 # A helper loop carries values between iterations: in `for i …; t += s; s += b;
@@ -3255,7 +3287,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
             "integer square, or bind a real local.")
         _tombstone_reassigned!(name; info)
         _maybe_mark_reassigned!(name, rhs; info)
-        _loosen!(name, info[name], rhs; info)
+        _loosen!(name, info[name], type(rhs); info)
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], _whole_tuple(rhs, info[name]; info)), info)
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
@@ -3426,7 +3458,7 @@ forward!(x::AssignmentExpr; info) = begin
         # pre-fill role back to the root, and the backward pass then refuses the
         # fill (snag inline-comprehen-20e73a74: a comprehension in a submodel).
         scope === info || _set_aliased!(info, k, type(scope[k]))
-        lhs_raw isa DeclExpr || scope !== info || _loosen!(k, lhs, rhs; info)
+        lhs_raw isa DeclExpr || scope !== info || _loosen!(lhs_raw isa Union{TupleExpr,NamedTupleExpr} ? lhs_raw : k, lhs, type(rhs); info)
     end
     fwd
 end
@@ -9976,7 +10008,8 @@ _forward_return!(x::ReturnExpr, info) = let rv = _with_trace_state(() -> forward
     _check_call_resolves(rv)
     fname = get(info, :__integer_result__, nothing)
     fname === nothing || _check_integer(rv, "The result of `$fname`", "an `::int` result")
-    info[RV_NAME] = rv
+    # The result has only what an earlier `return` gives as well.
+    info[RV_NAME] = RV_NAME in keys(info) ? StanExpr(expr(rv), _common_type(type(rv), type(info[RV_NAME]))) : rv
     remake(x, rv)
 end
 forward!(x::DocumentExpr; info) = remake(x, forward!(x.args; info)...)
