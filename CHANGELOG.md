@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.159
+## v0.2.160
 
 - **Two methods that differ only in a constrained type both reach Stan code.** Stan's signatures have
   no constrained types: a `simplex` is a `vector` there. With `f(v::vector[n])` and
@@ -27,7 +27,7 @@ breaking digit).
 - **Two functions can hand on one closure to an ODE solver.** The closure was written twice, and Stan
   refused the program.
 
-## v0.2.158
+## v0.2.159
 
 - **ReactiveKernels 0.2.438 or later is required** if you load it beside StanBlocks. From 0.1.82 to
   0.2.437, a kernel could read a logical mask as row numbers inside a `plate_cell`, and gave wrong

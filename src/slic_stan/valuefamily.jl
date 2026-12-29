@@ -880,7 +880,7 @@ fetch_functions!(x::CanonicalExpr{<:ValueUDF}; info, context=nothing) = begin
     if sx in keys(info)
         prior = info[sx]
         if prior isa StanFunction3 && prior.parent isa ValueUDF
-            _value_same_function(prior.parent, x) || error(
+            _value_same_function(prior.parent, x, context) || error(
                 "ValueUDF `", head(x).label, "`: two different bodies share ",
                 "one (label, signature) in this trace — labels must be unique ",
                 "per definition (BRM fingerprints derive them from content). ",
@@ -897,20 +897,19 @@ end
 # `prior` defines. Two families built from the same parts do the same. Two others are traced, each as
 # a program of its own, and compared with all that they call: a companion, another overload, a closure
 # or a function of their module can differ under one text.
-_value_same_function(prior, x) = begin
+_value_same_function(prior, x, context) = begin
     (prior === head(x) || _value_parts(prior) == _value_parts(head(x))) && return true
     # A function that calls another one with its label and types meets the same question again. That
     # one is taken as the same here, and the comparison that is under way tells if it isn't.
     question = (prior, head(x), sig_expr(x))
-    asked = get(task_local_storage(), :StanBlocks_compared_families, ())
+    asked = context === nothing ? Any[] : context.compared_families
     any(isequal(question), asked) && return true
-    task_local_storage(:StanBlocks_compared_families, (asked..., question)) do
-        a, b = _value_program(prior, x.args), _value_program(head(x), x.args)
-        length(a) == length(b) && all(splat(_value_same_definition), zip(a, b))
-    end
+    a, b = (_value_program(f, x.args, Any[asked..., question]) for f in (prior, head(x)))
+    length(a) == length(b) && all(splat(_value_same_definition), zip(a, b))
 end
-_value_program(f, args) = begin
+_value_program(f, args, compared) = begin
     functions, context = OrderedDict{Any,Any}(), TraceContext()
+    append!(context.compared_families, compared)
     # An argument can be a closure, whose number no other one may get.
     context.closure_counter = 1_000_000
     fetch_functions!(CanonicalExpr(f, args...); info=functions, context)
