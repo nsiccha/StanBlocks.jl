@@ -11,8 +11,17 @@ breaking digit).
   `f(v::simplex[n])`, a model that calls both got one Stan function, the one that was called first,
   and all calls ran it, without a message. **Check models that call such methods with both types:
   their result changes.** The same went for `ordered` and `positive_ordered`, for matrix types like
-  `cholesky_factor_corr`, for tuples with one of them, and where a function calls such methods. The
-  second one is now named `f__2` in Stan code. A method that takes both types stays one function.
+  `cholesky_factor_corr`, for `bool` beside `int` and `circular` beside `real`, for arrays and tuples
+  of them, and where a function calls such methods. The second one is now named `f__2` in Stan code. A
+  method that takes both types stays one function if its Stan code is the same for both.
+- **An entry of an array of simplexes still counts as a `vector` in such a call.** With
+  `ps::simplex[2, 3]`, `f(ps[1])` runs the method for a `vector`.
+- **One's own method of a function that Stan has can take a constrained type.** With
+  `Base.prod(v::simplex[n])`, Stan refused the program, since it has a `prod` of a vector.
+- **Two value families with one label and different bodies stop the model also if one is written for a
+  `vector` and the other for a `simplex`.** Called with a `simplex`, both ran the body of the first.
+- **Two functions can hand on one closure to an ODE solver.** The closure was written twice, and Stan
+  refused the program.
 - **ReactiveKernels 0.2.438 or later is required** if you load it beside StanBlocks. From 0.1.82 to
   0.2.437, a kernel could read a logical mask as row numbers inside a `plate_cell`, and gave wrong
   values without an error. An environment that pins an older version has to move both together.

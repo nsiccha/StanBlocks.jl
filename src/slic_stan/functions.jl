@@ -9069,15 +9069,17 @@ end
 # keeps the family's own, except that Stan's function comes first. Every shape is listed, so a
 # lookup that misses is a bug here. Two sets of records always count as two methods. Two sets of
 # constrained types do only if their Stan code differs: `f(v::vector[n])` is one function for a
-# `simplex` and a `vector`, unless it calls another one that isn't.
+# `simplex` and a `vector`, unless it calls another one that isn't. Definitions with the same code
+# are written once, also two for the same types, as a closure has them that two functions pass on.
 _record_names!(names, functions, reserved) = begin
     families = OrderedDict{Any,Vector{Any}}()
     for (call, def) in pairs(functions)
         family = _definition_family(call, def)
         family === nothing || push!(get!(() -> Any[], families, family), (call, def, _call_shape(head(call), call.args)))
     end
+    foreach(_add_stans_own!, values(families))
     # Only definitions can clash. Other calls may have no Stan name to ask for.
-    filter!(((_, calls),) -> length(Set{Any}(shape for (_, def, shape) in calls if def !== nothing)) > 1, families)
+    filter!(((_, calls),) -> count(x -> x[2] !== nothing, calls) > 1, families)
     isempty(families) && return names
     methods = Dict{Any,Dict{Any,Any}}(family => Dict{Any,Any}(shape => first(shape) for (_, _, shape) in calls) for (family, calls) in families)
     # A name that changes here changes the code of the functions that call it.
@@ -9097,6 +9099,25 @@ _record_names!(names, functions, reserved) = begin
         return names
     end
 end
+# Stan's own function, as one of the methods of one's own: `sum(v::simplex[n])` clashes with Stan's
+# `sum(vector)`, also if the program doesn't call that.
+struct _StansOwn
+    parent
+    args::NamedTuple
+end
+_add_stans_own!(calls) = for (call, def, shape) in copy(calls)
+    f = head(call)
+    (def === nothing || isempty(last(shape)) || !(f isa Function)) && continue
+    plain = CanonicalExpr(f, map(_without_constraint, call.args)...)
+    _is_stans_own(f, plain) || continue
+    push!(calls, (plain, _StansOwn(f, NamedTuple{ntuple(i -> Symbol(:x, i), length(plain.args))}(plain.args)), _call_shape(f, plain.args)))
+end
+# The method is asked for first, since `_fundef` traces the body of a function that has one.
+_is_stans_own(f, x) = which(_fundef_by_head, Tuple{typeof(f),typeof(x),Nothing}) === which(_fundef_by_head, Tuple{Any,CanonicalExpr,Any}) &&
+    fundef(x) === nothing && center_type(tracetype(x)) !== types.anything
+_without_constraint(x) = x
+_without_constraint(x::StanExpr) = _type_constraint(type(x)) isa Symbol ?
+    StanExpr(expr(x), StanType(sigtype(center_type(x)), index_shape(x))) : x
 _definition_family(call, def) = begin
     family = _name_family(head(call))
     family === nothing && def !== nothing ? _name_family(def.parent) : family
@@ -9117,11 +9138,11 @@ _family_stems!(names, family, calls, groups, method, reserved) = begin
     clashing = union(Set{Any}(), (ms for ms in (Set{Any}(method[x[3]] for x in group) for group in groups) if length(ms) > 1)...)
     isempty(clashing) && return
     ordered = unique(method[shape] for (_, _, shape) in calls)
-    defined = Set{Any}(method[shape] for (_, def, shape) in calls if def !== nothing)
+    defined = Set{Any}(method[shape] for (_, def, shape) in calls if def isa StanFunction3)
     # A call without a definition is Stan's own function, except the head of
     # `y ~ f(x)`, which stands for the density defined for the same arguments.
     native = Set{Any}(method[shape] for (call, def, shape) in calls
-                      if def === nothing && (_keeps_stan_name(head(call)) || !(method[shape] in defined)))
+                      if def isa _StansOwn || def === nothing && (_keeps_stan_name(head(call)) || !(method[shape] in defined)))
     keep = isempty(intersect(native, clashing)) ? first(filter(in(clashing), ordered)) : nothing
     stem = get(names.modules, family, last(family))
     stems = Dict{Any,String}()
@@ -9140,9 +9161,10 @@ _tell_methods_apart!(methods, shared, names) = begin
     split = false
     for groups in values(shared), group in groups, same in _by_method(group, methods)
         length(same) > 1 || continue
-        sources = [_definition_source(x[2], names) for x in same]
+        sources = [_comparable_source(x[2], names) for x in same]
         allequal(sources) && continue
         split = true
+        _check_one_source_each(same, sources, names)
         for (x, source) in zip(same, sources)
             method = methods[_definition_family(x[1], x[2])]
             i = findfirst(==(source), unique(sources))
@@ -9150,6 +9172,26 @@ _tell_methods_apart!(methods, shared, names) = begin
         end
     end
     split
+end
+# The code of a definition. The compiler's own locals (`comprehension_result__lc_3`) are numbered from
+# one in each, since their numbers count all functions of the program.
+_comparable_source(::_StansOwn, names) = nothing
+_comparable_source(def, names) = begin
+    locals = Dict{String,Int}()
+    replace(_definition_source(def, names), r"\w+__(?:il|lc)_\d+\b" => name ->
+        string(replace(name, r"\d+$" => ""), "#", get!(() -> length(locals) + 1, locals, String(name))))
+end
+# A call finds the name of its method by the types of its arguments, so two definitions for the same
+# types can't both have one.
+_check_one_source_each(same, sources, names) = begin
+    first_source = Dict{Any,Any}()
+    for ((_, def, shape), source) in zip(same, sources)
+        get!(first_source, shape, source) == source && continue
+        name, types = _stan_signature(def, names)
+        error("StanBlocks: the program needs two definitions of `", name, "(", join(types, ", "), ")` for arguments of the ",
+            "same types, and their Stan code differs, so a call can't tell which one it means. This is a bug in ",
+            "StanBlocks. Giving the functions that lead there different names, or writing the closure at each call, can avoid it.")
+    end
 end
 _named_fragment(x, names) = func_name(x)
 _named_fragment(f::Function, names) = begin

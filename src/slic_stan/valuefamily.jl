@@ -865,17 +865,15 @@ fetch_functions!(x::CanonicalExpr{<:ValueUDF}; info, context=nothing) = begin
     if sx in keys(info)
         prior = info[sx]
         if prior isa StanFunction3 && prior.parent isa ValueUDF
-            now = _value_match_overload(head(x), x.args, false)
-            for o in prior.parent.overloads
-                _value_overload_key(o.patterns, o.vararg) ==
-                    _value_overload_key(now.patterns, now.vararg) || continue
-                o.body_key == now.body_key || error(
-                    "ValueUDF `", head(x).label, "`: two different bodies share ",
-                    "one (label, signature) in this trace — labels must be unique ",
-                    "per definition (BRM fingerprints derive them from content). ",
-                    "Rename one family.",
-                )
-            end
+            # The overloads that these arguments pick, which can be written for other types: a
+            # `simplex` goes to `v::vector[n]` in one family and to `v::simplex[n]` in the other.
+            was, now = (_value_match_overload(f, x.args, false) for f in (prior.parent, head(x)))
+            (was.formal_names, was.body_key) == (now.formal_names, now.body_key) || error(
+                "ValueUDF `", head(x).label, "`: two different bodies share ",
+                "one (label, signature) in this trace — labels must be unique ",
+                "per definition (BRM fingerprints derive them from content). ",
+                "Rename one family.",
+            )
         end
         return
     end

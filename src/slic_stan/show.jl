@@ -288,9 +288,10 @@ Base.show(io::IO, x::CanonicalExpr{<:AlgebraSolver}) = autoprint(io, head(x), "(
 # Torsten's functor solvers take the right-hand side by name in the first slot
 # like the ODE solvers above, but call it with a fixed signature, so there are
 # no closure captures to thread: a capturing closure has already been replaced
-# by its capture-free adapter (`_pmx_adapter_call`, builtin.jl).
+# by its capture-free adapter (`_pmx_adapter_call`, builtin.jl). The name is that of
+# the method for the signature Torsten calls, not for the solver's own arguments.
 Base.show(io::IO, x::CanonicalExpr{<:PMXFunctorSolver}) = autoprint(io, head(x), "(", Join(
-    (_emitted_func_name(io, x.args[1], x.args[2:end]), stan_call_args(x.args[2:end])...), ", "
+    (_emitted_func_name(io, x.args[1], _pmx_rhs_call(x, nothing).args), stan_call_args(x.args[2:end])...), ", "
 ), ")")
 commentstring(x::String) = "// " * replace(x, "\n"=>"\n    // ") * "\n"
 # A docstring arg can arrive traced (a `StanExpr` wrapping the String) rather

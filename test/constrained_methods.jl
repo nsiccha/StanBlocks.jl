@@ -25,7 +25,42 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
         cm_both(p, x)::real = cm_of(p) + cm_of(x)
         cm_part(t)::real = cm_of(t[1]) + t[2]
         cm_named(t::ntup)::real = cm_of(t.a)
+        cm_of(M::row_stochastic_matrix[m, n])::real = 10000.0 * M[2, 1]
+        cm_of(M::column_stochastic_matrix[m, n])::real = 100000.0 * M[2, 1]
+        cm_of(v::vector[m, n])::real = 1.0 * v[2][1]
+        cm_of(v::simplex[m, n])::real = 100.0 * v[2][1]
+        cm_of(k::int)::real = 1.0 * k
+        cm_of(b::bool)::real = 100.0
+        cm_of(a::real)::real = 1.0 * a
+        cm_of(a::circular)::real = 100.0 * a
+        # One's own method of a function that Stan has for a vector. Later tests see it too, so it is
+        # one that no other test calls with a `simplex`.
+        Base.prod(v::simplex[n])::real = 7.0 * v[1]
+        cm_prod(v)::real = prod(v)
+        # Each trace numbers the array of the comprehension anew.
+        cm_comprehension(v::vector[n])::real = sum([2.0 * v[i] for i in 1:n])
+        cm_apply(f, v)::real = f(v)
+        cm_slice(y::real[n], start::int, stop::int, v::vector[k])::real = normal_lpdf(to_vector(y), v[1], 1.0)
+        cm_slice(y::real[n], start::int, stop::int, v::simplex[k])::real = normal_lpdf(to_vector(y), 100.0 * v[1], 1.0)
+        cm_parallel(y::vector[n], v)::real = reduce_sum(cm_slice, to_array_1d(y), 1, v)
+        cm_ode(t::real, u::vector[n], v::vector[n])::vector[n] = 1.0 * v
+        cm_ode(t::real, u::vector[n], v::simplex[n])::vector[n] = 100.0 * v
+        cm_solved(v)::real = ode_rk45(cm_ode, rep_vector(0.0, 3), 0.0, to_array_1d([1.0]), v)[1][1]
+        cm_solve_a(f, u::vector[n])::real = ode_rk45(f, u, 0.0, to_array_1d([1.0]))[1][1]
+        cm_solve_b(f, u::vector[n])::real = 2.0 * ode_rk45(f, u, 0.0, to_array_1d([1.0]))[1][2]
+        @lhs @lpxf cm_family_lpdf(y::real, v::vector[n])::real = normal_lpdf(y, v[1], 1.0)
+        cm_family_lpdf(y::real, v::simplex[n])::real = normal_lpdf(y, 100.0 * v[1], 1.0)
+        cm_family_lpdfs(y::real, v)::real = cm_family_lpdf(y, v)
+        cm_family_rng(v)::real = normal_rng(v[1], 1.0)
+        # Torsten's right-hand side.
+        cm_rhs(t::real, u::vector[n], theta::real[k], x_r::real[m], x_i::int[l])::vector[n] = -theta[1] * u
+        cm_rhs(t::real, u::simplex[n], theta::real[k], x_r::real[m], x_i::int[l])::vector[n] = -100.0 * theta[1] * u
     end
+    family(type, factor) = StanBlocks.stan.ValueFamily(:cm_value, :lpdf,
+        :(cm_value_lpdf(y::real, v::$type[n])::real = normal_lpdf(y, $factor * v[1], 1.0)),
+        :(cm_value_lpdfs(y::real, v::$type[n])::real = normal_lpdf(y, $factor * v[1], 1.0)),
+        :(cm_value_rng(v::$type[n])::real = normal_rng($factor * v[1], 1.0)), @__MODULE__)
+    const on_vector, on_simplex, same_on_simplex = family(:vector, 1.0), family(:simplex, 100.0), family(:simplex, 1.0)
     const data = (; y=0.2, x=[0.5, 1.5, 2.5], N=[3.0 0.1; 0.2 4.0])
     model(value) = StanBlocks.stan.SlicModel(:(begin
         p::simplex[3] ~ dirichlet([1.0, 1.0, 1.0])
@@ -36,14 +71,24 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
         z = $value
         y ~ normal(sum(z), 1.0)
     end), Dict{Symbol,Any}(pairs(data)), @__MODULE__)
+    # A model of `p` and of the statements alone.
+    program(stmts...; more...) = StanBlocks.stan.SlicModel(Expr(:block, :(p::simplex[3] ~ dirichlet([1.0, 1.0, 1.0])), stmts...),
+        Dict{Symbol,Any}(pairs((; data..., more...))), @__MODULE__)
+    # The variables of a compiled model at one point, by name.
+    values_at(m) = begin
+        p = instantiate(m).model
+        θ = collect(range(-0.6, 0.7; length=BridgeStan.param_unc_num(p)))
+        names = BridgeStan.param_names(p; include_tp=true, include_gq=true)
+        vals = BridgeStan.param_constrain(p, θ; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p, 1))
+        name -> vals[(names .== string(name)) .| startswith.(names, string(name, "."))]
+    end
     # The definitions of one's own functions in the Stan code.
     defined(m, stem) = sort!(unique(String(first(x.captures)) for x in eachmatch(Regex("^\\w+ (\\w*$(stem)\\w*)\\(", "m"), stan_code(m))))
 end
 
 @testitem "slic: methods that differ only in a constrained type both reach Stan" tags=[:slic, :descriptor, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
-    using .ConstrainedMethods: data, model, defined
-    import BridgeStan
-    import StanBlocks.stan: instantiate, stan_code
+    using .ConstrainedMethods: data, model, values_at
+    import StanBlocks.stan: stan_code
     (; x, N) = data
     # Each entry of `z` in one compiled model, at a point where all values differ.
     calls = [
@@ -59,11 +104,7 @@ end
     ]
     for order in (calls, reverse(calls))
         m = model(Expr(:vect, first.(order)...))
-        p = instantiate(m).model
-        θ = collect(range(-0.6, 0.7; length=BridgeStan.param_unc_num(p)))
-        names = BridgeStan.param_names(p; include_tp=true, include_gq=true)
-        vals = BridgeStan.param_constrain(p, θ; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p, 1))
-        part(n) = vals[startswith.(names, string(n, "."))]
+        part = values_at(m)
         at = (; p=part(:p), o=part(:o), q=part(:q), L=reshape(part(:L), 2, 2), S=reshape(part(:S), 2, 2))
         for ((call, julia), got) in zip(order, part(:z))
             @testset "$call" begin
@@ -84,7 +125,71 @@ end
         (:(cm_calls(p)), "cm_", ["cm_calls", "cm_of"]),
         (:(cm_of(p) + cm_of(x)), "cm_of", ["cm_of", "cm_of__2"]),
         (:(cm_calls(p) + cm_calls(x)), "cm_", ["cm_calls", "cm_calls__2", "cm_of", "cm_of__2"]),
+        (:(cm_comprehension(p) + cm_comprehension(x)), "cm_", ["cm_comprehension"]),
+        # Stan has its own `prod` of a vector, also where the program doesn't call it.
+        (:(prod(p)), "prod", ["prod__2"]), (:(prod(x)), "prod", String[]),
     )
         @test defined(model(value), stem) == want
+    end
+end
+
+@testitem "slic: arrays, stochastic matrices, `bool` and `circular` pick their own methods in Stan" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
+    using .ConstrainedMethods: data, program, values_at
+    (; x, N) = data
+    calls = [
+        :(cm_of(R)) => v -> 10000 * v.R[2, 1], :(cm_of(C)) => v -> 100000 * v.C[2, 1], :(cm_of(N)) => v -> N[2, 1],
+        :(cm_of(ps)) => v -> 100 * v.ps[2, 1], :(cm_of(xs)) => v -> v.xs[2, 1],
+        :(cm_of(k > 1)) => v -> 100, :(cm_of(k)) => v -> 2, :(cm_of(ph)) => v -> 100 * only(v.ph), :(cm_of(y)) => v -> data.y,
+        :(prod(p)) => v -> 7 * v.p[1], :(prod(x)) => v -> prod(x), :(cm_prod(p)) => v -> 7 * v.p[1], :(cm_prod(x)) => v -> prod(x),
+        :(cm_comprehension(p)) => v -> 2, :(cm_comprehension(x)) => v -> 2 * sum(x),
+        :(cm_apply(cm_of, p)) => v -> 100 * v.p[1], :(cm_apply(cm_of, x)) => v -> x[1],
+        :(cm_parallel(x, p) - cm_parallel(x, x)) => v -> -0.5 * sum((x .- 100 * v.p[1]) .^ 2 .- (x .- x[1]) .^ 2),
+        :(cm_solved(p)) => v -> 100 * v.p[1], :(cm_solved(x)) => v -> x[1],
+        # `f` captures `y` and is handed on by two functions, with a comprehension in it.
+        :(cm_solve_a(f, p)) => v -> v.p[1] + data.y, :(cm_solve_b(f, x)) => v -> 2 * (x[2] + data.y), :(cm_solve_a(f, x)) => v -> x[1] + data.y,
+    ]
+    for order in (calls, reverse(calls))
+        part = values_at(program(:(R::row_stochastic_matrix[2, 2] ~ flat()), :(C::column_stochastic_matrix[2, 2] ~ flat()),
+            :(ps::simplex[2, 3] ~ dirichlet([1.0, 1.0, 1.0])), :(ph::circular ~ von_mises(0.0, 1.0)), :(xs::vector[2, 3] ~ flat()),
+            :(f = (t, u) -> to_vector([y for i in 1:3])), :(z = $(Expr(:vect, first.(order)...))), :(y ~ normal(sum(z), 1.0)); k=2))
+        at = (; p=part(:p), ph=part(:ph), R=reshape(part(:R), 2, 2), C=reshape(part(:C), 2, 2), ps=reshape(part(:ps), 2, 3), xs=reshape(part(:xs), 2, 3))
+        for ((call, julia), got) in zip(order, part(:z))
+            @testset "$call" begin
+                @test got ≈ julia(at) rtol = 1e-6
+            end
+        end
+    end
+end
+
+@testitem "slic: families pick the method for a constrained type" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
+    using .ConstrainedMethods: data, program, values_at
+    import StanBlocks.stan: stan_code
+    lpdf(y, mu) = -0.5 * (y - mu)^2 - 0.5 * log(2pi)
+    y, x = data.y, data.x
+    for stmts in ((:(y ~ cm_family(p)), :(y2 ~ cm_family(x))), (:(y2 ~ cm_family(x)), :(y ~ cm_family(p))))
+        part = values_at(program(stmts...; y2=0.4))
+        @test only(part(:y_likelihood)) ≈ lpdf(y, 100 * part(:p)[1])
+        @test only(part(:y2_likelihood)) ≈ lpdf(0.4, x[1])
+    end
+    # Two families with one label can't share a program unless they do the same, whatever types they are written for.
+    value(first, second, more...) = stan_code(program(:(y ~ $first(p)), :(y2 ~ $second(p)), more...; y2=0.4, y3=0.6))
+    @test_throws "two different bodies share" value(:on_vector, :on_simplex)
+    @test_throws "two different bodies share" value(:on_simplex, :on_vector)
+    @test occursin("y2 ~ cm_value(p)", value(:on_vector, :same_on_simplex))
+    @test_throws "two different bodies share" stan_code(program(:(y ~ weighted(on_vector, 2.0, p)),
+        :(y2 ~ weighted(on_simplex, 2.0, p)), :(y3 ~ weighted(on_vector, 2.0, x)); y2=0.4, y3=0.6))
+end
+
+@testitem "slic: Torsten gets the right-hand side for the types that it calls it with" tags=[:slic, :regression] setup=[StanBlocksImports, ConstrainedMethods] begin
+    using .ConstrainedMethods: program
+    import StanBlocks.stan: stan_code
+    zeros4 = [0.0, 0.0, 0.0, 0.0]
+    solved(evid) = :(sum(pmx_solve_rk45(cm_rhs, 3, to_array_1d(time), to_array_1d(amt), to_array_1d(none), to_array_1d(none), $evid, cmt, no, no, to_array_1d(x))[1, :]))
+    direct = :(sum(cm_rhs(0.0, p, to_array_1d(x), to_array_1d(x), cmt)))
+    for evid in (:evid, :(evid .== 1)), (sum_of, name) in ((:($(solved(evid)) + $direct), "cm_rhs"), (:($direct + $(solved(evid))), "cm_rhs__2"))
+        code = stan_code(program(:(y ~ normal($sum_of, 1.0)); time=[0.0, 0.5, 1.0, 2.0], amt=[100.0, 0.0, 0.0, 0.0],
+            none=zeros4, evid=[1, 0, 0, 0], cmt=[1, 2, 2, 2], no=[0, 0, 0, 0]))
+        @test occursin(Regex("pmx_solve_rk45\\(\\s*$name,"), code)
+        @test count("cm_rhs(", code) + count("cm_rhs__2(", code) >= 3
     end
 end
