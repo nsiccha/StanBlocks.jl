@@ -1,0 +1,109 @@
+"""Run the measured part of CI group 1 in parallel, checking every file."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+# Balanced by file time in jobs 162639676087 and 162732492555, then tested
+# together in 162821177475. Only list files without timing-sensitive tests.
+BATCHES = [
+    [
+        "deterministic_scans.jl",
+        "function_compositions.jl",
+        "inline_model_blocks.jl",
+        "missing_outcome_families.jl",
+        "ode_jacobian.jl",
+        "plate_ragged_bounds.jl",
+        "sum_to_zero.jl",
+    ],
+    [
+        "closure_programs.jl",
+        "cv_plate_hyperparameters.jl",
+        "deffun_own_names.jl",
+        "elementwise_containers.jl",
+        "nested_do_plate.jl",
+        "parse_diagnostics.jl",
+        "stick_simplex.jl",
+        "updating_assignment.jl",
+    ],
+    [
+        "algebra_solvers.jl",
+        "binomial_logit_scalar_rng.jl",
+        "kwarg_truncation.jl",
+        "lognormal_truncated.jl",
+        "ragged_dense_totals.jl",
+        "rebind_guard.jl",
+        "row_vector_shapes.jl",
+        "skew_emg_cdf.jl",
+    ],
+]
+
+
+def selections(args):
+    # The workflow owns the selection. Adding or removing a file can shift
+    # every numbered group. Keep unfamiliar files apart from all other work.
+    if not args or len(set(args)) != len(args):
+        raise ValueError(f"Empty or repeated test selection: {args}")
+    remaining = set(args)
+    batches = []
+    for files in BATCHES:
+        batch = [f"--file=test/{name}" for name in files]
+        active = [arg for arg in batch if arg in remaining]
+        if active:
+            batches.append(active)
+            remaining.difference_update(active)
+    return batches, [arg for arg in args if arg in remaining]
+
+
+def file_results(log, args):
+    # Single-process Julia Test writes blank columns for files with no broken
+    # tests. A successful worker may have no Broken column at all.
+    header, = re.findall(r"^Test Summary:\s*\|([^\n]+)$", log, re.M)
+    if header.split() not in (["Pass", "Total", "Time"], ["Pass", "Broken", "Total", "Time"]):
+        raise ValueError(header)
+    rows = {}
+    for name, cells in re.findall(r"^    (\S+\.jl) +\|([^\n]+)$", log, re.M):
+        counts = list(map(int, cells.split()[:-1]))
+        passed, *broken, total = counts
+        if name in rows or len(broken) > 1 or passed <= 0 or passed + sum(broken) != total:
+            raise ValueError((name, cells))
+        rows[name] = [passed, sum(broken)]
+    expected = {Path(arg).name for arg in args}
+    if rows.keys() != expected:
+        raise ValueError(f"Unexpected or missing test files: {expected ^ rows.keys()}")
+    return rows
+
+
+def run_worker(files):
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+        env = dict(os.environ, STANBLOCKS_BUILD_DIR=str(Path(tmp) / "models"), TMPDIR=tmp)
+        log = Path(tmp) / "tests.log"
+        with log.open("wb") as stream:
+            result = subprocess.run(
+                ["julia", "--project=test", "test/runtests.jl", *files],
+                stdout=stream, stderr=subprocess.STDOUT, env=env)
+        return result, log.read_text(errors="replace")
+
+
+def check_workers(batches):
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        results = list(workers.map(run_worker, batches))
+    for files, (_, log) in zip(batches, results, strict=True):
+        print(f"::group::{' '.join(files)}")
+        print(log)
+        print("::endgroup::")
+    for files, (result, log) in zip(batches, results, strict=True):
+        result.check_returncode()
+        file_results(log, files)
+
+
+if __name__ == "__main__":
+    batches, serial = selections(sys.argv[1:])
+    if batches:
+        check_workers(batches)
+    if serial:
+        check_workers([serial])
