@@ -81,9 +81,6 @@ _forward_call_args(x::CanonicalExpr, resolved_head; info) = _forward_in_order(x;
 # the whole expression, so an argument that reads what a later one changes (`s + g(1.0)` where
 # `g` assigns `s`) is held in a variable before them.
 _forward_in_order(x::CanonicalExpr; info) = _forward_in_order(x.args; info) do i, value, changes
-    x isa Union{LogicalAndExpr,LogicalOrExpr,TernaryExpr} && error(
-        "A call in `&&`, `||` or `a ? b : c` changes `$(first(changes).name)`. Julia runs it only where the ",
-        "condition before it asks for it, and Stan code would always run it. Write an `if` statement instead.")
     i == 1 && x isa CanonicalExprV{Symbol(".=")} && return _held_target(value, changes; info)
     held = _held_before(value, changes; info)
     i == 1 && x isa UpdatingExpr && held !== value ?
@@ -94,6 +91,26 @@ _forward_in_order(hold, args::Tuple; info) = begin
     traced = Any[]
     for a in args
         append!(traced, _trace_after!(() -> forwards!(a; info), hold, traced; info))
+    end
+    Tuple(traced)
+end
+# Only the first operand always runs. An inlined check in another operand can reject a draw
+# even if the call writes nothing, since inlined statements precede the whole expression.
+_forward_in_order(x::Union{LogicalAndExpr,LogicalOrExpr,TernaryExpr}; info) = begin
+    traced = Any[forwards!(first(x.args); info)...]
+    pending, noted = _get_inline_pending(info), _trace_field(info, :changes)
+    start = pending === nothing ? 0 : length(pending)
+    seen = noted === nothing ? 0 : length(noted)
+    for a in Base.tail(x.args)
+        append!(traced, forwards!(a; info))
+        pending === nothing && continue
+        noted !== nothing && length(noted) > seen && error(
+            "A call in `&&`, `||` or `a ? b : c` changes `$(noted[seen+1].name)`. Julia runs it only where the ",
+            "condition before it asks for it, and Stan code would always run it. Write an `if` statement instead.")
+        any(s -> !isempty(_void_calls!(Any[], s)), view(pending, start+1:length(pending))) && error(
+            "An inlined call in `&&`, `||` or `a ? b : c` contains a check or print that Stan would run ",
+            "even when Julia skips the call. Use an `if` statement or remove `@inline` from the helper.")
+        start = length(pending)
     end
     Tuple(traced)
 end
@@ -364,6 +381,7 @@ _new_version!(name; info) = (_trace_field(info, :versions)[name] = _version(name
 # The names of these closures in the scope of `info`, and what each of them reads.
 struct _GivenClosures
     names::Vector{Symbol}
+    inputs::Set{Symbol}
     reads::Dict{Symbol,Tuple{Any,Set{Symbol}}}
 end
 # Where the names of `info` are kept, which is the same object in all of a function.
@@ -374,39 +392,45 @@ _given_closures(info) = begin
     context = _trace_context(info)
     context === nothing ? nothing : get(context.given_closures, _bindings(info), nothing)
 end
-_note_closure!(name; info) = begin
+_note_closure!(name; info, input=false) = begin
     context = _trace_context(info)
     context === nothing && return
-    closures = get!(() -> _GivenClosures(Symbol[], Dict{Symbol,Tuple{Any,Set{Symbol}}}()), context.given_closures, _bindings(info))
+    closures = get!(() -> _GivenClosures(Symbol[], Set{Symbol}(), Dict{Symbol,Tuple{Any,Set{Symbol}}}()), context.given_closures, _bindings(info))
     name in closures.names || push!(closures.names, name)
+    input && push!(closures.inputs, name)
     nothing
 end
 # A submodel reads what it was given as the caller wrote it, `f` as a closure that holds `w[1]` and
 # `v` as `w[1]` itself. Julia has computed that before the submodel's first statement, so it is held
 # like what a closure was given.
-_note_input!(info::SubModel, name) = info[name] isa StanExpr && _note_closure!(name; info)
+_note_input!(info::SubModel, name) = info[name] isa StanExpr && _note_closure!(name; info, input=true)
 _is_input(name; info) = _is_input(name, info)
 _is_input(name, info) = false
-_is_input(name, info::SubModel) = (closures = _given_closures(info); closures !== nothing && name in closures.names && name in keys(info) &&
-    info[name] isa StanExpr && !(info[name] isa StanExpr2{<:types.closure}))
+_is_input(name, info::SubModel) = (closures = _given_closures(info); closures !== nothing && name in closures.inputs)
 # Binds the name `n` of a closure or an input to its value as it is now. An input is no variable of
-# the submodel, so it gets no name of its own in Stan code.
+# the submodel. Even if the caller has an `r_f`, the input `f` of `r` has no name of its own there.
 _set_given!(info, n, value) = (info[n] = value)
-_set_given!(info::SubModel, n, value) = value isa StanExpr2{<:types.closure} && supname(info, n) in keys(parent(info)) ?
-    (info[n] = value) : (locals(info)[n] = value)
+_set_given!(info::SubModel, n, value) = _is_input(n, info) ? (locals(info)[n] = value) : (info[n] = value)
 _held_parts(v) = _is_whole(v) ? (v,) : _given_parts(v)
 _closure_count(info) = (closures = _given_closures(info); closures === nothing ? 0 : length(closures.names))
 # Forgets those that came after the first `count`.
-_forget_closures!(count; info) = _closure_count(info) > count && (resize!(_given_closures(info).names, count); nothing)
+_forget_closures!(count; info) = begin
+    _closure_count(info) > count || return
+    closures = _given_closures(info)
+    setdiff!(closures.inputs, view(closures.names, count+1:length(closures.names)))
+    resize!(closures.names, count)
+    nothing
+end
 # Those closures as they are now.
 _given_now(info) = (closures = _given_closures(info); closures === nothing ? Pair{Symbol,Any}[] :
     Pair{Symbol,Any}[n => info[n] for n in closures.names if n in keys(info)])
 # Those of them that hold something which the changes reach.
-_closures_changed(changes; info) = begin
+_closures_changed(changes; info, count=nothing) = begin
     closures = isempty(changes) ? nothing : _given_closures(info)
     closures === nothing && return Symbol[]
     arrays = _trace_field(info, :held_arrays)
-    filter(closures.names) do n
+    names = closures.names
+    filter(count === nothing ? names : view(names, 1:min(count, length(names)))) do n
         n in keys(info) || return false
         value = info[n]
         known = get(closures.reads, n, nothing)
@@ -424,8 +448,8 @@ _maybe_written(v, changes; info) = begin
     !gone && any(c -> c.name === origin && c.index !== nothing && !c.old && !_other_entry(entry, c.index, changes), changes)
 end
 # Holds what the changes reach, after the first `place` statements that wait to be written.
-_hold_closures!(changes; info, place=nothing) = begin
-    names, pending = _closures_changed(changes; info), _get_inline_pending(info)
+_hold_closures!(changes; info, place=nothing, count=nothing) = begin
+    names, pending = _closures_changed(changes; info, count), _get_inline_pending(info)
     (isempty(names) || pending === nothing) && return
     after, arrays = place === nothing ? Any[] : splice!(pending, place+1:length(pending)), _trace_field(info, :held_arrays)
     start, held, noted = length(pending), Dict{String,Any}(), _trace_field(info, :held_names)
@@ -482,9 +506,11 @@ _in_branches(trace, x; info) = _holding_before(trace; info)
 _holding_before(trace; info) = begin
     noted, pending = _trace_field(info, :changes), _get_inline_pending(info)
     (noted === nothing || pending === nothing) && return trace()
-    start, place = length(noted), length(pending)
+    # A closure returned by the call can hold a value computed *after* a write in its body.
+    # Only the bindings already present at entry need their values held before this call.
+    start, place, count = length(noted), length(pending), _closure_count(info)
     traced = trace()
-    _hold_closures!(noted[start+1:end]; info, place)
+    _hold_closures!(noted[start+1:end]; info, place, count)
     traced
 end
 # Traces a loop over the syntax `x` with `trace`. A round reads what the one before it left, so what
@@ -2477,7 +2503,8 @@ _void_calls!(acc, x::BlockExpr) = (foreach(s -> _void_calls!(acc, s), x.args); a
 _void_calls!(acc, x::StanExpr) = expr(x) isa Union{ForExpr,WhileExpr,IfExpr,ElseIfExpr,BlockExpr} ? _void_calls!(acc, expr(x)) :
     _is_void_call(x) ? push!(acc, x) : acc
 _void_calls!(acc, x::Union{ForExpr,WhileExpr}) = _void_calls!(acc, x.args[2])
-_void_calls!(acc, x::Union{IfExpr,ElseIfExpr}) = (foreach(s -> _void_calls!(acc, s), x.args[2:end]); acc)
+# An elseif condition can contain statements from an inlined call before its final test.
+_void_calls!(acc, x::Union{IfExpr,ElseIfExpr}) = (foreach(s -> _void_calls!(acc, s), x.args); acc)
 # With what says whether and how often they run, as `a` in `if a > 1; reject("…"); end`.
 _check_reads(x) = (calls = _void_calls!(Any[], x); isempty(calls) ? calls : append!(calls, _decisions(x, :whole)))
 _branch_local_hint(name; info) = begin
@@ -7185,7 +7212,11 @@ _decisions!(acc, x) = acc
 _decisions!(acc, xs::Union{Tuple,AbstractVector}) = (foreach(a -> _decisions!(acc, a), xs); acc)
 _decisions!(acc, x::StanExpr) = _decisions!(acc, expr(x))
 _decisions!(acc, x::CanonicalExpr) = _decisions!(acc, x.args)
-_decisions!(acc, x::Union{IfExpr,ElseIfExpr,WhileExpr}) = _decisions!(_branch_conditions!(acc, x.args[1]), x.args[2:end])
+_decisions!(acc, x::Union{IfExpr,ElseIfExpr,WhileExpr}) = begin
+    cond = x.args[1]
+    cond isa BlockExpr && _decisions!(acc, cond)
+    _decisions!(_branch_conditions!(acc, cond), x.args[2:end])
+end
 _decisions!(acc, x::ForExpr) = _decisions!(_loop_range!(acc, x.args[1]), x.args[2])
 _loop_range!(acc, x) = acc
 _loop_range!(acc, x::StanExpr) = _loop_range!(acc, expr(x))

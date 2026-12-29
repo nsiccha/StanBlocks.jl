@@ -173,6 +173,17 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_check_nested(n, x) = begin if n > 1; if x > 5.0; reject("too large"); end; end; 2.0 * x end
         @inline ia_check_reject(n, x) = begin t = 3.0 * x; if t > 5.0; t = t + 1.0; reject("too large: ", t); end; 2.0 * x end
         @inline ia_check_assert(n, x) = begin s = 0.0; j = 1; while j <= n; s += x; @stan_assert s < 5.0 "too large"; j += 1; end; 2.0 * x end
+        # The check is in the setup of the elseif condition. Only the check reads x.
+        @inline ia_checked_count(n, x) = begin if x > 5.0; reject("too large"); end; n end
+        @inline ia_check_setup(n, x) = begin
+            t = 0.0
+            if n > 5
+                t = 1.0
+            elseif ia_checked_count(n, x) > 1
+                t = 2.0
+            end
+            2.0 * x
+        end
         # The size of a part goes with `n`, and each round overwrites an entry of the round before.
         @inline ia_part_size(d, z) = begin w::vector[2]; ia_start!(w, d); n = 1; e = length(w[1:n]) * z; n = 2; e + n end
         @inline ia_overwrite(d, z) = begin v::vector[3]; t = 0.0; for i in 1:2; v[i] = d; v[i + 1] = 10.0 * d; t += v[i + 1] * z; end; t end
@@ -417,7 +428,7 @@ end
 @testitem "slic: a call without a value runs in its branch or loop, before the likelihood" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
     A = InlineModelArrays
     forms = (:ia_check_if, :ia_check_elseif, :ia_check_fresh, :ia_check_before, :ia_check_written, :ia_check_for, :ia_check_for_if, :ia_check_if_for, :ia_check_while, :ia_check_sum,
-        :ia_check_condition, :ia_check_else, :ia_check_nested, :ia_check_reject, :ia_check_assert)
+        :ia_check_condition, :ia_check_else, :ia_check_nested, :ia_check_reject, :ia_check_assert, :ia_check_setup)
     F = length(forms)
     # One model with each form at the top, in a cell, and in a cell that hands the value to its observation.
     body = Any[]
@@ -435,6 +446,19 @@ end
     for k in 1:3F
         s = ones(3F); s[k] = 20.0
         @test_throws "too large" density(s)
+    end
+end
+
+@testitem "slic: a conditional check must not reject a draw on a path Julia skips" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    # The first branch wins. The check in the elseif condition must not run.
+    @test A.density((; n=6, y=0.2), :(a = ia_check_setup(n, 20.0 * m)), :(y ~ normal(m, 1.0))) ≈ -0.5 - 0.5 * (0.2 - 1.0)^2
+    code(x) = A.code((; n=2, y=0.2), :(a = $x), :(y ~ normal(m, 1.0)))
+    # A check in the first operand always runs. In a later operand, hoisting it would change the density.
+    @test occursin("reject(", code(:(ia_checked_count(n, m) > 1 ? m : 0.0)))
+    for x in (:(n > 3 ? ia_checked_count(n, m) : 0), :(n < 3 ? 0 : ia_checked_count(n, m)),
+              :(n > 3 && ia_checked_count(n, m) > 1), :(n < 3 || ia_checked_count(n, m) > 1))
+        @test_throws "even when Julia skips the call" code(x)
     end
 end
 

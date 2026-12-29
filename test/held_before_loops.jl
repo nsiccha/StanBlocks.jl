@@ -11,6 +11,13 @@ loop, so its variable is one of the model. What a cell itself holds belongs to t
     import StanBlocks.stan: @deffun, @usertype, RaggedVector
     @deffun begin
         @inline hl_set!(w, x) = begin w[1] = x; w end
+        @inline hl_replace!(A, x) = begin
+            for i in 1:2
+                A[1][1] = x
+                A[1] = rep_vector(x, 2)
+            end
+            A
+        end
         @inline hl_add(s) = z -> z + s
         # The closure is given `s`, and only one branch calls it after `s` has changed.
         @inline hl_branch(x, k) = begin
@@ -62,6 +69,10 @@ loop, so its variable is one of the model. What a cell itself holds belongs to t
         hl_set!(w, x)
         return v[1] * a
     end
+    const hl_replace = @slic begin
+        hl_replace!(A, x)
+        return v[1]
+    end
     @slic hl_places(v, w, x, a) = begin
         hl_set!(w, x)
         return v * a
@@ -108,6 +119,13 @@ loop, so its variable is one of the model. What a cell itself holds belongs to t
     const hl_gives_closure = @slic begin
         hl_set!(w, x)
         return z -> z + v
+    end
+    const hl_after = @slic begin
+        hl_set!(w, x)
+        return hl_add(w[1])
+    end
+    const hl_calls = @slic begin
+        return f(a)
     end
     # What holds the array itself shows the write.
     @usertype struct HlBox
@@ -219,8 +237,20 @@ another value then (todo `1gdiedt`).
         "a closure that the submodel gives back" => model(start..., :(r ~ hl_gives(; f=hl_add(w[1]), w=w, x=u[1])), :(y ~ normal(r(m), 1.0))) => normlp(y, m + d),
         "its own closure that it gives back" => model(start..., :(r ~ hl_gives_closure(; v=w[1], w=w, x=u[1])), :(hl_set!(w, u[2])),
             :(y ~ normal(r(m), 1.0))) => normlp(y, m + d),
+        "a value captured after the write and before another" => model(start..., :(r ~ hl_after(; w=w, x=u[1])), :(hl_set!(w, u[2])),
+            :(y ~ normal(r(m), 1.0))) => normlp(y, m + u[1]),
+        "the caller's r_f and the input f of r" => model(:(r_f = z -> z + 10.0), :(r ~ hl_calls(; f=z -> z + 1.0, a=m)),
+            :(y ~ normal(r + r_f(m), 1.0))) => normlp(y, (m + 1.0) + (m + 10.0)),
+        "the same names across a write" => model(start..., :(r_f = z -> z + 10.0), :(r ~ hl_writes(; f=hl_add(w[1]), w=w, x=u[1], a=m)),
+            :(y ~ normal(r + r_f(m), 1.0))) => normlp(y, (m + d) * u[1] + (m + 10.0)),
         "a ragged view of the array" => model(start..., :(r ~ hl_ragged(; rv=RaggedVector(w, ends), w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
         "the array in a type of one's own" => model(start..., :(r ~ hl_boxed(; b=HlBox(w, w[1]), w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m + d),
+        "a selected field" => model(start..., :(r ~ hl_entry(; v=HlBox(w, d).c, w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
+        "a selected named field" => model(start..., :(r ~ hl_entry(; v=(; p=w, q=d).p, w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
+        "a selected tuple entry" => model(start..., :(r ~ hl_entry(; v=(w, d)[1], w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
+        "a computed field" => model(start..., :(r ~ hl_entry(; v=HlBox(2.0 * w, d).c, w=w, x=u[1], a=m)), ends) => normlp(y, 2d * m),
+        "a field selected on one side" => model(start..., :(r ~ hl_entry(; v=n > 1 ? HlBox(w, w[1]).c : w, w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
+        "a scalar field" => model(start..., :(r ~ hl_reads(; v=(w, w[1])[2], w=w, x=u[1], a=m)), ends) => normlp(y, d * m),
         "the array in another shape" => model(start..., :(r ~ hl_reshaped(; M=reshape(w, 1, 1), w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
         # The array itself is the one that the submodel writes into, in Julia too.
         "the array" => model(start..., :(r ~ hl_entry(; v=w, w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
@@ -248,6 +278,14 @@ another value then (todo `1gdiedt`).
             @test lp(program, m) ≈ normlp(m, 0.0) + likelihood
         end
     end
+end
+
+@testitem "slic: a submodel reads an entry that a loop changes and replaces" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, HeldBeforeLoops] begin
+    using .HeldBeforeLoops: model
+    import StanBlocks.stan: stan_code
+    program = model(:(A::vector[1, 2]), :(hl_set!(A, rep_vector(d, 2))),
+        :(r ~ hl_replace(; A=A, v=A[1], x=m)), :(y ~ normal(r, 1.0)))
+    @test_throws "Caused by: `A` is read before a call or in a loop" stan_code(program)
 end
 
 @testitem "slic: a cell doesn't hold a value that nothing reads" tags=[:slic, :deffun, :regression] setup=[StanBlocksImports, HeldBeforeLoops] begin
