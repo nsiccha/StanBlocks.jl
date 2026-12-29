@@ -385,6 +385,10 @@ end
 # `v` as `w[1]` itself. Julia has computed that before the submodel's first statement, so it is held
 # like what a closure was given.
 _note_input!(info::SubModel, name) = info[name] isa StanExpr && _note_closure!(name; info)
+_is_input(name; info) = _is_input(name, info)
+_is_input(name, info) = false
+_is_input(name, info::SubModel) = (closures = _given_closures(info); closures !== nothing && name in closures.names && name in keys(info) &&
+    info[name] isa StanExpr && !(info[name] isa StanExpr2{<:types.closure}))
 # Binds the name `n` of a closure or an input to its value as it is now. An input is no variable of
 # the submodel, so it gets no name of its own in Stan code.
 _set_given!(info, n, value) = (info[n] = value)
@@ -1986,8 +1990,11 @@ _forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
             end
         end
     end
-    remake(x, (whole ? _drop_unread(new_args; info, callable=()) : new_args)...)
+    remake(x, (whole ? _drop_unread(new_args; info, callable=_returned(info)) : new_args)...)
 end
+# What a submodel gives back. A closure there is called after the body.
+_returned(info) = ()
+_returned(info::SubModel) = name(info) in keys(parent(info)) ? (name(info) => parent(info)[name(info)],) : ()
 # A call that ends with an assignment, a loop or an `if` statement has no value in Stan code. A
 # function that doesn't read this argument would leave the statement out.
 _check_has_value(value, x) = _is_statement(value) && error(
@@ -2410,7 +2417,7 @@ _forward_if!(x, info) = begin
         remake(x, _forward_condition!(x.args[1]; info), forward!(x.args[2:end]; info)...), info)
     conds = Any[]
     traced = _forward_model_if!(x, conds; info)
-    _settle_writes!(traced, _void_calls!(conds, traced); info)
+    _settle_writes!(traced, append!(conds, _check_reads(traced)); info)
     traced
 end
 _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
@@ -2471,6 +2478,8 @@ _void_calls!(acc, x::StanExpr) = expr(x) isa Union{ForExpr,WhileExpr,IfExpr,Else
     _is_void_call(x) ? push!(acc, x) : acc
 _void_calls!(acc, x::Union{ForExpr,WhileExpr}) = _void_calls!(acc, x.args[2])
 _void_calls!(acc, x::Union{IfExpr,ElseIfExpr}) = (foreach(s -> _void_calls!(acc, s), x.args[2:end]); acc)
+# With what says whether and how often they run, as `a` in `if a > 1; reject("…"); end`.
+_check_reads(x) = (calls = _void_calls!(Any[], x); isempty(calls) ? calls : append!(calls, _decisions(x, :whole)))
 _branch_local_hint(name; info) = begin
     context = _trace_context(info)
     (context !== nothing && name in context.branch_locals) || return ""
@@ -3228,9 +3237,9 @@ end
 # while acc < b; acc += 1.0; end` no update reads the parameter `b`, yet `acc`
 # is parameter-dependent after the loop. The locals take the condition's
 # qualifier as well. A `for` loop passes its range, for a count that depends on a parameter. A
-# `while` loop goes to one block, so it also passes its `calls` without a value.
-_settle_loop_rebinds!(body, cond=nothing, calls=(); info) = begin
-    conds = Any[calls...]
+# `while` loop goes to one block, so it also passes what its `checks` read.
+_settle_loop_rebinds!(body, cond=nothing, checks=(); info) = begin
+    conds = Any[checks...]
     cond isa StanExpr && push!(conds, cond)
     # A guarded `break` or `continue` decides how the loop runs, as its condition does.
     _exit_guards!(conds, body)
@@ -7408,7 +7417,8 @@ _note_readers!(readers, x, targets) = for n in _read_names(x)
     _add_new!(get!(() -> Any[], readers, n), targets)
 end
 _add_new!(acc, xs) = (foreach(x -> any(y -> y === x, acc) || push!(acc, x), xs); acc)
-_is_void_call(x) = x isa StanExpr{<:CanonicalExpr} && center_type(x) === types.void && isempty(_loop_writes(x))
+_is_void_call(x) = x isa StanExpr{<:CanonicalExpr} && _has_no_value(x) && isempty(_loop_writes(x))
+_has_no_value(x::StanExpr) = center_type(x) === types.void || expr(x) isa CanonicalExpr && any(f -> f === head(expr(x)), (builtin.reject, print))
 _is_sampling(x) = false
 _is_sampling(x::StanExpr) = _is_sampling(expr(x))
 _is_sampling(x::DocumentExpr) = _is_sampling(x.args[2])
@@ -7469,7 +7479,7 @@ end
 _nested_writes(x) = _scratch_writes(x)
 _nested_writes(x::CanonicalExpr{typeof(_loop_scratch)}) = _loop_scratch_names(x)
 _nested_writes(x::DocumentExpr) = _nested_writes(x.args[2])
-_nested_writes(x::StanExpr) = center_type(x) === types.void ? () : _nested_writes(expr(x))
+_nested_writes(x::StanExpr) = _has_no_value(x) ? () : _nested_writes(expr(x))
 _nested_writes(::Union{BreakExpr,ContinueExpr}) = ()
 _nested_writes(x::Union{ForExpr,WhileExpr}) = _block_writes(x.args[2])
 _nested_writes(x::Union{IfExpr,ElseIfExpr}) = begin
@@ -10584,7 +10594,7 @@ forward!(x::WhileExpr; info) = begin
     cond, body = traced
     # An inlined helper's `while` at model scope: the locals it writes settle on
     # one qualifier, the condition's included (todo 13n9w1n).
-    body = _settle_loop_rebinds!(body, cond, _void_calls!(Any[], body); info)
+    body = _settle_loop_rebinds!(body, cond, _check_reads(body); info)
     _trace_stan_expr(remake(x, cond, body), info)
 end
 forward!(x::Union{IfExpr,ElseIfExpr}; info) = _forward_if!(x, info)

@@ -8,7 +8,7 @@ loop, so its variable is one of the model. What a cell itself holds belongs to t
 @testmodule HeldBeforeLoops begin
     using StanBlocks
     import BridgeStan
-    import StanBlocks.stan: @deffun
+    import StanBlocks.stan: @deffun, @usertype, RaggedVector
     @deffun begin
         @inline hl_set!(w, x) = begin w[1] = x; w end
         @inline hl_add(s) = z -> z + s
@@ -47,7 +47,7 @@ loop, so its variable is one of the model. What a cell itself holds belongs to t
         end
     end
     hl_branch_julia(x, k) = k > 1 ? (x + 2x) + (2x + 1) : 2x - 1
-    const data = (; d=0.5, u=[2.0, 3.0, 5.0], y=[0.1, 0.2, 0.3], n=3, ks=[1, 2, 3])
+    const data = (; d=0.5, u=[2.0, 3.0, 5.0], y=[0.1, 0.2, 0.3], n=3, ks=[1, 2, 3], ends=[1])
     model(stmts...) = StanBlocks.stan.SlicModel(Expr(:block, :(m ~ std_normal()), stmts...), Dict{Symbol,Any}(pairs(data)), @__MODULE__)
     # Submodels that write into the caller's `w` and then read what they were given.
     const hl_writes = @slic (; x=0.5) begin
@@ -86,6 +86,45 @@ loop, so its variable is one of the model. What a cell itself holds belongs to t
         hl_set!(w, x)
         z ~ normal(f(a), 1.0)
         return z
+    end
+    # A closure written in the submodel reads its input `v`, also in a plate and after the submodel.
+    const hl_writes_closure = @slic begin
+        h = z -> z + v
+        hl_set!(w, x)
+        return h(a)
+    end
+    const hl_plates_closure = @slic begin
+        h = z -> z + v
+        @plate for i in 1:3
+            hl_set!(w, xs[i])
+            q[i] = h(a)
+        end
+        return sum(q)
+    end
+    const hl_gives = @slic begin
+        hl_set!(w, x)
+        return f
+    end
+    const hl_gives_closure = @slic begin
+        hl_set!(w, x)
+        return z -> z + v
+    end
+    # What holds the array itself shows the write.
+    @usertype struct HlBox
+        c::vector
+        s::real
+    end
+    const hl_ragged = @slic begin
+        hl_set!(w, x)
+        return sum(rv[1]) * a
+    end
+    const hl_boxed = @slic begin
+        hl_set!(w, x)
+        return b.c[1] * a + b.s
+    end
+    const hl_reshaped = @slic begin
+        hl_set!(w, x)
+        return M[1, 1] * a
     end
     normlp(x, mean) = sum(@. -0.5 * (x - mean)^2 - 0.5 * log(2pi))
     lp(program, m) = BridgeStan.log_density(StanBlocks.stan.instantiate(program).model, [m]; propto=false)
@@ -175,6 +214,14 @@ another value then (todo `1gdiedt`).
         "a number" => model(start..., :(r ~ hl_reads(; v=w[1], w=w, x=u[1], a=m)), ends) => normlp(y, d * m),
         "a computed number" => model(start..., :(r ~ hl_reads(; v=2.0 * w[1] + 1.0, w=w, x=u[1], a=m)), ends) => normlp(y, (2d + 1) * m),
         "a number by its place" => model(start..., :(r ~ hl_places(w[1], w, u[1], m)), ends) => normlp(y, d * m),
+        "a closure written in the submodel" => model(start..., :(r ~ hl_writes_closure(; v=w[1], w=w, x=u[1], a=m)), ends) => normlp(y, m + d),
+        "such a closure in a plate" => model(start..., :(r ~ hl_plates_closure(; v=w[1], w=w, xs=u, a=m)), ends) => normlp(y, 3 * (m + d)),
+        "a closure that the submodel gives back" => model(start..., :(r ~ hl_gives(; f=hl_add(w[1]), w=w, x=u[1])), :(y ~ normal(r(m), 1.0))) => normlp(y, m + d),
+        "its own closure that it gives back" => model(start..., :(r ~ hl_gives_closure(; v=w[1], w=w, x=u[1])), :(hl_set!(w, u[2])),
+            :(y ~ normal(r(m), 1.0))) => normlp(y, m + d),
+        "a ragged view of the array" => model(start..., :(r ~ hl_ragged(; rv=RaggedVector(w, ends), w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
+        "the array in a type of one's own" => model(start..., :(r ~ hl_boxed(; b=HlBox(w, w[1]), w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m + d),
+        "the array in another shape" => model(start..., :(r ~ hl_reshaped(; M=reshape(w, 1, 1), w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
         # The array itself is the one that the submodel writes into, in Julia too.
         "the array" => model(start..., :(r ~ hl_entry(; v=w, w=w, x=u[1], a=m)), ends) => normlp(y, u[1] * m),
         "a cell that calls the submodel" => model(given..., :(begin

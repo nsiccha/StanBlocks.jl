@@ -524,7 +524,7 @@ end
 # that has no call without a value which can stop the density, as `check(a)`.
 _mark_reached_updates!(updated, x; info) = begin
     isempty(updated) && return true
-    any(k -> lqual(info[k]) == :affects_likelihood, updated) || _checks_parameter(x) || return false
+    any(k -> lqual(info[k]) == :affects_likelihood, updated) || _checks_parameter(x; info) || return false
     for k in updated
         info[k] = remake(info[k]; lqual=:affects_likelihood)
     end
@@ -540,7 +540,11 @@ backward!(x::StanExpr{<:WhileExpr}; info) = begin
     body = _backward_loop_body!(body; info, updated)
     StanExpr(remake(we, backward!(cond; info), body), type(x))
 end
-_checks_parameter(x) = any(c -> qual(c) === :parameter, _void_calls!(Any[], x))
+_checks_parameter(x; info) = begin
+    reads = _check_reads(x)
+    # A local can depend on a parameter only after a later statement of the loop.
+    any(c -> qual(c) === :parameter, reads) || any(n -> n in keys(info) && qual(info[n]) === :parameter, _names_in!(Set{Symbol}(), reads))
+end
 backward!(x::StanExpr{<:IfExpr}; info) = begin
     _mark_reached_updates!(_reassigned_updates(expr(x); info), x; info) || return x
     StanExpr(backward!(expr(x); info), type(x))
@@ -1138,7 +1142,7 @@ distribution_blocks(x::StanExpr{Symbol}; info) = hasvalue(x) ? (:data,) : tuple(
 # via a runtime `center_type` check rather than dispatch on `<:types.void`
 # because the `types` submodule is defined later in `functions.jl` and isn't
 # in scope when this method's signature is parsed.
-distribution_blocks(x::StanExpr; info) = if center_type(x) === types.void
+distribution_blocks(x::StanExpr; info) = if _has_no_value(x)
     if qual(x) == :data
         (:transformed_data,)
     elseif qual(x) == :parameter
@@ -1205,7 +1209,7 @@ distribution_blocks(x::StanExpr{<:ForExpr}; info) = _qual_blocks(_for_body_qual(
 _while_qual(we::WhileExpr, info) = begin
     cond, body = we.args
     written = filter!(k -> k in keys(info), _loop_writes(body))
-    q = foldl((q, c) -> _promote_qual(q, qual(c)), _void_calls!(Any[], body); init=:undefined)
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _check_reads(body); init=:undefined)
     isempty(written) && return _promote_qual(q, cond isa StanExpr ? qual(cond) : :data)
     foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=q)
 end
@@ -1215,7 +1219,7 @@ distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(e
 # earlier than what a call without a value in it reads, as in `if k > 1; check(a); end`.
 _if_qual(x::IfExpr, info) = begin
     written = filter!(k -> k in keys(info), _loop_writes(x.args[2:end]))
-    q = foldl((q, c) -> _promote_qual(q, qual(c)), _void_calls!(Any[], x); init=:undefined)
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _check_reads(x); init=:undefined)
     isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=q)
     q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=q)
     q === :undefined ? :data : q
@@ -1266,7 +1270,7 @@ _scratch_checks!(acc, x) = acc
 _scratch_checks!(acc, x::StanExpr{<:ForExpr}) = (foreach(s -> _scratch_checks!(acc, s), expr(x).args[2].args); acc)
 _scratch_checks!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) = isempty(_void_calls!(Any[], only(x.args))) ? acc : push!(acc, x)
 _check_qual(x, info) = begin
-    q = foldl((q, c) -> _promote_qual(q, qual(c)), _void_calls!(_decisions(x, :whole), x); init=:data)
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _check_reads(x); init=:data)
     names = filter!(k -> k in keys(info), union!(Set{Symbol}(_loop_writes(x)), _read_names(x)))
     foldl((q, k) -> _promote_qual(q, qual(info[k])), names; init=q)
 end
@@ -1274,7 +1278,7 @@ end
 # applies (a computed `tmp::typeof(…) = …` is no fresh declaration). It only
 # passes likelihood reach on to what it reads, when a likelihood reads it.
 backward!(x::CanonicalExpr{typeof(_loop_scratch)}; info) =
-    any(n -> n in keys(info) && lqual(info[n]) == :affects_likelihood, _loop_scratch_names(x)) || _checks_parameter(only(x.args)) ?
+    any(n -> n in keys(info) && lqual(info[n]) == :affects_likelihood, _loop_scratch_names(x)) || _checks_parameter(only(x.args); info) ?
         CanonicalExpr(_loop_scratch, _loop_scratch_backward!(only(x.args); info)) : x
 _loop_scratch_backward!(x::DocumentExpr; info) = remake(x, x.args[1], _loop_scratch_backward!(x.args[2]; info))
 _loop_scratch_backward!(x::StanExpr; info) = StanExpr(_loop_scratch_backward!(expr(x); info), type(x))

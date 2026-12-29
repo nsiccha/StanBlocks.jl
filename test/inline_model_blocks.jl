@@ -167,6 +167,12 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_check_if_for(n, x) = begin if n > 1; for j in 1:n; ia_check(x * j); end; end; 2.0 * x end
         @inline ia_check_while(n, x) = begin j = 1; while j < n; ia_check(x); j += 1; end; 2.0 * x end
         @inline ia_check_sum(n, x) = begin s = 0.0; for j in 1:n; s += x; ia_check(s); end; 2.0 * x end
+        # Only the condition reads `x`, or `reject` stands there itself.
+        @inline ia_check_condition(n, x) = begin k = 0; if x > 5.0; k = 1; ia_check(9.0); end; 2.0 * x end
+        @inline ia_check_else(n, x) = begin if x < 5.0; s = 1.0; else; ia_check(9.0); end; 2.0 * x end
+        @inline ia_check_nested(n, x) = begin if n > 1; if x > 5.0; reject("too large"); end; end; 2.0 * x end
+        @inline ia_check_reject(n, x) = begin t = 3.0 * x; if t > 5.0; t = t + 1.0; reject("too large: ", t); end; 2.0 * x end
+        @inline ia_check_assert(n, x) = begin s = 0.0; j = 1; while j <= n; s += x; @stan_assert s < 5.0 "too large"; j += 1; end; 2.0 * x end
         # The size of a part goes with `n`, and each round overwrites an entry of the round before.
         @inline ia_part_size(d, z) = begin w::vector[2]; ia_start!(w, d); n = 1; e = length(w[1:n]) * z; n = 2; e + n end
         @inline ia_overwrite(d, z) = begin v::vector[3]; t = 0.0; for i in 1:2; v[i] = d; v[i + 1] = 10.0 * d; t += v[i + 1] * z; end; t end
@@ -410,7 +416,8 @@ end
 
 @testitem "slic: a call without a value runs in its branch or loop, before the likelihood" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
     A = InlineModelArrays
-    forms = (:ia_check_if, :ia_check_elseif, :ia_check_fresh, :ia_check_before, :ia_check_written, :ia_check_for, :ia_check_for_if, :ia_check_if_for, :ia_check_while, :ia_check_sum)
+    forms = (:ia_check_if, :ia_check_elseif, :ia_check_fresh, :ia_check_before, :ia_check_written, :ia_check_for, :ia_check_for_if, :ia_check_if_for, :ia_check_while, :ia_check_sum,
+        :ia_check_condition, :ia_check_else, :ia_check_nested, :ia_check_reject, :ia_check_assert)
     F = length(forms)
     # One model with each form at the top, in a cell, and in a cell that hands the value to its observation.
     body = Any[]
