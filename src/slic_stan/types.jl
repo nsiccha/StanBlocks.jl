@@ -740,8 +740,7 @@ _splice_body(x::SlicModel, args...) = begin
         _check_splice_stmt(raw, c)
         rep[replace_name(c)] = raw
     end
-    # `(; r, s) = t` defines `r` and `s`, and each can be replaced.
-    top_replace_components(_named_targets(model(x), keys(data(x))); rep)
+    top_replace_components(model(x); rep)
 end
 _without_fixed_components(x::Expr, fixed_names) = begin
     @assert x.head == :block "_without_fixed_components expects a `begin ... end` block, got `$x` (head `$(x.head)`)."

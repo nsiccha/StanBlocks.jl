@@ -38,6 +38,7 @@ Julia method of the same function took them by name (todo 0ixsinq).
             (; r, s) = nt_make(a, m)
             r + 10.0 * s
         end),
+        with_function=:(begin (; f, b) = (; f = v -> v + 1.0, b = 2.0 * m); f(b) end),
         # The function `nt_use` takes a record apart, and its argument reads a variable from here.
         captured=:(begin r = 2.0 * a; record = m; nt_use(z -> z * r + record, a, m) end),
         nested=:(begin t = ((; s = a, r = 3.0 * m), 1.0); ((; r, s), k) = t; r + 10.0 * s + k end),
@@ -98,16 +99,27 @@ end
             :(begin @plate for i in 1:3; z[i] ~ normal(3.0 * x[i] * m + 10.0 * a, 1.0); end end)),
         plate_closure=(:(begin q = 2.0 * a; @plate for i in 1:3; local q = nt_apply(t -> begin r = 0.0; s = 0.0; (; r, s) = t; r - s end, a, x[i] * m); z[i] ~ normal(q, 1.0); end end),
             :(begin @plate for i in 1:3; z[i] ~ normal(3.0 * x[i] * m - a, 1.0); end end)),
+        plate_draw=(:(begin @plate for i in 1:3; local q ~ normal(nt_apply(t -> begin r = 0.0; s = 0.0; (; r, s) = t; r - s end, a, x[i] * m), 1.0); z[i] ~ normal(q, 1.0); end end),
+            :(begin @plate for i in 1:3; local q ~ normal(3.0 * x[i] * m - a, 1.0); z[i] ~ normal(q, 1.0); end end)),
     )
     @testset "$name" for (name, both) in pairs(models)
         named, plain = map(b -> N.posterior(N.model_of(b.args)), both)
-        for q in ([0.3, -0.7], [-1.1, 1.9])
+        for q in ([0.3, -0.7, 0.2, -0.4, 0.9], [-1.1, 1.9, 0.0, 0.3, 1.2])
+            q = q[1:BridgeStan.param_unc_num(named.model)]
             @test BridgeStan.log_density(named.model, q) ≈ BridgeStan.log_density(plain.model, q)
         end
     end
-    # Each name can be given another value, like one that is written out.
+    # A record that is written in a model is no variable of its own, so its fields don't share what one
+    # of them is: `ly` is data here, and `mu` isn't held out with `group`.
+    code(body) = replace(Base.invokelatest(N.stan_code, Core.eval(N, :(@slic (; y = [0.1, 0.2], z = [0.3, 0.4], group = $(StanBlocks.maybecv)(:group, [1, 2])) begin
+        a ~ exponential(1.0); b ~ normal(0.0, 1.0; n = 2); $(body.args...) end))), r"\s+" => " ")
+    @test code(:(begin (; ly, mu) = (; mu = 2.0 * a, ly = log(z)); ly ~ normal(mu, 1.0) end)) ==
+        code(:(begin ly = log(z); mu = 2.0 * a; ly ~ normal(mu, 1.0) end))
+    @test code(:(begin (; mu, nu) = (; nu = b[group], mu = 2.0 * a); y ~ normal(mu, 1.0); z ~ normal(nu, 1.0) end)) ==
+        code(:(begin mu = 2.0 * a; nu = b[group]; y ~ normal(mu, 1.0); z ~ normal(nu, 1.0) end))
+    # `merge` replaces such a statement as a whole.
     call = N.model_of(models.call[1].args)
-    merged, plain = N.posterior(merge(call, :(s = 2.0))), N.posterior(N.model_of([:(y ~ normal(3.0 * m + 20.0 + 0.0 * a, 1.0))]))
+    merged, plain = N.posterior(merge(call, :((; r, s) = nt_make(m, a)))), N.posterior(N.model_of([:(y ~ normal(3.0 * a + 10.0 * m, 1.0))]))
     @test BridgeStan.log_density(merged.model, [0.3, -0.7]) ≈ BridgeStan.log_density(plain.model, [0.3, -0.7])
 end
 

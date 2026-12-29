@@ -700,7 +700,7 @@ forward!(x::SlicModel; info=StanModel()) = begin
 end
 _prepare_model_body(x::SlicModel, info) = begin
     info = remake(info; mod=x.mod)
-    raw_body = _named_targets(model(x), keys(data(x)))
+    raw_body = _named_targets(model(x), keys(data(x)); once=true)
     _take_names!(info, data(x), raw_body)
     # A partly missing vector observed whole (`y ~ dist(…)`) takes §14's
     # elementwise rewrite. Every other partly missing value is a series an
