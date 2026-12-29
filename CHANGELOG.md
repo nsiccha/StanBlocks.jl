@@ -4,6 +4,21 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.165
+
+- **Recheck results if an inlined helper writes through one argument and
+  reads the same vector through another.** This includes comprehensions,
+  vectors inside a user type or ragged vector, and static vectors held by
+  a returned closure. A computed argument such as `2.0 * w` keeps its value
+  from before the call.
+- Passing part of an array of vectors shares the vectors. A replacement of
+  a whole vector stays local. If one call needs both kinds of write, pass
+  the vector to the writer separately.
+- A model that saves `b = w`, fills `w` again and then reads `b` now asks
+  you to make the order explicit. Use `b = 1.0 * w` for the old value or
+  bind `b` after the write for the new one. The same applies to a vector
+  in a tuple or a user type. Assignments inside functions still copy.
+
 ## v0.2.164
 
 - **A check inside an inlined branch or loop can read a value that changes later.**

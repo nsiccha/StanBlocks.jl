@@ -5,9 +5,13 @@ too (todo 1n39cpj).
 """
 @testmodule ArgumentCopies begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model
+    import StanBlocks.stan: @deffun, @usertype, RaggedVector, instantiate, stan_model
     import BridgeStan
-    using StanBlocks.StaticArrays: SVector
+    using StanBlocks.StaticArrays: SVector, MVector
+    @usertype struct AcBox
+        c::vector
+        s::real
+    end
     const X = [1.0, 2.0]
     @deffun @juliacompat begin
         @inline ac_put(v, z) = begin v[1] = z; sum(v) end
@@ -60,6 +64,11 @@ too (todo 1n39cpj).
         @inline ac_calling(f) = begin v -> begin f(v) end end
         @inline ac_call(f, v) = begin f(v) end
         @inline ac_last(v, z) = begin v[2] = z; z end
+        @inline ac_sub(c) = begin ac_put(c[2], 5.0) end
+        @inline ac_replace(c) = begin c[2] = 3.0 * c[2]; sum(c[2]) end
+        @inline ac_mixed(c, v) = begin c[2] = v; c[1][1] = 3.0; sum(c[2]) end
+        @inline ac_duo(v, w) = begin sum([ac_last(w, 5.0 * i) * u for (i, u) in enumerate(v)]) end
+        @inline ac_box(b, w, z) = begin w[1] = z; b.c[1] * b.s end
         # These closures hold an argument of the function that makes them.
         @inline ac_keeper(v) = begin z -> begin v end end
         @inline ac_vec_keeper(v) = begin z -> begin to_vector(v) end end
@@ -187,6 +196,13 @@ too (todo 1n39cpj).
         # `a[1][2]` is the entry `a[1, 2]`, also for a function that passes it on.
         entry_in_steps = (171.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_outer(a[1][2], 7.0); x[1] + 10.0 * a[1, 2][1] + 100.0 * a[2, 1][1] end)),
         entry_at_once = (171.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_outer(a[1, 2], 7.0); x[1] + 10.0 * a[1, 2][1] + 100.0 * a[2, 1][1] end)),
+        # A partial index shares its vectors, but has its own slots for them.
+        partial_write = (57.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_sub(a[1]); e + 10.0 * a[1][2][1] end)),
+        partial_simplex = (2.0, :(begin a::simplex[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x / sum(x); end; e = ac_through(a[1], 0.2); 10.0 * a[1][1][1] end)),
+        partial_replace = (19.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_replace(a[1]); e + 10.0 * a[1][2][1] end)),
+        partial_pass = (31.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_set(a[1], 3.0 * x); a[1][1][1] + 10.0 * e end)),
+        same_box = (7.0, :(begin w = 1.0 * x; ac_box(AcBox(w, w[1]), w, 7.0) end)),
+        computed_box = (2.0, :(begin w = 1.0 * x; ac_box(AcBox(2.0 * w, w[1]), w, 7.0) end)),
         # A call that gives back its argument stands for it.
         same_bang = (20.0, :(begin w = x; ac_double!(ac_fill!(w, 3.0)); sum(w) + 10.0 * x[1] end)),
         same_inline = (71.0, :(begin w = x; e = ac_put(ac_same(w), 7.0); x[1] + 10.0 * w[1] end)),
@@ -323,6 +339,8 @@ too (todo 1n39cpj).
         given_twice_slice = (16.0, :(begin w = 1.0 * x; u = 2.0 * x; h = ac_plus(sum(x[1] > 5.0 ? w[1:1] : u), sum(x[1] > 0.0 ? w[1:1] : u)); w = 4.0 * x; h(0.0) end)),
         given_empty = (5.0, :(begin w = 1.0 * x; i = 3; h = ac_sum_times(w[i:(i - 2)]); w = 5.0 * x; h(1.0) + w[1] end)),
         # The closure holds the array `w` itself, so a write into it counts.
+        shared_plain = (7.0, :(begin w = x; h = ac_keeper(w); w[1] = 7.0; h(1.0)[1] end)),
+        shared_fresh = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w); w[1] = 7.0; h(1.0)[1] end)),
         shared_vector = (7.0, :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
         shared_chosen = (7.0, :(begin w = 1.0 * x; h = ac_keeper(x[1] > 0.0 ? w : 2.0 * x); w[1] = 7.0; h(1.0)[1] end)),
@@ -355,6 +373,8 @@ too (todo 1n39cpj).
         comprehension_part = (141.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = sum([ac_put(v, 5.0) for v in a[1:2]]); a[1][1] + 10.0 * e end)),
         # In a comprehension, `u` stands for `w[i]` and is read after the write, as `w[i]` is.
         comprehension_number = (301.0, :(begin w = x; e = sum([ac_last(w, 5.0 * i) * u for (i, u) in enumerate(w)]); x[1] + 10.0 * (e - 75.0) end)),
+        comprehension_twice = (105.0, :(begin w = x; ac_duo(w, w) end)),
+        comprehension_separate = (50.0, :(begin w = x; ac_duo(2.0 * w, w) end)),
         comprehension_index = (301.0, :(begin w = x; e = sum([ac_last(w, 5.0 * i) * w[i] for i in 1:2]); x[1] + 10.0 * (e - 75.0) end)),
         comprehension_before = (551.0, :(begin w = x; e = sum([u * ac_last(w, 5.0 * i) for (i, u) in enumerate(w)]); x[1] + 10.0 * e end)),
         comprehension_single = (127.0, :(begin w = x; sum([ac_last(w, 5.0 + u) * u for u in w]) + 0.0 * x[1] end)),
@@ -389,9 +409,46 @@ end
         f, x = getproperty(A, Symbol(:ac_call_, name)), copy(A.X)
         @test f(x) ≈ want
         @test x == A.X
-        # A static vector is a value, which a closure can't share (todo 0x1cf1z).
-        startswith(string(name), "shared_") || @test f(A.SVector(A.X...)) ≈ want
+        @test f(A.SVector(A.X...)) ≈ want
+        v = A.MVector(A.X...)
+        @test f(v) ≈ want
+        @test v == A.X
         @test stan ≈ want
+    end
+end
+
+@testitem "slic: a model distinguishes a vector given to an inline call from a copy" tags=[:slic, :bridgestan, :regression] setup=[ArgumentCopies] begin
+    A = ArgumentCopies
+    Core.eval(A, :(@deffun begin
+        @inline ac_start!(w, d) = begin w[1] = d; w[2] = 2.0 * d; w end
+        @inline ac_change!(w, z) = begin w[1] = z; w end
+        @inline ac_group(b, w, z) = begin w[1] = z; sum(b[1]) * z end
+    end))
+    model(body...; data=(; d=0.25, y=0.2)) = Core.eval(A, :(@slic $data begin
+        m ~ std_normal()
+        w::vector[2]
+        ac_start!(w, d)
+        $(body...)
+    end))
+    code(body...) = Base.invokelatest(A.StanBlocks.stan_code, model(body...))
+    for (source, read) in ((:w, :(b[1])), (:((; c=w, s=d)), :(b.c[1])), (:(AcBox(w, d)), :(b.c[1])))
+        @test_throws "holds a copy of `w`" code(:(b = $source), :(ac_change!(w, m)), :(y ~ normal($read * m, 1.0)))
+    end
+    # Reading an unrelated field or reading before the write needs no change.
+    @test !isempty(code(:(b = AcBox(w, d)), :(ac_change!(w, m)), :(y ~ normal(b.s * m, 1.0))))
+    @test !isempty(code(:(b = w), :(r = b[1] * m), :(ac_change!(w, m)), :(y ~ normal(r, 1.0))))
+    m, d = 1.5, 0.25
+    ragged = (; d, y=0.2, ends=[1, 2])
+    for (spec, mean, slope) in (
+            (model(:(b = 1.0 * w), :(ac_change!(w, m)), :(y ~ normal(b[1] * m, 1.0))), d * m, d),
+            (model(:(ac_change!(w, m)), :(b = w), :(y ~ normal(b[1] * m, 1.0))), m * m, 2m),
+            (model(:(y ~ normal(ac_box(AcBox(w, w[1]), w, m), 1.0))), m * d, d),
+            (model(:(y ~ normal(ac_group(RaggedVector(w, ends), w, m), 1.0)); data=ragged), m * m, 2m),
+            (model(:(y ~ normal(ac_group(RaggedVector(2.0 * w, ends), w, m), 1.0)); data=ragged), 2d * m, 2d))
+        p = Base.invokelatest(() -> A.instantiate(A.stan_model(spec)))
+        lp, grad = A.BridgeStan.log_density_gradient(p.model, [m]; propto=true)
+        @test lp ≈ -0.5 * (m^2 + (0.2 - mean)^2)
+        @test only(grad) ≈ -m + (0.2 - mean) * slope
     end
 end
 
@@ -402,6 +459,8 @@ end
         Base.invokelatest(A.StanBlocks.stan_code, Core.eval(A, :(@slic (; y=1.0) begin x::vector[2] ~ normal(0.0, 1.0); y ~ normal($name(x), 1.0) end)))
     end
     copies(name, body) = occursin("source__il", code(name, body))
+    @test_throws "Pass the individual vector" code(:ac_write_and_replace,
+        :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; ac_mixed(a[1], x) end))
     @test copies(:ac_copy_later, :(begin s = 2.0; h = ac_times(s); s = 3.0; h(x[1]) end))
     # Nothing calls `h` after the change, or nothing changes.
     @test !copies(:ac_copy_called, :(begin s = 2.0; h = ac_times(s); e = h(x[1]); s = 3.0; e + s end))
