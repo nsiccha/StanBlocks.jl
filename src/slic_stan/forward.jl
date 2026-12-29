@@ -10258,7 +10258,8 @@ forward!(x::GetPropertyExpr; info) = begin
         sigtype(type(obj)), "`), one per cell; index one element first, e.g. `",
         short_expr(x.args[1]), "[i].", name, "`.")
     names = keys(obj.type.info.arg_types)
-    name in names || error("`", short_expr(x.args[1]), "` has no field `", name, "`. Its fields are ", join(("`$n`" for n in names), ", ", " and "), ".")
+    name in names || error(_is_unnamed_record(x.args[1]) ? "The right side of `(; …, $name, …) = …`" : "`$(short_expr(x.args[1]))`",
+        " has no field `", name, "`. Its fields are ", join(("`$n`" for n in names), ", ", " and "), ".")
     # Field access lowers to `Base.getfield(obj, position)` so it stays
     # *distinct* from user-defined `Base.getindex(::usertype, ::int)`.
     # Both end up routing to "obj.N" Stan-side via specialised rules

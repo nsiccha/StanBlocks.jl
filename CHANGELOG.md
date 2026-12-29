@@ -11,9 +11,13 @@ breaking digit).
   with `r` and `s` exchanged, without a message, as it did for a record that comes from a function or
   is written on the right side, and in loops, branches and closures. **Check functions that have a
   named tuple on the left of `=`, with the names in another order than the fields: their values
-  change.** Fields can now be left out, as in `(; r) = t`, and the names can be new ones, also in an
-  `@inline` function, in a model and in a `@plate`. All of these stopped with an error. If `t` has no
-  field of that name, the message says which fields it has.
+  change.** A plain tuple on the right, as in `(; r, s) = (a, m)`, has no such fields and now stops
+  with an error, as in Julia.
+- **Such a target works in more places.** Fields can be left out, as in `(; r) = t`, and the names can
+  be new ones, also in an `@inline` function, in a model and in a `@plate`. All of these stopped with
+  an error. If `t` has no field of that name, the message says which fields it has. In a model,
+  `(; r, s) = f(a)` also defines a variable `r__record` with the whole result, which appears among the
+  model's outputs.
 
 ## v0.2.155
 

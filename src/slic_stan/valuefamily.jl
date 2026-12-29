@@ -295,7 +295,7 @@ _value_parse_def(label::Symbol, role::Symbol, raw_def, mod::Module) = begin
     # programmatic ASTs may spell them bare — wrap, matching the surface.
     body = Meta.isexpr(body, :block) ? body : Expr(:block, body)
     _reject_udf_forms!(body, label)
-    body = ensure_xreturn(body)
+    body = ensure_xreturn(_named_targets(body))
     rv isa Symbol || Meta.isexpr(rv, :ref) || _is_computed_ret_type(rv) || error(
         "ValueUDF `", label, "`: unsupported return annotation `", rv, "` — use ",
         "`::T[dims...]`, `::anything`, or a computed `typeof(...)` return, like ",

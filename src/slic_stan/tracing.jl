@@ -700,7 +700,7 @@ forward!(x::SlicModel; info=StanModel()) = begin
 end
 _prepare_model_body(x::SlicModel, info) = begin
     info = remake(info; mod=x.mod)
-    raw_body = model(x)
+    raw_body = _named_targets(model(x), keys(data(x)))
     _take_names!(info, data(x), raw_body)
     # A partly missing vector observed whole (`y ~ dist(…)`) takes §14's
     # elementwise rewrite. Every other partly missing value is a series an
@@ -723,7 +723,7 @@ _prepare_model_body(x::SlicModel, info) = begin
     raw_body = isempty(missing_vars) ? raw_body : _expand_missing_stmts(raw_body, missing_vars; info)
     raw_body = isempty(series) ? raw_body : _missing_series_prelude(raw_body, series; info)
     mentioned = _syntax_names(_without_closures(raw_body))
-    raw_body = _outer_targets(_named_targets(raw_body, keys(data(x))), Set{Symbol}(n for n in keys(data(x)) if n in mentioned))
+    raw_body = _outer_targets(raw_body, Set{Symbol}(n for n in keys(data(x)) if n in mentioned))
     body = canonical(raw_body)
     _reject_model_control_flow(body)
     info, body
