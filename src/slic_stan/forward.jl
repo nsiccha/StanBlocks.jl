@@ -10109,6 +10109,11 @@ _forward_group_broadcast!(f, fwd; info) = begin
     center_type(result) === types.anything && error(
         "SLIC: a dotted call goes through the ", _groups_label(fwd), ", and `", short_expr(CanonicalExpr(f, (_broadcast_call_iterated(a) ? _jb_elem(a, _trace_context(info)) : a for a in fwd)...)),
         "` has no definition.")
+    # Stan needs data for the size of what the calls return, and the lengths of such a value aren't.
+    _is_model_decl_scope(info) && any(a -> _is_ragged_result(a) && qual(a) !== :data, fwd) && error(
+        "SLIC: a dotted call returns a vector for each of the ", _groups_label(fwd), ", which a function computes ",
+        "from a parameter or a draw, so Stan can't size the result in a model. Make the dotted call in a ",
+        "`@deffun` function that returns what the model needs of it.")
     _get_inline_pending(info) === nothing || (fwd = Any[_is_computed_argument(a) ? _hold_source(a; info) : a for a in fwd])
     n = foldl(Any[_broadcast_count(a) for a in fwd if _broadcast_call_iterated(a)]) do n, m
         _template_key(n) == _template_key(m) ? n : _trace_stan_call(builtin.dotted_call_count, n, m; info)
@@ -10118,6 +10123,8 @@ _forward_group_broadcast!(f, fwd; info) = begin
     forward!(CanonicalExpr(:comprehension, CanonicalExpr(:generator, call,
         CanonicalExpr(:(=), i, CanonicalExpr(Colon(), 1, n)))); info)
 end
+_is_ragged_result(a) = false
+_is_ragged_result(a::StanExpr) = center_type(a) <: _RaggedContainer && expr(a) isa CanonicalExpr && !_is_construction(a)
 _groups_label(fwd) = begin
     t = type(fwd[findfirst(_holds_groups, fwd)])
     string("groups of `", center_type(t) <: _PairedContainer ? nameof(center_type(t)) : sigtype(t), "`")
@@ -10132,8 +10139,8 @@ _group_call_type(f, fwd, context) = begin
 end
 # Julia computes an argument once, before the calls. The loop would compute it for every group.
 _is_computed_argument(a) = false
-_is_computed_argument(a::StanExpr) = !_holds_groups(a) && !always_inline(a) && expr(a) isa CanonicalExpr &&
-    head(expr(a)) !== getindex && !is_simple_size(a)
+_is_computed_argument(a::StanExpr) = expr(a) isa CanonicalExpr && !always_inline(a) &&
+    head(expr(a)) !== getindex && !is_simple_size(a) && !(center_type(a) <: _PairedContainer)
 # Julia computes the function of a dotted call, as in `mk(s).(x)`, once and before the arguments.
 _dotted_callee(f; info) = f
 _dotted_callee(f::Symbol; info) = f in keys(info) && _holds_given(info[f]) ? _forward_head(f, info) : f

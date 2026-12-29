@@ -20,6 +20,13 @@ closures did the same, and most other functions were refused (snag
         dg_sums(rv::RaggedVector)::vector[length(rv)] = sum.(rv)
         dg_shifted(rv::RaggedVector, s::real) = dg_shift.(rv, s)
         dg_entries(xs::vector[n, k])::vector[n] = sum.(xs)
+        dg_pair(v::vector[k])::vector[2, k] = begin
+            xs::vector[2, k]
+            xs[1] = v
+            xs[2] = 2.0 * v
+            xs
+        end
+        dg_shifted_twice(rv::RaggedVector, s::real)::vector[length(rv)] = sum.(dg_shift.(dg_shifted(rv, s), s))
         dg_nested(rv::RaggedVector, s::real)::real = begin
             r = dg_shift.(rv, s)
             sum(sum.(r)) + sum(((g, x) -> sum(g) * x).(rv, sum.(r)))
@@ -86,6 +93,10 @@ end
         :(sum.(dg_twice.(un))) => 2 .* sum.(un), :(sum.(cumulative_sum.(un))) => sum.(cumsum.(un)),
         # inside functions, and over what a function returns
         :(dg_sums(un)) => sum.(un), :(sum.(dg_shifted(un, a))) => sum.(un) .+ a .* length.(un),
+        :(dg_shifted_twice(un, a)) => sum.(un) .+ 2a .* length.(un),
+        # an array of vectors
+        :(sum.(dg_pair(a * v))) => a .* [2.0, 4.0], :(dg_entries(dg_pair(a * v))) => a .* [2.0, 4.0],
+        :(sum.(dg_twice.(dg_pair(a * v)))) => a .* [4.0, 8.0],
         :(dg_nested(un, a) * v) => sum(sum.(un) .+ a .* length.(un)) .* v .+ sum(sum.(un) .* (sum.(un) .+ a .* length.(un))) .* v,
     ]
     for ((spelling, want), got) in zip(cases, values_at(a, first.(cases)))
@@ -144,4 +155,6 @@ end
     # A matrix has no entry for each group, and a number has no dot product with one.
     @test_throws "no single entry for each of them" stan_code(weighted(:(((g, x) -> sum(g) * x).(un, M))))
     @test_throws "has no definition" stan_code(weighted(:(dot_product.(un, v))))
+    # Stan sizes a model's variables by data, and only a function knows these lengths.
+    @test_throws "Make the dotted call in a `@deffun` function" stan_code(weighted(:(sum.(dg_shift.(dg_shifted(un, a), a)))))
 end
