@@ -3562,7 +3562,8 @@ begin
         Any[(whole === value ? () : (Expr(:(=), whole, value),))..., reads..., (gives ? (whole,) : ())...]
     end
     _has_call(x) = false
-    _has_call(x::Expr) = x.head !== :-> && (x.head in (:call, :do) && !(x.args[1] isa Symbol && Base.isoperator(x.args[1])) || any(_has_call, x.args))
+    _has_call(x::Expr) = x.head !== :-> && (x.head in (:do, :(=)) || _is_dotted_call(x) ||
+        x.head === :call && !(x.args[1] isa Symbol && Base.isoperator(x.args[1])) || any(_has_call, x.args))
     _is_do_plate(x) = Meta.isexpr(x, :do, 2) && Meta.isexpr(x.args[1], :call) && x.args[1].args[1] === :plate && Meta.isexpr(x.args[2], :->, 2)
     _record_name(names, taken) = _fresh_name!(Symbol(isempty(names) ? :value : first(names), :__record), taken)
     # `(; r, s) = (; s = a, r = 1.0)`. In `(; s = r, r = s)`, Julia reads both before it assigns one,
@@ -3575,7 +3576,10 @@ begin
         apart = length(values) == length(others) <= 1 ||
             all(((_, v),) -> v isa Number || v isa Symbol && !(v in names), values)
         apart && return Any[written(others)..., written(functions)...]
-        if once && allunique(names) && !any(((_, v),) -> !isdisjoint(_syntax_names(v), names), values)
+        # `(; n, v::vector[n]) = …` needs `n` before `v`.
+        reads_target = any(((_, v),) -> !isdisjoint(_syntax_names(v), names), values) ||
+            any(p -> Meta.isexpr(p, :(::), 2) && !isdisjoint(_syntax_names(p.args[2]), names), targets)
+        if once && allunique(names) && !reads_target
             # In the order of the fields, since a call can write into an array that a later one reads.
             target(n) = (i = findfirst(p -> _julia_arg_name(p) === n, others); i === nothing ? _fresh_name!(Symbol(n, :__field), taken) : others[i])
             return Any[(Expr(:(=), target(n), v) for (n, v) in values if n in names || _has_call(v))..., written(functions)...]
