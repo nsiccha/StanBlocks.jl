@@ -8639,7 +8639,9 @@ sig_expr(x::StanType{<:types.func}) = StanType(center_type(x), map(sig_expr_size
 # losing the id: both keys collapsed to one, so only `f_closure_1` was defined
 # while the second call site still emitted `f_closure_2(...)` → stanc rejects
 # with "undeclared identifier". Keying on the id realigns dedup with naming.
-sig_expr(x::StanExpr2{<:types.closure}) = StanExpr(type(x).info.value.id, sig_expr(type(x)))
+# An argument of a collected call has its id already.
+sig_expr(x::StanExpr2{<:types.closure}) =
+    haskey(type(x).info, :value) ? StanExpr(type(x).info.value.id, sig_expr(type(x))) : x
 # A usertype argument adds its tag to the call's Stan name (`sum_RaggedVector(…)`),
 # a function only StanBlocks can define. With no definition behind it (a native
 # Stan function, or a signature-only stub reached through an untyped formal such as
@@ -9009,6 +9011,8 @@ struct _EmissionNames
 end
 _EmissionNames(modules=Dict{Tuple{Module,String},String}()) =
     _EmissionNames(modules, Dict{Any,Dict{Any,String}}(), Set{Any}(), Set{Any}())
+# A function that only the compiler makes is never Stan's.
+_can_be_stans(f) = true
 _stans_call(f, args) = (f, sig_expr(args))
 _stans_call(f::StanExpr, args) = _stans_call(_callee(f), args)
 # The definitions that Stan gets, in first-use order.
@@ -9088,7 +9092,7 @@ _record_names!(names, functions, reserved) = begin
     filter!(((_, calls),) -> count(x -> x[2] !== nothing, calls) > 1, families)
     isempty(families) && return names
     for calls in values(families), (call, def, _) in calls
-        def isa StanFunction3 || push!(names.stans, _stans_call(head(call), call.args))
+        def isa StanFunction3 || !_can_be_stans(head(call)) || push!(names.stans, _stans_call(head(call), call.args))
     end
     methods = Dict{Any,Dict{Any,Any}}(family => Dict{Any,Any}(shape => first(shape) for (_, _, shape) in calls) for (family, calls) in families)
     # A name that changes here changes the code of the functions that call it.

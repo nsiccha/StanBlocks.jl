@@ -6530,6 +6530,8 @@ struct ReduceSumReconstruct <: Function
 end
 func_name(::ReduceSumReconstruct) = "reduce_sum_reconstruct"
 _call_shape(r::ReduceSumReconstruct, args) = r.shape
+# Stan calls it without the function that its definition is collected with, so that call has none.
+_can_be_stans(::ReduceSumReconstruct) = false
 _reduce_sum_reconstruct(x) = ReduceSumReconstruct(_arguments_shape((x.args[2], x.args[4:end]...)))
 function reduce_sum_deconstruct end
 _is_tup_arg(arg::StanExpr2{<:types.tup}) = true
