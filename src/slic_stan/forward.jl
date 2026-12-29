@@ -6895,6 +6895,9 @@ function _loop_scratch end
 # A ragged comprehension reads an element-local binding through its scratch wrap
 # (`_plain_binding`, defined with the comprehension lowering above).
 _plain_binding(x::CanonicalExpr{typeof(_loop_scratch)}) = _plain_binding(only(x.args))
+_assigned_variable(x::CanonicalExpr{typeof(_loop_scratch)}) = _assigned_variable(only(x.args))
+_held_reads!(read, through, held, x::CanonicalExpr{typeof(_loop_scratch)}) = _held_reads!(read, through, held, only(x.args))
+_without_held_inside(x::CanonicalExpr{typeof(_loop_scratch)}, unread) = remake(x, _without_held_inside(only(x.args), unread))
 _loop_scratch_binding(x::StanExpr{Symbol}) = x
 _loop_scratch_binding(x::StanExpr{<:DeclExpr}) = _loop_scratch_binding(expr(x).args[1])
 _loop_scratch_binding(_) = nothing
@@ -7456,8 +7459,12 @@ _block_writes(block) = begin
     end
     Tuple(unique(names))
 end
+# Whether the statement that is pushed now stands in a cell. The range of a plate's loop, and what is
+# held before its first round, are traced in the context of the plate but stand before its loop.
+_in_cell(info, ctx=_plate_context(info)) = ctx !== nothing &&
+    (ctx.around === nothing || ctx.around !== _get_inline_pending(info) || _in_cell(info, ctx.parent))
 _trace_scratch_wrap(x; info) = begin
-    _plate_context(info) === nothing && return x
+    _in_cell(info) || return x
     w = _scratch_writes(x)
     w !== nothing && all(_is_trace_scratch_name, w) && return CanonicalExpr(_loop_scratch, x)
     # A loop or `if` that writes a compiler local of the cell, yet is no scratch
@@ -8274,6 +8281,7 @@ _forward_loop_core!(;
         # The qualifier a carried array's lag reads take (`floors` above).
         scan_floors=Dict(_plate_global_name(info, a) => f for (a, f) in floors),
         parent=_plate_context(info),      # an enclosing loop's context, for nested loops
+        around=_get_inline_pending(info), # where the statements before this loop wait (`_in_cell`)
         # Names a nested loop may not choose (`_plate_fresh_name!`): this loop's
         # own carriers and arrays from the start, then each nested loop's choice.
         claimed=union(Set{Symbol}(_plate_global_name(info, g) for g in values(fresh_rename)), public_global),
@@ -8487,7 +8495,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
     ctx = (
         idxs=Symbol[s], cell_types=Dict{Symbol,Any}(cells), cell_accessors=accessors,
         cell_fills=Dict{Symbol,Any}(), kind=:plate, scan_arrays=Set{Symbol}(),
-        parent=_plate_context(info), claimed=Set{Symbol}(first.(cells)),
+        parent=_plate_context(info), around=_get_inline_pending(info), claimed=Set{Symbol}(first.(cells)),
     )
     # A plate nested in this one's cell would be a third level.
     deeper = (; idx=s, dim=Ref{Any}(n_e), recipes=Any[], flat_owner)
