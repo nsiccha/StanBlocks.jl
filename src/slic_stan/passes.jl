@@ -520,10 +520,11 @@ _backward_loop_body!(body; info, updated=_reassigned_updates(body; info)) = begi
 end
 # An inlined helper's `if` or `while` goes to one block as a unit. If a
 # likelihood reads any updated local, mark them all before tracing the
-# conditions and sources. Skip only a unit whose updates are all unused.
-_mark_reached_updates!(updated; info) = begin
+# conditions and sources. Skip only a unit whose updates are all unused, and
+# that has no call without a value which can stop the density, as `check(a)`.
+_mark_reached_updates!(updated, x; info) = begin
     isempty(updated) && return true
-    any(k -> lqual(info[k]) == :affects_likelihood, updated) || return false
+    any(k -> lqual(info[k]) == :affects_likelihood, updated) || _checks_parameter(x) || return false
     for k in updated
         info[k] = remake(info[k]; lqual=:affects_likelihood)
     end
@@ -535,12 +536,13 @@ backward!(x::StanExpr{<:WhileExpr}; info) = begin
     we = expr(x)
     cond, body = we.args
     updated = _reassigned_updates(body; info)
-    _mark_reached_updates!(updated; info) || return x
+    _mark_reached_updates!(updated, x; info) || return x
     body = _backward_loop_body!(body; info, updated)
     StanExpr(remake(we, backward!(cond; info), body), type(x))
 end
+_checks_parameter(x) = any(c -> qual(c) === :parameter, _void_calls!(Any[], x))
 backward!(x::StanExpr{<:IfExpr}; info) = begin
-    _mark_reached_updates!(_reassigned_updates(expr(x); info); info) || return x
+    _mark_reached_updates!(_reassigned_updates(expr(x); info), x; info) || return x
     StanExpr(backward!(expr(x); info), type(x))
 end
 # The fill targets (`_is_fill_target`) a loop body assigns elements of, at any depth.
@@ -1203,16 +1205,19 @@ distribution_blocks(x::StanExpr{<:ForExpr}; info) = _qual_blocks(_for_body_qual(
 _while_qual(we::WhileExpr, info) = begin
     cond, body = we.args
     written = filter!(k -> k in keys(info), _loop_writes(body))
-    isempty(written) && return cond isa StanExpr ? qual(cond) : :data
-    foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _void_calls!(Any[], body); init=:undefined)
+    isempty(written) && return _promote_qual(q, cond isa StanExpr ? qual(cond) : :data)
+    foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=q)
 end
 distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(expr(x), info), x; info)
 # An inlined helper's `if` goes whole to the block of the locals its branches
-# write (forward.jl `_forward_if!`). One that writes none follows its conditions.
+# write (forward.jl `_forward_if!`), and one that writes none follows its conditions, but no
+# earlier than what a call without a value in it reads, as in `if k > 1; check(a); end`.
 _if_qual(x::IfExpr, info) = begin
     written = filter!(k -> k in keys(info), _loop_writes(x.args[2:end]))
-    isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=:undefined)
-    q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=:undefined)
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _void_calls!(Any[], x); init=:undefined)
+    isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=q)
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=q)
     q === :undefined ? :data : q
 end
 _if_conditions!(acc, x::StanExpr) = _if_conditions!(acc, expr(x))
@@ -1241,12 +1246,35 @@ end
 _loop_distribution_blocks(x; info) = distribution_blocks(x; info)
 # A loop-local scratch binding (forward.jl `_loop_scratch`) has no block of its
 # own: it follows the statements that read it (`_loop_select`).
-_loop_distribution_blocks(::CanonicalExpr{typeof(_loop_scratch)}; info) = ()
+_loop_distribution_blocks(x::CanonicalExpr{typeof(_loop_scratch)}; info) =
+    any(s -> s === x, get(meta(info), :_unread_checks, ())) ? _qual_blocks(_check_qual(only(x.args), info), x; info) : ()
+# The scratch statements with a call without a value, as `if k > 1; t = 2.0 * a; check(t); end`,
+# that no copy of the loop needs. Each goes to the first block that has what it reads, or the check
+# would never run. A copy in generated quantities doesn't count for what is known before that: a
+# check that fails there doesn't stop the density.
+_unread_checks(x; info) = begin
+    checks = _scratch_checks!(Any[], x)
+    isempty(checks) && return checks
+    for b in _loop_distribution_blocks(x; info)
+        kept = _scratch_checks!(Any[], _loop_distribution_stmt(x, Val(b); info))
+        b === :generated_quantities && filter!(s -> _check_qual(only(s.args), info) === :quantities, kept)
+        filter!(s -> !any(k -> k === s, kept), checks)
+    end
+    checks
+end
+_scratch_checks!(acc, x) = acc
+_scratch_checks!(acc, x::StanExpr{<:ForExpr}) = (foreach(s -> _scratch_checks!(acc, s), expr(x).args[2].args); acc)
+_scratch_checks!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) = isempty(_void_calls!(Any[], only(x.args))) ? acc : push!(acc, x)
+_check_qual(x, info) = begin
+    q = foldl((q, c) -> _promote_qual(q, qual(c)), _void_calls!(_decisions(x, :whole), x); init=:data)
+    names = filter!(k -> k in keys(info), union!(Set{Symbol}(_loop_writes(x)), _read_names(x)))
+    foldl((q, k) -> _promote_qual(q, qual(info[k])), names; init=q)
+end
 # Its declaration is a local, never a fill target, so no slice-fill certificate
 # applies (a computed `tmp::typeof(…) = …` is no fresh declaration). It only
 # passes likelihood reach on to what it reads, when a likelihood reads it.
 backward!(x::CanonicalExpr{typeof(_loop_scratch)}; info) =
-    any(n -> n in keys(info) && lqual(info[n]) == :affects_likelihood, _loop_scratch_names(x)) ?
+    any(n -> n in keys(info) && lqual(info[n]) == :affects_likelihood, _loop_scratch_names(x)) || _checks_parameter(only(x.args)) ?
         CanonicalExpr(_loop_scratch, _loop_scratch_backward!(only(x.args); info)) : x
 _loop_scratch_backward!(x::DocumentExpr; info) = remake(x, x.args[1], _loop_scratch_backward!(x.args[2]; info))
 _loop_scratch_backward!(x::StanExpr; info) = StanExpr(_loop_scratch_backward!(expr(x); info), type(x))
@@ -1288,7 +1316,7 @@ _loop_select(stmts, v::Val{B}; info) where {B} = begin
     keep = falses(length(stmts))
     for k in reverse(eachindex(stmts))
         is_scratch = stmts[k] isa CanonicalExpr{typeof(_loop_scratch)}
-        is_scratch && !any(in(needed), _loop_scratch_names(stmts[k])) && continue
+        is_scratch && !any(in(needed), _loop_scratch_names(stmts[k])) && !(B in _loop_distribution_blocks(stmts[k]; info)) && continue
         keep[k] = true
         for (j, names) in scratch
             j < k && _uses_model_local(groups[k], names) && union!(needed, names)
@@ -1314,6 +1342,8 @@ distribute!(x::StanExpr{<:ForExpr}; info) = begin
         for target in unique(_obs_twin_targets(x; info))
             _push_indexed_obs_twin_decls!(block(info, :generated_quantities), target; info)
         end
+        unread = _unread_checks(x; info)
+        isempty(unread) || (info = remake(info; _unread_checks=unread))
         for stmt in body.args, b in _loop_distribution_blocks(stmt; info)
             b in (:data, :parameters) && error(
                 "Compiler-owned loop body statement `", stmt, "` tried to emit into declarative block `", b,

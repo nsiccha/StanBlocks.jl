@@ -2410,7 +2410,7 @@ _forward_if!(x, info) = begin
         remake(x, _forward_condition!(x.args[1]; info), forward!(x.args[2:end]; info)...), info)
     conds = Any[]
     traced = _forward_model_if!(x, conds; info)
-    _settle_writes!(traced, conds; info)
+    _settle_writes!(traced, _void_calls!(conds, traced); info)
     traced
 end
 _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
@@ -2462,6 +2462,15 @@ _branch_conditions!(acc, x::BlockExpr) = begin
     i === nothing ? acc : _branch_conditions!(acc, x.args[i])
 end
 _branch_conditions!(acc, x) = acc
+# The calls without a value that a control statement holds, as `check(a)`. The statement can't run
+# in a block before the one that has what they read.
+_void_calls!(acc, x) = acc
+_void_calls!(acc, x::DocumentExpr) = _void_calls!(acc, x.args[2])
+_void_calls!(acc, x::BlockExpr) = (foreach(s -> _void_calls!(acc, s), x.args); acc)
+_void_calls!(acc, x::StanExpr) = expr(x) isa Union{ForExpr,WhileExpr,IfExpr,ElseIfExpr,BlockExpr} ? _void_calls!(acc, expr(x)) :
+    _is_void_call(x) ? push!(acc, x) : acc
+_void_calls!(acc, x::Union{ForExpr,WhileExpr}) = _void_calls!(acc, x.args[2])
+_void_calls!(acc, x::Union{IfExpr,ElseIfExpr}) = (foreach(s -> _void_calls!(acc, s), x.args[2:end]); acc)
 _branch_local_hint(name; info) = begin
     context = _trace_context(info)
     (context !== nothing && name in context.branch_locals) || return ""
@@ -3218,9 +3227,10 @@ end
 # depends on it, so every local the body writes depends on it too. In `acc = 0.0;
 # while acc < b; acc += 1.0; end` no update reads the parameter `b`, yet `acc`
 # is parameter-dependent after the loop. The locals take the condition's
-# qualifier as well. A `for` loop passes its range, for a count that depends on a parameter.
-_settle_loop_rebinds!(body, cond=nothing; info) = begin
-    conds = Any[]
+# qualifier as well. A `for` loop passes its range, for a count that depends on a parameter. A
+# `while` loop goes to one block, so it also passes its `calls` without a value.
+_settle_loop_rebinds!(body, cond=nothing, calls=(); info) = begin
+    conds = Any[calls...]
     cond isa StanExpr && push!(conds, cond)
     # A guarded `break` or `continue` decides how the loop runs, as its condition does.
     _exit_guards!(conds, body)
@@ -7406,6 +7416,7 @@ _is_sampling(x::SamplingExpr) = true
 _read_names(x) = Set{Symbol}(n for (n, _) in _read_entries(x))
 # The variables of inlined bodies that `x` writes to after their binding, at any depth.
 _updated_locals(x) = Set{Symbol}(w.name for w in _written_entries(x) if _is_inline_local_name(w.name))
+_void_calls!(acc, x::CanonicalExpr{typeof(_loop_scratch)}) = _void_calls!(acc, only(x.args))
 # The names one scratch statement writes, which `_loop_select` keeps it for.
 _loop_scratch_names(x::CanonicalExpr{typeof(_loop_scratch)}) = let s = only(x.args), n = _loop_scratch_name(s)
     n === nothing ? something(_scratch_writes(s), ()) : (n,)
@@ -7506,6 +7517,8 @@ _bare_scratch_writes!(acc, x::Union{Tuple,Vector}) = (foreach(a -> _bare_scratch
 _bare_scratch_writes!(acc, x::StanExpr) = _bare_scratch_writes!(acc, expr(x))
 _bare_scratch_writes!(acc, x::CanonicalExpr) = _bare_scratch_writes!(acc, x.args)
 _bare_scratch_writes!(acc, ::CanonicalExpr{typeof(_loop_scratch)}) = acc
+# The loop's variable in its head is a local of each copy.
+_bare_scratch_writes!(acc, x::ForExpr) = _bare_scratch_writes!(acc, x.args[2])
 _bare_scratch_writes!(acc, x::Union{AssignmentExpr,UpdatingExpr}) = begin
     k = _base_lhs_symbol(x.args[1])
     k isa Symbol && _is_trace_scratch_name(k) && !(k in acc) && push!(acc, k)
@@ -10571,7 +10584,7 @@ forward!(x::WhileExpr; info) = begin
     cond, body = traced
     # An inlined helper's `while` at model scope: the locals it writes settle on
     # one qualifier, the condition's included (todo 13n9w1n).
-    body = _settle_loop_rebinds!(body, cond; info)
+    body = _settle_loop_rebinds!(body, cond, _void_calls!(Any[], body); info)
     _trace_stan_expr(remake(x, cond, body), info)
 end
 forward!(x::Union{IfExpr,ElseIfExpr}; info) = _forward_if!(x, info)

@@ -156,6 +156,17 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_count(k, i) = begin k[1] = i; k end
         @inline ia_level(x) = begin n = 1; if x > 0.5; n += 1; end; n end
         ia_check(x::real)::void = begin if x > 5.0; reject("too large"); end; end
+        # Such a call in a branch or a loop, also beside a local that nothing else reads.
+        @inline ia_check_if(n, x) = begin if n > 1; ia_check(x); end; 2.0 * x end
+        @inline ia_check_elseif(n, x) = begin if n > 5; ia_check(1.0); elseif n > 1; ia_check(x); else; ia_check(2.0); end; 2.0 * x end
+        @inline ia_check_fresh(n, x) = begin if n > 1; t = 3.0 * x; ia_check(t); end; 2.0 * x end
+        @inline ia_check_before(n, x) = begin t = 3.0 * x; if n > 1; t = t + 1.0; ia_check(t); end; 2.0 * x end
+        @inline ia_check_written(n, x) = begin s = 1.0; if n > 1; ia_check(x); s = 2.0; end; s * x end
+        @inline ia_check_for(n, x) = begin for j in 1:n; ia_check(x * j); end; 2.0 * x end
+        @inline ia_check_for_if(n, x) = begin for j in 1:n; if j > 1; ia_check(x * j); end; end; 2.0 * x end
+        @inline ia_check_if_for(n, x) = begin if n > 1; for j in 1:n; ia_check(x * j); end; end; 2.0 * x end
+        @inline ia_check_while(n, x) = begin j = 1; while j < n; ia_check(x); j += 1; end; 2.0 * x end
+        @inline ia_check_sum(n, x) = begin s = 0.0; for j in 1:n; s += x; ia_check(s); end; 2.0 * x end
         # The size of a part goes with `n`, and each round overwrites an entry of the round before.
         @inline ia_part_size(d, z) = begin w::vector[2]; ia_start!(w, d); n = 1; e = length(w[1:n]) * z; n = 2; e + n end
         @inline ia_overwrite(d, z) = begin v::vector[3]; t = 0.0; for i in 1:2; v[i] = d; v[i + 1] = 10.0 * d; t += v[i + 1] * z; end; t end
@@ -394,6 +405,29 @@ end
     in_loop = :(@plate for i in 1:2; ia_check(w[i]); end)
     for check in (:(ia_check(w[1])), :(ia_check(w[2])), in_loop)
         @test A.density(data, :(w::vector[2]), :(ia_start!(w, d)), check, :(ia_set!(w, m)), observed) ≈ -0.5 - 0.5 * (0.2 - 1.0)^2
+    end
+end
+
+@testitem "slic: a call without a value runs in its branch or loop, before the likelihood" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    forms = (:ia_check_if, :ia_check_elseif, :ia_check_fresh, :ia_check_before, :ia_check_written, :ia_check_for, :ia_check_for_if, :ia_check_if_for, :ia_check_while, :ia_check_sum)
+    F = length(forms)
+    # One model with each form at the top, in a cell, and in a cell that hands the value to its observation.
+    body = Any[]
+    for (f, form) in enumerate(forms)
+        a, h, z = Symbol(:a, f), Symbol(:h, f), Symbol(:z, f)
+        top = :($a = $form(n, m * s[$f]))
+        cell = :(@plate for i in 1:2; $h[i] = $form(n, m * s[$(F + f)] * u[i]); end)
+        handed = :(@plate for i in 1:2; $z[i] ~ normal($form(n, m * s[$(2F + f)] * u[i]), 1.0); end)
+        push!(body, top, cell, handed)
+    end
+    observed = (; (Symbol(:z, f) => [0.2, 0.3] for f in 1:F)...)
+    density(s) = A.density((; n = 2, y = 0.2, u = [1.0, 0.5], s, observed...), body..., :(y ~ normal(m, 1.0)))
+    @test density(ones(3F)) ≈ -0.5 - 0.5 * (0.2 - 1.0)^2 - F * 0.5 * ((0.2 - 2.0)^2 + (0.3 - 1.0)^2)
+    # A check that fails stops the density, whichever it is.
+    for k in 1:3F
+        s = ones(3F); s[k] = 20.0
+        @test_throws "too large" density(s)
     end
 end
 

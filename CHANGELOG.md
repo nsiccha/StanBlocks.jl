@@ -12,6 +12,15 @@ breaking digit).
   holds such a value, as `f=mk(w[1])`, and for one that the model calls after the submodel. **Check
   models with a submodel that writes into an array it was given: their result can change.** The array
   itself is still the caller's.
+- **A check in a `@plate` cell always runs.** With an `@inline` function like
+  `f(k, x) = begin if k > 1; t = 3.0 * x; check(t); end; 2.0 * x end`, where `check` returns nothing
+  and calls `reject`, a cell with `a[i] = f(k, e[i])` left the whole `if` out of the Stan code,
+  without a message, since nothing else reads `t`. If only generated quantities read the result, the
+  check ran there, where it doesn't stop the density. **Check models with such a check: they can
+  reject points now that they accepted before.**
+- **Such a check can stand in an `if`, a `while` or a loop of an `@inline` function.** Stan refused
+  `if k > 1; check(x); end` for a parameter `x`, and StanBlocks refused a loop that only calls
+  `check` in a `@plate` cell.
 
 ## v0.2.160
 
