@@ -9226,11 +9226,19 @@ _check_one_source_each(same, sources, names) = begin
     for ((_, def, shape), source) in zip(same, sources)
         get!(first_source, shape, source) == source && continue
         name, types = _stan_signature(def, names)
+        labels = unique(foldl(_family_labels!, first.(same); init=Symbol[]))
+        isempty(labels) || error("`", name, "` is needed for two value families with the label `", first(labels), "`, and what they do ",
+            "differs. Labels must be unique per definition. Rename one family.")
         error("StanBlocks: the program needs two definitions of `", name, "(", join(types, ", "), ")` for arguments of the ",
             "same types, and their Stan code differs, so a call can't tell which one it means. This is a bug in ",
             "StanBlocks. Giving the functions that lead there different names, or writing the closure at each call, can avoid it.")
     end
 end
+# The labels of the value families in the arguments of a call (`sig_expr`, valuefamily.jl).
+_family_labels!(labels, x) = labels
+_family_labels!(labels, x::StanExpr) = hasvalue(x) ? _family_labels!(labels, getvalue(x)) : labels
+_family_labels!(labels, x::CanonicalExpr) = foldl(_family_labels!, x.args; init=labels)
+_family_labels!(labels, x::Tuple) = !isempty(x) && x[1] === :valuefamily ? push!(labels, x[2]) : foldl(_family_labels!, x; init=labels)
 _named_fragment(x, names) = func_name(x)
 _named_fragment(f::Function, names) = begin
     key = _callable_key(f)

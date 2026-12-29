@@ -239,7 +239,8 @@ end
 # Parse one `@deffun`-shaped `sig = body` definition into an overload.
 # `role` is `:density`, `:pointwise`, `:rng`, `:cdf`, or `:udf`.
 _value_parse_def(label::Symbol, role::Symbol, raw_def, mod::Module) = begin
-    def = deepcopy(raw_def)
+    # A copy of the expressions alone: a function value in them stays the one that it is.
+    def = raw_def isa Expr ? copy(raw_def) : raw_def
     def isa Expr || error(
         "ValueUDF `", label, "`: each overload must be one `@deffun`-shaped ",
         "`sig = body` expression, got `", def, "` (`", typeof(def), "`).",
@@ -320,29 +321,30 @@ end
 # Structural body hash with spliced values normalized to their content, so two
 # separately-constructed identical families agree (plain `==`/`hash` on the
 # structs would compare object identity).
-_value_body_key!(h::UInt, x::ValueUDF) = hash((:valueudf, x.label, _value_udf_key(x)), h)
-_value_body_key!(h::UInt, x::ValueFamily) = hash(sig_expr(x), h)
-_value_body_key!(h::UInt, x::Expr) = begin
-    h = hash(x.head, h)
-    for arg in x.args
-        h = _value_body_key!(h, arg)
-    end
-    h
+_value_body_key!(h::UInt, x::ValueUDF, mod) = hash((:valueudf, x.label, _value_udf_key(x)), h)
+_value_body_key!(h::UInt, x::ValueFamily, mod) = hash(sig_expr(x), h)
+# With the number of its arguments, or `-(a - b)` would be `-a - b`.
+_value_body_key!(h::UInt, x::Expr, mod) = begin
+    args = filter(a -> !(a isa LineNumberNode), x.args)
+    foldl((h, arg) -> _value_body_key!(h, arg, mod), args; init=hash((x.head, length(args)), h))
 end
-_value_body_key!(h::UInt, x::QuoteNode) = hash(x.value, h)
-_value_body_key!(h::UInt, ::LineNumberNode) = h
-_value_body_key!(h::UInt, x) = hash(x, h)
+_value_body_key!(h::UInt, x::QuoteNode, mod) = hash((:quoted, x.value), h)
+_value_body_key!(h::UInt, x::Symbol, mod) = hash(x, h)
+# A name of the family's own module. What it means there is compared on its own.
+_value_body_key!(h::UInt, x::GlobalRef, mod) = hash(x.mod === mod ? (:own, x.name) : x, h)
+# With the type, since `1` can pick another method than `1.0`.
+_value_body_key!(h::UInt, x, mod) = hash((typeof(x), x), h)
 # The body alone doesn't say what an overload does: with `v::vector[n], w::vector[m]` its `n` is another
 # length than with `v::vector[m], w::vector[n]`. So the key also has the argument or size that each name
 # stands for. A name that the body doesn't read counts by its place.
-_value_body_key(body::Expr, formal_names, formal_types, vararg) = begin
+_value_body_key(body::Expr, formal_names, formal_types, vararg, mod) = begin
     dims = [t.args[2:end] for t in formal_types]
     given = setdiff!(Set{Any}([formal_names; vararg; dims...]), _value_names!(Set{Any}(), body), (nothing, :_))
     places = Dict{Symbol,Int}()
     place(x) = x
     place(x::Symbol) = x in given ? (:unread, get!(() -> length(places) + 1, places, x)) : x
     place(x::Expr) = (x.head, place.(x.args))
-    _value_body_key!(hash(([(place(name), place.(ds)) for (name, ds) in zip(formal_names, dims)], place(vararg))), body)
+    _value_body_key!(hash(([(place(name), place.(ds)) for (name, ds) in zip(formal_names, dims)], place(vararg))), body, mod)
 end
 _value_names!(names, x) = names
 _value_names!(names, x::Symbol) = push!(names, x)
@@ -367,7 +369,7 @@ _value_build_udf(label::Symbol, role::Symbol, defs, mod::Module, links) = begin
             _value_parse_def(label, role, raw_def, mod)
         ValueUDFOverload(
             label, formal_names, formal_types, patterns, vararg_name, rv, sig_rv,
-            body, _value_body_key(body, formal_names, formal_types, vararg_name),
+            body, _value_body_key(body, formal_names, formal_types, vararg_name, mod),
             fun_sizes, fun_checks, size_aliases,
             mod, definition_lnn,
         )
@@ -899,19 +901,23 @@ end
 # or a function of their module can differ under one text.
 _value_same_function(prior, x, context) = begin
     (prior === head(x) || _value_parts(prior) == _value_parts(head(x))) && return true
-    # A function that calls another one with its label and types meets the same question again. That
-    # one is taken as the same here, and the comparison that is under way tells if it isn't.
+    # Each question is asked once. One that is settled was answered with yes, since a no is an error.
+    # One that is under way comes again if a function calls another one with its own label and types.
+    # It is taken as the same there, and the comparison under way tells if it isn't.
     question = (prior, head(x), sig_expr(x))
-    asked = context === nothing ? Any[] : context.compared_families
-    any(isequal(question), asked) && return true
-    a, b = (_value_program(f, x.args, Any[asked..., question]) for f in (prior, head(x)))
-    length(a) == length(b) && all(splat(_value_same_definition), zip(a, b))
+    asked = context === nothing ? Set{Any}() : context.compared_families
+    question in asked && return true
+    push!(asked, question)
+    # An argument can be a closure of another program, whose number no other one may get.
+    closures = 1_000_000 * length(asked)
+    a, b = (_value_program(f, x.args, asked, closures) for f in (prior, head(x)))
+    same = length(a) == length(b) && all(splat(_value_same_definition), zip(a, b))
+    same || empty!(asked)
+    same
 end
-_value_program(f, args, compared) = begin
+_value_program(f, args, asked, closures) = begin
     functions, context = OrderedDict{Any,Any}(), TraceContext()
-    append!(context.compared_families, compared)
-    # An argument can be a closure, whose number no other one may get.
-    context.closure_counter = 1_000_000
+    context.compared_families, context.closure_counter = asked, closures
     fetch_functions!(CanonicalExpr(f, args...); info=functions, context)
     names = _emission_names(functions)
     # The registry also has statements, such as a `return`, which define nothing.
@@ -931,7 +937,9 @@ _value_same_definition((x, a, a_names), (y, b, b_names)) = begin
         # The names of its arguments may differ.
         was.mod === now.mod && return true
     end
-    _comparable_source(a, a_names) == _comparable_source(b, b_names)
+    # Without the text of a docstring.
+    source(f, names) = _comparable_source(StanFunction3("", f.rv_type, f.parent, f.args, f.body), names)
+    source(a, a_names) == source(b, b_names)
 end
 # Two modules can have a function of one name each. What they do is compared as well.
 _value_same_callee(f, g) = f === g
@@ -995,6 +1003,7 @@ sig_expr(v::ValueFamily) = (
     :valuefamily, v.label, v.kind, v.support,
     map(_value_udf_key, (v.density, v.pointwise, v.rng, v.lcdf, v.lccdf))...,
 )
+_family_labels!(labels, x::ValueFamily) = push!(labels, x.label)
 _value_udf_key(::Nothing) = nothing
 _value_udf_key(u::ValueUDF) = Tuple(
     (_value_overload_key(o.patterns, o.vararg), o.body_key, o.rettype, o.mod) for o in u.overloads

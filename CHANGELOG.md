@@ -24,6 +24,13 @@ breaking digit).
   The same went for two bodies with one text, if a size in it belongs to another argument, as `n` with
   `v::vector[n], w::vector[m]` and `v::vector[m], w::vector[n]`, or if something that they call
   differs: another overload, a companion such as the `lcdf`, a closure or a function of their modules.
+- **Two value families with one label stop the model also if their bodies are nearly the same.**
+  `-(v[1] - v[2])` beside `-v[1] - v[2]`, a last statement inside a loop beside the same one after
+  it, and `1` beside `1.0` were taken as equal, so both families ran the first body, without a
+  message. Two equal families from two modules share their functions now if both call a helper that
+  has a name of Stan's, such as `square`.
+- **A `ValueUDF` can be spliced into the definition of another one**, as in `:(g(v)::real = $f(v))`.
+  This stopped with "deepcopy of Modules not supported".
 - **Two functions can hand on one closure to an ODE solver.** The closure was written twice, and Stan
   refused the program.
 

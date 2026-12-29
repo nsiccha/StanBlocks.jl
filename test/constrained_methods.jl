@@ -101,12 +101,21 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
         using StanBlocks
         StanBlocks.stan.@deffun cm_scale(v)::real = 100.0 * v[1]
         StanBlocks.stan.@deffun cm_low(v)::real = 100.0 * v[1]
-        StanBlocks.stan.@deffun cm_twin(v)::real = 3.0 * v[1]
+        # With another docstring, and with a name that Stan has a function of for a number.
+        StanBlocks.stan.@deffun begin
+            "Another text."
+            cm_twin(v)::real = 3.0 * v[1]
+            square(v::vector[n])::real = 4.0 * v[1]
+        end
         StanBlocks.stan.@deffun @inline cm_spliced(v) = 100.0 * v[1]
     end
     @deffun begin
         cm_scale(v)::real = 1.0 * v[1]
         cm_twin(v)::real = 3.0 * v[1]
+        square(v::vector[n])::real = 4.0 * v[1]
+        # `1` and `1.0` pick different methods.
+        cm_picked(k::int)::real = 1.0 * k
+        cm_picked(a::real)::real = 100.0 * a
         @inline cm_spliced(v) = 1.0 * v[1]
     end
     Core.eval(Other, :(const cm_apply = $cm_apply))
@@ -125,6 +134,25 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
     # A function that calls another one with its own label and types.
     const cm_inner = StanBlocks.stan.ValueUDF(:cm_nested, :(cm_nested(v::vector[n])::real = 1.0 * v[1]), @__MODULE__)
     const cm_outer = StanBlocks.stan.ValueUDF(:cm_nested, :(cm_nested(v::vector[n])::real = 2.0 * cm_inner(v)), @__MODULE__)
+    # Two calls that hand on one closure, of which the second one is another function in `Other`.
+    handing(mod) = StanBlocks.stan.ValueUDF(:cm_handing, :(cm_handing(f, v::vector[n])::real = cm_apply(f, v) + cm_apply(u -> cm_spliced(u), v)), mod)
+    const cm_first, cm_second = handing(@__MODULE__), handing(@__MODULE__)
+    Core.eval(Other, :(const cm_first = $cm_first; const cm_second = $(handing(Other))))
+    handed = "begin; f = u -> 2.0 * u[1]; normal_lpdf(y, cm_first(f, v) + cm_second(f, v), 1.0); end"
+    # Each calls two functions with one label that do the same, of which one has a method more.
+    const nested = Any[(:(1.0 * v[1]), :(1.0 * v[1]))]
+    for depth in 1:12
+        name = Symbol(:cm_depth_, depth)
+        def = :($name(v::vector[n])::real = $(nested[end][1]) + $(nested[end][2]))
+        one, other = StanBlocks.stan.ValueUDF(name, def, @__MODULE__), StanBlocks.stan.ValueUDF(name, [def, :($name(k::int)::real = 0.0)], @__MODULE__)
+        push!(nested, (:($one(v)), :($other(v))))
+    end
+    const cm_deep, cm_deep_too = (call.args[1] for call in nested[end])
+    # One label and two lower bounds.
+    from(lower) = StanBlocks.stan.ValueFamily(:cm_from, :lpdf, :(cm_from_lpdf(y::real, v::vector[n])::real = normal_lpdf(y, v[1], 1.0)),
+        :(cm_from_lpdfs(y::real, v)::real = cm_from_lpdf(y, v)), :(cm_from_rng(v)::real = normal_rng(v[1], 1.0)), @__MODULE__; support=(; lower),
+        lcdf=:(cm_from_lcdf(y::real, v)::real = normal_lcdf(y, v[1], 1.0)), lccdf=:(cm_from_lccdf(y::real, v)::real = normal_lccdf(y, v[1], 1.0)))
+    const cm_from_zero, cm_from_half = from(0.0), from(0.5)
     const values = (; of_first=lengths(), of_second=lengths("v::vector[m], w::vector[n]"), same_length=lengths("v::vector[n], w::vector[n]"),
         other_names=lengths("v::vector[n], w::vector[k]"; draw="a::vector[i], b::vector[j]"), inferred=lengths(; returns=""),
         other_size=calling("normal_lpdf(y, v[1], 1.0)"), renamed_size=sized("v::vector[a], w::vector[b]", "normal_lpdf(y, v[1], 1.0)"),
@@ -132,6 +160,12 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
         with_local=calling("begin; cm_low = v[1]; normal_lpdf(y, cm_low, 1.0); end"), local_elsewhere=calling("begin; cm_low = v[1]; normal_lpdf(y, cm_low, 1.0); end", Other),
         in_closure=calling("normal_lpdf(y, cm_apply(u -> cm_spliced(u), v), 1.0)"), in_closure_elsewhere=calling("normal_lpdf(y, cm_apply(u -> cm_spliced(u), v), 1.0)", Other),
         helper=calling("normal_lpdf(y, cm_twin(v), 1.0)"), helper_elsewhere=calling("normal_lpdf(y, cm_twin(v), 1.0)", Other),
+        squared=calling("normal_lpdf(y, square(v), 1.0)"), squared_elsewhere=calling("normal_lpdf(y, square(v), 1.0)", Other),
+        minus_both=calling("normal_lpdf(y, -(v[1] - v[2]), 1.0)"), minus_first=calling("normal_lpdf(y, -v[1] - v[2], 1.0)"),
+        last_in_loop=calling("begin; s = 0.0; for i in 1:n; s += v[i]; s *= 2.0; end; normal_lpdf(y, s, 1.0); end"),
+        last_after_loop=calling("begin; s = 0.0; for i in 1:n; s += v[i]; end; s *= 2.0; normal_lpdf(y, s, 1.0); end"),
+        whole_literal=calling("normal_lpdf(y, cm_picked(1), 1.0)"), real_literal=calling("normal_lpdf(y, cm_picked(1.0), 1.0)"),
+        handed=calling(handed), handed_elsewhere=calling(handed, Other),
         solver=calling(solved), solver_elsewhere=calling(solved, Other),
         solver_companion=calling(solved; lcdf=Meta.parse("cm_sized_lcdf(y::real, v, w)::real = 0.0")),
         companion=companion(1.0), other_companion=companion(100.0), entry=entries(1.0), other_entry=entries(100.0), same_entry=entries(1.0))
@@ -296,7 +330,8 @@ end
     # One text, but the size `n` belongs to another argument, or it calls something else.
     pair(first, second) = stan_code(program(:(y ~ $(Symbol(:cm_, first))(x, ys)), :(y2 ~ $(Symbol(:cm_, second))(x, ys)); y2=0.4, ys=[0.1, 0.2]))
     entries(first, second) = stan_code(program(:(xs ~ $(Symbol(:cm_, first))(x)), :(x2 ~ $(Symbol(:cm_, second))(x)); xs=x, x2=x))
-    for (first, second) in ((:of_first, :of_second), (:of_first, :same_length), (:scaled, :scaled_elsewhere), (:companion, :other_companion), (:in_closure, :in_closure_elsewhere))
+    for (first, second) in ((:of_first, :of_second), (:of_first, :same_length), (:scaled, :scaled_elsewhere), (:companion, :other_companion), (:in_closure, :in_closure_elsewhere),
+            (:minus_both, :minus_first), (:last_in_loop, :last_after_loop), (:whole_literal, :real_literal), (:handed, :handed_elsewhere))
         @test_throws "two different bodies share" pair(first, second)
         @test_throws "two different bodies share" pair(second, first)
     end
@@ -305,10 +340,13 @@ end
     # Families that do the same share their functions, although they were built one by one, in two modules or with other names.
     @test occursin("x2 ~ cm_entries(x)", entries(:entry, :same_entry))
     for (first, second) in ((:of_first, :other_names), (:of_first, :inferred), (:other_size, :renamed_size), (:with_local, :local_elsewhere),
-            (:helper, :helper_elsewhere), (:solver, :solver_elsewhere), (:solver, :solver_companion))
+            (:helper, :helper_elsewhere), (:squared, :squared_elsewhere), (:solver, :solver_elsewhere), (:solver, :solver_companion))
         @test occursin("y2 ~ cm_sized(x, ys)", pair(first, second))
         @test occursin("y2 ~ cm_sized(x, ys)", pair(second, first))
     end
+    # Each pair of functions is compared once, or this would take 3^12 comparisons.
+    @test count("cm_depth_1(", stan_code(program(:(y ~ normal(cm_deep(x) + cm_deep_too(x), 1.0))))) >= 3
+    @test_throws "two value families with the label `cm_from`" stan_code(program(:(y ~ cm_from_zero(x; upper=3.0)), :(y2 ~ cm_from_half(x; upper=3.0)); y2=0.4))
     # One that calls another one with its own label and types can't be written, and says so.
     @test occursin("cm_nested(x)", stan_code(program(:(y ~ normal(cm_inner(x), 1.0)))))
     @test_throws "two different bodies share" stan_code(program(:(y ~ normal(cm_outer(x), 1.0))))
