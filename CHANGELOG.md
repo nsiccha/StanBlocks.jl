@@ -4,6 +4,24 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.155
+
+- **A dotted call goes through the groups of a ragged value, as in Julia.** For a list of vectors
+  `rv`, `sum.(rv)` is now the sum of each vector, a `vector` with one number for each. The dot was
+  dropped before, so a model used `sum(rv)`, which adds the vectors to each other. **Check models
+  that call a function with a dot on a list of vectors or matrices, `EachCol(X)` or `EachRow(X)`:
+  their result changes.** With as many vectors as entries in each, `sum.(rv)` and `mean.(rv)` gave a
+  wrong density without a message. `length.(rv)` was the number of vectors instead of the length of
+  each, and a closure such as `(g -> g[1]).(rv)` got the whole list. Other functions, as in
+  `maximum.(rv)` or `sum.(EachCol(X))`, were refused and work now.
+- Such a call takes any function: one that returns a number gives a `vector` or an integer array,
+  and one that returns a vector, as in `softmax.(rv)`, a ragged value. In `f.(rv, x, s)` the vector
+  `x` has one entry for each group, and the number `s` goes to every call. To give `f` the whole
+  `rv`, call it in a closure: `(x_i -> f(rv, x_i)).(x)`. Lists of different lengths stop the model,
+  where Julia throws a `DimensionMismatch`.
+- `sum.(v)`, `mean.(v)`, `prod.(v)`, `maximum.(v)` and `minimum.(v)` over a plain vector give its
+  entries, as in Julia. Stan has no sum of one number, so the Stan compiler rejected the program.
+
 ## v0.2.154
 
 - **A local variable of an `@inline` function no longer keeps the bound of its first value.** In

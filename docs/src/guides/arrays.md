@@ -108,6 +108,21 @@ continuous families. A group-level likelihood cannot in general be split into
 independent element contributions: a multivariate family may couple the
 entries of the group.
 
+A dotted call calls its function once with each group, as Julia does with a vector
+of vectors (from v0.2.155). `sum.(y)` is one sum for each group, a vector, where
+`sum(y)` adds the groups to each other and needs them to have one length. A
+function that returns a vector gives a ragged value: `softmax.(y)`. Beside the
+groups, a vector gives one entry to each call and a number goes to all of them.
+`EachCol(X)` and `EachRow(X)` have the columns and rows of a matrix as groups.
+
+```@example arrays
+totals = @slic (; t=[[1.0, 3.0, 4.0], [2.0]], w=[0.5, 1.5], y=[0.1, 0.2]) begin
+    a ~ std_normal()
+    y ~ normal(a * sum.(t) .+ ((g, x) -> x * maximum(g)).(t, w), 1.0)
+end
+println(stan_code(totals))
+```
+
 A family's own functions take a whole ragged value too, for example inside a
 `@deffun` (from v0.2.55). `foo_lpdf(y, args...)` adds the density of every
 group, `foo_lpdfs(y, args...)` returns one aggregate density per group, and

@@ -659,6 +659,18 @@ _plate_layout_value(x::CanonicalExpr, env, mod) = begin
         return _julia_index(_plate_layout_index_kind(x.args[1]), args...)
     _plate_layout_call(head(x), mod, args...; kwargs...)
 end
+# A dotted call over groups runs in Julia over the vector of them: vectors, matrices, or the
+# vectors of vectors of a two-level value. A ragged value is one named tuple, a scalar in Julia.
+_plate_layout_value(x::CanonicalExpr{typeof(jbroadcasted)}, env, mod) =
+    _plate_layout_call(head(x), mod, map(a -> _plate_layout_groups(a, env, mod), x.args)...)
+_plate_layout_groups(x, env, mod) = _plate_layout_value(x, env, mod)
+_plate_layout_groups(x::StanExpr2{<:_RaggedContainer}, env, mod) =
+    _plate_layout_group_list(_plate_layout_value(x, env, mod), mod)
+_plate_layout_groups(x::StanExpr2{<:EachCol}, env, mod) = collect.(eachcol(_plate_layout_value(_view_matrix(x), env, mod)))
+_plate_layout_groups(x::StanExpr2{<:EachRow}, env, mod) = collect.(eachrow(_plate_layout_value(_view_matrix(x), env, mod)))
+_plate_layout_group_list(x, mod) = x
+_plate_layout_group_list(x::NamedTuple, mod) =
+    [_plate_layout_group_list(_plate_layout_call(getindex, mod, x, i), mod) for i in 1:_plate_layout_count(x)]
 # Stan's `X[i]` of a matrix is its row `i`, where Julia's is one number. The traced type
 # says whether a Julia matrix is a matrix here or an array.
 _plate_layout_index_kind(x) = _native_container_kind(x) in (:matrix, :row_vector) ? Val(:matrix) : Val(:array)
