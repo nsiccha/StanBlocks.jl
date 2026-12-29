@@ -29,6 +29,15 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
         cm_of(M::column_stochastic_matrix[m, n])::real = 100000.0 * M[2, 1]
         cm_of(v::vector[m, n])::real = 1.0 * v[2][1]
         cm_of(v::simplex[m, n])::real = 100.0 * v[2][1]
+        cm_pick_entry(ps::simplex[m, n], i::int)::real = cm_of(ps[i])
+        cm_entries_sum(ps::simplex[m, n])::real = sum([cm_of(q) for q in ps])
+        cm_entries_loop(ps::simplex[m, n])::real = begin
+            s = 0.0
+            for q in ps
+                s += cm_of(q)
+            end
+            s
+        end
         cm_of(k::int)::real = 1.0 * k
         cm_of(b::bool)::real = 100.0
         cm_of(a::real)::real = 1.0 * a
@@ -225,6 +234,37 @@ end
         @test allunique(d.signature for d in stan_descriptor(m).definitions)
         @test all(d -> occursin(d.source, stan_code(m)), stan_descriptor(m).definitions)
     end
+end
+
+@testitem "slic: a whole array entry keeps its constraint for method selection" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
+    using .ConstrainedMethods: program, values_at
+    m = program(
+        :(ps::simplex[2, 3] ~ dirichlet([1.0, 1.0, 1.0])),
+        :(ss::simplex[2, 2, 3] ~ flat()),
+        :(os::ordered[2, 3] ~ flat()), :(pos::positive_ordered[2, 3] ~ flat()),
+        :(covs::cov_matrix[2, 3] ~ flat()),
+        :(rs ~ plate(idx) do i
+            r::row_stochastic_matrix[3, 2] ~ flat()
+            r
+        end),
+        :(qs ~ plate(idx) do i
+            ps[i]
+        end),
+        :(z = [cm_of(ps[1]), cm_of(ps[1][1:2]), cm_of(ps[1, 1:2]), cm_of(ps[idx][1]),
+               cm_of(ss[2][1]), cm_of(ss[2, 1]), cm_pick_entry(ps, 2), cm_entries_sum(ps),
+               cm_entries_loop(ps), sum(cm_of.(ps)), cm_of(qs[1]), cm_of(os[1]), cm_of(pos[2]),
+               cm_of(covs[2]), cm_of(rs[1]), cm_of(p)]),
+        :(y ~ normal(sum(z), 1.0)); idx=[2, 1])
+    part = values_at(m)
+    ps = reshape(part(:ps), 2, 3)
+    nested = reshape(part(:ss), 2, 2, 3)[2, 1, 1]
+    total = 100 * sum(ps[:, 1])
+    # Slicing a simplex can change its sum. Only whole entries still count as simplexes.
+    @test part(:z) ≈ [100 * ps[1, 1], ps[1, 1], ps[1, 1], 100 * ps[2, 1],
+                      100 * nested, 100 * nested, 100 * ps[2, 1], total, total, total, 100 * ps[2, 1],
+                      1000 * part(:os)[1], 10000 * part(:pos)[2],
+                      1000 * reshape(part(:covs), 2, 3, 3)[2, 2, 1],
+                      10000 * reshape(part(:rs), 2, 3, 2)[1, 2, 1], 100 * part(:p)[1]]
 end
 
 @testitem "slic: a method that takes a constrained type and a plain one is one Stan function" tags=[:slic, :regression] setup=[StanBlocksImports, ConstrainedMethods] begin

@@ -5541,7 +5541,9 @@ end
         (vector[m], int[n]) => vector[n]
         (row_vector[m], int[n]) => row_vector[n]
         (any_vector[m], int) => real
-        (vector[m,n], int) => vector[n]
+        # Leave a whole entry `vs[i]` to the array-prefix rule in functions.jl.
+        # A `vector[m,n]` signature here also matches arrays of simplexes and
+        # ordered vectors, erasing the constraint before overload resolution.
         (any_vector[m,n], int, int) => real
         (vector[m,n], int[o], int) => real[o]
         (vector[m,n], int, int[o]) => vector[o]

@@ -13031,7 +13031,8 @@ The unmarked emission must stay byte-identical; the flat spelling is the control
         @test stanc_compiles(tainted)
         @test !occursin("p_theta", stan_block(code, "parameters"))
         @test occursin("array[n_g] simplex[K] p_theta", gq)
-        @test occursin(r"p_theta\[plate_i\w*\] = dirichlet_vector_rng\(", gq)
+        @test occursin(r"p_theta\[plate_i\w*\] = dirichlet_simplex_rng\(K, alpha\);", gq)
+        @test occursin("return dirichlet_rng(alpha);", code)
     end
 
     # A RAGGED cell under the same mark: the re-draw runs over the plate's
