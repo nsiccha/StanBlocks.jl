@@ -51,7 +51,9 @@ indent(io) = IOContext(io, :_autoprint_indent => 1 + get(io, :_autoprint_indent,
 indent(io::StanIO) = remake(io; current_indent_level=1+current_indent_level(io))
 maybe_indent(io, x::StanBlock) = indent(io)
 # The body of a function, a branch or a loop, and the model block, declare Stan's local variables.
-maybe_indent(io::StanIO, x::Union{StanBlock{Symbol()},ModelBlock}) = remake(indent(io); local_scope=true)
+maybe_indent(io, x::Union{StanBlock{Symbol()},ModelBlock}) = _local_scope(indent(io))
+_local_scope(io) = io
+_local_scope(io::StanIO) = remake(io; local_scope=true)
 _in_local_scope(io) = false
 _in_local_scope(io::StanIO) = get(io.info, :local_scope, false)
 maybe_indent(io, x::FunctionsBlock) = io
@@ -168,7 +170,7 @@ block_print(io, b::StanBlock, x::CanonicalExpr{typeof(_loop_scratch),<:Tuple{Sta
 # `_ragged_scoped`): its leading declarations are Stan locals, not outputs.
 block_print(io, b::StanBlock, x::StanExpr{<:CanonicalExpr{typeof(_ragged_scope)}}) = begin
     print(io, current_indent(io), "{\n")
-    foreach(stmt -> block_print(remake(indent(io); local_scope=true), b, stmt), expr(x).args)
+    foreach(stmt -> block_print(_local_scope(indent(io)), b, stmt), expr(x).args)
     print(io, current_indent(io), "}\n")
 end
 block_print(io, ::DeclarativeBlock, x) = !always_inline(x) && print(io, current_indent(io), type(x), " ", _stan_reference(expr(x)), line_terminator(x))
@@ -207,12 +209,14 @@ Base.show(io::IO, x::AssignmentExpr{<:StanExpr{Symbol}}) = begin
     # snag `error-formatter-79e40522` (snag `multinomial-cust-59569d79`).
     type(rhs) isa StringStanType ||
         @assert center_type(rhs) != types.anything "tracetype not defined for $name = $(short_expr(rhs))!"
-    # `s = tau` gives `s` the type of `tau`, with its bound. In a block of the model Stan checks a
-    # bound where the block ends, when a local of an inlined body can have another value, and
-    # rejects the draw without a message. Stan's local variables have no bound at all.
-    T = _in_local_scope(io) ? _local_decl_type(type(rhs)) : _block_decl_type(expr(name), type(rhs))
-    print(io, T, " ", name, " = ", rhs)
+    _print_binding(io, name, type(rhs), rhs)
 end
+Base.show(io::IO, x::AssignmentExpr{<:StanExpr{<:DeclExpr}}) = (b = expr(x.args[1]).args[1]; _print_binding(io, b, type(b), x.args[2]))
+# `s = tau` gives `s` the type of `tau`, with its bound. In a block of the model Stan checks a bound
+# where the block ends, when a local of an inlined body can have another value, and rejects the draw
+# without a message. Stan's local variables have no bound at all.
+_print_binding(io, name, T, value) =
+    print(io, _in_local_scope(io) ? _local_decl_type(T) : _block_decl_type(expr(name), T), " ", _stan_reference(expr(name)), " = ", value)
 Base.show(io::IO, x::AssignmentExpr) = print(io, x.args[1], " = ", x.args[2])
 # A loop-local scratch binding (forward.jl `_loop_scratch`) declares a Stan
 # local, which carries no constraint: a bound or a constrained center

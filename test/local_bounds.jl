@@ -40,11 +40,14 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         lb_result_branches(tau, m) = begin if m > 0.0; s = tau; else; s = m; end; s end
         lb_result_early(tau, m) = begin if m < 0.0; return m; end; tau end
         lb_result_again(tau, m) = begin s = tau; s = m; s end
+        # An integer and a real give a real, wherever the integer stands.
+        lb_result_integer(tau, m) = begin s = tau; if m > 1.0; s; elseif m > 0.0; 0; else; m; end end
+        lb_result_integer_last(tau, m) = begin if m < 0.0; return m; end; 0 end
         lb_result_pair(tau, m) = begin r = tau; s = 0.0; (s, r) = (m, 2.0 * m); r end
         lb_result_names(tau, m) = begin r = tau; s = 0.0; t = (; s = m, r = 3.0 * m); (; s, r) = t; r end
     end
     const SCALARS = (:again, :plus, :copies, :copy_after, :gives, :branch, :fresh_in_branch, :loop, :loop_swap, :while, :held, :held_loop,
-        :closure, :closure_gives, :nested, :once, :result_branches, :result_early, :result_again, :result_pair, :result_names)
+        :closure, :closure_gives, :nested, :once, :result_branches, :result_early, :result_again, :result_integer, :result_integer_last, :result_pair, :result_names)
     const ARRAYS = (vector=:b, dot=:b, simplex=:p, ordered=:o, cholesky=:L, tuple=:b)
     const NAMES = (SCALARS..., keys(ARRAYS)...)
     arguments(name) = name in SCALARS ? (:tau, :m) : (ARRAYS[name], :x)
@@ -67,11 +70,14 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         @inline lk_closure(p, m) = begin s = p; g = z -> lb_kind(s); s = 2.0 * p; g(1.0) end
         @inline lk_tuple(p, m) = begin s = (p, m); s = (2.0 * p, m); lb_kind(s[1]) end
         @inline lk_same_part(p, m) = begin s = (p, m); s = (p, 2.0 * m); lb_kind(s[1]) end
+        # A local with a declared type can get another value, also in one entry.
+        @inline lk_typed(p, m) = begin s::simplex[2] = p; s = 2.0 * p; lb_kind(s) end
+        @inline lk_typed_entry(p, m) = begin s::simplex[2] = p; s[1] = 3.0; lb_kind(s) end
         # The body is traced twice, since `z` is held, and starts with a `simplex` both times.
         @inline lk_traced_twice(p, m) = begin s = p; g = z -> begin a = lb_kind(s); s = 2.0 * p; a + lb_kind(z) end; g(s) end
     end
     const KINDS = (after=1.0, before=101.0, simplex_again=100.0, rounds=2.0, same_rounds=200.0, inner_rounds=4.0, var"while"=2.0, var"else"=101.0,
-        var"elseif"=101.0, only_else=1.0, closure=1.0, tuple=1.0, same_part=100.0, traced_twice=200.0)
+        var"elseif"=101.0, only_else=1.0, closure=1.0, tuple=1.0, same_part=100.0, typed=1.0, typed_entry=1.0, traced_twice=200.0)
 
     # Local variables of a Stan function have no constrained types.
     @deffun begin
@@ -86,13 +92,16 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         lf_typed(p::simplex[n])::real = begin s::simplex[n] = p; s[1] end
         lf_second_write(p::simplex[n])::real = begin if p[1] > 2.0; s = p; s = 2.0 * p; else; s = p; end; lb_kind(s) end
         lf_second_in_loop(p::simplex[n])::real = begin if p[1] > 2.0; s = p; for i in 1:2; s = 2.0 * s; end; else; s = p; end; lb_kind(s) end
+        lf_read_in_branch(p::simplex[n])::real = begin if p[1] > 2.0; s = 2.0 * p; else; s = p; a = sum(s); end; s[1] end
+        lf_matrix_branches(L::cholesky_factor_corr[n], m::real)::real = begin if m > 0.0; s = L; s = 2.0 * L; else; s = L; end; s[1, 1] end
+        lf_vector_branches(p::simplex[n], o::ordered[n], m::real)::real = begin if m > 0.0; s = p; else; s = o; end; s[1] end
         lf_pair(p::simplex[n])::real = begin r = p; s = 0.0; (s, r) = (1.0, 2.0 * p); lb_kind(r) end
         lf_pair_keeps(p::simplex[n])::real = begin r = p; s = 0.0; (s, r) = (1.0, p); lb_kind(r) end
         lf_early(p, m) = begin if m < 0.0; return 2.0 * p; end; p end
         lf_same_result(p, m) = begin if m < 0.0; return p; end; p end
         lf_matrix(L::cholesky_factor_corr[n])::real = begin s = L; s[1, 2] = 7.0; s[1, 2] end
     end
-    const FUNCTIONS = (once=p -> 2p, again=p -> 3p, entry=p -> 5.0, add_entry=p -> p + 5.0, loop=p -> 4p, branches=identity, same_branches=identity, sized_branches=p -> 3p, typed=identity,
+    const FUNCTIONS = (once=p -> 2p, again=p -> 3p, entry=p -> 5.0, add_entry=p -> p + 5.0, loop=p -> 4p, branches=identity, same_branches=identity, sized_branches=p -> 3p, typed=identity, read_in_branch=identity,
         second_write=p -> 1.0, second_in_loop=p -> 1.0, pair=p -> 1.0, pair_keeps=p -> 100.0)
 
     const PRIORS = quote
@@ -124,7 +133,7 @@ end
     B = LocalBounds
     p = B.posterior(B.model_of([Expr(:call, Symbol(:lb_, name), B.arguments(name)...) for name in B.NAMES]))
     # Stan rejected the first point, where the old bounds don't hold.
-    @testset "m = $m" for m in (-1.0, 1.5)
+    @testset "m = $m" for m in (-1.0, 0.5, 1.5)
         q = B.point(m)
         at = B.draw(p, q)
         value(k) = k in (:tau, :m) ? only(at("$k")) : k === :L ? reshape(at("L"), 2, 2) : at("$k")
@@ -141,7 +150,8 @@ end
     B = LocalBounds
     kinds = [:($(Symbol(:lk_, name))(p, m)) for name in keys(B.KINDS)]
     functions = [:($(Symbol(:lf_, name))(p)) for name in keys(B.FUNCTIONS)]
-    p, q = B.posterior(B.model_of([kinds; functions; :(lf_matrix(L))])), B.point(-1.0)
+    others = [:(lf_matrix(L)), :(lf_matrix_branches(L, m)), :(lf_vector_branches(p, o, m))]
+    p, q = B.posterior(B.model_of([kinds; functions; others])), B.point(-1.0)
     at = B.draw(p, q)
     @testset "$name" for (i, name) in enumerate(keys(B.KINDS))
         @test only(at("v_$i")) ≈ B.KINDS[name]
@@ -149,7 +159,8 @@ end
     @testset "Stan function $name" for (i, name) in enumerate(keys(B.FUNCTIONS))
         @test only(at("v_$(length(kinds) + i)")) ≈ B.FUNCTIONS[name](first(at("p")))
     end
-    @test only(at("v_$(length(kinds) + length(functions) + 1)")) ≈ 7.0
+    last_values = [only(at("v_$(length(kinds) + length(functions) + i)")) for i in eachindex(others)]
+    @test last_values ≈ [7.0, 1.0, first(at("o"))]
 end
 
 @testitem "slic: a local of a submodel, a plate and generated quantities has no bound" tags=[:slic, :deffun, :plate, :bridgestan, :regression] setup=[LocalBounds] begin

@@ -14,12 +14,15 @@ breaking digit).
   for `s += m`, for an assignment in a branch or a loop, for a vector with a bound, a `simplex`, an
   `ordered` vector, a matrix type like `cholesky_factor_corr` or a tuple with one of them, and for
   another variable that got the changed value, also in the model. Such a local is now declared
-  without a bound or a constrained type, also where it is assigned once, and `stan_descriptor`
-  reports it that way. Parameters and the variables that a model itself binds keep theirs.
+  without a bound or a constrained type, also where it is assigned once or written as
+  `s::simplex[n] = p`, and `stan_descriptor` reports it that way. Parameters and the variables that
+  a model itself binds keep theirs, and so does an array that is declared first and then filled.
 - **The result of a `@deffun` function no longer gets a bound that only one of its values has.**
   `h(tau, m) = begin if m > 0.0; s = tau; else; s = m; end; s end`, without `::real`, made a model
   declare `real<lower=0> x = h(tau, m)`, with the same missing draws. So did
-  `if m < 0.0; return m; end; tau`, a variable that is assigned again, and `(s, r) = (m, m)`.
+  `if m < 0.0; return m; end; tau`, a variable that is assigned again, and `(s, r) = (m, m)`. A
+  function that returns an integer in one place and a real in another now has a `real` result,
+  whichever comes last: `if m < 0.0; return m; end; 0` gave an `int` function, which stanc refuses.
 - **A variable's present value decides which method it gets.** After `s = p; s = 2.0 * p` with a
   `simplex` `p`, `f(s)` ran the method for a `simplex`, and now runs the one for a vector. If there
   is none, the call stops with a message. A loop that changes `s` this way uses the same method in
@@ -28,6 +31,9 @@ breaking digit).
   gave `simplex[n] s = p;`, which is no valid Stan code inside a function. The same went for
   `s::simplex[n] = p`, and for a local that a branch or a `while` loop of an `@inline` function
   starts with a bounded value.
+- The branches of an `if` in a `@deffun` function can bind a variable to a `simplex` and an `ordered`
+  vector, or to a `cholesky_factor_corr` and a matrix, and a branch can read it back. These stopped
+  with a message about types or shapes that differ.
 
 ## v0.2.153
 

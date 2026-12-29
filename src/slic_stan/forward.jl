@@ -2549,6 +2549,8 @@ _size_symbols!(acc, _) = acc
 # `int` widened to `real` (Stan converts on assignment). Sizes must agree.
 _join_branch_types(scope, name, records; info) = begin
     types_ = last.(records)
+    # A `simplex` and an `ordered` vector are both vectors.
+    reduce(typejoin, center_type.(types_)) in center_type.(types_) || (types_ = map(_local_decl_type, types_))
     centers = center_type.(types_)
     joined = reduce(typejoin, centers)
     k = findfirst(==(joined), centers)
@@ -2558,10 +2560,11 @@ _join_branch_types(scope, name, records; info) = begin
         "). Bind values of one type in every branch."
     )
     t = types_[k]
-    size_t = stan_size(t)
+    # A `cholesky_factor_corr[K]` is a `matrix[K, K]`.
+    size_t = stan_size(_local_decl_type(t))
     aliases = _typed_assignment_aliases(info)
     for (branch, tb) in records
-        size_b = stan_size(tb)
+        size_b = stan_size(_local_decl_type(tb))
         same_size = length(size_b) == length(size_t) &&
             all(i -> _typed_assignment_dim_matches(size_t[i], size_b[i], aliases), eachindex(size_t))
         (same_size && (!(joined <: types.tup) || string(_local_decl_type(tb)) == string(_local_decl_type(t)))) || error(
@@ -2570,7 +2573,7 @@ _join_branch_types(scope, name, records; info) = begin
         )
         # A widened branch must not read its binding back: the tracer would
         # type that read as `int` where Stan has the declared `real`.
-        center_type(tb) === joined || !_mentions(scope.branches[branch], name; targets=false) || error(
+        center_type(_local_decl_type(tb)) === center_type(_local_decl_type(t)) || !_mentions(scope.branches[branch], name; targets=false) || error(
             "@deffun `if`: `", name, "` is read after the `if`, so it is declared once before it as `",
             t, "`, but branch ", branch, " binds it to `", tb, "` and reads it back. Bind a `", t,
             "` there (e.g. `", name, " = 1.0`), or bind the name before the `if`."
@@ -3134,8 +3137,10 @@ _loosen!(names::Union{TupleExpr,NamedTupleExpr}, target, U; info) = begin
     end
 end
 # `T` as far as a value of type `U` has it too: without a bound that `U` hasn't, and without a
-# constrained type that it isn't.
+# constrained type that it isn't. An `int` and a `real` give a `real`, as in Stan.
 _common_type(T, U) = begin
+    center_type(T) <: types.complex && center_type(T) <: center_type(U) && center_type(U) !== center_type(T) &&
+        return StanType(center_type(U), stan_size(T), _unconstrained_info(T))
     center_type(U) <: center_type(T) || return _local_decl_type(T)
     if center_type(T) <: types.tup
         own, other = T.info.arg_types, U.info.arg_types
@@ -3146,9 +3151,11 @@ _common_type(T, U) = begin
     string(constraints(T)) == string(constraints(U)) ? T : _without_bounds(T)
 end
 _without_bounds(T) = StanType(center_type(T), stan_size(T), _unconstrained_info(T))
-# What has its type from a value alone. An array that is filled has the type of its declaration.
+# What has its type from a value, also in `s::simplex[3] = p`. An array that is declared and then
+# filled has the type of its declaration.
 _can_loosen(x) = false
-_can_loosen(x::StanExpr) = _decl_role(x) in (:derived, :none) && !hasvalue(x) && _is_constrained(type(x))
+_can_loosen(x::StanExpr) = (_decl_role(x) in (:derived, :none) || get(info(type(x)), :from_value, false)) &&
+    !hasvalue(x) && _is_constrained(type(x))
 _is_constrained(T) = _tightness(T) != _tightness(_local_decl_type(T))
 _tightness(T) = (center_type(T), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
 # Gives the variable the type `T` with what is known about its Stan block.
@@ -3458,7 +3465,11 @@ forward!(x::AssignmentExpr; info) = begin
         # pre-fill role back to the root, and the backward pass then refuses the
         # fill (snag inline-comprehen-20e73a74: a comprehension in a submodel).
         scope === info || _set_aliased!(info, k, type(scope[k]))
-        lhs_raw isa DeclExpr || scope !== info || _loosen!(lhs_raw isa Union{TupleExpr,NamedTupleExpr} ? lhs_raw : k, lhs, type(rhs); info)
+        if lhs_raw isa DeclExpr
+            scope[k] = remake(scope[k]; from_value=true)
+        elseif scope === info
+            _loosen!(lhs_raw isa Union{TupleExpr,NamedTupleExpr} ? lhs_raw : k, lhs, type(rhs); info)
+        end
     end
     fwd
 end
