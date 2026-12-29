@@ -216,7 +216,7 @@ Base.show(io::IO, x::AssignmentExpr{<:StanExpr{<:DeclExpr}}) = (b = expr(x.args[
 # where the block ends, when a local of an inlined body can have another value, and rejects the draw
 # without a message. Stan's local variables have no bound at all.
 _print_binding(io, name, T, value) =
-    print(io, _in_local_scope(io) ? _local_decl_type(T) : _block_decl_type(expr(name), T), " ", _stan_reference(expr(name)), " = ", value)
+    print(io, _decl_type(io, expr(name), T), " ", _stan_reference(expr(name)), " = ", value)
 Base.show(io::IO, x::AssignmentExpr) = print(io, x.args[1], " = ", x.args[2])
 # A loop-local scratch binding (forward.jl `_loop_scratch`) declares a Stan
 # local, which carries no constraint: a bound or a constrained center
@@ -233,7 +233,8 @@ Base.show(io::IO, x::CanonicalExpr{typeof(_loop_scratch)}) = begin
     T = expr(lhs) isa Symbol ? type(rhs) : type(binding)
     print(io, _local_decl_type(T), " ", _stan_reference(expr(binding)), " = ", rhs)
 end
-# The type that a block of the model declares for `name = value`, where `T` is that of the value.
+_decl_type(io, name, T) = _in_local_scope(io) ? _local_decl_type(T) : _block_decl_type(name, T)
+# The type that a block of the model declares for a variable of type `T`.
 _block_decl_type(name, T) = _is_inline_local_name(name) ? _local_decl_type(T) : T
 _local_center(ct) = ct <: types.square_matrix || ct <: types.stochastic_matrix ? types.matrix :
     ct <: types.vector ? types.vector : ct === types.circular ? types.real : ct
@@ -299,7 +300,7 @@ Base.show(io::IO, x::ReturnExpr) = print(io, "return ", x.args[1])
 Base.show(io::IO, x::TupleExpr) = autoprint(io, "(", Join(x.args, ", "), ")")
 Base.show(io::IO, x::NamedTupleExpr) = autoprint(io, "(", Join([arg.args[2] for arg in expr.(x.args)], ", "), ")")
 Base.show(io::IO, x::VectExpr) = autoprint(io, "[", Join(x.args, ", "), "]'")
-Base.show(io::IO, x::DeclExpr) = print(io, _in_local_scope(io) ? _local_decl_type(type(x.args[1])) : type(x.args[1]), " ", _stan_reference(expr(x.args[1])))
+Base.show(io::IO, x::DeclExpr) = print(io, _decl_type(io, expr(x.args[1]), type(x.args[1])), " ", _stan_reference(expr(x.args[1])))
 Base.show(io::IO, x::Colon2Expr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, x::ColonExpr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, ::BreakExpr) = print(io, "break")

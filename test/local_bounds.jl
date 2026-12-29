@@ -73,11 +73,14 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         # A local with a declared type can get another value, also in one entry.
         @inline lk_typed(p, m) = begin s::simplex[2] = p; s = 2.0 * p; lb_kind(s) end
         @inline lk_typed_entry(p, m) = begin s::simplex[2] = p; s[1] = 3.0; lb_kind(s) end
+        # An array that is declared and then filled has its declared type until it gets another value.
+        @inline lk_filled(p, m) = begin s::simplex[2]; for i in 1:2; s[i] = p[i]; end; lb_kind(s) end
+        @inline lk_filled_again(p, m) = begin s::simplex[2]; for i in 1:2; s[i] = p[i]; end; s = 2.0 * s; lb_kind(s) end
         # The body is traced twice, since `z` is held, and starts with a `simplex` both times.
         @inline lk_traced_twice(p, m) = begin s = p; g = z -> begin a = lb_kind(s); s = 2.0 * p; a + lb_kind(z) end; g(s) end
     end
     const KINDS = (after=1.0, before=101.0, simplex_again=100.0, rounds=2.0, same_rounds=200.0, inner_rounds=4.0, var"while"=2.0, var"else"=101.0,
-        var"elseif"=101.0, only_else=1.0, closure=1.0, tuple=1.0, same_part=100.0, typed=1.0, typed_entry=1.0, traced_twice=200.0)
+        var"elseif"=101.0, only_else=1.0, closure=1.0, tuple=1.0, same_part=100.0, typed=1.0, typed_entry=1.0, filled=100.0, filled_again=1.0, traced_twice=200.0)
 
     # Local variables of a Stan function have no constrained types.
     @deffun begin
@@ -90,6 +93,8 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         lf_same_branches(p::simplex[n])::real = begin if p[1] > 2.0; s = p; else; s = p; end; s[1] end
         lf_sized_branches(p::simplex[n])::real = begin if p[1] > 2.0; s = 2.0 * p[1:n-1]; else; s = p[1:n-1]; end; r = 3.0 * s; r[1] end
         lf_typed(p::simplex[n])::real = begin s::simplex[n] = p; s[1] end
+        lf_filled(p::simplex[n])::real = begin s::simplex[n]; for i in 1:n; s[i] = p[i]; end; lb_kind(s) end
+        lf_filled_again(p::simplex[n])::real = begin s::simplex[n]; for i in 1:n; s[i] = p[i]; end; s = 2.0 * p; lb_kind(s) end
         lf_second_write(p::simplex[n])::real = begin if p[1] > 2.0; s = p; s = 2.0 * p; else; s = p; end; lb_kind(s) end
         lf_second_in_loop(p::simplex[n])::real = begin if p[1] > 2.0; s = p; for i in 1:2; s = 2.0 * s; end; else; s = p; end; lb_kind(s) end
         lf_read_in_branch(p::simplex[n])::real = begin if p[1] > 2.0; s = 2.0 * p; else; s = p; a = sum(s); end; s[1] end
@@ -102,7 +107,7 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         lf_matrix(L::cholesky_factor_corr[n])::real = begin s = L; s[1, 2] = 7.0; s[1, 2] end
     end
     const FUNCTIONS = (once=p -> 2p, again=p -> 3p, entry=p -> 5.0, add_entry=p -> p + 5.0, loop=p -> 4p, branches=identity, same_branches=identity, sized_branches=p -> 3p, typed=identity, read_in_branch=identity,
-        second_write=p -> 1.0, second_in_loop=p -> 1.0, pair=p -> 1.0, pair_keeps=p -> 100.0)
+        filled=p -> 100.0, filled_again=p -> 1.0, second_write=p -> 1.0, second_in_loop=p -> 1.0, pair=p -> 1.0, pair_keeps=p -> 100.0)
 
     const PRIORS = quote
         tau ~ exponential(1.0); m ~ normal(0.0, 1.0); x::vector[2] ~ normal(0.0, 1.0)

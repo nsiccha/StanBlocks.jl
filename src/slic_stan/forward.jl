@@ -3122,8 +3122,10 @@ _maybe_mark_reassigned!(::Any, rhs; info) = nothing
 _loosen!(name::Symbol, target, U; info) = begin
     name in keys(info) && _can_loosen(info[name]) || return
     T = type(info[name])
-    # An entry `s[1]` of an array of vectors can get another `simplex`.
     whole = expr(target) isa Symbol
+    # An array that is declared and then filled has the type of its declaration.
+    whole || _decl_role(T) in (:derived, :none) || get(T.info, :from_value, false) || return
+    # An entry `s[1]` of an array of vectors can get another `simplex`.
     fits = U !== nothing && !(center_type(T) <: types.tup) && center_type(target) === center_type(T) && center_type(U) <: center_type(T)
     _set_shape!(name, U !== nothing && whole ? _common_type(T, U) : fits ? _without_bounds(T) : _local_decl_type(T); info)
 end
@@ -3139,8 +3141,8 @@ end
 # `T` as far as a value of type `U` has it too: without a bound that `U` hasn't, and without a
 # constrained type that it isn't. An `int` and a `real` give a `real`, as in Stan.
 _common_type(T, U) = begin
-    center_type(T) <: types.complex && center_type(T) <: center_type(U) && center_type(U) !== center_type(T) &&
-        return StanType(center_type(U), stan_size(T), _unconstrained_info(T))
+    own, other = _local_center(center_type(T)), _local_center(center_type(U))
+    own !== other && own <: other <: types.complex && return StanType(other, stan_size(T), _unconstrained_info(T))
     center_type(U) <: center_type(T) || return _local_decl_type(T)
     if center_type(T) <: types.tup
         own, other = T.info.arg_types, U.info.arg_types
@@ -3151,11 +3153,8 @@ _common_type(T, U) = begin
     string(constraints(T)) == string(constraints(U)) ? T : _without_bounds(T)
 end
 _without_bounds(T) = StanType(center_type(T), stan_size(T), _unconstrained_info(T))
-# What has its type from a value, also in `s::simplex[3] = p`. An array that is declared and then
-# filled has the type of its declaration.
 _can_loosen(x) = false
-_can_loosen(x::StanExpr) = (_decl_role(x) in (:derived, :none) || get(info(type(x)), :from_value, false)) &&
-    !hasvalue(x) && _is_constrained(type(x))
+_can_loosen(x::StanExpr) = _decl_role(x) !== :sampled && !hasvalue(x) && _is_constrained(type(x))
 # Asked of every variable at each call, branch and loop. Most variables have a type of their own in
 # Julia, for which `haskey(T.info, k)` would be compiled each time.
 Base.@nospecializeinfer _is_constrained(@nospecialize(T)) = begin
@@ -10236,8 +10235,8 @@ forward!(x::DeclExpr; info) = begin
     # keeps its natural qual from `_decl_computed_type` — no fresh-decl override.
     foreach(s -> _check_integer_size(s, "The size of `$lhs`"), stan_size(t))
     center_type(t) === types.circular && _check_circular_shape(stan_size(t); name=lhs, info)
-    (ct isa Symbol || typed_center) && _is_model_decl_scope(info) &&
-        (t = remake(t; fresh_decl=true, decl_role=:unfilled, qual=:parameter))
+    t = (ct isa Symbol || typed_center) && _is_model_decl_scope(info) ?
+        remake(t; fresh_decl=true, decl_role=:unfilled, qual=:parameter) : remake(t; decl_role=:declared)
     rv = StanExpr(lhs, t)
     lhs isa Symbol || return StanExpr(expr(forward!(lhs; info)), t)
     info[lhs] = rv
