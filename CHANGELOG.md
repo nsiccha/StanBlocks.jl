@@ -4,6 +4,17 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.156
+
+- **`(; r, s) = t` takes the fields of `t` by name in Stan code too.** The emitted code went by
+  place, while Julia goes by name. With `t = (; s = m, r = 3.0 * m)`, a `@deffun` function computed
+  with `r` and `s` exchanged, without a message, as it did for a record that comes from a function or
+  is written on the right side, and in loops, branches and closures. **Check functions that have a
+  named tuple on the left of `=`, with the names in another order than the fields: their values
+  change.** Fields can now be left out, as in `(; r) = t`, and the names can be new ones, also in an
+  `@inline` function, in a model and in a `@plate`. All of these stopped with an error. If `t` has no
+  field of that name, the message says which fields it has.
+
 ## v0.2.155
 
 - **A dotted call goes through the groups of a ragged value, as in Julia.** For a list of vectors
