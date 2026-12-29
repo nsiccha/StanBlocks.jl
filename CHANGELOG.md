@@ -14,6 +14,10 @@ breaking digit).
   or an `@inline` function, a tuple in a tuple, ragged matrices, a column `s = r.p[2]` of
   `p = EachCol(a * X)`, `length(r.p)` and `as_matrix(r.p)` of a ragged `r.p`, and an integer `r.n`
   in a size.
+- **A column or row of a matrix view that a function returns can get a name.** With
+  `f(a::real, X::matrix[m, n]) = EachCol(a * X)` and a parameter `a`, `v = f(a, X); s = v[2]` failed
+  with the same message. Such a read is now `col(f(a, X), 2)` in Stan code, or `row(...)` for
+  `EachRow`.
 - The length of a vector or matrix that depends on a parameter still can't stand in a size there, in
   a tuple or not. An `@inline` function that makes a tuple from `n` and then assigns `n` a new value
   can't use the old `r.n` in a size either: give the new value another name.

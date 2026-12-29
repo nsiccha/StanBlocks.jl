@@ -3782,7 +3782,8 @@ _or_data_part(read; info) = something(_data_part(read; info), read)
 expand_inline_or_trace(x::CanonicalExpr{typeof(Base.getfield),<:Tuple{<:StanExpr2{<:types.tup},<:StanExpr2{<:types.int}}}; info) =
     _or_data_part(_trace_container_read(x; info); info)
 # A container in a tuple as a construction over the tuple's memory and the data tables, if its
-# tables are data.
+# tables are data. `EachCol` and `EachRow` have no tables, so one that a function returns becomes a
+# construction too, and a column of it takes its size from the matrix's type.
 _open_container(c; info) = begin
     (_is_construction(c) || !_is_model_decl_scope(info) || qual(c) == :data) && return c
     memory, tables... = [_trace_stan_expr(CanonicalExpr(Base.getfield, c, stan_expr(k, k)), info)
