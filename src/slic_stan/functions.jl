@@ -8999,11 +8999,18 @@ _stan_signature(def, names) = (_named_func_name(def.parent, def.args, names),
 # shares its stem with another module, `records` maps a family to the stem of
 # each shape (`_call_shape`) it is called with, for families whose methods would clash.
 # `repeated` has the calls whose definition is the same as an earlier one, which Stan gets once.
+# `stans` has the calls of such families that have no definition. They mean Stan's own function, whatever
+# name one's own has.
 struct _EmissionNames
     modules::Dict{Tuple{Module,String},String}
     records::Dict{Any,Dict{Any,String}}
     repeated::Set{Any}
+    stans::Set{Any}
 end
+_EmissionNames(modules=Dict{Tuple{Module,String},String}()) =
+    _EmissionNames(modules, Dict{Any,Dict{Any,String}}(), Set{Any}(), Set{Any}())
+_stans_call(f, args) = (f, sig_expr(args))
+_stans_call(f::StanExpr, args) = _stans_call(_callee(f), args)
 # The definitions that Stan gets, in first-use order.
 _emitted_definitions(functions, names) =
     [def for (call, def) in pairs(functions) if def !== nothing && (isempty(names.repeated) || !(call in names.repeated))]
@@ -9062,8 +9069,7 @@ function _emission_names(functions)
             names[(mod, stem)], i = _fresh_stem!(reserved, stem, i)
         end
     end
-    rv = _EmissionNames(names, Dict{Any,Dict{Any,String}}(), Set{Any}())
-    _record_names!(rv, functions, reserved)
+    _record_names!(_EmissionNames(names), functions, reserved)
 end
 # Give the methods of a family that share a Stan signature distinct stems. The first one collected
 # keeps the family's own, except that Stan's function comes first. Every shape is listed, so a
@@ -9081,6 +9087,9 @@ _record_names!(names, functions, reserved) = begin
     # Only definitions can clash. Other calls may have no Stan name to ask for.
     filter!(((_, calls),) -> count(x -> x[2] !== nothing, calls) > 1, families)
     isempty(families) && return names
+    for calls in values(families), (call, def, _) in calls
+        def isa StanFunction3 || push!(names.stans, _stans_call(head(call), call.args))
+    end
     methods = Dict{Any,Dict{Any,Any}}(family => Dict{Any,Any}(shape => first(shape) for (_, _, shape) in calls) for (family, calls) in families)
     # A name that changes here changes the code of the functions that call it.
     while true
@@ -9128,7 +9137,8 @@ end
 # Stan's, that a call of the program fits better.
 _is_stans_own(f, x) = begin
     rule, trace = Tuple{typeof(f),typeof(x),Nothing}, Tuple{typeof(f),typeof(x)}
-    hasmethod(_fundef_by_head, rule) && which(_fundef_by_head, rule) === which(_fundef_by_head, Tuple{Any,CanonicalExpr,Any}) || return false
+    # The head of `y ~ f(x)` has a type as well, and is no function.
+    !_sampling_family(f) && hasmethod(_fundef_by_head, rule) && which(_fundef_by_head, rule) === which(_fundef_by_head, Tuple{Any,CanonicalExpr,Any}) || return false
     fundef(x) === nothing && (!hasmethod(tracetype_by_head, trace) || center_type(tracetype(x)) !== types.anything)
 end
 # The call with the types that Stan sees.
@@ -9157,24 +9167,24 @@ end
 _family_stems!(names, family, calls, groups, method, reserved) = begin
     clashing = union(Set{Any}(), (ms for ms in (Set{Any}(method[x[3]] for x in group) for group in groups) if length(ms) > 1)...)
     isempty(clashing) && return
-    ordered = unique(method[shape] for (_, _, shape) in calls)
-    defined = Set{Any}(method[shape] for (_, def, shape) in calls if def isa StanFunction3)
-    # A call without a definition is Stan's own function, except the head of
-    # `y ~ f(x)`, which stands for the density defined for the same arguments.
-    native = Set{Any}(method[shape] for (call, def, shape) in calls
-                      if def isa _StansOwn || def === nothing && (_keeps_stan_name(head(call)) || !(method[shape] in defined)))
-    keep = isempty(intersect(native, clashing)) ? first(filter(in(clashing), ordered)) : nothing
+    ordered = unique(method[shape] for (_, def, shape) in calls if def !== nothing)
+    stans = Set{Any}(method[shape] for (_, def, shape) in calls if def isa _StansOwn)
+    keep = isempty(intersect(stans, clashing)) ? first(filter(in(clashing), ordered)) : nothing
     stem = get(names.modules, family, last(family))
     stems = Dict{Any,String}()
     i = 2
     for m in ordered
-        if m in clashing && !(m in native) && m != keep
+        if m in clashing && !(m in stans) && m != keep
             stems[m], i = _fresh_stem!(reserved, stem, i)
         else
             stems[m] = stem
         end
     end
-    names.records[family] = Dict{Any,String}(shape => stems[method[shape]] for (_, _, shape) in calls)
+    # A call without a definition keeps the family's own stem (`names.stans`).
+    names.records[family] = Dict{Any,String}(shape => stem for (_, def, shape) in calls if def === nothing)
+    for (_, def, shape) in calls
+        def === nothing || (names.records[family][shape] = stems[method[shape]])
+    end
 end
 # Split the methods whose definitions have one name and signature and different code.
 _tell_methods_apart!(methods, shared, names) = begin
@@ -9195,11 +9205,14 @@ _tell_methods_apart!(methods, shared, names) = begin
 end
 # The code of a definition. The compiler's own locals (`comprehension_result__lc_3`) are numbered from
 # one in each, since their numbers count all functions of the program. Long lines stay whole: where
-# they break depends on these numbers too. A name that is called is a function's, not a local.
+# they break depends on these numbers too. A local has a declaration (`vector[n] x__lc_3`, `for (i__il_2
+# in 1:n)`); another name of that form is a function's.
 _comparable_source(::_StansOwn, names) = nothing
 _comparable_source(def, names) = begin
+    source = _definition_source(def, names; maybreak=false)
+    declared = Set(only(m.captures) for m in eachmatch(r"(?:[\w\]>)] |for \()(\w+__(?:il|lc)_\d+)\b(?!\()", source))
     locals = Dict{String,Int}()
-    replace(_definition_source(def, names; maybreak=false), r"\w+__(?:il|lc)_\d+\b(?!\()" => name ->
+    replace(source, r"\w+__(?:il|lc)_\d+\b" => name -> !(name in declared) ? name :
         string(replace(name, r"\d+$" => ""), "#", get!(() -> length(locals) + 1, locals, String(name))))
 end
 # A call finds the name of its method by the types of its arguments, so two definitions for the same
@@ -9245,7 +9258,7 @@ end
 _named_receiver(f, args, names) = begin
     family = _name_family(f)
     stems = family === nothing ? nothing : get(names.records, family, nothing)
-    stems === nothing && return _named_fragment(f, names)
+    (stems === nothing || _stans_call(f, args) in names.stans) && return _named_fragment(f, names)
     _with_stem(f, last(family), _shape_stem(stems, f, args))
 end
 _named_fragment(x::StanExpr, names) =

@@ -317,11 +317,11 @@ end
 
 # --- Construction ----------------------------------------------------------
 
-# Structural body hash with spliced values normalized to their labels, so two
+# Structural body hash with spliced values normalized to their content, so two
 # separately-constructed identical families agree (plain `==`/`hash` on the
 # structs would compare object identity).
-_value_body_key!(h::UInt, x::ValueUDF) = hash((:valueudf, x.label), h)
-_value_body_key!(h::UInt, x::ValueFamily) = hash((:valuefamily, x.label), h)
+_value_body_key!(h::UInt, x::ValueUDF) = hash((:valueudf, x.label, _value_udf_key(x)), h)
+_value_body_key!(h::UInt, x::ValueFamily) = hash(sig_expr(x), h)
 _value_body_key!(h::UInt, x::Expr) = begin
     h = hash(x.head, h)
     for arg in x.args
@@ -333,35 +333,20 @@ _value_body_key!(h::UInt, x::QuoteNode) = hash(x.value, h)
 _value_body_key!(h::UInt, ::LineNumberNode) = h
 _value_body_key!(h::UInt, x) = hash(x, h)
 # The body alone doesn't say what an overload does: with `v::vector[n], w::vector[m]` its `n` is another
-# length than with `v::vector[m], w::vector[n]`. So the key also has the return type and the argument
-# or size that each name stands for. A name that nothing reads counts by its place.
-_value_body_key(body::Expr, formal_names, formal_types, vararg, rettype) = begin
+# length than with `v::vector[m], w::vector[n]`. So the key also has the argument or size that each name
+# stands for. A name that the body doesn't read counts by its place.
+_value_body_key(body::Expr, formal_names, formal_types, vararg) = begin
     dims = [t.args[2:end] for t in formal_types]
-    read = Set{Symbol}()
-    foreach(x -> _value_names!(read, x), (body, rettype, Iterators.filter(d -> d isa Expr, Iterators.flatten(dims))...))
-    unread = Dict{Symbol,Int}()
-    name(x) = x
-    name(x::Symbol) = x === :_ || x in read ? x : (:unread, get!(() -> length(unread) + 1, unread, x))
-    formals = [(name(formal), name.(ds)) for (formal, ds) in zip(formal_names, dims)]
-    _value_body_key!(hash((formals, name(vararg), rettype)), body)
+    given = setdiff!(Set{Any}([formal_names; vararg; dims...]), _value_names!(Set{Any}(), body), (nothing, :_))
+    places = Dict{Symbol,Int}()
+    place(x) = x
+    place(x::Symbol) = x in given ? (:unread, get!(() -> length(places) + 1, places, x)) : x
+    place(x::Expr) = (x.head, place.(x.args))
+    _value_body_key!(hash(([(place(name), place.(ds)) for (name, ds) in zip(formal_names, dims)], place(vararg))), body)
 end
 _value_names!(names, x) = names
 _value_names!(names, x::Symbol) = push!(names, x)
 _value_names!(names, x::Expr) = (foreach(arg -> _value_names!(names, arg), x.args); names)
-# Whether two overloads of one label do the same. Bodies from two modules can name other functions.
-_value_same_overload(a, b) = a.body_key == b.body_key && (a.mod === b.mod || begin
-    called = setdiff(_value_names!(Set{Symbol}(), a.body), a.formal_names, (a.vararg,), (t.args[2:end] for t in a.formal_types)...)
-    all(name -> _value_named(a.mod, name) === _value_named(b.mod, name), called)
-end)
-# The function that a name in a body calls, found as the trace finds it. `nothing` is StanBlocks' own,
-# or no function, as for a local.
-_value_named(mod, name) = begin
-    own = _own_deffun(name, mod; reject=false)
-    (own !== nothing || _is_builtin_name(name)) && return own
-    i = findfirst(m -> isdefined(m, name), (mod, Main))
-    f = i === nothing ? nothing : _resolve_module_value(getproperty((mod, Main)[i], name))
-    f isa _ValueCallable ? f.label : f
-end
 
 _value_overload_key(patterns, vararg_name) = (
     Tuple((p.ct, p.ndim, p.istoken, p.isfunc) for p in patterns),
@@ -382,7 +367,7 @@ _value_build_udf(label::Symbol, role::Symbol, defs, mod::Module, links) = begin
             _value_parse_def(label, role, raw_def, mod)
         ValueUDFOverload(
             label, formal_names, formal_types, patterns, vararg_name, rv, sig_rv,
-            body, _value_body_key(body, formal_names, formal_types, vararg_name, rv),
+            body, _value_body_key(body, formal_names, formal_types, vararg_name),
             fun_sizes, fun_checks, size_aliases,
             mod, definition_lnn,
         )
@@ -895,10 +880,7 @@ fetch_functions!(x::CanonicalExpr{<:ValueUDF}; info, context=nothing) = begin
     if sx in keys(info)
         prior = info[sx]
         if prior isa StanFunction3 && prior.parent isa ValueUDF
-            # The overloads that these arguments pick, which can be written for other types: a
-            # `simplex` goes to `v::vector[n]` in one family and to `v::simplex[n]` in the other.
-            was, now = (_value_match_overload(f, x.args, false) for f in (prior.parent, head(x)))
-            _value_same_overload(was, now) || error(
+            _value_same_function(prior.parent, x) || error(
                 "ValueUDF `", head(x).label, "`: two different bodies share ",
                 "one (label, signature) in this trace — labels must be unique ",
                 "per definition (BRM fingerprints derive them from content). ",
@@ -910,6 +892,37 @@ fetch_functions!(x::CanonicalExpr{<:ValueUDF}; info, context=nothing) = begin
     info[sx] = _fundef(x, context)
     isnothing(info[sx]) && return
     fetch_subfunctions!(info[sx].body; info, context)
+end
+# Whether a call means the function that the program already has for its label and types, which
+# `prior` defines. Two families built from the same parts do the same. Two others are traced, and
+# compared with all that they call: a companion, another overload or a function of their module can
+# differ under one text.
+_value_same_function(prior, x) = begin
+    (prior === head(x) || _value_parts(prior) == _value_parts(head(x))) && return true
+    a, b = map((prior, head(x))) do f
+        calls = OrderedDict{Any,Any}()
+        fetch_functions!(CanonicalExpr(f, x.args...); info=calls)
+        # The registry also has statements, such as a `return`, which define nothing.
+        [call => def for (call, def) in pairs(calls) if def !== nothing || !(head(call) isa Symbol)]
+    end
+    length(a) == length(b) && all(((p, q),) -> isequal(first(p), first(q)) && _value_same_definition(p, q), zip(a, b))
+end
+_value_parts(f::ValueUDF) = (_value_udf_key(f), Dict(label => _value_part(part) for (label, part) in f.links))
+_value_part(x::ValueUDF) = _value_udf_key(x)
+_value_part(x::ValueFamily) = sig_expr(x)
+# The key of a function has the function itself. That of a value or a closure has its label or number.
+_value_same_definition((key, a), (_, b)) = begin
+    (a === nothing || b === nothing) && return a === b
+    a.parent isa Function && return true
+    same_module = false
+    if a.parent isa ValueUDF
+        # The overloads that the arguments pick can be written for other types: a `simplex` goes to
+        # `v::vector[n]` in one family and to `v::simplex[n]` in the other.
+        was, now = (_value_match_overload(f.parent, key.args[2:end], false) for f in (a, b))
+        was.body_key == now.body_key && sigtype(a.rv_type) == sigtype(b.rv_type) || return false
+        same_module = was.mod === now.mod
+    end
+    same_module || _comparable_source(a, _EmissionNames()) == _comparable_source(b, _EmissionNames())
 end
 
 # --- Family hooks (the `@lpxf` triad + `@lhs` support, as values) -------------
@@ -969,5 +982,5 @@ sig_expr(v::ValueFamily) = (
 )
 _value_udf_key(::Nothing) = nothing
 _value_udf_key(u::ValueUDF) = Tuple(
-    (_value_overload_key(o.patterns, o.vararg), o.body_key, o.mod) for o in u.overloads
+    (_value_overload_key(o.patterns, o.vararg), o.body_key, o.rettype, o.mod) for o in u.overloads
 )

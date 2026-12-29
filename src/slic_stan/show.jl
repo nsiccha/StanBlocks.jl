@@ -40,9 +40,13 @@ _emitted_func_name(io::StanIO, f, args) = haskey(io.info, :callable_names) ?
 _names_by_record(io::StanIO, f) = haskey(io.info, :callable_names) &&
     !isempty(io.info[:callable_names].records) &&
     haskey(io.info[:callable_names].records, _name_family(f))
-_sampled_func_name(io::StanIO, f, lhs, args) = begin
+_sampled_func_name(io::StanIO, lhs, rhs) = begin
     names = io.info[:callable_names]
-    _specialized_func_name(_named_receiver(f, (lhs, args...), names), _named_fragment(args, names))
+    f, args = head(rhs), rhs.args
+    lpmf = _dual_lpmf_call(lhs, rhs)
+    density = expr(isnothing(lpmf) ? lpxf_expr(lhs, rhs; validate=false) : lpmf)
+    stans = density isa CanonicalExpr && _stans_call(head(density), density.args) in names.stans
+    _specialized_func_name(stans ? _named_fragment(f, names) : _named_receiver(f, (lhs, args...), names), _named_fragment(args, names))
 end
 current_indent(io) = repeat("    ", get(io, :_autoprint_indent, 0))
 current_indent(io::StanIO) = repeat("    ", current_indent_level(io))
@@ -426,7 +430,7 @@ Base.show(io::StanIO, x::SamplingExpr) = begin
     # `~` selects, which also takes the left-hand side.
     by_record = !isnothing(rc) && _names_by_record(io, head(rc))
     name = isnothing(rc) ? nothing : by_record ?
-        _sampled_func_name(io, head(rc), lhs, rc.args) : _emitted_func_name(io, head(rc), rc.args)
+        _sampled_func_name(io, lhs, rc) : _emitted_func_name(io, head(rc), rc.args)
     parts = _companion_parts(name)
     if by_record || (parts !== nothing && parts.kind in (:density, :cdf))
         print(io, name, "(", Join(stan_call_args(rc.args), ", "), ")")
