@@ -49,6 +49,8 @@ Julia method of the same function took them by name (todo 0ixsinq).
     @deffun @juliacompat begin
         nt_make(a::real, m::real) = begin (; s = a, r = 3.0 * m) end
         @inline nt_bump!(w) = begin w[1] += 10.0; w[1] end
+        @inline nt_start!(w) = begin w[1] = 1.0; w[2] = 2.0; end
+        @inline nt_read!(w, z) = begin e = w[1] * z; w[1] = w[1] + 1.0; e end
         nt_use(f, a::real, m::real)::real = begin (; r, s) = nt_make(a, m); f(r) + 10.0 * s end
         nt_apply(f, a::real, m::real)::real = begin f(nt_make(a, m)) end
     end
@@ -116,7 +118,14 @@ end
     @test code(:(begin (; ly, mu) = (; mu = 2.0 * a, ly = log(z)); ly ~ normal(mu, 1.0) end)) ==
         code(:(begin ly = log(z); mu = 2.0 * a; ly ~ normal(mu, 1.0) end))
     @test code(:(begin (; mu, nu) = (; nu = b[group], mu = 2.0 * a); y ~ normal(mu, 1.0); z ~ normal(nu, 1.0) end)) ==
-        code(:(begin mu = 2.0 * a; nu = b[group]; y ~ normal(mu, 1.0); z ~ normal(nu, 1.0) end))
+        code(:(begin nu = b[group]; mu = 2.0 * a; y ~ normal(mu, 1.0); z ~ normal(nu, 1.0) end))
+    @test code(:(begin o ~ plate(y, group) do yi, k; (; mu, nu) = (; nu = b[k], mu = 2.0 * a); yi ~ normal(mu, 1.0); nu end; z ~ normal(o, 1.0) end)) ==
+        code(:(begin o ~ plate(y, group) do yi, k; nu = b[k]; mu = 2.0 * a; yi ~ normal(mu, 1.0); nu end; z ~ normal(o, 1.0) end))
+    # The fields are computed in their order, also one that no name takes.
+    @test code(:(begin w::vector[2]; nt_start!(w); (; r, s) = (; s = nt_read!(w, a), r = w[1] * a); y ~ normal(r + s, 1.0) end)) ==
+        code(:(begin w::vector[2]; nt_start!(w); s = nt_read!(w, a); r = w[1] * a; y ~ normal(r + s, 1.0) end))
+    @test code(:(begin w::vector[2]; nt_start!(w); (; r) = (; s = nt_read!(w, a), r = 2.0 * a); y ~ normal(r + w[1], 1.0) end)) ==
+        code(:(begin w::vector[2]; nt_start!(w); s__field = nt_read!(w, a); r = 2.0 * a; y ~ normal(r + w[1], 1.0) end))
     # `merge` replaces such a statement as a whole.
     call = N.model_of(models.call[1].args)
     merged, plain = N.posterior(merge(call, :((; r, s) = nt_make(m, a)))), N.posterior(N.model_of([:(y ~ normal(3.0 * a + 10.0 * m, 1.0))]))

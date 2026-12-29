@@ -3528,7 +3528,10 @@ begin
         x.head === :for && return Expr(:for, source(x.args[1]), inside(x.args[2]))
         x.head === :while && return Expr(:while, inside(x.args[1], true), inside(x.args[2]))
         x.head === :let && return Expr(:let, source(x.args[1]), inside(x.args[2], gives))
-        x.head === :local && return Expr(:local, Any[Meta.isexpr(a, :(=), 2) ? source(a) : _named_targets(a, taken, true, false) for a in x.args]...)
+        x.head === :local && return Expr(:local, Any[Meta.isexpr(a, :(=), 2) ? source(a) : _named_targets(a, taken, true, once) for a in x.args]...)
+        once && _is_tilde_stmt(x) && return Expr(:call, x.args[1:2]..., inside(x.args[3], true, true))
+        # `plate(xs) do x … end` gives the value of its body.
+        once && _is_do_plate(x) && return Expr(:do, inside(x.args[1], true), Expr(:->, x.args[2].args[1], inside(x.args[2].args[2], true, true)))
         x.head === :generator && return Expr(:generator, inside(x.args[1], true), map(source, x.args[2:end])...)
         x.head in (:->, :function, :(=)) && return Expr(x.head, x.args[1], Any[inside(a, true) for a in x.args[2:end]]...)
         Expr(x.head, Any[inside(a, true) for a in x.args]...)
@@ -3558,18 +3561,25 @@ begin
         reads = _field_reads!(Any[], target, whole)
         Any[(whole === value ? () : (Expr(:(=), whole, value),))..., reads..., (gives ? (whole,) : ())...]
     end
+    _has_call(x) = false
+    _has_call(x::Expr) = x.head !== :-> && (x.head in (:call, :do) && !(x.args[1] isa Symbol && Base.isoperator(x.args[1])) || any(_has_call, x.args))
+    _is_do_plate(x) = Meta.isexpr(x, :do, 2) && Meta.isexpr(x.args[1], :call) && x.args[1].args[1] === :plate && Meta.isexpr(x.args[2], :->, 2)
     _record_name(names, taken) = _fresh_name!(Symbol(isempty(names) ? :value : first(names), :__record), taken)
     # `(; r, s) = (; s = a, r = 1.0)`. In `(; s = r, r = s)`, Julia reads both before it assigns one,
     # and a call in one field can change what another one is. A record in Stan has no functions.
     _take_written_fields(targets, names, fields, taken, once) = begin
-        written(ps) = Any[Expr(:(=), p, fields[_julia_arg_name(p)]) for p in ps]
         functions = filter(p -> Meta.isexpr(fields[_julia_arg_name(p)], :->), targets)
         values = filter(((_, v),) -> !Meta.isexpr(v, :->), fields)
         others = filter(p -> haskey(values, _julia_arg_name(p)), targets)
+        written(ps) = Any[Expr(:(=), p, fields[_julia_arg_name(p)]) for p in ps]
         apart = length(values) == length(others) <= 1 ||
-            all(((_, v),) -> v isa Number || v isa Symbol && !(v in names), values) ||
-            once && !any(((_, v),) -> !isdisjoint(_syntax_names(v), names), values)
+            all(((_, v),) -> v isa Number || v isa Symbol && !(v in names), values)
         apart && return Any[written(others)..., written(functions)...]
+        if once && allunique(names) && !any(((_, v),) -> !isdisjoint(_syntax_names(v), names), values)
+            # In the order of the fields, since a call can write into an array that a later one reads.
+            target(n) = (i = findfirst(p -> _julia_arg_name(p) === n, others); i === nothing ? _fresh_name!(Symbol(n, :__field), taken) : others[i])
+            return Any[(Expr(:(=), target(n), v) for (n, v) in values if n in names || _has_call(v))..., written(functions)...]
+        end
         whole = _record_name(names, taken)
         record = Expr(:tuple, Expr(:parameters, (Expr(:kw, n, v) for (n, v) in values)...))
         Any[Expr(:(=), whole, record), _field_reads!(Any[], Expr(:tuple, Expr(:parameters, others...)), whole)..., written(functions)...]
