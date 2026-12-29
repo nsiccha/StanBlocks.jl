@@ -52,7 +52,11 @@ reads may share a name with an argument, a size or a local of that function.
 
 Loading ReactiveKernels 0.2.438 or newer alongside StanBlocks enables an
 optional source provider for complete named positional `@deffun @juliacompat`
-methods.
+methods. For JAX export, use ReactiveKernelsJAX 0.1.20 or newer with
+ReactiveKernels 0.2.445 or newer. Regenerate older exports that use `end`
+inside a `getindex` or `view` call within brackets. In `w[getindex(q, end - 1)]`,
+`end` refers to the last index of `w`. In `w[q[end - 1]]` it refers to that of `q`.
+
 ReactiveKernels' `jax_source` can translate their loops and branches, including
 host `prepare_data`; dimension guards remain active. Source follows Julia
 dispatch and survives precompilation. Replacing a method stops use of its old
