@@ -474,6 +474,21 @@ end
 # the loop changes is held before it. What it assigns by its name is known at once. Where a call
 # in it changes more, it is traced once more.
 _in_rounds(trace, x; info) = begin
+    tight = _tight_types(info)
+    (isempty(tight) || _trace_field(info, :changes) === nothing || _get_inline_pending(info) === nothing) &&
+        return _in_held_rounds(trace, x; info)
+    # The first round can start with a `simplex` that a later one doesn't. Each needs the same code.
+    while true
+        undo! = _undo_statement(info)
+        traced = _in_held_rounds(trace, x; info)
+        loosened = _loosened_since(tight; info)
+        isempty(loosened) && return traced
+        undo!()
+        foreach(((n, T),) -> _set_shape!(n, T; info), loosened)
+        merge!(tight, loosened)
+    end
+end
+_in_held_rounds(trace, x; info) = begin
     noted, given = _trace_field(info, :changes), _given_now(info)
     (noted === nothing || isempty(given) || _get_inline_pending(info) === nothing) && return trace()
     start, undo! = length(noted), _undo_statement(info)
@@ -579,8 +594,9 @@ _undo_trace(info, own) = begin
     given, closures_before, held = _given_now(info), _closure_count(info), _trace_field(info, :held_names)
     held_before = held === nothing ? 0 : length(held)
     claimed = _claimed_names(info)
-    saved = map(copy, claimed)
+    saved, tight = map(copy, claimed), _tight_types(info)
     function ()
+        foreach(n -> _set_shape!(n, tight[n]; info), keys(_loosened_since(tight; info)))
         resize!(noted, start)
         resize!(pending, place)
         foreach((s, before) -> union!(empty!(s), before), claimed, saved)
@@ -2379,8 +2395,9 @@ _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
     cond = _forward_condition!(x.args[1]; info)
     _branch_conditions!(conds, cond)
     branches = _in_branches(x; info) do
+        tight = _tight_types(info)
         then = _forward_model_branch!(x.args[2]; info)
-        length(x.args) == 3 ? (then, _forward_model_else!(x.args[3], conds; info)) : (then,)
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_model_else!(x.args[3], conds; info), tight; info)) : (then,)
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -2451,8 +2468,9 @@ end
 _forward_if_chain!(x::Union{IfExpr,ElseIfExpr}, scope; info) = begin
     cond = _forward_condition!(x.args[1]; info)
     branches = _in_branches(x; info) do
+        tight = _tight_types(info)
         then = _forward_branch!(x.args[2], scope; info)
-        length(x.args) == 3 ? (then, _forward_else!(x.args[3], scope; info)) : (then,)
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_else!(x.args[3], scope; info), tight; info)) : (then,)
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -2470,6 +2488,13 @@ _forward_branch!(x, scope; info) = begin
             name in outer || name === RV_NAME || (introduced[name] = pop!(info, name))
         end
         push!(scope.introduced, introduced)
+        # A later write in the branch can have taken a bound off what the first one bound.
+        for (name, value) in introduced
+            records = get(scope.records, name, ())
+            for (i, (branch, T)) in enumerate(records)
+                branch == scope.branch && (records[i] = (branch, _common_type(T, type(value))))
+            end
+        end
     end
 end
 
@@ -2498,7 +2523,7 @@ _close_branch_name!(scope, name; info) = begin
             pending = _get_inline_pending(info)
             pending === nothing && error("internal: no enclosing statement list to declare `", name, "` in.")
             info[name] = StanExpr(name, t)
-            push!(pending, _trace_stan_expr(CanonicalExpr(:(::), info[name]), info))
+            push!(pending, _trace_stan_expr(CanonicalExpr(:(::), StanExpr(name, _local_decl_type(t))), info))
         end
         info[name] = _hoisted_value(name, t; info)
     elseif name in scope.hoist || _hoist_owner(name; info) !== nothing || _live_after(name; info)
@@ -2524,6 +2549,8 @@ _size_symbols!(acc, _) = acc
 # `int` widened to `real` (Stan converts on assignment). Sizes must agree.
 _join_branch_types(scope, name, records; info) = begin
     types_ = last.(records)
+    # A `simplex` and an `ordered` vector are both vectors.
+    reduce(typejoin, center_type.(types_)) in center_type.(types_) || (types_ = map(_local_decl_type, types_))
     centers = center_type.(types_)
     joined = reduce(typejoin, centers)
     k = findfirst(==(joined), centers)
@@ -2533,25 +2560,26 @@ _join_branch_types(scope, name, records; info) = begin
         "). Bind values of one type in every branch."
     )
     t = types_[k]
-    size_t = stan_size(t)
+    # A `cholesky_factor_corr[K]` is a `matrix[K, K]`.
+    size_t = stan_size(_local_decl_type(t))
     aliases = _typed_assignment_aliases(info)
     for (branch, tb) in records
-        size_b = stan_size(tb)
+        size_b = stan_size(_local_decl_type(tb))
         same_size = length(size_b) == length(size_t) &&
             all(i -> _typed_assignment_dim_matches(size_t[i], size_b[i], aliases), eachindex(size_t))
-        (same_size && (!(joined <: types.tup) || string(tb) == string(t))) || error(
+        (same_size && (!(joined <: types.tup) || string(_local_decl_type(tb)) == string(_local_decl_type(t)))) || error(
             "@deffun `if`: `", name, "` is read after the `if`, so it is declared once before it, but its ",
             "branches bind it to `", t, "` and `", tb, "`. Bind values of one shape in every branch."
         )
         # A widened branch must not read its binding back: the tracer would
         # type that read as `int` where Stan has the declared `real`.
-        center_type(tb) === joined || !_mentions(scope.branches[branch], name; targets=false) || error(
+        center_type(_local_decl_type(tb)) === center_type(_local_decl_type(t)) || !_mentions(scope.branches[branch], name; targets=false) || error(
             "@deffun `if`: `", name, "` is read after the `if`, so it is declared once before it as `",
             t, "`, but branch ", branch, " binds it to `", tb, "` and reads it back. Bind a `", t,
             "` there (e.g. `", name, " = 1.0`), or bind the name before the `if`."
         )
     end
-    remake(t; value=missing, decl_role=:derived)
+    remake(foldl(_common_type, types_; init=t); value=missing, decl_role=:derived)
 end
 
 # ── Destructuring iteration: `enumerate(c)` / `zip(a, b, …)` ──────────────────
@@ -3048,6 +3076,7 @@ _forward_updating_assignment!(x::CanonicalExpr; info) = begin
     rv = _trace_stan_expr(remake(x, args...), info)
     _tombstone_reassigned!(x.args[1]; info)
     _maybe_mark_reassigned!(x.args[1], rv; info)
+    _loosen!(_base_lhs_symbol(x.args[1]), args[1], x isa CanonicalExprV{:(.=)} && args[2] isa StanExpr ? type(args[2]) : nothing; info)
     rv
 end
 _is_model_entry(x; info) = _is_model_decl_scope(info) && _entry_index(x) !== nothing && !_is_inline_local_name(_base_lhs_symbol(x))
@@ -3086,6 +3115,74 @@ _maybe_mark_reassigned!(name::Symbol, rhs; info) =
     (_is_model_decl_scope(info) && _is_inline_local_name(name) && name in keys(info)) ?
         _mark_reassigned!(name, rhs; info) : nothing
 _maybe_mark_reassigned!(::Any, rhs; info) = nothing
+# `s = p` gives `s` the type of `p`, as `simplex` or with a bound. A later value needn't keep to that:
+# after `s = 2.0 * p`, `f(s)` is no call with a `simplex`, and `r = s` has no bound. The variable keeps
+# what the new value has too. `target` is `s`, an entry of it or `(s, r)`, `name` its name in `info`,
+# and `U` the type of the value, or `nothing` for an update like `s += z`.
+_loosen!(name::Symbol, target, U; info) = begin
+    name in keys(info) && _can_loosen(info[name]) || return
+    T = type(info[name])
+    whole = expr(target) isa Symbol
+    # An array that is declared and then filled has the type of its declaration.
+    whole || _decl_role(T) in (:derived, :none) || get(T.info, :from_value, false) || return
+    # An entry `s[1]` of an array of vectors can get another `simplex`.
+    fits = U !== nothing && !(center_type(T) <: types.tup) && center_type(target) === center_type(T) && center_type(U) <: center_type(T)
+    _set_shape!(name, U !== nothing && whole ? _common_type(T, U) : fits ? _without_bounds(T) : _local_decl_type(T); info)
+end
+_loosen!(names::Union{TupleExpr,NamedTupleExpr}, target, U; info) = begin
+    parts = names isa TupleExpr && U !== nothing && center_type(U) <: types.tup ? values(U.info.arg_types) : ()
+    for (i, name) in enumerate(names.args)
+        name isa KwExpr && (name = name.args[2])
+        part = expr(target).args[i]
+        part isa StanExpr && expr(part) isa KwExpr && (part = expr(part).args[2])
+        _loosen!(name isa Union{TupleExpr,NamedTupleExpr} ? name : _base_lhs_symbol(name), part, get(parts, i, nothing); info)
+    end
+end
+# `T` as far as a value of type `U` has it too: without a bound that `U` hasn't, and without a
+# constrained type that it isn't. An `int` and a `real` give a `real`, as in Stan.
+_common_type(T, U) = begin
+    own, other = _local_center(center_type(T)), _local_center(center_type(U))
+    own !== other && own <: other <: types.complex && return StanType(other, stan_size(T), _unconstrained_info(T))
+    center_type(U) <: center_type(T) || return _local_decl_type(T)
+    if center_type(T) <: types.tup
+        own, other = T.info.arg_types, U.info.arg_types
+        length(own) == length(other) || return _local_decl_type(T)
+        parts = map(_common_type, Tuple(values(own)), Tuple(values(other)))
+        return remake(T; arg_types=own isa NamedTuple ? NamedTuple{keys(own)}(parts) : parts)
+    end
+    string(constraints(T)) == string(constraints(U)) ? T : _without_bounds(T)
+end
+_without_bounds(T) = StanType(center_type(T), stan_size(T), _unconstrained_info(T))
+_can_loosen(x) = false
+_can_loosen(x::StanExpr) = _decl_role(x) !== :sampled && !hasvalue(x) && _is_constrained(type(x))
+# Asked of every variable at each call, branch and loop. Most variables have a type of their own in
+# Julia, for which `haskey(T.info, k)` would be compiled each time.
+Base.@nospecializeinfer _is_constrained(@nospecialize(T)) = begin
+    known = getfield(T, :info)
+    _local_center(center_type(T)) !== center_type(T) || any(k -> isdefined(known, k), CONSTRAINT_KEYS) ||
+        isdefined(known, :arg_types) && any(_is_constrained, values(getfield(known, :arg_types)))
+end
+_tightness(T) = (center_type(T), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
+# Gives the variable the type `T` with what is known about its Stan block.
+_set_shape!(name, T; info) = begin
+    known = _unconstrained_info(type(info[name]))
+    haskey(T.info, :arg_types) && (known = merge(known, (; T.info.arg_types)))
+    info[name] = StanExpr(expr(info[name]), StanType(center_type(T), stan_size(T), (; known..., constraints(T)...)))
+    nothing
+end
+# The variables that a write could loosen, with their types, and those that have been since.
+_tight_types(info) = Dict{Symbol,StanType}(n => type(info[n]) for n in keys(info) if _can_loosen(info[n]))
+_loosened_since(tight; info) = Dict{Symbol,StanType}(n => type(info[n]) for (n, T) in tight if
+    n in keys(info) && _tightness(type(info[n])) != _tightness(T))
+# Traces an `else` with `trace`. It starts with the types from before the `if`, and after it a variable
+# has the type that holds for each branch.
+_in_else(trace, tight; info) = begin
+    then = _loosened_since(tight; info)
+    foreach(n -> _set_shape!(n, tight[n]; info), keys(then))
+    traced = trace()
+    foreach(((n, T),) -> _set_shape!(n, _common_type(T, type(info[n])); info), then)
+    traced
+end
 # A helper loop carries values between iterations: in `for i …; t += s; s += b;
 # end`, `t += s` was traced while `s` still read as data. So once a loop that
 # updates a rebound local is traced, every inline local it writes takes the
@@ -3202,6 +3299,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
             "integer square, or bind a real local.")
         _tombstone_reassigned!(name; info)
         _maybe_mark_reassigned!(name, rhs; info)
+        _loosen!(name, info[name], type(rhs); info)
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], _whole_tuple(rhs, info[name]; info)), info)
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
@@ -3372,6 +3470,11 @@ forward!(x::AssignmentExpr; info) = begin
         # pre-fill role back to the root, and the backward pass then refuses the
         # fill (snag inline-comprehen-20e73a74: a comprehension in a submodel).
         scope === info || _set_aliased!(info, k, type(scope[k]))
+        if lhs_raw isa DeclExpr
+            scope[k] = remake(scope[k]; from_value=true)
+        elseif scope === info
+            _loosen!(lhs_raw isa Union{TupleExpr,NamedTupleExpr} ? lhs_raw : k, lhs, type(rhs); info)
+        end
     end
     fwd
 end
@@ -9921,7 +10024,8 @@ _forward_return!(x::ReturnExpr, info) = let rv = _with_trace_state(() -> forward
     _check_call_resolves(rv)
     fname = get(info, :__integer_result__, nothing)
     fname === nothing || _check_integer(rv, "The result of `$fname`", "an `::int` result")
-    info[RV_NAME] = rv
+    # The result has only what an earlier `return` gives as well.
+    info[RV_NAME] = RV_NAME in keys(info) ? StanExpr(expr(rv), _common_type(type(rv), type(info[RV_NAME]))) : rv
     remake(x, rv)
 end
 forward!(x::DocumentExpr; info) = remake(x, forward!(x.args; info)...)
@@ -10131,8 +10235,8 @@ forward!(x::DeclExpr; info) = begin
     # keeps its natural qual from `_decl_computed_type` — no fresh-decl override.
     foreach(s -> _check_integer_size(s, "The size of `$lhs`"), stan_size(t))
     center_type(t) === types.circular && _check_circular_shape(stan_size(t); name=lhs, info)
-    (ct isa Symbol || typed_center) && _is_model_decl_scope(info) &&
-        (t = remake(t; fresh_decl=true, decl_role=:unfilled, qual=:parameter))
+    t = (ct isa Symbol || typed_center) && _is_model_decl_scope(info) ?
+        remake(t; fresh_decl=true, decl_role=:unfilled, qual=:parameter) : remake(t; decl_role=:declared)
     rv = StanExpr(lhs, t)
     lhs isa Symbol || return StanExpr(expr(forward!(lhs; info)), t)
     info[lhs] = rv

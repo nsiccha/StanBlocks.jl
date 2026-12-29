@@ -50,6 +50,12 @@ current_indent_level(io::StanIO) = get(io.info, :current_indent_level, 0)
 indent(io) = IOContext(io, :_autoprint_indent => 1 + get(io, :_autoprint_indent, 0))
 indent(io::StanIO) = remake(io; current_indent_level=1+current_indent_level(io))
 maybe_indent(io, x::StanBlock) = indent(io)
+# The body of a function, a branch or a loop, and the model block, declare Stan's local variables.
+maybe_indent(io, x::Union{StanBlock{Symbol()},ModelBlock}) = _local_scope(indent(io))
+_local_scope(io) = io
+_local_scope(io::StanIO) = remake(io; local_scope=true)
+_in_local_scope(io) = false
+_in_local_scope(io::StanIO) = get(io.info, :local_scope, false)
 maybe_indent(io, x::FunctionsBlock) = io
 nobreak(io) = StanIO(io; maybreak=false)
 nobreak(io::StanIO) = remake(io; maybreak=false)
@@ -164,7 +170,7 @@ block_print(io, b::StanBlock, x::CanonicalExpr{typeof(_loop_scratch),<:Tuple{Sta
 # `_ragged_scoped`): its leading declarations are Stan locals, not outputs.
 block_print(io, b::StanBlock, x::StanExpr{<:CanonicalExpr{typeof(_ragged_scope)}}) = begin
     print(io, current_indent(io), "{\n")
-    foreach(stmt -> block_print(indent(io), b, stmt), expr(x).args)
+    foreach(stmt -> block_print(_local_scope(indent(io)), b, stmt), expr(x).args)
     print(io, current_indent(io), "}\n")
 end
 block_print(io, ::DeclarativeBlock, x) = !always_inline(x) && print(io, current_indent(io), type(x), " ", _stan_reference(expr(x)), line_terminator(x))
@@ -203,8 +209,14 @@ Base.show(io::IO, x::AssignmentExpr{<:StanExpr{Symbol}}) = begin
     # snag `error-formatter-79e40522` (snag `multinomial-cust-59569d79`).
     type(rhs) isa StringStanType ||
         @assert center_type(rhs) != types.anything "tracetype not defined for $name = $(short_expr(rhs))!"
-    print(io, type(rhs), " ", name, " = ", rhs)
+    _print_binding(io, name, type(rhs), rhs)
 end
+Base.show(io::IO, x::AssignmentExpr{<:StanExpr{<:DeclExpr}}) = (b = expr(x.args[1]).args[1]; _print_binding(io, b, type(b), x.args[2]))
+# `s = tau` gives `s` the type of `tau`, with its bound. In a block of the model Stan checks a bound
+# where the block ends, when a local of an inlined body can have another value, and rejects the draw
+# without a message. Stan's local variables have no bound at all.
+_print_binding(io, name, T, value) =
+    print(io, _decl_type(io, expr(name), T), " ", _stan_reference(expr(name)), " = ", value)
 Base.show(io::IO, x::AssignmentExpr) = print(io, x.args[1], " = ", x.args[2])
 # A loop-local scratch binding (forward.jl `_loop_scratch`) declares a Stan
 # local, which carries no constraint: a bound or a constrained center
@@ -221,13 +233,17 @@ Base.show(io::IO, x::CanonicalExpr{typeof(_loop_scratch)}) = begin
     T = expr(lhs) isa Symbol ? type(rhs) : type(binding)
     print(io, _local_decl_type(T), " ", _stan_reference(expr(binding)), " = ", rhs)
 end
+_decl_type(io, name, T) = _in_local_scope(io) ? _local_decl_type(T) : _block_decl_type(name, T)
+# The type that a block of the model declares for a variable of type `T`.
+_block_decl_type(name, T) = _is_inline_local_name(name) ? _local_decl_type(T) : T
+_local_center(ct) = ct <: types.square_matrix || ct <: types.stochastic_matrix ? types.matrix :
+    ct <: types.vector ? types.vector : ct === types.circular ? types.real : ct
+_local_decl_type(T::StringStanType) = T
+_local_decl_type(T::StanType{<:types.tup}) =
+    StanType(center_type(T), stan_size(T), merge(_unconstrained_info(T), (; arg_types=map(_local_decl_type, T.info.arg_types))))
 _local_decl_type(T::StanType) = begin
-    ct = center_type(T)
-    ct <: types.square_matrix ?
-        StanType(types.matrix, _square_matrix_sig_size(stan_size(T)), _unconstrained_info(T)) :
-    ct <: types.stochastic_matrix ? StanType(types.matrix, stan_size(T), _unconstrained_info(T)) :
-    ct <: types.vector ? StanType(types.vector, stan_size(T), _unconstrained_info(T)) :
-        StanType(ct, stan_size(T), _unconstrained_info(T))
+    ct, dims = center_type(T), stan_size(T)
+    StanType(_local_center(ct), ct <: types.square_matrix ? _square_matrix_sig_size(dims) : dims, _unconstrained_info(T))
 end
 
 prettystring(f) = " $f "
@@ -284,7 +300,7 @@ Base.show(io::IO, x::ReturnExpr) = print(io, "return ", x.args[1])
 Base.show(io::IO, x::TupleExpr) = autoprint(io, "(", Join(x.args, ", "), ")")
 Base.show(io::IO, x::NamedTupleExpr) = autoprint(io, "(", Join([arg.args[2] for arg in expr.(x.args)], ", "), ")")
 Base.show(io::IO, x::VectExpr) = autoprint(io, "[", Join(x.args, ", "), "]'")
-Base.show(io::IO, x::DeclExpr) = print(io, type(x.args[1]), " ", _stan_reference(expr(x.args[1])))
+Base.show(io::IO, x::DeclExpr) = print(io, _decl_type(io, expr(x.args[1]), type(x.args[1])), " ", _stan_reference(expr(x.args[1])))
 Base.show(io::IO, x::Colon2Expr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, x::ColonExpr) = print(io, Join(x.args, ":"))
 Base.show(io::IO, ::BreakExpr) = print(io, "break")

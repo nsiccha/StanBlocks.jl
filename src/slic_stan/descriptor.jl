@@ -464,14 +464,16 @@ _output_symbols(x::StanExpr{Symbol}, acc) = (get!(acc, expr(x), x); acc)
 # transformed parameters.
 _output_symbols(x::StanExpr{<:DeclExpr}, acc) = begin
     inner = expr(x).args[1]
-    expr(inner) isa Symbol && get!(acc, expr(inner), inner)
+    expr(inner) isa Symbol && get!(acc, expr(inner), _declared(inner))
     acc
 end
 _output_symbols(x::AssignmentExpr, acc) = begin
     b = _assigned_binding(x.args[1])
-    b === nothing || get!(acc, expr(b), b)
+    b === nothing || get!(acc, expr(b), _declared(b))
     acc
 end
+# A local of an inlined body is declared without a bound.
+_declared(x) = StanExpr(expr(x), _block_decl_type(expr(x), type(x)))
 # A TYPED assignment (`r::vector[3] = exp(z)`) is traced whole by the generic
 # `forward!(::AssignmentExpr)` (forward.jl), so the statement is a `StanExpr`
 # around the assignment and its LHS is the traced declaration. Skipping it left
