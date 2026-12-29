@@ -23,9 +23,12 @@ breaking digit).
   `vector` and the other for a `simplex`.** Called with a `simplex`, both ran the body of the first.
   The same went for two bodies with one text, if a size in it belongs to another argument, as `n` with
   `v::vector[n], w::vector[m]` and `v::vector[m], w::vector[n]`, or if something that they call
-  differs: another overload, a companion such as the `lcdf`, or a function of their modules.
+  differs: another overload, a companion such as the `lcdf`, a closure or a function of their modules.
 - **Two functions can hand on one closure to an ODE solver.** The closure was written twice, and Stan
   refused the program.
+
+## v0.2.158
+
 - **ReactiveKernels 0.2.438 or later is required** if you load it beside StanBlocks. From 0.1.82 to
   0.2.437, a kernel could read a logical mask as row numbers inside a `plate_cell`, and gave wrong
   values without an error. An environment that pins an older version has to move both together.

@@ -45,8 +45,9 @@ _sampled_func_name(io::StanIO, lhs, rhs) = begin
     f, args = head(rhs), rhs.args
     lpmf = _dual_lpmf_call(lhs, rhs)
     density = expr(isnothing(lpmf) ? lpxf_expr(lhs, rhs; validate=false) : lpmf)
+    # Only the density tells which one is meant. `f(s, p)` alone is also the head of another statement.
     stans = density isa CanonicalExpr && _stans_call(head(density), density.args) in names.stans
-    _specialized_func_name(stans ? _named_fragment(f, names) : _named_receiver(f, (lhs, args...), names), _named_fragment(args, names))
+    _specialized_func_name(stans ? _named_fragment(f, names) : _own_receiver(f, (lhs, args...), names), _named_fragment(args, names))
 end
 current_indent(io) = repeat("    ", get(io, :_autoprint_indent, 0))
 current_indent(io::StanIO) = repeat("    ", current_indent_level(io))

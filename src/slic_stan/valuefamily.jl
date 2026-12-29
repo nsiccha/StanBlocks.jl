@@ -894,36 +894,52 @@ fetch_functions!(x::CanonicalExpr{<:ValueUDF}; info, context=nothing) = begin
     fetch_subfunctions!(info[sx].body; info, context)
 end
 # Whether a call means the function that the program already has for its label and types, which
-# `prior` defines. Two families built from the same parts do the same. Two others are traced, and
-# compared with all that they call: a companion, another overload or a function of their module can
-# differ under one text.
+# `prior` defines. Two families built from the same parts do the same. Two others are traced, each as
+# a program of its own, and compared with all that they call: a companion, another overload, a closure
+# or a function of their module can differ under one text.
 _value_same_function(prior, x) = begin
     (prior === head(x) || _value_parts(prior) == _value_parts(head(x))) && return true
-    a, b = map((prior, head(x))) do f
-        calls = OrderedDict{Any,Any}()
-        fetch_functions!(CanonicalExpr(f, x.args...); info=calls)
-        # The registry also has statements, such as a `return`, which define nothing.
-        [call => def for (call, def) in pairs(calls) if def !== nothing || !(head(call) isa Symbol)]
+    # A function that calls another one with its label and types meets the same question again. That
+    # one is taken as the same here, and the comparison that is under way tells if it isn't.
+    question = (prior, head(x), sig_expr(x))
+    asked = get(task_local_storage(), :StanBlocks_compared_families, ())
+    any(isequal(question), asked) && return true
+    task_local_storage(:StanBlocks_compared_families, (asked..., question)) do
+        a, b = _value_program(prior, x.args), _value_program(head(x), x.args)
+        length(a) == length(b) && all(splat(_value_same_definition), zip(a, b))
     end
-    length(a) == length(b) && all(((p, q),) -> isequal(first(p), first(q)) && _value_same_definition(p, q), zip(a, b))
+end
+_value_program(f, args) = begin
+    functions, context = OrderedDict{Any,Any}(), TraceContext()
+    # An argument can be a closure, whose number no other one may get.
+    context.closure_counter = 1_000_000
+    fetch_functions!(CanonicalExpr(f, args...); info=functions, context)
+    names = _emission_names(functions)
+    # The registry also has statements, such as a `return`, which define nothing.
+    [(call, def, names) for (call, def) in pairs(functions) if def !== nothing || !(head(call) isa Symbol)]
 end
 _value_parts(f::ValueUDF) = (_value_udf_key(f), Dict(label => _value_part(part) for (label, part) in f.links))
 _value_part(x::ValueUDF) = _value_udf_key(x)
 _value_part(x::ValueFamily) = sig_expr(x)
-# The key of a function has the function itself. That of a value or a closure has its label or number.
-_value_same_definition((key, a), (_, b)) = begin
+_value_same_definition((x, a, a_names), (y, b, b_names)) = begin
+    _value_same_callee(head(x), head(y)) && length(x.args) == length(y.args) && all(splat(_value_same_argument), zip(x.args, y.args)) || return false
     (a === nothing || b === nothing) && return a === b
-    a.parent isa Function && return true
-    same_module = false
-    if a.parent isa ValueUDF
+    if a.parent isa ValueUDF && b.parent isa ValueUDF
         # The overloads that the arguments pick can be written for other types: a `simplex` goes to
         # `v::vector[n]` in one family and to `v::simplex[n]` in the other.
-        was, now = (_value_match_overload(f.parent, key.args[2:end], false) for f in (a, b))
+        was, now = (_value_match_overload(f.parent, x.args[2:end], false) for f in (a, b))
         was.body_key == now.body_key && sigtype(a.rv_type) == sigtype(b.rv_type) || return false
-        same_module = was.mod === now.mod
+        # The names of its arguments may differ.
+        was.mod === now.mod && return true
     end
-    same_module || _comparable_source(a, _EmissionNames()) == _comparable_source(b, _EmissionNames())
+    _comparable_source(a, a_names) == _comparable_source(b, b_names)
 end
+# Two modules can have a function of one name each. What they do is compared as well.
+_value_same_callee(f, g) = f === g
+_value_same_callee(f::Function, g::Function) = f === g || func_name(f) == func_name(g)
+_value_same_callee(f::StanExpr2{<:types.closure}, g::StanExpr2{<:types.closure}) = func_name(f) == func_name(g)
+_value_same_argument(a, b) = isequal(a, b)
+_value_same_argument(a::StanExpr2{<:types.func}, b::StanExpr2{<:types.func}) = isequal(a, b) || _value_same_callee(_callee(a), _callee(b))
 
 # --- Family hooks (the `@lpxf` triad + `@lhs` support, as values) -------------
 

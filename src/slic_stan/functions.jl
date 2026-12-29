@@ -9259,11 +9259,12 @@ _shape_stem(stems, f, args) = begin
     )
     stems[shape]
 end
-_named_receiver(f, args, names) = begin
+_named_receiver(f, args, names) =
+    _stans_call(f, args) in names.stans ? _named_fragment(f, names) : _own_receiver(f, args, names)
+_own_receiver(f, args, names) = begin
     family = _name_family(f)
     stems = family === nothing ? nothing : get(names.records, family, nothing)
-    (stems === nothing || _stans_call(f, args) in names.stans) && return _named_fragment(f, names)
-    _with_stem(f, last(family), _shape_stem(stems, f, args))
+    stems === nothing ? _named_fragment(f, names) : _with_stem(f, last(family), _shape_stem(stems, f, args))
 end
 _named_fragment(x::StanExpr, names) =
     always_inline(x) && hasvalue(x) && getvalue(x) isa Function ?
