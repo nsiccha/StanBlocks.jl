@@ -3499,6 +3499,15 @@ forward!(x::AssignmentExpr; info) = begin
     lhs_raw isa DeclExpr && _check_typed_assignment(local_key, type(lhs), type(rhs); info)
     hoisted && return _bind_hoisted!(local_key, type(lhs), rhs; info)
     k = local_key in keys(info) ? local_key : _base_lhs_symbol(lhs)
+    # An inlined setter can already carry the caller's Stan name. In
+    # `sub(; w=v, v=3.0)`, a write through w then names v, but the local
+    # named v holds a scalar. Update the binding of the array actually written.
+    if info isa SubModel && k in keys(info) && !(lhs_raw isa DeclExpr)
+        target = _base_lhs_symbol(lhs)
+        if target isa Symbol && target !== _written_variable(info[k])
+            k = something(_variable_key(info, target), k)
+        end
+    end
     # A compiler fill in a called submodel may target a root declaration the
     # submodel does not bind (an enclosing loop's flat per-cell memory):
     # classify it there.
@@ -7045,10 +7054,15 @@ _split_model(x; info) = begin
         # In a loop that is `kind`, where `s` computes what it reads.
         final = kind isa Symbol ? s : kind
         blocks = beside ? (:model,) : isempty(written) ? distribution_blocks(final; info) : ()
+        # A branch that only checks a value can run before the next write.
+        # It follows its inputs like a direct call, even when it reads an
+        # accumulator that is updated again on the next loop iteration.
+        checked = kind === :whole && !isempty(_check_reads(s))
         to = !isempty(written) ? maximum(home, written) : isempty(blocks) ? :data :
+            checked && !beside ? _check_qual(s, info) :
             _is_void_call(final) && !(:model in blocks) ? min(qual(final), :quantities) : :likelihood
         read = _read_entries(s)
-        decided = any(c -> qual(c) === :parameter, _decisions(s, kind))
+        decided = any(c -> qual(c) === :parameter, _decisions(s, kind)) || (checked && _checks_parameter(s; info))
         for n in changed
             here = home(n)
             decided && n in written && here === :data && (raised[n] = (:parameter, false))

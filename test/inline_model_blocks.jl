@@ -156,6 +156,15 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         @inline ia_count(k, i) = begin k[1] = i; k end
         @inline ia_level(x) = begin n = 1; if x > 0.5; n += 1; end; n end
         ia_check(x::real)::void = begin if x > 5.0; reject("too large"); end; end
+        ia_check_vector(v::vector[n])::void = begin if v[1] > 5.0; reject("too large"); end; end
+        ia_rounds(x::real)::int = begin if x > 1.0; return 6; end; return 2 end
+        @inline ia_check_range(n, x) = begin for j in 1:ia_rounds(x); ia_check(1.0 * j); end; 2.0 * x end
+        @inline ia_check_partial(n, x) = begin s = 0.0; for j in 1:n; s += x; if j > 1; ia_check(s); end; end; 2.0 * x end
+        @inline ia_check_first(n, x) = begin k = 1; if n > 1; ia_check(x * k); end; k = 7; (2.0 * k * x) / 7.0 end
+        @inline ia_fill_check!(w, n, x) = begin if n > 1; w[1] = 3.0; ia_check(x); end; w end
+        @inline ia_check_old(w, n) = begin if n > 1; ia_check_vector(w); end; w end
+        @inline ia_checked_size(n, x) = begin k = 1; if n > 1; ia_check(x); k = 2; end; k end
+        @inline ia_checked_sum(n, x) = begin s = 0; for j in 1:n; s += j; if s > 1; ia_check(x + s); end; end; s end
         # Such a call in a branch or a loop, also beside a local that nothing else reads.
         @inline ia_check_if(n, x) = begin if n > 1; ia_check(x); end; 2.0 * x end
         @inline ia_check_elseif(n, x) = begin if n > 5; ia_check(1.0); elseif n > 1; ia_check(x); else; ia_check(2.0); end; 2.0 * x end
@@ -224,6 +233,7 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
         overwrite = (:(a = ia_overwrite(d, m)), :a, (; a=[10.0])),
     )
     CELL = @slic begin ia_put(w, x); return 1.0 * x end
+    WRITER = @slic begin ia_set!(w, x); return sum(w) + v end
     # Each round makes `w[1]` equal to `u[i]`, and most read it after that.
     const LOOPS = (;
         direct = :(@plate for i in 1:3; ia_put(w, u[i]); h[i] = w[1] * m; end),
@@ -428,6 +438,7 @@ end
 @testitem "slic: a call without a value runs in its branch or loop, before the likelihood" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
     A = InlineModelArrays
     forms = (:ia_check_if, :ia_check_elseif, :ia_check_fresh, :ia_check_before, :ia_check_written, :ia_check_for, :ia_check_for_if, :ia_check_if_for, :ia_check_while, :ia_check_sum,
+        :ia_check_partial, :ia_check_first, :ia_check_range,
         :ia_check_condition, :ia_check_else, :ia_check_nested, :ia_check_reject, :ia_check_assert, :ia_check_setup)
     F = length(forms)
     # One model with each form at the top, in a cell, and in a cell that hands the value to its observation.
@@ -447,6 +458,27 @@ end
         s = ones(3F); s[k] = 20.0
         @test_throws "too large" density(s)
     end
+end
+
+@testitem "slic: checks across Stan blocks see the right array at the right time" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+    A = InlineModelArrays
+    data = (; d=0.5, n=2, y=0.2)
+    # The caller's v is the array passed as w. The argument named v is a scalar.
+    for scalar in (3.0, :(3.0 * m))
+        value = A.density(data, :(v::vector[2]), :(ia_start!(v, d)), :(r ~ WRITER(; w=v, v=$scalar, x=m)), :(y ~ normal(r, 1.0)))
+        @test value ≈ -0.5 - 0.5 * (data.y - (1.0 + 2 * data.d + 3.0))^2
+    end
+    # A branch writes data but also checks a parameter. The next check reads
+    # the original vector, before a write that would make it fail.
+    checked_fill(s) = A.density((; data..., s), :(w::vector[2]), :(ia_start!(w, d)), :(ia_fill_check!(w, n, s * m)), :(y ~ normal(w[1], 1.0)))
+    @test checked_fill(1.0) ≈ -0.5 - 0.5 * (data.y - 3.0)^2
+    @test_throws "too large" checked_fill(7.0)
+    before(d) = A.density((; data..., d), :(w::vector[2]), :(ia_start!(w, d)), :(ia_check_old(w, n)), :(ia_set!(w, 7.0 * m)), :(y ~ normal(w[1], 1.0)))
+    @test before(0.5) ≈ -0.5 - 0.5 * (data.y - 7.0)^2
+    @test_throws "too large" before(6.0)
+    counted = :(@plate for i in 1:3; e[i] ~ std_normal(); k[i] = ia_checked_sum(n, e[i]); end)
+    @test_throws "separate loop" A.code(data, counted, :(y ~ normal(sum(e), 1.0)))
+    @test_throws "Compute the size from data" A.code(data, :(k = ia_checked_size(n, m)), :(b::vector[k] ~ normal(0.0, 1.0)), :(y ~ normal(sum(b), 1.0)))
 end
 
 @testitem "slic: a conditional check must not reject a draw on a path Julia skips" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
