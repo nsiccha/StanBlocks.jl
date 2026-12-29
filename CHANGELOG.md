@@ -6,6 +6,13 @@ breaking digit).
 
 ## v0.2.159
 
+- **Two methods that differ only in a constrained type both reach Stan code.** Stan's signatures have
+  no constrained types: a `simplex` is a `vector` there. With `f(v::vector[n])` and
+  `f(v::simplex[n])`, a model that calls both got one Stan function, the one that was called first,
+  and all calls ran it, without a message. **Check models that call such methods with both types:
+  their result changes.** The same went for `ordered` and `positive_ordered`, for matrix types like
+  `cholesky_factor_corr`, for tuples with one of them, and where a function calls such methods. The
+  second one is now named `f__2` in Stan code. A method that takes both types stays one function.
 - **ReactiveKernels 0.2.438 or later is required** if you load it beside StanBlocks. From 0.1.82 to
   0.2.437, a kernel could read a logical mask as row numbers inside a `plate_cell`, and gave wrong
   values without an error. An environment that pins an older version has to move both together.

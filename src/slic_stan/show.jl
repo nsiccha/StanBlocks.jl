@@ -148,9 +148,12 @@ Base.show(io::StanIO, x::Union{Float16,Float32,Float64}) =
 # this `StanIO` method and the explicit `stan_code(model)` entry point.
 Base.show(io::IO, x::StanBlock) = begin
     print(io, name(x), " {\n")
-    map(stmt->block_print(maybe_indent(io, x), x, stmt), collect(values(content(x))))
+    map(stmt->block_print(maybe_indent(io, x), x, stmt), _block_statements(io, x))
     print(io, current_indent(io), "}")
 end
+_block_statements(io, x) = collect(values(content(x)))
+_block_statements(io::StanIO, x::FunctionsBlock) = haskey(io.info, :callable_names) ?
+    _emitted_definitions(content(x), io.info[:callable_names]) : collect(values(content(x)))
 line_terminator(x::StanExpr) = line_terminator(expr(x))
 line_terminator(x) = ";\n"
 line_terminator(x::String) = endswith(rstrip(x), ";") ? "\n" : ";\n"

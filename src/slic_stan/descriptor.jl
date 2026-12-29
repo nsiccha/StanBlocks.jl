@@ -1200,7 +1200,7 @@ end
 _definition_dependencies(f::StanFunction3, functions, names) = begin
     keys = Any[]
     _definition_dependency_keys!(f.body, functions, keys, Set{Any}())
-    defs = map(key -> functions[key], keys)
+    defs = unique(dep -> _definition_signature(dep, names), map(key -> functions[key], keys))
     (
         Tuple(_definition_name(dep, names) for dep in defs),
         Tuple(_definition_signature(dep, names) for dep in defs),
@@ -1210,10 +1210,9 @@ end
 _model_definitions(m::StanModel, code::AbstractString) = begin
     functions = content(block(m, :functions))
     names = _emission_names(functions)
-    entries = [(key, f) for (key, f) in pairs(functions) if !isnothing(f)]
     rv = ModelDefinition[]
     cursor = firstindex(code)
-    for (_, f) in entries
+    for f in _emitted_definitions(functions, names)
         source = _definition_source(f, names)
         span = findnext(source, code, cursor)
         isnothing(span) && error(
