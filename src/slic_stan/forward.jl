@@ -474,6 +474,21 @@ end
 # the loop changes is held before it. What it assigns by its name is known at once. Where a call
 # in it changes more, it is traced once more.
 _in_rounds(trace, x; info) = begin
+    tight = _tight_types(info)
+    (isempty(tight) || _trace_field(info, :changes) === nothing || _get_inline_pending(info) === nothing) &&
+        return _in_held_rounds(trace, x; info)
+    # The first round can start with a `simplex` that a later one doesn't. Each needs the same code.
+    while true
+        undo! = _undo_statement(info)
+        traced = _in_held_rounds(trace, x; info)
+        loosened = _loosened_since(tight; info)
+        isempty(loosened) && return traced
+        undo!()
+        foreach(((n, T),) -> _set_shape!(n, T; info), loosened)
+        merge!(tight, loosened)
+    end
+end
+_in_held_rounds(trace, x; info) = begin
     noted, given = _trace_field(info, :changes), _given_now(info)
     (noted === nothing || isempty(given) || _get_inline_pending(info) === nothing) && return trace()
     start, undo! = length(noted), _undo_statement(info)
@@ -2379,8 +2394,9 @@ _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
     cond = _forward_condition!(x.args[1]; info)
     _branch_conditions!(conds, cond)
     branches = _in_branches(x; info) do
+        tight = _tight_types(info)
         then = _forward_model_branch!(x.args[2]; info)
-        length(x.args) == 3 ? (then, _forward_model_else!(x.args[3], conds; info)) : (then,)
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_model_else!(x.args[3], conds; info), tight; info)) : (then,)
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -2451,8 +2467,9 @@ end
 _forward_if_chain!(x::Union{IfExpr,ElseIfExpr}, scope; info) = begin
     cond = _forward_condition!(x.args[1]; info)
     branches = _in_branches(x; info) do
+        tight = _tight_types(info)
         then = _forward_branch!(x.args[2], scope; info)
-        length(x.args) == 3 ? (then, _forward_else!(x.args[3], scope; info)) : (then,)
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_else!(x.args[3], scope; info), tight; info)) : (then,)
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -2498,7 +2515,7 @@ _close_branch_name!(scope, name; info) = begin
             pending = _get_inline_pending(info)
             pending === nothing && error("internal: no enclosing statement list to declare `", name, "` in.")
             info[name] = StanExpr(name, t)
-            push!(pending, _trace_stan_expr(CanonicalExpr(:(::), info[name]), info))
+            push!(pending, _trace_stan_expr(CanonicalExpr(:(::), StanExpr(name, _local_decl_type(t))), info))
         end
         info[name] = _hoisted_value(name, t; info)
     elseif name in scope.hoist || _hoist_owner(name; info) !== nothing || _live_after(name; info)
@@ -3048,6 +3065,7 @@ _forward_updating_assignment!(x::CanonicalExpr; info) = begin
     rv = _trace_stan_expr(remake(x, args...), info)
     _tombstone_reassigned!(x.args[1]; info)
     _maybe_mark_reassigned!(x.args[1], rv; info)
+    _loosen!(_base_lhs_symbol(x.args[1]), args[1], x isa CanonicalExprV{:(.=)} ? args[2] : nothing; info)
     rv
 end
 _is_model_entry(x; info) = _is_model_decl_scope(info) && _entry_index(x) !== nothing && !_is_inline_local_name(_base_lhs_symbol(x))
@@ -3086,6 +3104,41 @@ _maybe_mark_reassigned!(name::Symbol, rhs; info) =
     (_is_model_decl_scope(info) && _is_inline_local_name(name) && name in keys(info)) ?
         _mark_reassigned!(name, rhs; info) : nothing
 _maybe_mark_reassigned!(::Any, rhs; info) = nothing
+# `s = p` gives `s` the type of `p`, as `simplex` or with a bound. A later value needn't keep to that:
+# after `s = 2.0 * p`, `f(s)` is no call with a `simplex`, and `r = s` has no bound. The variable stays a
+# `simplex` where the new value is one. `target` is `s` or an entry of it, and `value` is `nothing` for
+# an update like `s += z`.
+_loosen!(name, target, value; info) = begin
+    name in keys(info) && _can_loosen(info[name]) || return
+    T = type(info[name])
+    kept = value isa StanExpr && !(center_type(T) <: types.tup) && center_type(target) === center_type(T) && center_type(value) <: center_type(T)
+    _set_shape!(name, kept ? StanType(center_type(T), stan_size(T)) : _local_decl_type(T); info)
+end
+# What has its type from a value alone. An array that is filled has the type of its declaration.
+_can_loosen(x) = false
+_can_loosen(x::StanExpr) = _decl_role(x) in (:derived, :none) && !hasvalue(x) && _is_constrained(type(x))
+_is_constrained(T) = _tightness(T) != _tightness(_local_decl_type(T))
+_tightness(T) = (center_type(T), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
+# Gives the variable the type `T` with what is known about its Stan block.
+_set_shape!(name, T; info) = begin
+    known = _unconstrained_info(type(info[name]))
+    haskey(T.info, :arg_types) && (known = merge(known, (; T.info.arg_types)))
+    info[name] = StanExpr(expr(info[name]), StanType(center_type(T), stan_size(T), (; known..., constraints(T)...)))
+    nothing
+end
+# The variables that a write could loosen, with their types, and those that have been since.
+_tight_types(info) = Dict{Symbol,StanType}(n => type(info[n]) for n in keys(info) if _can_loosen(info[n]))
+_loosened_since(tight; info) = Dict{Symbol,StanType}(n => type(info[n]) for (n, T) in tight if
+    n in keys(info) && _tightness(type(info[n])) != _tightness(T))
+# Traces an `else` with `trace`. It starts with the types from before the `if`, and after it a variable
+# has the type that holds for each branch.
+_in_else(trace, tight; info) = begin
+    then = _loosened_since(tight; info)
+    foreach(n -> _set_shape!(n, tight[n]; info), keys(then))
+    traced = trace()
+    foreach(((n, T),) -> center_type(info[n]) === center_type(tight[n]) && _set_shape!(n, T; info), then)
+    traced
+end
 # A helper loop carries values between iterations: in `for i …; t += s; s += b;
 # end`, `t += s` was traced while `s` still read as data. So once a loop that
 # updates a rebound local is traced, every inline local it writes takes the
@@ -3202,6 +3255,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
             "integer square, or bind a real local.")
         _tombstone_reassigned!(name; info)
         _maybe_mark_reassigned!(name, rhs; info)
+        _loosen!(name, info[name], rhs; info)
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], _whole_tuple(rhs, info[name]; info)), info)
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
@@ -3372,6 +3426,7 @@ forward!(x::AssignmentExpr; info) = begin
         # pre-fill role back to the root, and the backward pass then refuses the
         # fill (snag inline-comprehen-20e73a74: a comprehension in a submodel).
         scope === info || _set_aliased!(info, k, type(scope[k]))
+        lhs_raw isa DeclExpr || scope !== info || _loosen!(k, lhs, rhs; info)
     end
     fwd
 end

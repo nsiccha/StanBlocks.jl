@@ -4,6 +4,25 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.154
+
+- **A local variable of an `@inline` function no longer keeps the bound of its first value.** In
+  `s = tau; s = m`, with a positive parameter `tau` and any real `m`, Stan code declared
+  `real<lower=0> s`, and Stan checks that where the block ends. It rejected every draw with a
+  negative `m`, so the posterior had no mass there, without a message. **Check models that call an
+  `@inline` function which assigns such a variable again: their posterior changes.** The same went
+  for `s += m`, for an assignment in a branch or a loop, for a vector with a bound, a `simplex`, an
+  `ordered` vector, a matrix type like `cholesky_factor_corr` or a tuple with one of them, and for
+  another variable that got the changed value, also in the model. Such a local is now declared
+  without a bound or a constrained type, also where it is assigned once. Parameters and the
+  variables that a model itself binds keep theirs.
+- **A variable's present value decides which method it gets.** After `s = p; s = 2.0 * p` with a
+  `simplex` `p`, `f(s)` ran the method for a `simplex`, and now runs the one for a vector. A loop
+  that changes `s` this way uses that method in every round, the first one included.
+- A `@deffun` function can copy an argument with a constrained type. `s = p`, with a `simplex` `p`,
+  gave `simplex[n] s = p;`, which is no valid Stan code inside a function. The same went for a local
+  that a branch or a `while` loop of an `@inline` function starts with a bounded value.
+
 ## v0.2.153
 
 - **A closure that another function made keeps the value it was given.** With

@@ -50,6 +50,10 @@ current_indent_level(io::StanIO) = get(io.info, :current_indent_level, 0)
 indent(io) = IOContext(io, :_autoprint_indent => 1 + get(io, :_autoprint_indent, 0))
 indent(io::StanIO) = remake(io; current_indent_level=1+current_indent_level(io))
 maybe_indent(io, x::StanBlock) = indent(io)
+# The body of a function, a branch or a loop, and the model block, declare Stan's local variables.
+maybe_indent(io::StanIO, x::Union{StanBlock{Symbol()},ModelBlock}) = remake(indent(io); local_scope=true)
+_in_local_scope(io) = false
+_in_local_scope(io::StanIO) = get(io.info, :local_scope, false)
 maybe_indent(io, x::FunctionsBlock) = io
 nobreak(io) = StanIO(io; maybreak=false)
 nobreak(io::StanIO) = remake(io; maybreak=false)
@@ -203,7 +207,11 @@ Base.show(io::IO, x::AssignmentExpr{<:StanExpr{Symbol}}) = begin
     # snag `error-formatter-79e40522` (snag `multinomial-cust-59569d79`).
     type(rhs) isa StringStanType ||
         @assert center_type(rhs) != types.anything "tracetype not defined for $name = $(short_expr(rhs))!"
-    print(io, type(rhs), " ", name, " = ", rhs)
+    # `s = tau` gives `s` the type of `tau`, with its bound. In a block of the model Stan checks a
+    # bound where the block ends, when a local of an inlined body can have another value, and
+    # rejects the draw without a message. Stan's local variables have no bound at all.
+    T = _in_local_scope(io) || _is_inline_local_name(expr(name)) ? _local_decl_type(type(rhs)) : type(rhs)
+    print(io, T, " ", name, " = ", rhs)
 end
 Base.show(io::IO, x::AssignmentExpr) = print(io, x.args[1], " = ", x.args[2])
 # A loop-local scratch binding (forward.jl `_loop_scratch`) declares a Stan
@@ -221,12 +229,16 @@ Base.show(io::IO, x::CanonicalExpr{typeof(_loop_scratch)}) = begin
     T = expr(lhs) isa Symbol ? type(rhs) : type(binding)
     print(io, _local_decl_type(T), " ", _stan_reference(expr(binding)), " = ", rhs)
 end
+_local_decl_type(T::StringStanType) = T
+_local_decl_type(T::StanType{<:types.tup}) =
+    StanType(center_type(T), stan_size(T), merge(_unconstrained_info(T), (; arg_types=map(_local_decl_type, T.info.arg_types))))
 _local_decl_type(T::StanType) = begin
     ct = center_type(T)
     ct <: types.square_matrix ?
         StanType(types.matrix, _square_matrix_sig_size(stan_size(T)), _unconstrained_info(T)) :
     ct <: types.stochastic_matrix ? StanType(types.matrix, stan_size(T), _unconstrained_info(T)) :
     ct <: types.vector ? StanType(types.vector, stan_size(T), _unconstrained_info(T)) :
+    ct === types.circular ? StanType(types.real, stan_size(T), _unconstrained_info(T)) :
         StanType(ct, stan_size(T), _unconstrained_info(T))
 end
 
