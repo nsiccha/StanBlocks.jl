@@ -52,15 +52,47 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
         cm_family_lpdf(y::real, v::simplex[n])::real = normal_lpdf(y, 100.0 * v[1], 1.0)
         cm_family_lpdfs(y::real, v)::real = cm_family_lpdf(y, v)
         cm_family_rng(v)::real = normal_rng(v[1], 1.0)
+        # A `vector` beside a `vector` would fit the first two equally well. No program here has that call.
+        cm_either(a::vector[n], b)::real = 1.0 * a[1]
+        cm_either(a, b::vector[n])::real = 2.0 * b[1]
+        cm_either(a::simplex[n], b::vector[n])::real = 3.0 * a[1]
+        # Something that Stan code gets from elsewhere, with one's own method beside it.
+        cm_foreign(v::vector[n])::real
+        cm_foreign(v::simplex[n])::real = 3.0 * v[1]
+        # Names of functions that look like those of the compiler's locals.
+        cm_low__lc_1(v)::real = 1.0 * v[1]
+        cm_low__lc_2(v)::real = 2.0 * v[1]
+        cm_picks(v::vector[n])::real = cm_low__lc_1(v)
+        cm_picks(v::simplex[n])::real = cm_low__lc_2(v)
+        cm_mix(u::vector[n], w::vector[n], a::real, b::real, c::real)::vector[n] = a * b * c * u + w
         # Torsten's right-hand side.
         cm_rhs(t::real, u::vector[n], theta::real[k], x_r::real[m], x_i::int[l])::vector[n] = -theta[1] * u
         cm_rhs(t::real, u::simplex[n], theta::real[k], x_r::real[m], x_i::int[l])::vector[n] = -100.0 * theta[1] * u
+    end
+    # Each has one local that the compiler numbers.
+    for i in 1:8
+        @eval @deffun $(Symbol(:cm_sum_, i))(v::vector[n])::real = sum([$(1.0 * i) * v[j] for j in 1:n])
     end
     family(type, factor) = StanBlocks.stan.ValueFamily(:cm_value, :lpdf,
         :(cm_value_lpdf(y::real, v::$type[n])::real = normal_lpdf(y, $factor * v[1], 1.0)),
         :(cm_value_lpdfs(y::real, v::$type[n])::real = normal_lpdf(y, $factor * v[1], 1.0)),
         :(cm_value_rng(v::$type[n])::real = normal_rng($factor * v[1], 1.0)), @__MODULE__)
     const on_vector, on_simplex, same_on_simplex = family(:vector, 1.0), family(:simplex, 100.0), family(:simplex, 1.0)
+    # Two arguments, and a body that reads the size `n` or calls `cm_scale` of its module.
+    sized(formals, mean; draw=formals, returns=:real, mod=@__MODULE__) = StanBlocks.stan.ValueFamily(:cm_sized, :lpdf,
+        :(cm_sized_lpdf(y::real, $(formals...))::real = normal_lpdf(y, $mean, 1.0)),
+        :(cm_sized_lpdfs(y::real, $(formals...))::real = normal_lpdf(y, $mean, 1.0)),
+        :(cm_sized_rng($(draw...))::$returns = normal_rng(0.0, 1.0)), mod)
+    module Other
+        using StanBlocks
+        StanBlocks.stan.@deffun cm_scale(v)::real = 100.0 * v[1]
+    end
+    @deffun cm_scale(v)::real = 1.0 * v[1]
+    const of_first, of_second = sized((:(v::vector[n]), :(w::vector[m])), :(1.0 * n)), sized((:(v::vector[m]), :(w::vector[n])), :(1.0 * n))
+    const other_names = sized((:(v::vector[n]), :(w::vector[k])), :(1.0 * n); draw=(:(a::vector[i]), :(b::vector[j])))
+    const same_length = sized((:(v::vector[n]), :(w::vector[n])), :(1.0 * n))
+    const as_integer = sized((:(v::vector[n]), :(w::vector[m])), :(1.0 * n); returns=:int)
+    const scaled, scaled_elsewhere = (sized((:(v::vector[n]), :(w::vector[m])), :(cm_scale(v)); mod) for mod in (@__MODULE__, Other))
     const data = (; y=0.2, x=[0.5, 1.5, 2.5], N=[3.0 0.1; 0.2 4.0])
     model(value) = StanBlocks.stan.SlicModel(:(begin
         p::simplex[3] ~ dirichlet([1.0, 1.0, 1.0])
@@ -117,7 +149,7 @@ end
 end
 
 @testitem "slic: a method that takes a constrained type and a plain one is one Stan function" tags=[:slic, :regression] setup=[StanBlocksImports, ConstrainedMethods] begin
-    using .ConstrainedMethods: model, defined
+    using .ConstrainedMethods: model, program, defined
     # As before, a function gets a second name only if a program needs both methods.
     for (value, stem, want) in (
         (:(cm_same(p) + cm_same(x)), "cm_same", ["cm_same"]), (:(cm_same(x) + cm_same(o) + cm_same(p)), "cm_same", ["cm_same"]),
@@ -127,9 +159,21 @@ end
         (:(cm_calls(p) + cm_calls(x)), "cm_", ["cm_calls", "cm_calls__2", "cm_of", "cm_of__2"]),
         (:(cm_comprehension(p) + cm_comprehension(x)), "cm_", ["cm_comprehension"]),
         # Stan has its own `prod` of a vector, also where the program doesn't call it.
-        (:(prod(p)), "prod", ["prod__2"]), (:(prod(x)), "prod", String[]),
+        (:(prod(p)), "prod", ["prod__2"]), (:(prod(x)), "prod", String[]), (:(prod(o)), "prod", String[]),
+        (:(cm_foreign(p) + cm_foreign(x)), "cm_foreign", ["cm_foreign__2"]), (:(cm_foreign(o) + cm_foreign(p)), "cm_foreign", ["cm_foreign__2"]),
+        (:(cm_either(p, x)), "cm_either", ["cm_either"]),
+        (:(cm_picks(p) + cm_picks(x)), "cm_picks", ["cm_picks", "cm_picks__2"]),
     )
         @test defined(model(value), stem) == want
+    end
+    # The numbers of the compiler's locals have one digit or two, so a long line can break in one of
+    # two equal definitions only.
+    before = [:($(Symbol(:cm_sum_, i))(x)) for i in 1:8]
+    for digits in 9:15, sums in 7:8
+        long = parse(Float64, "1." * "1"^digits)
+        m = program(:(f = (t, u) -> cm_mix(u, to_vector([y for i in 1:3]), $long, 1.111111111111111, 1.111111111111111)),
+            :(y ~ normal(sum($(Expr(:vect, before[1:sums]..., :(cm_solve_a(f, p)), :(cm_solve_b(f, p))))), 1.0)))
+        @test count(name -> startswith(name, "closure_"), defined(m, "closure")) == 1
     end
 end
 
@@ -141,6 +185,9 @@ end
         :(cm_of(ps)) => v -> 100 * v.ps[2, 1], :(cm_of(xs)) => v -> v.xs[2, 1],
         :(cm_of(k > 1)) => v -> 100, :(cm_of(k)) => v -> 2, :(cm_of(ph)) => v -> 100 * only(v.ph), :(cm_of(y)) => v -> data.y,
         :(prod(p)) => v -> 7 * v.p[1], :(prod(x)) => v -> prod(x), :(cm_prod(p)) => v -> 7 * v.p[1], :(cm_prod(x)) => v -> prod(x),
+        # An `ordered` is a vector for Stan's `prod`, and no `simplex`.
+        :(prod(o)) => v -> prod(v.o), :(cm_prod(o)) => v -> prod(v.o),
+        :(cm_either(p, x)) => v -> 3 * v.p[1], :(cm_picks(p)) => v -> 2 * v.p[1], :(cm_picks(x)) => v -> x[1],
         :(cm_comprehension(p)) => v -> 2, :(cm_comprehension(x)) => v -> 2 * sum(x),
         :(cm_apply(cm_of, p)) => v -> 100 * v.p[1], :(cm_apply(cm_of, x)) => v -> x[1],
         :(cm_parallel(x, p) - cm_parallel(x, x)) => v -> -0.5 * sum((x .- 100 * v.p[1]) .^ 2 .- (x .- x[1]) .^ 2),
@@ -150,9 +197,9 @@ end
     ]
     for order in (calls, reverse(calls))
         part = values_at(program(:(R::row_stochastic_matrix[2, 2] ~ flat()), :(C::column_stochastic_matrix[2, 2] ~ flat()),
-            :(ps::simplex[2, 3] ~ dirichlet([1.0, 1.0, 1.0])), :(ph::circular ~ von_mises(0.0, 1.0)), :(xs::vector[2, 3] ~ flat()),
+            :(ps::simplex[2, 3] ~ dirichlet([1.0, 1.0, 1.0])), :(ph::circular ~ von_mises(0.0, 1.0)), :(xs::vector[2, 3] ~ flat()), :(o::ordered[3] ~ normal(0.0, 1.0)),
             :(f = (t, u) -> to_vector([y for i in 1:3])), :(z = $(Expr(:vect, first.(order)...))), :(y ~ normal(sum(z), 1.0)); k=2))
-        at = (; p=part(:p), ph=part(:ph), R=reshape(part(:R), 2, 2), C=reshape(part(:C), 2, 2), ps=reshape(part(:ps), 2, 3), xs=reshape(part(:xs), 2, 3))
+        at = (; p=part(:p), o=part(:o), ph=part(:ph), R=reshape(part(:R), 2, 2), C=reshape(part(:C), 2, 2), ps=reshape(part(:ps), 2, 3), xs=reshape(part(:xs), 2, 3))
         for ((call, julia), got) in zip(order, part(:z))
             @testset "$call" begin
                 @test got ≈ julia(at) rtol = 1e-6
@@ -178,6 +225,14 @@ end
     @test occursin("y2 ~ cm_value(p)", value(:on_vector, :same_on_simplex))
     @test_throws "two different bodies share" stan_code(program(:(y ~ weighted(on_vector, 2.0, p)),
         :(y2 ~ weighted(on_simplex, 2.0, p)), :(y3 ~ weighted(on_vector, 2.0, x)); y2=0.4, y3=0.6))
+    # One text, and the size `n` of another argument, another return type or another module's function.
+    pair(first, second) = stan_code(program(:(y ~ $first(x, ys)), :(y2 ~ $second(x, ys)); y2=0.4, ys=[0.1, 0.2]))
+    for (first, second) in ((:of_first, :of_second), (:of_first, :as_integer), (:scaled, :scaled_elsewhere), (:of_first, :same_length)), (a, b) in ((first, second), (second, first))
+        @test_throws "two different bodies share" pair(a, b)
+    end
+    @test_throws "two different bodies share" stan_code(program(:(y ~ weighted(of_first, 2.0, x, ys)), :(y2 ~ weighted(of_second, 2.0, x, ys)); y2=0.4, ys=[0.1, 0.2]))
+    # Names that nothing reads don't matter.
+    @test occursin("y2 ~ cm_sized(x, ys)", pair(:of_first, :other_names))
 end
 
 @testitem "slic: Torsten gets the right-hand side for the types that it calls it with" tags=[:slic, :regression] setup=[StanBlocksImports, ConstrainedMethods] begin

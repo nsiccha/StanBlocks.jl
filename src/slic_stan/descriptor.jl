@@ -1171,9 +1171,9 @@ _definition_kind(f::StanFunction3) =
 _definition_signature(f::StanFunction3, names) = string(
     sigtype(f.rv_type), " ", _named_func_name(f.parent, f.args, names), "(", func_args(f.args), ")",
 )
-_definition_source(f::StanFunction3, names) = begin
+_definition_source(f::StanFunction3, names; maybreak=true) = begin
     io = IOBuffer()
-    show(StanIO(io; callable_names=names), f)
+    show(StanIO(io; callable_names=names, maybreak), f)
     String(take!(io))
 end
 

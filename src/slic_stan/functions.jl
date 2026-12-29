@@ -9100,24 +9100,44 @@ _record_names!(names, functions, reserved) = begin
     end
 end
 # Stan's own function, as one of the methods of one's own: `sum(v::simplex[n])` clashes with Stan's
-# `sum(vector)`, also if the program doesn't call that.
+# `sum(vector)`. It stands for the calls that Stan would send to one's own function although that
+# isn't meant, such as `sum(o)` of an `ordered`, and for a plain call that the program doesn't have.
+# `parent` and `args` are those of the definition that it clashes with.
 struct _StansOwn
     parent
     args::NamedTuple
 end
-_add_stans_own!(calls) = for (call, def, shape) in copy(calls)
-    f = head(call)
-    (def === nothing || isempty(last(shape)) || !(f isa Function)) && continue
-    plain = CanonicalExpr(f, map(_without_constraint, call.args)...)
-    _is_stans_own(f, plain) || continue
-    push!(calls, (plain, _StansOwn(f, NamedTuple{ntuple(i -> Symbol(:x, i), length(plain.args))}(plain.args)), _call_shape(f, plain.args)))
+_add_stans_own!(calls) = begin
+    any(((_, _, shape),) -> !isempty(last(shape)), calls) || return
+    clashing = OrderedDict{Any,Any}()
+    for (call, def, _) in calls
+        def === nothing || get!(clashing, _plain_call(call), def)
+    end
+    for (i, (call, def, shape)) in pairs(calls)
+        own = def === nothing ? get(clashing, _plain_call(call), nothing) : nothing
+        own === nothing || (calls[i] = (call, _StansOwn(own.parent, own.args), shape))
+    end
+    for (plain, def) in clashing
+        f = head(plain)
+        f isa Function && _is_stans_own(f, plain) || continue
+        push!(calls, (plain, _StansOwn(def.parent, def.args), _call_shape(f, plain.args)))
+    end
 end
-# The method is asked for first, since `_fundef` traces the body of a function that has one.
-_is_stans_own(f, x) = which(_fundef_by_head, Tuple{typeof(f),typeof(x),Nothing}) === which(_fundef_by_head, Tuple{Any,CanonicalExpr,Any}) &&
-    fundef(x) === nothing && center_type(tracetype(x)) !== types.anything
+# The methods are asked for first, since `_fundef` traces the body of a function that has one.
+# `hasmethod` is false if several fit equally well. Then these are one's own, or signatures of
+# Stan's, that a call of the program fits better.
+_is_stans_own(f, x) = begin
+    rule, trace = Tuple{typeof(f),typeof(x),Nothing}, Tuple{typeof(f),typeof(x)}
+    hasmethod(_fundef_by_head, rule) && which(_fundef_by_head, rule) === which(_fundef_by_head, Tuple{Any,CanonicalExpr,Any}) || return false
+    fundef(x) === nothing && (!hasmethod(tracetype_by_head, trace) || center_type(tracetype(x)) !== types.anything)
+end
+# The call with the types that Stan sees.
+_plain_call(x::CanonicalExpr) = remake(x, Any[_without_constraint(a) for a in x.args]...)
 _without_constraint(x) = x
-_without_constraint(x::StanExpr) = _type_constraint(type(x)) isa Symbol ?
-    StanExpr(expr(x), StanType(sigtype(center_type(x)), index_shape(x))) : x
+_without_constraint(xs::Union{Tuple,NamedTuple}) = _anymap(_without_constraint, xs)
+_without_constraint(x::StanExpr) = _type_constraint(type(x)) === nothing ? x : StanExpr(expr(x), _without_constraint(type(x)))
+_without_constraint(T::StanType) = _type_constraint(T) === nothing ? T : StanType(sigtype(center_type(T)), index_shape(StanExpr(:_, T)))
+_without_constraint(T::StanType{<:types.tup}) = StanType(center_type(T), stan_size(T); arg_types=_anymap(_without_constraint, T.info.arg_types))
 _definition_family(call, def) = begin
     family = _name_family(head(call))
     family === nothing && def !== nothing ? _name_family(def.parent) : family
@@ -9174,11 +9194,12 @@ _tell_methods_apart!(methods, shared, names) = begin
     split
 end
 # The code of a definition. The compiler's own locals (`comprehension_result__lc_3`) are numbered from
-# one in each, since their numbers count all functions of the program.
+# one in each, since their numbers count all functions of the program. Long lines stay whole: where
+# they break depends on these numbers too. A name that is called is a function's, not a local.
 _comparable_source(::_StansOwn, names) = nothing
 _comparable_source(def, names) = begin
     locals = Dict{String,Int}()
-    replace(_definition_source(def, names), r"\w+__(?:il|lc)_\d+\b" => name ->
+    replace(_definition_source(def, names; maybreak=false), r"\w+__(?:il|lc)_\d+\b(?!\()" => name ->
         string(replace(name, r"\d+$" => ""), "#", get!(() -> length(locals) + 1, locals, String(name))))
 end
 # A call finds the name of its method by the types of its arguments, so two definitions for the same

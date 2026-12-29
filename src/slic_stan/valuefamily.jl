@@ -332,7 +332,36 @@ end
 _value_body_key!(h::UInt, x::QuoteNode) = hash(x.value, h)
 _value_body_key!(h::UInt, ::LineNumberNode) = h
 _value_body_key!(h::UInt, x) = hash(x, h)
-_value_body_key(body::Expr) = _value_body_key!(UInt(0), body)
+# The body alone doesn't say what an overload does: with `v::vector[n], w::vector[m]` its `n` is another
+# length than with `v::vector[m], w::vector[n]`. So the key also has the return type and the argument
+# or size that each name stands for. A name that nothing reads counts by its place.
+_value_body_key(body::Expr, formal_names, formal_types, vararg, rettype) = begin
+    dims = [t.args[2:end] for t in formal_types]
+    read = Set{Symbol}()
+    foreach(x -> _value_names!(read, x), (body, rettype, Iterators.filter(d -> d isa Expr, Iterators.flatten(dims))...))
+    unread = Dict{Symbol,Int}()
+    name(x) = x
+    name(x::Symbol) = x === :_ || x in read ? x : (:unread, get!(() -> length(unread) + 1, unread, x))
+    formals = [(name(formal), name.(ds)) for (formal, ds) in zip(formal_names, dims)]
+    _value_body_key!(hash((formals, name(vararg), rettype)), body)
+end
+_value_names!(names, x) = names
+_value_names!(names, x::Symbol) = push!(names, x)
+_value_names!(names, x::Expr) = (foreach(arg -> _value_names!(names, arg), x.args); names)
+# Whether two overloads of one label do the same. Bodies from two modules can name other functions.
+_value_same_overload(a, b) = a.body_key == b.body_key && (a.mod === b.mod || begin
+    called = setdiff(_value_names!(Set{Symbol}(), a.body), a.formal_names, (a.vararg,), (t.args[2:end] for t in a.formal_types)...)
+    all(name -> _value_named(a.mod, name) === _value_named(b.mod, name), called)
+end)
+# The function that a name in a body calls, found as the trace finds it. `nothing` is StanBlocks' own,
+# or no function, as for a local.
+_value_named(mod, name) = begin
+    own = _own_deffun(name, mod; reject=false)
+    (own !== nothing || _is_builtin_name(name)) && return own
+    i = findfirst(m -> isdefined(m, name), (mod, Main))
+    f = i === nothing ? nothing : _resolve_module_value(getproperty((mod, Main)[i], name))
+    f isa _ValueCallable ? f.label : f
+end
 
 _value_overload_key(patterns, vararg_name) = (
     Tuple((p.ct, p.ndim, p.istoken, p.isfunc) for p in patterns),
@@ -353,7 +382,8 @@ _value_build_udf(label::Symbol, role::Symbol, defs, mod::Module, links) = begin
             _value_parse_def(label, role, raw_def, mod)
         ValueUDFOverload(
             label, formal_names, formal_types, patterns, vararg_name, rv, sig_rv,
-            body, _value_body_key(body), fun_sizes, fun_checks, size_aliases,
+            body, _value_body_key(body, formal_names, formal_types, vararg_name, rv),
+            fun_sizes, fun_checks, size_aliases,
             mod, definition_lnn,
         )
     end
@@ -868,7 +898,7 @@ fetch_functions!(x::CanonicalExpr{<:ValueUDF}; info, context=nothing) = begin
             # The overloads that these arguments pick, which can be written for other types: a
             # `simplex` goes to `v::vector[n]` in one family and to `v::simplex[n]` in the other.
             was, now = (_value_match_overload(f, x.args, false) for f in (prior.parent, head(x)))
-            (was.formal_names, was.body_key) == (now.formal_names, now.body_key) || error(
+            _value_same_overload(was, now) || error(
                 "ValueUDF `", head(x).label, "`: two different bodies share ",
                 "one (label, signature) in this trace — labels must be unique ",
                 "per definition (BRM fingerprints derive them from content). ",
@@ -939,5 +969,5 @@ sig_expr(v::ValueFamily) = (
 )
 _value_udf_key(::Nothing) = nothing
 _value_udf_key(u::ValueUDF) = Tuple(
-    (_value_overload_key(o.patterns, o.vararg), o.body_key) for o in u.overloads
+    (_value_overload_key(o.patterns, o.vararg), o.body_key, o.mod) for o in u.overloads
 )

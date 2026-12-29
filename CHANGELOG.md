@@ -17,9 +17,14 @@ breaking digit).
 - **An entry of an array of simplexes still counts as a `vector` in such a call.** With
   `ps::simplex[2, 3]`, `f(ps[1])` runs the method for a `vector`.
 - **One's own method of a function that Stan has can take a constrained type.** With
-  `Base.prod(v::simplex[n])`, Stan refused the program, since it has a `prod` of a vector.
+  `Base.prod(v::simplex[n])`, Stan refused the program, since it has a `prod` of a vector. A call with
+  another type, as `prod(o)` of an `ordered`, is still Stan's. Stan still refuses a `dirichlet_rng` of
+  one's own for a `simplex` in a model that uses Stan's `dirichlet` with one.
 - **Two value families with one label and different bodies stop the model also if one is written for a
   `vector` and the other for a `simplex`.** Called with a `simplex`, both ran the body of the first.
+  The same went for two bodies with one text, if a size in it belongs to another argument, as `n` with
+  `v::vector[n], w::vector[m]` and `v::vector[m], w::vector[n]`, or if they return another type or
+  call functions of different modules.
 - **Two functions can hand on one closure to an ODE solver.** The closure was written twice, and Stan
   refused the program.
 - **ReactiveKernels 0.2.438 or later is required** if you load it beside StanBlocks. From 0.1.82 to
