@@ -3156,7 +3156,13 @@ _without_bounds(T) = StanType(center_type(T), stan_size(T), _unconstrained_info(
 _can_loosen(x) = false
 _can_loosen(x::StanExpr) = (_decl_role(x) in (:derived, :none) || get(info(type(x)), :from_value, false)) &&
     !hasvalue(x) && _is_constrained(type(x))
-_is_constrained(T) = _tightness(T) != _tightness(_local_decl_type(T))
+# Asked of every variable at each call, branch and loop. Most variables have a type of their own in
+# Julia, for which `haskey(T.info, k)` would be compiled each time.
+Base.@nospecializeinfer _is_constrained(@nospecialize(T)) = begin
+    known = getfield(T, :info)
+    _local_center(center_type(T)) !== center_type(T) || any(k -> isdefined(known, k), CONSTRAINT_KEYS) ||
+        isdefined(known, :arg_types) && any(_is_constrained, values(getfield(known, :arg_types)))
+end
 _tightness(T) = (center_type(T), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
 # Gives the variable the type `T` with what is known about its Stan block.
 _set_shape!(name, T; info) = begin

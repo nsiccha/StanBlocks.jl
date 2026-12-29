@@ -235,17 +235,14 @@ Base.show(io::IO, x::CanonicalExpr{typeof(_loop_scratch)}) = begin
 end
 # The type that a block of the model declares for `name = value`, where `T` is that of the value.
 _block_decl_type(name, T) = _is_inline_local_name(name) ? _local_decl_type(T) : T
+_local_center(ct) = ct <: types.square_matrix || ct <: types.stochastic_matrix ? types.matrix :
+    ct <: types.vector ? types.vector : ct === types.circular ? types.real : ct
 _local_decl_type(T::StringStanType) = T
 _local_decl_type(T::StanType{<:types.tup}) =
     StanType(center_type(T), stan_size(T), merge(_unconstrained_info(T), (; arg_types=map(_local_decl_type, T.info.arg_types))))
 _local_decl_type(T::StanType) = begin
-    ct = center_type(T)
-    ct <: types.square_matrix ?
-        StanType(types.matrix, _square_matrix_sig_size(stan_size(T)), _unconstrained_info(T)) :
-    ct <: types.stochastic_matrix ? StanType(types.matrix, stan_size(T), _unconstrained_info(T)) :
-    ct <: types.vector ? StanType(types.vector, stan_size(T), _unconstrained_info(T)) :
-    ct === types.circular ? StanType(types.real, stan_size(T), _unconstrained_info(T)) :
-        StanType(ct, stan_size(T), _unconstrained_info(T))
+    ct, dims = center_type(T), stan_size(T)
+    StanType(_local_center(ct), ct <: types.square_matrix ? _square_matrix_sig_size(dims) : dims, _unconstrained_info(T))
 end
 
 prettystring(f) = " $f "
