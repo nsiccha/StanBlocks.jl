@@ -4,6 +4,12 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.159
+
+- **ReactiveKernels 0.2.438 or later is required** if you load it beside StanBlocks. From 0.1.82 to
+  0.2.437, a kernel could read a logical mask as row numbers inside a `plate_cell`, and gave wrong
+  values without an error. An environment that pins an older version has to move both together.
+
 ## v0.2.158
 
 - **A model can read cells of a ragged value that it keeps in a tuple.** With

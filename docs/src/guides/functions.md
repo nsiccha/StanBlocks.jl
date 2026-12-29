@@ -50,7 +50,7 @@ arguments resolve in the caller's module, as do statements after the call.
 A closure passed to a function keeps Julia's scoping: the model variables it
 reads may share a name with an argument, a size or a local of that function.
 
-Loading ReactiveKernels 0.2.291 or newer alongside StanBlocks enables an
+Loading ReactiveKernels 0.2.438 or newer alongside StanBlocks enables an
 optional source provider for complete named positional `@deffun @juliacompat`
 methods.
 ReactiveKernels' `jax_source` can translate their loops and branches, including
