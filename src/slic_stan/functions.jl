@@ -3497,6 +3497,121 @@ begin
         end
         head, Any[_own_loop_names(_subst_loop_names(b, names), bound, taken) for b in body]
     end
+    # `(; r, s) = t` takes the fields `r` and `s` of `t`, wherever they stand in it. A tuple in Stan
+    # has no names, and `(r, s) = t` goes by place there. So Stan code gets `r = t.r` and `s = t.s`,
+    # as the Julia method does (`_deffun_julia_properties`). `gives` says whether the value of a
+    # statement is used, as that of the last one in a function is: it is all of `t`. `once` is for
+    # what stands in a model or its plates, where a variable gets one value.
+    _named_targets(body, names=(); once=false) = _named_targets(body, union!(Set{Symbol}(names), _syntax_names(body)), !once, once)
+    _named_targets(x, taken, gives, once) = x
+    _named_targets(x::Expr, taken, gives, once) = begin
+        x.head in (:quote, :inert) && return x
+        inside(a, gives=false, once=false) = begin
+            y = _named_targets(a, taken, gives, once)
+            parts = _by_field(y, taken, gives, once)
+            parts === nothing ? y : Expr(:block, parts...)
+        end
+        # What a loop binds stays as written.
+        source(a) = Meta.isexpr(a, :block) ? Expr(:block, map(source, a.args)...) :
+            Meta.isexpr(a, :(=), 2) ? Expr(:(=), a.args[1], inside(a.args[2], true)) : inside(a, true)
+        x.head === :block && return Expr(:block, Iterators.flatten(map(enumerate(x.args)) do (i, a)
+            last = gives && i == length(x.args)
+            y = _named_targets(a, taken, last, once)
+            something(_by_field(y, taken, last, once), (y,))
+        end)...)
+        x.head in (:if, :elseif) && return Expr(x.head, inside(x.args[1], true), Any[inside(a, gives) for a in x.args[2:end]]...)
+        _is_doc_macrocall(x) && return Expr(:macrocall, x.args[1:end-1]..., _named_targets(x.args[end], taken, gives, once))
+        # The loop of a `@plate`. A `@scan` can read what a variable was in the round before.
+        plate = once && _annotated_loop(x) === :plate
+        x.head === :macrocall && return Expr(:macrocall, x.args[1:2]...,
+            Any[plate && Meta.isexpr(a, :for) ? Expr(:for, source(a.args[1]), inside(a.args[2], false, true)) : inside(a) for a in x.args[3:end]]...)
+        x.head === :for && return Expr(:for, source(x.args[1]), inside(x.args[2]))
+        x.head === :while && return Expr(:while, inside(x.args[1], true), inside(x.args[2]))
+        x.head === :let && return Expr(:let, source(x.args[1]), inside(x.args[2], gives))
+        x.head === :local && return Expr(:local, Any[Meta.isexpr(a, :(=), 2) ? source(a) : _named_targets(a, taken, true, once) for a in x.args]...)
+        once && _is_tilde_stmt(x) && return Expr(:call, x.args[1:2]..., inside(x.args[3], true, true))
+        # `plate(xs) do x … end` gives the value of its body.
+        once && _is_do_plate(x) && return Expr(:do, inside(x.args[1], true), Expr(:->, x.args[2].args[1], inside(x.args[2].args[2], true, true)))
+        x.head === :generator && return Expr(:generator, inside(x.args[1], true), map(source, x.args[2:end])...)
+        x.head in (:->, :function, :(=)) && return Expr(x.head, x.args[1], Any[inside(a, true) for a in x.args[2:end]]...)
+        Expr(x.head, Any[inside(a, true) for a in x.args]...)
+    end
+    # The statements for one with a named target, also after `local` or a docstring, and `nothing`
+    # for any other.
+    _by_field(x, taken, gives, once) = nothing
+    _by_field(x::Expr, taken, gives, once) = begin
+        Meta.isexpr(x, :(=), 2) && _takes_fields(x.args[1]) && return _take_fields(x, taken, gives, once)
+        Meta.isexpr(x, :local, 1) || _is_doc_macrocall(x) || return nothing
+        parts = _by_field(x.args[end], taken, gives, once)
+        parts === nothing && return nothing
+        x.head === :local && return Any[Meta.isexpr(p, :(=)) ? Expr(:local, p) : p for p in parts]
+        Any[Expr(:macrocall, x.args[1:end-1]..., parts[1]), parts[2:end]...]
+    end
+    _takes_fields(x) = Meta.isexpr(x, :tuple) && any(a -> Meta.isexpr(a, :parameters) || _takes_fields(a), x.args)
+    _take_fields(x, taken, gives, once) = begin
+        target, value = x.args
+        names = _loop_names(target)
+        fields = Meta.isexpr(target, :tuple, 1) && Meta.isexpr(target.args[1], :parameters) ? _written_fields(value) : nothing
+        if fields !== nothing
+            absent = setdiff(names, keys(fields))
+            isempty(absent) || error("`$x`: the right side has no field `$(first(absent))`.")
+            gives || return _take_written_fields(target.args[1].args, names, fields, taken, once)
+        end
+        whole = value isa Symbol && !(value in _syntax_names(target)) ? value : _record_name(names, taken)
+        reads = _field_reads!(Any[], target, whole)
+        Any[(whole === value ? () : (Expr(:(=), whole, value),))..., reads..., (gives ? (whole,) : ())...]
+    end
+    _has_call(x) = false
+    _has_call(x::Expr) = x.head !== :-> && (x.head in (:do, :(=)) || _is_dotted_call(x) ||
+        x.head === :call && !(x.args[1] isa Symbol && Base.isoperator(x.args[1])) || any(_has_call, x.args))
+    _is_do_plate(x) = Meta.isexpr(x, :do, 2) && Meta.isexpr(x.args[1], :call) && x.args[1].args[1] === :plate && Meta.isexpr(x.args[2], :->, 2)
+    _record_name(names, taken) = _fresh_name!(Symbol(isempty(names) ? :value : first(names), :__record), taken)
+    # `(; r, s) = (; s = a, r = 1.0)`. In `(; s = r, r = s)`, Julia reads both before it assigns one,
+    # and a call in one field can change what another one is. A record in Stan has no functions.
+    _take_written_fields(targets, names, fields, taken, once) = begin
+        functions = filter(p -> Meta.isexpr(fields[_julia_arg_name(p)], :->), targets)
+        values = filter(((_, v),) -> !Meta.isexpr(v, :->), fields)
+        others = filter(p -> haskey(values, _julia_arg_name(p)), targets)
+        written(ps) = Any[Expr(:(=), p, fields[_julia_arg_name(p)]) for p in ps]
+        apart = length(values) == length(others) <= 1 ||
+            all(((_, v),) -> v isa Number || v isa Symbol && !(v in names), values)
+        apart && return Any[written(others)..., written(functions)...]
+        # `(; n, v::vector[n]) = …` needs `n` before `v`.
+        reads_target = any(((_, v),) -> !isdisjoint(_syntax_names(v), names), values) ||
+            any(p -> Meta.isexpr(p, :(::), 2) && !isdisjoint(_syntax_names(p.args[2]), names), targets)
+        if once && allunique(names) && !reads_target
+            # In the order of the fields, since a call can write into an array that a later one reads.
+            target(n) = (i = findfirst(p -> _julia_arg_name(p) === n, others); i === nothing ? _fresh_name!(Symbol(n, :__field), taken) : others[i])
+            return Any[(Expr(:(=), target(n), v) for (n, v) in values if n in names || _has_call(v))..., written(functions)...]
+        end
+        whole = _record_name(names, taken)
+        record = Expr(:tuple, Expr(:parameters, (Expr(:kw, n, v) for (n, v) in values)...))
+        Any[Expr(:(=), whole, record), _field_reads!(Any[], Expr(:tuple, Expr(:parameters, others...)), whole)..., written(functions)...]
+    end
+    _field_reads!(reads, target, value) = begin
+        _takes_fields(target) || return push!(reads, Expr(:(=), target, value))
+        for (i, a) in enumerate(target.args)
+            Meta.isexpr(a, :parameters) ? foreach(p -> push!(reads, Expr(:(=), p, Expr(:., value, QuoteNode(_julia_arg_name(p))))), a.args) :
+                _field_reads!(reads, a, Expr(:ref, value, i))
+        end
+        reads
+    end
+    # The fields of `(; a = x, b)`, or `nothing` for a value that doesn't say what they are.
+    _written_fields(x) = nothing
+    _written_fields(x::Expr) = begin
+        Meta.isexpr(x, :tuple, 1) && Meta.isexpr(x.args[1], :parameters) || return nothing
+        fields = OrderedDict{Symbol,Any}()
+        for a in x.args[1].args
+            name, value = a isa Symbol ? (a, a) : Meta.isexpr(a, :kw, 2) ? a.args :
+                Meta.isexpr(a, :., 2) && a.args[2] isa QuoteNode ? (a.args[2].value, a) : return nothing
+            name isa Symbol || return nothing
+            fields[name] = value
+        end
+        fields
+    end
+    # Whether a name is that of a record that got one above, also in an inlined body.
+    _is_unnamed_record(x::CanonicalExpr) = !isempty(x.args) && _is_unnamed_record(first(x.args))
+    _is_unnamed_record(x) = x isa Symbol && occursin(r"__record(_\d+)?(__il_\d+)?$", String(x))
     # In Julia `for i in a, j in b` is one loop: `break` leaves all of it, and every round
     # binds all its variables anew, also one that the body assigned. Stan has a loop for each
     # variable, so `break` left the inner one only, and a new value of `i` stayed for the
@@ -3683,7 +3798,7 @@ begin
                 value = s.default
                 if value !== missing
                     around = union(before, keys(sizes))
-                    value = _outer_targets(value, around)
+                    value = _outer_targets(_named_targets(value, around), around)
                     value = _own_loop_names(value, copy(around), union!(_syntax_names(value), around))
                     value = _held_sources(value)
                     written = Set{Symbol}()
@@ -4122,6 +4237,8 @@ begin
     _deffun_julia_properties(x::Expr) = begin
         bound = x.head in (:for, :let) ? x.args[1:1] : x.head === :generator ? x.args[2:end] : ()
         args = Any[any(b -> b === a, bound) ? a : _deffun_julia_properties(a) for a in x.args]
+        # Julia can't document a block, and a docstring in a function has no effect.
+        _is_doc_macrocall(x) && Meta.isexpr(args[end], :block) && return args[end]
         # `local (; a, b) = p` is a `local` of a block now.
         x.head === :local && any(a -> Meta.isexpr(a, :block), args) && return Expr(:block,
             Expr(:local, filter(!isnothing, map(_julia_arg_name, mapreduce(
@@ -8219,6 +8336,7 @@ begin
             # An inlined UDF (`@inline`, or a `!` name) runs in its caller's scope,
             # where writing into an argument writes the caller's variable, as meant.
             around = Set{Symbol}(n for n in (arg_names..., (d for at in arg_types for d in at.args[2:end])...) if n isa Symbol)
+            body, inline_body_ast = _named_targets(body, around), _named_targets(inline_body_ast, around)
             body, inline_body_ast = _outer_targets(body, around), _outer_targets(inline_body_ast, around)
             body, stan_refusal = is_inline ? (body, nothing) : _copy_rebound_args(body, arg_names, f)
             # Only a function `f!` is meant to assign the caller's variable.
