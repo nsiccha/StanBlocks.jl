@@ -212,7 +212,7 @@ end
 
     reduce_sum reduce_sum_static simple_reduce_sum simple_reduce_sum_helper
 
-    broadcasted_getindex
+    broadcasted_getindex dotted_call_count
     jbroadcasted jmap jsum
 
     # Compile-time distribution-family selectors. These consume a base family
@@ -1412,6 +1412,11 @@ import Statistics
     @stanonly binomial_logit_rng(N::int[m], eta::real)::int[m] = binomial_rng(N, rep_vector(inv_logit(eta), m))
     "Reuse a scalar unchanged at every position of an elementwise broadcast."
     @juliacompat broadcasted_getindex(x, i) = x
+    "Return the number of calls that a dotted call makes, after checking that its containers have the same length."
+    @juliacompat dotted_call_count(n::int, m::int)::int = begin
+        @stan_assert n == m "dotted call: the containers have different lengths. f.(a, b) calls f once with each pair of elements, so a and b must have the same number of them."
+        n
+    end
     "Read element i of a container used in elementwise broadcasting."
     @juliacompat broadcasted_getindex(x::anything[m], i) = x[i]
     # `jbroadcasted(f, args...)` is a TRACE-LEVEL construct (custom tracetype +
@@ -4158,6 +4163,14 @@ expand_inline_or_trace(x::CanonicalExpr{<:_ArrayReduction,<:Tuple{<:StanExpr2{<:
     stan_ndim(only(x.args)) >= 2 && isnothing(inline_body(x)) ?
         forward!(CanonicalExpr(head(x), CanonicalExpr(builtin.to_array_1d, only(x.args))); info) :
         invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
+# Stan has no reduction of one number, and Julia's is that number: `sum.(v)` over a vector is `v`.
+for f in (sum, prod, max, min, maximum, minimum)
+    @eval tracetype_by_head(::typeof($f), x::CanonicalExpr{typeof($f),<:Tuple{<:StanExpr2{<:types.real,0}}}) =
+        StanType(center_type(only(x.args)))
+end
+expand_inline_or_trace(x::CanonicalExpr{<:_ArrayReduction,<:Tuple{<:StanExpr2{<:types.real,0}}}; info) =
+    !isnothing(inline_body(x)) ? invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info) :
+    head(x) === builtin.mean ? forward!(CanonicalExpr(*, 1.0, only(x.args)); info) : only(x.args)
 # Julia's two-argument `min`/`max` of scalars. Stan's `min`/`max` take two
 # integers only; for any real operand it has `fmin`/`fmax`, so `min(d[t], a)`
 # traced as `real` and stanc rejected the program ("Ill-typed arguments supplied
@@ -6166,12 +6179,20 @@ _pmx_rows_with(x, rows, packed, _) = CanonicalExpr(builtin.pmx_append_each, rows
 # that gap silently broke the vectorised `normal(vector, real)` likelihood). The
 # Stan function is generated per call shape (mirrors the @deffun body build + the
 # reduce_sum trace-level fundef); `broadcasted_getindex` does the per-arg slice.
-_jb_iterated(a) = stan_ndim(type(a)) >= 1
-_jb_elem(a, context) = _jb_iterated(a) ?
-    _stan_expr(CanonicalExpr(getindex, a, stan_expr(1, 1)), context) : a
+# A container of groups (`_holds_groups`, forward.jl) goes through one group at a time.
+_jb_iterated(a) = stan_ndim(type(a)) >= 1 || _holds_groups(a)
+_jb_elem(a, context) = !_jb_iterated(a) ? a :
+    _holds_groups(a) ? _first_group(a, context) :
+    _stan_expr(CanonicalExpr(getindex, a, stan_expr(1, 1)), context)
+_first_group(a, context) = begin
+    scope = _attach_trace_context!(OrderedDict{Symbol,Any}(), context)
+    _with_trace_state(() -> forward!(CanonicalExpr(getindex, a, 1); info=scope), scope, :inline_pending, Any[])
+end
 _jb_semantic_rng(f::StanExpr2{<:types.func}) =
     endswith(string(nameof(type(f).info.value)), "_rng")
 _jb_semantic_rng(_) = false
+_is_density_callee(f::StanExpr2{<:types.func}) = occursin(_DENSITY_CALLEE, string(nameof(type(f).info.value)))
+_is_density_callee(_) = false
 _jb_parent(f) = _jb_semantic_rng(f) ? jbroadcasted_rng : jbroadcasted
 _loops_over_rng(x::CanonicalExpr{<:Union{typeof(jbroadcasted),typeof(jmap)}}) = _jb_semantic_rng(first(x.args))
 # Stan permits RNG calls only from generated quantities or from a user-defined
@@ -6192,12 +6213,13 @@ _named_func_name(::typeof(jbroadcasted), args, names) = invoke(
     args,
     names,
 )
+const _DOTTED_LENGTHS = "dotted call: the containers have different lengths. f.(a, b) calls f once with each pair of elements, so a and b must have the same number of them."
 _jb_infer(x::CanonicalExpr, context=nothing) = begin
     context = _context_or_new(context)
     f, dargs = x.args[1], x.args[2:end]
     ai = findfirst(_jb_iterated, dargs)
     isnothing(ai) && error("jbroadcasted: needs at least one iterated (vector/array) argument")
-    n = stan_size(type(dargs[ai]), 1)
+    n = _broadcast_count(dargs[ai])
     elem_rt = type(_stan_expr(CanonicalExpr(f, map(a -> _jb_elem(a, context), dargs)...), context))
     stan_ndim(elem_rt) == 0 || error("jbroadcasted: `f` must return a scalar per element (got `$(sigtype(elem_rt))`)")
     # Preserve the exact int-family element center type: `int` stays `array[] int`
@@ -6221,8 +6243,9 @@ _fundef_by_head(::typeof(jbroadcasted), x::CanonicalExpr{typeof(jbroadcasted)}, 
     # `:int`, `:vector`, or `:bool` (which renders as `int`). All are valid tokens.
     container_sym = nameof(inf.container)
     slices = [
-        _jb_iterated(inf.dargs[j]) ?
-            :($broadcasted_getindex($(argnames[j]), i)) : argnames[j]
+        !_jb_iterated(inf.dargs[j]) ? argnames[j] :
+            _holds_groups(inf.dargs[j]) ? :($(argnames[j])[i]) :
+            :($broadcasted_getindex($(argnames[j]), i))
         for j in 1:k
     ]
     body_ast = Expr(:block,
@@ -6235,12 +6258,14 @@ _fundef_by_head(::typeof(jbroadcasted), x::CanonicalExpr{typeof(jbroadcasted)}, 
     info[:n] = n_expr
     _attach_trace_context!(info, context)
     info[:__mod__] = parentmodule(typeof(jbroadcasted))
-    # A row has its length as the second dimension.
-    iterated = type(inf.dargs[inf.ai])
-    n_decl = string("int n = ", _container_size_access(argnames[inf.ai], center_type(iterated), stan_ndim(iterated), 1), ";")
+    counts = [string(expr(_broadcast_count(args[argnames[j]]))) for j in 1:k if _jb_iterated(inf.dargs[j])]
+    n_decl = string("int n = ", first(counts), ";")
+    # Julia refuses containers of different lengths, where the loop would stop at the first one's.
+    checks = !any(_holds_groups, inf.dargs) ? String[] : [
+        string("if (", count, " != n) reject(\"", _DOTTED_LENGTHS, "\");") for count in counts[2:end]]
     StanFunction3(
         "", StanType(inf.container, (n_expr,)), _jb_parent(inf.f), args,
-        [n_decl, forward!(canonical(ensure_xreturn(body_ast)); info)],
+        [n_decl, checks..., forward!(canonical(ensure_xreturn(body_ast)); info)],
     )
 end
 

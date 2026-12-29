@@ -10040,7 +10040,7 @@ forward!(x::KwExpr; info) = _trace_stan_expr(remake(x, x.args[1], forward!(x.arg
 # lower it elementwise instead of hitting the property-access assertion below
 # (snag `dotted-function-1e6f1764`).
 _is_broadcast_call(x::GetPropertyExpr) = x.args[2] isa TupleExpr
-_broadcast_call_iterated(a) = a isa StanExpr && stan_ndim(type(a)) >= 1
+_broadcast_call_iterated(a) = a isa StanExpr && (stan_ndim(type(a)) >= 1 || _holds_groups(a))
 _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     f, call_args = x.args[1], x.args[2].args
     if f === _held_or_own
@@ -10055,10 +10055,12 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # inline UDFs, module shadowing, and every other call-lane rule applies.
     any(_broadcast_call_iterated, fwd) ||
         return forward!(CanonicalExpr(f, fwd...); info)
-    _reject_broadcast_call_density(f)
+    groups = any(_holds_groups, fwd)
+    groups || _reject_broadcast_call_density(f)
     # One's own function is called with the entries, and Stan's where it doesn't take one.
     own = _called_own(f)
     own === nothing || _takes_entries(own, fwd; info) || (own = nothing; f = f.name)
+    groups && return _forward_group_broadcast!(f, fwd; info)
     # Arguments of different native container kinds expand to their common
     # matrix shape first, as Julia broadcasts them (`fmax.(M, v)`).
     shape = _container_broadcast_shape(fwd)
@@ -10078,6 +10080,67 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # and infers the output container from its return type.
     _lower_broadcast_call(Val(kind), f, fwd; info)
 end
+# --- Dotted calls over a container of containers ---
+# A ragged value, `EachCol(X)`, `EachRow(X)` or an array of vectors or matrices holds groups, and
+# Julia calls `f` once with each: `f.(rv)` is `[f(g) for g in rv]`, and `f.(rv, x, s)` takes group
+# `i`, entry `i` of `x` and `s` whole. A tagged container has no dimensions of its own in Stan
+# (`stan_ndim` 0), and it counted as a scalar here: `sum.(rv)` became `sum(rv)`, which adds the
+# groups to each other (snag `dotted-sum-of-a-1ac0b7bd`).
+_holds_groups(a) = false
+_holds_groups(a::StanExpr) = _holds_groups(type(a))
+_holds_groups(t::StanType) =
+    center_type(t) <: _PairedContainer && stan_ndim(t) == 0 || l_ndim(t) == 1 && _is_array_of_containers(t)
+# How many calls the argument `a` of a dotted call makes, read from its type: that is data, also
+# where `a` is computed from parameters.
+_broadcast_count(a) = _broadcast_count(type(a))
+_broadcast_count(t::StanType) = center_type(t) <: _PairedContainer ? first(only(_plate_iterable_sizes(t))) : stan_size(t, 1)
+_forward_group_broadcast!(f, fwd; info) = begin
+    f = forward!(f; info)
+    for a in fwd
+        _broadcast_call_iterated(a) && !_holds_groups(a) && _broadcast_call_kind(type(a)) !== :flat && error(
+            "SLIC: a dotted call goes through the ", _groups_label(fwd), ", and its argument `", sigtype(type(a)),
+            "` has no single entry for each of them. Give it a `vector`, ",
+            "a one-dimensional array, `EachCol(M)` or `EachRow(M)`.")
+    end
+    result = _group_call_type(f, fwd, _trace_context(info))
+    # One number for each group: the element loop. A density can't be called in a loop's function.
+    stan_ndim(result) == 0 && center_type(result) <: types.complex && !_is_density_callee(f) &&
+        return forward!(CanonicalExpr(builtin.jbroadcasted, f, fwd...); info)
+    center_type(result) === types.anything && error(
+        "SLIC: a dotted call goes through the ", _groups_label(fwd), ", and `", short_expr(CanonicalExpr(f, (_broadcast_call_iterated(a) ? _jb_elem(a, _trace_context(info)) : a for a in fwd)...)),
+        "` has no definition.")
+    # Stan needs data for the size of what the calls return, and the lengths of such a value aren't.
+    _is_model_decl_scope(info) && any(a -> _is_ragged_result(a) && qual(a) !== :data, fwd) && error(
+        "SLIC: a dotted call returns a vector for each of the ", _groups_label(fwd), ", which a function computes ",
+        "from a parameter or a draw, so Stan can't size the result in a model. Make the dotted call in a ",
+        "`@deffun` function that returns what the model needs of it.")
+    _get_inline_pending(info) === nothing || (fwd = Any[_is_computed_argument(a) ? _hold_source(a; info) : a for a in fwd])
+    n = foldl(Any[_broadcast_count(a) for a in fwd if _broadcast_call_iterated(a)]) do n, m
+        _template_key(n) == _template_key(m) ? n : _trace_stan_call(builtin.dotted_call_count, n, m; info)
+    end
+    i = _fresh_value_index(info)
+    call = CanonicalExpr(f, (_broadcast_call_iterated(a) ? CanonicalExpr(getindex, a, i) : a for a in fwd)...)
+    forward!(CanonicalExpr(:comprehension, CanonicalExpr(:generator, call,
+        CanonicalExpr(:(=), i, CanonicalExpr(Colon(), 1, n)))); info)
+end
+_is_ragged_result(a) = false
+_is_ragged_result(a::StanExpr) = center_type(a) <: _RaggedContainer && expr(a) isa CanonicalExpr && !_is_construction(a)
+_groups_label(fwd) = begin
+    t = type(fwd[findfirst(_holds_groups, fwd)])
+    string("groups of `", center_type(t) <: _PairedContainer ? nameof(center_type(t)) : sigtype(t), "`")
+end
+# The type of the call for one group. The trace of an `@inline` function or a closure can make
+# statements, which stay in a scope of its own.
+_group_call_type(f, fwd, context) = begin
+    scope = _attach_trace_context!(OrderedDict{Symbol,Any}(), context)
+    _with_trace_state(scope, :inline_pending, Any[]) do
+        type(forward!(CanonicalExpr(f, (_broadcast_call_iterated(a) ? _jb_elem(a, context) : a for a in fwd)...); info=scope))
+    end
+end
+# Julia computes an argument once, before the calls. The loop would compute it for every group.
+_is_computed_argument(a) = false
+_is_computed_argument(a::StanExpr) = expr(a) isa CanonicalExpr && !always_inline(a) &&
+    head(expr(a)) !== getindex && !is_simple_size(a) && !(center_type(a) <: _PairedContainer)
 # Julia computes the function of a dotted call, as in `mk(s).(x)`, once and before the arguments.
 _dotted_callee(f; info) = f
 _dotted_callee(f::Symbol; info) = f in keys(info) && _holds_given(info[f]) ? _forward_head(f, info) : f
@@ -10173,8 +10236,9 @@ end
 # stanc rejects. (The same gap affects a direct `jbroadcasted(normal_lpdf, ...)`
 # call — verified stanc-rejected; the dotted surface fails closed instead of
 # inheriting it.) The undotted call vectorizes natively, so it is the redirect.
+const _DENSITY_CALLEE = r"_(lu?p[dm]f|l?c?cdf)$"
 _reject_broadcast_call_density(f::Symbol) = begin
-    occursin(r"_(lu?p[dm]f|l?c?cdf)$", string(f)) ||
+    occursin(_DENSITY_CALLEE, string(f)) ||
         return nothing
     error(
         "SLIC: dotted call `", f, ".(...)` is not supported — the element loop would return ",
