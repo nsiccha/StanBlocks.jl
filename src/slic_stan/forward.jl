@@ -1423,7 +1423,7 @@ _bind_draw(name, value, x; info) = begin
         "`$(head(x))` reads its argument `$name` more than once, and that is a random draw here. ",
         "Assign the draw to a variable and pass that, so that it is drawn once.")
     own = _inline_local_name(name, _next_inline_id(info))
-    _emit!(pending, :($own = $value); info)
+    _emit_local!(pending, :($own = $value); info)
     forward!(own; info)
 end
 # What a loop or a comprehension goes through is read in every round, so a draw there would be
@@ -1438,7 +1438,7 @@ _hold_source(source; info) = begin
     pending = _get_inline_pending(info)
     pending === nothing && return source
     own = _inline_local_name(:source, _next_inline_id(info))
-    _emit!(pending, :($own = $source); info)
+    _emit_local!(pending, :($own = $source); info)
     forward!(own; info)
 end
 # What a loop goes through, where the statements of its body change a variable that `x` reads
@@ -1567,6 +1567,8 @@ _emit!(pending, s; info) = begin
     pending === nothing || push!(pending, emitted)
     emitted
 end
+# The same for a compiler local. In a plate's cell it belongs to each block that reads it.
+_emit_local!(pending, s; info) = push!(pending, _trace_scratch_wrap(forward!(canonical(s); info); info))
 _get_inline_pending(info) = _trace_field(info, :inline_pending)
 
 # Ragged informative priors are emitted as compiler-owned indexed sampling
@@ -6893,6 +6895,9 @@ function _loop_scratch end
 # A ragged comprehension reads an element-local binding through its scratch wrap
 # (`_plain_binding`, defined with the comprehension lowering above).
 _plain_binding(x::CanonicalExpr{typeof(_loop_scratch)}) = _plain_binding(only(x.args))
+_assigned_variable(x::CanonicalExpr{typeof(_loop_scratch)}) = _assigned_variable(only(x.args))
+_held_reads!(read, through, held, x::CanonicalExpr{typeof(_loop_scratch)}) = _held_reads!(read, through, held, only(x.args))
+_without_held_inside(x::CanonicalExpr{typeof(_loop_scratch)}, unread) = remake(x, _without_held_inside(only(x.args), unread))
 _loop_scratch_binding(x::StanExpr{Symbol}) = x
 _loop_scratch_binding(x::StanExpr{<:DeclExpr}) = _loop_scratch_binding(expr(x).args[1])
 _loop_scratch_binding(_) = nothing
@@ -7454,8 +7459,12 @@ _block_writes(block) = begin
     end
     Tuple(unique(names))
 end
+# Whether the statement that is pushed now stands in a cell. The range of a plate's loop, and what is
+# held before its first round, are traced in the context of the plate but stand before its loop.
+_in_cell(info, ctx=_plate_context(info)) = ctx !== nothing &&
+    (ctx.around === nothing || ctx.around !== _get_inline_pending(info) || _in_cell(info, ctx.parent))
 _trace_scratch_wrap(x; info) = begin
-    _plate_context(info) === nothing && return x
+    _in_cell(info) || return x
     w = _scratch_writes(x)
     w !== nothing && all(_is_trace_scratch_name, w) && return CanonicalExpr(_loop_scratch, x)
     # A loop or `if` that writes a compiler local of the cell, yet is no scratch
@@ -8272,6 +8281,7 @@ _forward_loop_core!(;
         # The qualifier a carried array's lag reads take (`floors` above).
         scan_floors=Dict(_plate_global_name(info, a) => f for (a, f) in floors),
         parent=_plate_context(info),      # an enclosing loop's context, for nested loops
+        around=_get_inline_pending(info), # where the statements before this loop wait (`_in_cell`)
         # Names a nested loop may not choose (`_plate_fresh_name!`): this loop's
         # own carriers and arrays from the start, then each nested loop's choice.
         claimed=union(Set{Symbol}(_plate_global_name(info, g) for g in values(fresh_rename)), public_global),
@@ -8485,7 +8495,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
     ctx = (
         idxs=Symbol[s], cell_types=Dict{Symbol,Any}(cells), cell_accessors=accessors,
         cell_fills=Dict{Symbol,Any}(), kind=:plate, scan_arrays=Set{Symbol}(),
-        parent=_plate_context(info), claimed=Set{Symbol}(first.(cells)),
+        parent=_plate_context(info), around=_get_inline_pending(info), claimed=Set{Symbol}(first.(cells)),
     )
     # A plate nested in this one's cell would be a third level.
     deeper = (; idx=s, dim=Ref{Any}(n_e), recipes=Any[], flat_owner)
@@ -10051,6 +10061,7 @@ _forward_broadcast_call!(x::GetPropertyExpr; info) = begin
     # handling) and reuse the forwarded values below — re-tracing the raw
     # args in the rebuilt call would double-trace side-effecting args.
     f, fwd = _forward_called(() -> collect(Any, _forward_in_order(x.args[2]; info)), _dotted_callee(f; info); info)
+    any(_is_plain_tuple, fwd) && return _forward_tuple_broadcast!(f, fwd; info)
     # All-scalar broadcast is exactly the undotted call — re-trace as one, so
     # inline UDFs, module shadowing, and every other call-lane rule applies.
     any(_broadcast_call_iterated, fwd) ||
@@ -10115,13 +10126,15 @@ _forward_group_broadcast!(f, fwd; info) = begin
         "from a parameter or a draw, so Stan can't size the result in a model. Make the dotted call in a ",
         "`@deffun` function that returns what the model needs of it.")
     _get_inline_pending(info) === nothing || (fwd = Any[_is_computed_argument(a) ? _hold_source(a; info) : a for a in fwd])
-    n = foldl(Any[_broadcast_count(a) for a in fwd if _broadcast_call_iterated(a)]) do n, m
-        _template_key(n) == _template_key(m) ? n : _trace_stan_call(builtin.dotted_call_count, n, m; info)
-    end
+    n = _common_count(Any[_broadcast_count(a) for a in fwd if _broadcast_call_iterated(a)]; info)
     i = _fresh_value_index(info)
     call = CanonicalExpr(f, (_broadcast_call_iterated(a) ? CanonicalExpr(getindex, a, i) : a for a in fwd)...)
     forward!(CanonicalExpr(:comprehension, CanonicalExpr(:generator, call,
         CanonicalExpr(:(=), i, CanonicalExpr(Colon(), 1, n)))); info)
+end
+# The one count that all of them are, which Stan checks where their types don't tell.
+_common_count(counts; info) = foldl(counts) do n, m
+    _template_key(n) == _template_key(m) ? n : _trace_stan_call(builtin.dotted_call_count, n, m; info)
 end
 _is_ragged_result(a) = false
 _is_ragged_result(a::StanExpr) = center_type(a) <: _RaggedContainer && expr(a) isa CanonicalExpr && !_is_construction(a)
@@ -10140,7 +10153,53 @@ end
 # Julia computes an argument once, before the calls. The loop would compute it for every group.
 _is_computed_argument(a) = false
 _is_computed_argument(a::StanExpr) = expr(a) isa CanonicalExpr && !always_inline(a) &&
-    head(expr(a)) !== getindex && !is_simple_size(a) && !(center_type(a) <: _PairedContainer)
+    !_is_plain_entry(a) && !is_simple_size(a) && !(center_type(a) <: _PairedContainer)
+# An entry of a variable is read where it stands. One of a call's result (`draw_rng(s)[1]`) is not.
+_is_plain_entry(a) = head(expr(a)) === getindex && !_draws_random(a) && _is_variable_read(expr(a).args[1])
+_is_variable_read(a) = false
+_is_variable_read(a::StanExpr) = _is_variable_read(expr(a))
+_is_variable_read(::Symbol) = true
+_is_variable_read(x::CanonicalExpr) = head(x) in (getindex, getfield) && _is_variable_read(x.args[1])
+# --- Dotted calls over a tuple ---
+# Julia goes through the entries of a tuple too: `f.((a, b), s)` is `(f(a, s), f(b, s))`. A tuple
+# has no dimensions in Stan and counted as a scalar, so the dot was dropped and `f` got all of it.
+# How many entries there are is known here, so the calls are written out.
+_is_plain_tuple(a) = false
+_is_plain_tuple(a::StanExpr) = _is_plain_tuple(type(a))
+_is_plain_tuple(t::StanType) = center_type(t) <: types.tup && !(center_type(t) <: types.ntup) && stan_ndim(t) == 0
+_forward_tuple_broadcast!(f, fwd; info) = begin
+    beside = findfirst(a -> _broadcast_call_iterated(a) && !_is_plain_tuple(a), fwd)
+    beside === nothing || error(
+        "SLIC: the dotted call `", _dotted_label(f), "` goes through the entries of a tuple, as in Julia, and has a `",
+        sigtype(type(fwd[beside])), "` beside it. Write the calls out, as in `[f(t[1], x[1]), f(t[2], x[2])]`. ",
+        "To give every call the whole tuple, call `f` in a closure: `(x_i -> f(x_i, t)).(x)`.")
+    counts = [length(type(a).info.arg_types) for a in fwd if _is_plain_tuple(a)]
+    n = maximum(counts)
+    # Julia repeats the entry of a tuple that has only one.
+    all(in((1, n)), counts) || error(
+        "SLIC: the dotted call `", _dotted_label(f), "` has tuples of different lengths (", join(counts, ", ", " and "),
+        "). `f.(a, b)` calls `f` once with each pair of entries, so they must have the same number of them.")
+    f = _tuple_callee(f; info)
+    # What every call gets is computed once. Where that costs nothing it stays where it is read, so
+    # `k > 0 ? f.((a, b), v[k] + 1.0)[1] : 0.0` reads `v[k]` only if there is one.
+    once(a) = _is_computed_argument(a) && !_is_cheap_number(a) ? _hold_source(a; info) : a
+    spread = [_is_plain_tuple(a) && length(type(a).info.arg_types) == n for a in fwd]
+    args = Any[each ? (expr(a) isa TupleExpr ? a : once(a)) : once(_is_plain_tuple(a) ? _tuple_entry(a, 1; info) : a)
+        for (a, each) in zip(fwd, spread)]
+    # Julia computes the arguments before the first call, and a call can change what they read.
+    _trace_held(args; info) do args
+        calls = [CanonicalExpr(f, (each ? _tuple_entry(a, k; info) : a for (a, each) in zip(args, spread))...) for k in 1:n]
+        forward!(CanonicalExpr(:tuple, calls...); info)
+    end
+end
+_tuple_entry(a, k; info) = expr(a) isa TupleExpr ? expr(a).args[k] : forward!(CanonicalExpr(getindex, a, k); info)
+_is_cheap_number(x) = true
+_is_cheap_number(x::StanExpr) = !(expr(x) isa CanonicalExpr) || stan_ndim(type(x)) == 0 && _is_cheap_number(expr(x))
+_is_cheap_number(x::CanonicalExpr) = _is_size_call(x) ||
+    (x isa TernaryExpr || head(x) in (+, -, *, /, ^, getindex, getfield)) && all(_is_cheap_number, x.args)
+# A closure that is written in the call is one closure for all the calls.
+_tuple_callee(f; info) = f
+_tuple_callee(f::CanonicalExprV{:->}; info) = forward!(f; info)
 # Julia computes the function of a dotted call, as in `mk(s).(x)`, once and before the arguments.
 _dotted_callee(f; info) = f
 _dotted_callee(f::Symbol; info) = f in keys(info) && _holds_given(info[f]) ? _forward_head(f, info) : f
@@ -10166,12 +10225,14 @@ _broadcast_call_kind(t::StanType) = begin
     l_ndim(t) == 0 && ct <: types.row_vector && return :row_vector
     stan_ndim(t) == 1 ? :flat : nothing
 end
+_dotted_label(f) = string(short_expr(f), ".(...)")
+_dotted_label(::CanonicalExprV{:->}) = "(... -> ...).(...)"
 _broadcast_call_container(f, fwd) = begin
     iterated = filter(_broadcast_call_iterated, fwd)
     for a in iterated
         t = type(a)
         isnothing(_broadcast_call_kind(t)) && error(
-            "SLIC: dotted call `", short_expr(f), ".(...)` over `", sigtype(t),
+            "SLIC: dotted call `", _dotted_label(f), "` over `", sigtype(t),
             "` is not supported — elementwise lowering handles `vector`, `row_vector`, ",
             "`matrix` and 1-D scalar-array arguments; each element of `", sigtype(t),
             "` is itself a container. Index down to one of those first.",
@@ -10181,7 +10242,7 @@ _broadcast_call_container(f, fwd) = begin
     for a in iterated
         _broadcast_call_kind(type(a)) === kind && continue
         error(
-            "SLIC: dotted call `", short_expr(f), ".(...)` mixes a `",
+            "SLIC: dotted call `", _dotted_label(f), "` mixes a `",
             sigtype(type(first(iterated))), "` and a `", sigtype(type(a)), "` argument — ",
             "Julia broadcasting would expand them to a common shape, which SLIC lowers ",
             "for `vector`, `row_vector` and `matrix` arguments but not for a scalar ",
@@ -10221,15 +10282,30 @@ end
 # `to_matrix` for a real element, `reshape` (an `array[m, n] int`) for an int
 # one, as Julia's `f.(M)` keeps the element type. Linear in the element count.
 _lower_broadcast_call(::Val{:matrix}, f, fwd; info) = begin
-    m, n = stan_size(type(fwd[findfirst(_broadcast_call_iterated, fwd)]))
+    matrices = filter(_broadcast_call_iterated, fwd)
+    first_sized = matrices[something(findfirst(_has_sure_shape, matrices), 1)]
+    m, n = _rows_and_columns(type(first_sized))
+    # The loop only compares the numbers of entries, and a 2×3 matrix has as many as a 3×2 one.
+    same_shape(a) = _has_sure_shape(a) && all(((s, k),) -> _template_key(s) == _template_key(k), zip(_rows_and_columns(type(a)), (m, n)))
     flat = Any[
-        _broadcast_call_iterated(a) ? forward!(CanonicalExpr(builtin.to_vector, a); info) : a
+        !_broadcast_call_iterated(a) ? a :
+            same_shape(a) ? forward!(CanonicalExpr(builtin.to_vector, a); info) :
+            _trace_stan_call(builtin.dotted_entries, a, m, n; info)
         for a in fwd
     ]
     rv = forward!(CanonicalExpr(builtin.jbroadcasted, f, flat...); info)
     fold = center_type(type(rv)) <: types.int ? builtin.reshape : builtin.to_matrix
     _trace_stan_call(fold, rv, m, n; info)
 end
+# The square matrix families declare one size for both axes.
+_rows_and_columns(t::StanType) = (s = stan_size(t); length(s) == 1 ? (only(s), only(s)) : (s[1], s[2]))
+# Whether a matrix has the shape that its type says. `c ? M : N` and what one's own function
+# returns have the type of one side or one `return`, and another shape where the other one counts.
+_has_sure_shape(x) = true
+_has_sure_shape(x::StanExpr) = _has_sure_shape(expr(x))
+_has_sure_shape(x::CanonicalExpr) = !(x isa TernaryExpr) && _is_library_call(x) && all(_has_sure_shape, x.args)
+# Whether the method is StanBlocks' own. One's own can also belong to a function of Julia, as `Base.getindex`.
+_is_library_call(x) = Base.moduleroot(which(tracetype_by_head, Tuple{typeof(head(x)),typeof(x)}).module) === Base.moduleroot(@__MODULE__)
 # Stan requires a user-defined function whose name ends `_lpdf`/`_lpmf` (and the
 # `_lupdf`/`_lupmf`/`_lcdf`/`_lccdf`/`_cdf`/`_ccdf` siblings) to return `real` —
 # but the `jbroadcasted` loop over such an `f` would return a `vector`, which
