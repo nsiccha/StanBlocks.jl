@@ -29,8 +29,8 @@ module types
     # so `bool[n]` behaves like `int[n]` under EVERY dispatch (arithmetic, `sum`,
     # comparison tracetypes) — the ONLY specialisation is `getindex`, where a
     # `bool[n]` index means boolean-MASK selection (lowered to `v[findall(mask)]`)
-    # rather than integer indexing. Produced by element-wise comparison broadcasts
-    # (`cmt .== 1`). Renders as `int` (see `_stan_type_name` below).
+    # rather than integer indexing. Both Boolean data vectors and element-wise
+    # comparisons (`cmt .== 1`) produce masks. Renders as `int` (see `_stan_type_name` below).
     abstract type bool <: int end
     abstract type func{T} <: anything end
     # Anonymous lambdas (`(x) -> body`) flow through tracing as values of

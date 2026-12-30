@@ -4099,8 +4099,8 @@ end
     end
 end
 
-# `v[mask]` with `mask :: bool[n]` (an element-wise comparison result such as
-# `cmt .== 1`) is BOOLEAN-MASK selection, which Stan has no syntax for. Lower it
+# `v[mask]` with `mask :: bool[n]` (data or a comparison such as `cmt .== 1`)
+# is BOOLEAN-MASK selection, which Stan has no syntax for. Lower it
 # to ordinary integer indexing over the true-positions — `v[findall(mask)]` —
 # intercepting before the generic `int[n]` getindex tracetype (a `bool[n]` would
 # otherwise be read as an integer index list). To keep it zero-RUNTIME-cost we
@@ -4124,9 +4124,13 @@ end
 expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2,<:StanExpr2{<:types.bool}}}; info) =
     _getindex_bool_mask(x; info)
 _getindex_bool_mask(x::CanonicalExpr; info) = begin
-    stan_ndim(type(x.args[2])) >= 1 || return fold_shape_query(_trace_stan_expr(x, info))
-    idx_val = forward!(CanonicalExpr(Base.findall, x.args[2]); info)
-    forward!(CanonicalExpr(getindex, x.args[1], _hoist_index(idx_val, :boolmask_idx_; info)); info)
+    value, mask = x.args
+    stan_ndim(type(mask)) >= 1 || return fold_shape_query(_trace_stan_expr(x, info))
+    # Check the whole mask, including trailing false entries, on every binding.
+    # The outer size counts groups for ragged values and stays data even when
+    # the indexed vector depends on a parameter.
+    idx_val = forward!(CanonicalExpr(Base.findall, mask, _broadcast_count(value)); info)
+    forward!(CanonicalExpr(getindex, value, _hoist_index(idx_val, :boolmask_idx_; info)); info)
 end
 # Bind an index computation to a fresh `<stem><id>` in its own statement, so a
 # data-derived one lands in `transformed data` (computed once) and every use reads
@@ -5199,6 +5203,11 @@ end
             end
         end
         rv
+    end
+    "Check that the mask covers the indexed axis and return its true positions."
+    Base.findall(m::int[n], extent::int)::int[sum(m)] = begin
+        @stan_assert n == extent "Boolean indexing requires one mask entry per indexed element or group."
+        findall(m)
     end
 end
 

@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.168
+
+- **Recheck fits that used a Boolean data vector as an index in `@slic`.**
+  With an all-true mask, `x[mask]` silently repeated the first entry. A
+  false entry could cause an index-zero error. Boolean data vectors now
+  select the true positions, just like `x[mask .== 1]`. A mask needs one
+  entry per element or ragged group, even after rebinding. Integer indices
+  still select positions and Boolean values still act as 0 and 1 in arithmetic.
+
 ## v0.2.167
 
 - **A vector bound that repeats a family's support now works like a
