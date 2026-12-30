@@ -60,3 +60,62 @@ using TestItemRunner
         @test parent(StanBlocks.prepare_for_stan(matrix)) === matrix
     end
 end
+
+@testitem "slic: a Boolean data vector selects true positions on every binding" tags=[:slic, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    # All true used to read the first entry repeatedly, just like idx below.
+    x = [2.0, -0.5, 1.25]
+    keep = [true, true, true]
+    idx = [1, 1, 1]
+    m = @slic begin
+        b ~ std_normal()
+        u = b * x
+        y ~ normal(b * x[keep], 1.0)
+        z ~ normal(u[keep], 1.0)
+        w ~ normal(b * keep, 1.0)
+        v ~ normal(b * x[idx], 1.0)
+    end
+    w, v = [0.2, 0.4, -0.3], [0.1, -0.1, 0.3]
+    base = stan_model(m(; x, keep, idx, y=w, z=v, w, v))
+    code = stan_code(base)
+    @test occursin("array[keep_n] int keep;", code)
+    @test occursin("x[idx]", code)
+    @test !occursin("findall(", split(code, "model {")[2])
+    b = 0.6
+    for mask in (keep, BitVector([true, false, true]), falses(3), view(keep, :))
+        y, z = w[mask], v[mask]
+        bound = base(; keep=mask, y, z)
+        @test stan_code(bound) == code
+        p = stan_instantiate(bound)
+        lp, grad = BridgeStan.log_density_gradient(p.model, [b]; propto=false)
+        design = [x[mask]; x[mask]; mask; x[idx]]
+        residual = [y; z; w; v] - b * design
+        @test lp ≈ -0.5 * (b^2 + sum(abs2, residual) + (1 + length(design)) * log(2pi))
+        @test only(grad) ≈ sum(residual .* design) - b
+    end
+    # Julia rejects both, even when every true position is in bounds.
+    for mask in ([true, false], [true, false, true, false])
+        @test_throws BoundsError x[mask]
+        @test_throws "one mask entry" stan_instantiate(base(; keep=mask))
+    end
+
+    groups = [[1.0], [3.0, -2.0], [0.25, 1.5]]
+    obs = [0.8, -0.4]
+    grouped = @slic begin
+        b ~ std_normal()
+        selected = groups[keep]
+        @plate for i in 1:2
+            mu[i] = b * (sum(x[keep]) + sum(selected[i]))
+        end
+        obs ~ normal(mu, 1.0)
+    end
+    bits = BitVector([false, true, true])
+    traced = stan_model(grouped(; x, keep=bits, groups, obs))
+    p = stan_instantiate(traced)
+    expected = b .* (sum(x[bits]) .+ sum.(groups[bits]))
+    @test BridgeStan.log_density(p.model, [b]; propto=false) ≈
+        -0.5 * (b^2 + sum(abs2, obs - expected) + 3log(2pi))
+    @test_throws "one mask entry" stan_instantiate(traced(; groups=[groups; [[0.0]]]))
+end

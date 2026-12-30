@@ -1009,11 +1009,12 @@ stan_type(expr, value::AbstractMatrix{<:Real}; kwargs...) = StanType(
     stan_expr.((Symbol(expr, "_m"), Symbol(expr, "_n"), ), size(value));
     value, kwargs...
 )
-_integer_vector_stan_type(expr, value; kwargs...) = StanType(
-    types.int, 
-    stan_expr.((Symbol(expr, "_n"), ), size(value)); 
+_integer_vector_stan_type(expr, value, element=types.int; kwargs...) = StanType(
+    element,
+    stan_expr.((Symbol(expr, "_n"), ), size(value));
     value, kwargs..., qual=:data
 )
+stan_type(expr, value::AbstractVector{Bool}; kwargs...) = _integer_vector_stan_type(expr, value, types.bool; kwargs...)
 stan_type(expr, value::AbstractVector{<:Integer}; kwargs...) = _integer_vector_stan_type(expr, value; kwargs...)
 stan_type(expr, value::AbstractMatrix{<:Integer}; kwargs...) = StanType(
     types.int,

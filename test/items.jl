@@ -10377,7 +10377,7 @@ end
         @test !occursin("boolmask_idx", stan_block(stan_code(m), "transformed data"))
     end
     # The sugar's findall is recomputed INLINE in the model block.
-    @test occursin("findall(jbroadcasted_eq(cs.1[", stan_block(stan_code(sugar), "model"))
+    @test occursin(r"findall\(\s*jbroadcasted_eq\(cs\.1\[", stan_block(stan_code(sugar), "model"))
     # The explicit index arrays are filled once in transformed data and read per cell.
     let code = stan_code(explicit), td = stan_block(code, "transformed data")
         @test occursin("array[sum(mu_ipk__pl_len)] int mu_ipk;", td)
