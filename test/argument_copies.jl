@@ -88,9 +88,19 @@ too (todo 1n39cpj).
         @inline ac_local_called(v) = begin u = v; ac_plain_local(u) end
         @inline ac_local_nested(v) = begin u = v; g = z -> begin u end; y -> begin g(y) end end
         @inline ac_local_beside(v) = begin u = v; (z -> begin u end, 1.0) end
-        # These read or write a copy, as `u` or `v` is written into.
+        # Julia copies at `u = v` here, as one of the two is written into.
         @inline ac_local_state(v) = begin u = v; z -> begin u[1] = z; sum(u) end end
         @inline ac_local_before(v, z) = begin u = v; v[1] = z; u end
+        # Here `b` or `a` is written into, which can be the array of `v` under another name.
+        @inline ac_local_two(v, b) = begin u = v; b[1] = 0.0; u end
+        @inline ac_local_picked(v, a) = begin u = v; a[2] = 2.0 * v; u end
+        ac_plain_through(v::vector[n])::vector[n] = begin ac_plain_apply(z -> begin v end, 1.0) end
+        @inline ac_local_through(v) = begin u = v; ac_plain_apply(z -> begin u end, v) end
+        ac_plain_repeated(v::vector[n]) = begin rep_array(v, 2) end
+        # Can give back `y0`, but never `p`.
+        ac_plain_steps(y0::vector[n], p::vector[m], steps::int)::vector[n] = begin y = y0; for i in 1:steps; y = y + 0.1 * p[1] * y; end; y end
+        ac_plain_last(a, b, c) = begin y = c; if y[1] > 9.0; y = 2.0 * y; end; y end
+        ac_plain_third(args...) = begin ac_plain_last(args...) end
         @inline ac_local_then_first(a) = begin u = a; u[1] end
         @inline ac_local_first_keeper(a) = begin u = a; z -> begin u[1] end end
         @inline ac_curried(a) = begin d -> begin v -> begin v[1] = a * d; a end end end
@@ -389,7 +399,6 @@ too (todo 1n39cpj).
         shared_function_apply = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(v -> begin v end, w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_function_named = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(ac_plain, w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_function_all = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_all(w, x)); w[1] = 7.0; h(1.0)[1] end)),
-        shared_function_captured = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(u -> begin w end, x)); w[1] = 7.0; h(1.0)[1] end)),
         shared_function_rounds = (15.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain(w)); e = 0.0; for i in 1:2; w[1] = 5.0 * i; e = e + h(1.0)[1]; end; e end)),
         shared_function_then_new = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain(w)); w[1] = 7.0; w = 3.0 * x; h(1.0)[1] end)),
         shared_function_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain(w)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
@@ -398,9 +407,21 @@ too (todo 1n39cpj).
         own_function_apply = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(v -> begin 2.0 * v end, w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_named = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(ac_plain_new, w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_captured = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(u -> begin 2.0 * w end, x)); w[1] = 7.0; h(1.0)[1] end)),
+        own_captured_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(u -> begin w end, x)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_function_typed_written = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_typed_written(w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_filled = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_filled(w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_slice = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_local(w)[1:2]); w[1] = 7.0; h(1.0)[1] end)),
+        # Only an argument that the function can give back matters.
+        own_steps_other = (1.0 * 1.2^3, :(begin w = 1.0 * x; p = 2.0 * x; h = ac_keeper(ac_plain_steps(w, p, 3)); p[1] = 7.0; h(1.0)[1] end)),
+        own_third_other = (3.0, :(begin w = 1.0 * x; b = 2.0 * x; c = 3.0 * x; h = ac_keeper(ac_plain_third(w, b, c)); w[1] = 7.0; h(1.0)[1] end)),
+        own_entries_new = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper([1.0 * a[i] for i in 1:2]); a[1][1] = 7.0; h(1.0)[1][1] end)),
+        own_repeated_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(rep_array(w, 2)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1][1] end)),
+        own_repeated_new = (2.0, :(begin w = 1.0 * x; h = ac_keeper(rep_array(2.0 * w, 2)); w[1] = 7.0; h(1.0)[1][1] end)),
+        # A slice of an array of vectors has the same vectors, but not a new one in the place of an old one.
+        own_slice_not_new = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper(a[1:2]); a[1] = 3.0 * x; h(1.0)[1][1] end)),
+        own_slice_other = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper(a[1:1]); a[2][1] = 7.0; h(1.0)[1][1] end)),
+        own_slice_before = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = 0.0; for i in 2:2; h = ac_keeper(a[1:i-1]); a[i] = 2.0 * x; e = e + h(1.0)[1][1]; end; e end)),
+        own_chosen_not_new_side = (1.0, :(begin w = 1.0 * x; h = ac_keeper(x[1] > 0.0 ? ac_plain_local(w) : 2.0 * x); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_field_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_pair(w)[1]); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_function_written = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_written(w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_rebound = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_rebound(w)); w[1] = 7.0; h(1.0)[1] end)),
@@ -415,7 +436,6 @@ too (todo 1n39cpj).
         own_local_other = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper(ac_local_first(a)); a[2][1] = 7.0; h(1.0)[1] end)),
         own_local_then_other = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper(ac_local_then_first(a)); a[2][1] = 7.0; h(1.0)[1] end)),
         own_local_state = (7.0, :(begin w = 1.0 * x; h = ac_local_state(w); h(5.0) end)),
-        own_local_before = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_local_before(w, 5.0)); w[2] = 7.0; h(1.0)[2] end)),
         own_local_called_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_local_called(w)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_local_assigned = (1.0, :(begin w = 1.0 * x; b = ac_local(w); w[1] = 7.0; b[1] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
@@ -611,6 +631,10 @@ end
         :(begin w = 1.0 * x; h = ac_sum_times(w); p = z -> begin w[1] = z; w = 2.0 * x; z end; h(p(5.0)) + w[1] end))
     @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_sides,
         :(begin w = 1.0 * x; h = ac_sum_times(x[1] > 0.0 ? w : w); p = z -> begin w[1] = z; w = 2.0 * x; z end; h(p(5.0)) + w[1] end))
+    # An ODE solver gives new vectors, and `ode_rk45` has no Julia method to compare with.
+    Core.eval(A, :(@deffun ac_plain_decay(t::real, y::vector[n], k::real)::vector[n] = begin -k * y end))
+    @test copies(:ac_copy_solution, :(begin w = 1.0 * x; ts = rep_array(1.0, 1)
+        h = ac_keeper(ode_rk45(ac_plain_decay, w, 0.0, ts, 0.5)[1]); w[1] = 7.0; h(1.0)[1] end))
     @test !copies(:ac_copy_other, :(begin w = 1.0 * x; h = ac_times(w[1]); w[2] = 9.0; h(1.0) + w[2] end))
     # The same, but nothing calls the closure.
     @test !copies(:ac_copy_neither, :(begin w = 1.0 * x; h = ac_keeper(w); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; w[2] end))
@@ -623,7 +647,8 @@ end
     for (i, call) in enumerate((:(ac_plain_chosen(w, 1.0)), :(ac_plain_branch(w, 1.0)), :(ac_plain_local(w)), :(ac_plain_rounds(w, 2)),
             :(ac_plain_first((w, 1.0))),
             :(ac_plain_pair(w)[1]), :(ac_plain_field(w)), :(ac_plain_typed(w)), :(ac_plain_passed(w, 3)), :(x[1] > 0.0 ? ac_plain_local(w) : 2.0 * x),
-            :(ac_local_pair(w)), :(ac_local_called(w)),
+            :(ac_local_pair(w)), :(ac_local_called(w)), :(ac_plain_apply(u -> begin w end, x)), :(ac_plain_through(w)), :(ac_local_through(w)),
+            :(rep_array(w, 2)[1]), :(ac_plain_repeated(w)[1]), :(ac_plain_steps(w, x, 0)), :(ac_plain_third(x, x, w)),
             :(ac_local(w)), :(ac_same(ac_local(w))), :(ac_local_maybe(w, 1.0)), :((ac_local(w), 1.0)[1])))
         given = :(begin w = 1.0 * x; h = ac_keeper($call); w[1] = 7.0; h(1.0)[1] end)
         @test_throws "The function can give back `w` itself" code(Symbol(:ac_copy_unsure_, i), given)
@@ -637,7 +662,16 @@ end
     # What is held because `u` changes can still be `w`.
     @test_throws "The function can give back `w` itself" code(:ac_copy_unsure_beside,
         :(begin w = 1.0 * x; u = 1.0 * x; h = ac_keeper(ac_plain_chosen(w, u[1])); u[1] = 3.0; w[1] = 7.0; h(1.0)[1] end))
-    for (i, made) in enumerate((:(ac_keeper(ac_plain_first(a))), :(ac_keeper(ac_local_first(a))), :(ac_keeper(ac_local_then_first(a))), :(ac_local_first_keeper(a))))
+    # What was held because `w` may get a new array can still be the old one.
+    @test_throws "The function can give back `w` itself" code(:ac_copy_unsure_side, :(begin w = 1.0 * x
+        h = ac_keeper(x[1] > 0.0 ? ac_plain_local(w) : 2.0 * x); if x[1] > 5.0; w = 3.0 * x; end; w[1] = 7.0; h(1.0)[1] end))
+    @test_throws "The function can give back `v` itself" code(:ac_copy_unsure_name,
+        :(begin v = 1.0 * x; h = ac_keeper(ac_plain_apply(u -> begin v end, x)); v[1] = 7.0; h(1.0)[1] end))
+    @test_throws "The function can give back `w` itself" code(:ac_copy_unsure_inside,
+        :(begin w = 1.0 * x; g = y -> begin w end; h = ac_keeper(ac_plain_apply(z -> begin g(z) end, x)); w[1] = 7.0; h(1.0)[1] end))
+    @test_throws "The function can give back `w` itself" code(:ac_copy_unsure_two,
+        :(begin w = 1.0 * x; h = ac_keeper(ac_local_two(w, w)); w[2] = 7.0; h(1.0)[2] end))
+    for (i, made) in enumerate((:(ac_keeper(ac_local_picked(a[1], a))), :(ac_keeper(a[1:2][1])), :(ac_keeper(ac_plain_first(a))), :(ac_keeper(ac_local_first(a))), :(ac_keeper(ac_local_then_first(a))), :(ac_local_first_keeper(a))))
         @test_throws "The function can give back `a` itself" code(Symbol(:ac_copy_unsure_entry_, i),
             :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = $made; a[1][1] = 7.0; h(1.0)[1] end))
     end

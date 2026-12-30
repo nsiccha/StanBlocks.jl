@@ -18,7 +18,8 @@ breaking digit).
   now see the write. Where a function gives its argument back only in some cases,
   through a local variable or inside a tuple or array, StanBlocks stops and asks
   for `1.0 * f(w)`, the value from before the write, or `w` itself. The same
-  applies to submodel inputs and to a helper that writes into such a result.
+  applies to `rep_array(w, 2)` and to a slice `a[1:2]` of an array of vectors, to
+  submodel inputs, and to a helper that writes into such a result.
 - **Recheck calls that get a closure if a variable which the closure reads changes
   before the result is used.** With `apply(f, v) = f(v)`,
   `h = mk(apply(u -> 2.0 * w, x)); w[1] = 7.0; h(1.0)` used the new `w` in Stan

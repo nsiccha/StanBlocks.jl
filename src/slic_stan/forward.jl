@@ -275,8 +275,7 @@ _reads_value(x::CanonicalExpr, c::_Change, changes) = !_is_size_call(x) &&
     (_reads_value(x.args, c, changes) || _reads_value(Tuple(values(x.kwargs)), c, changes) || head(x) isa Function && _reads_captured(x.args, c, changes))
 # A call can read what a closure captured that it was given.
 _reads_captured(args, c, changes) = any(args) do f
-    f isa StanExpr2{<:types.closure} && any(v -> v isa StanExpr2{<:types.closure} ? _reads_captured((v,), c, changes) : _reads_value(v, c, changes),
-        values(type(f).info.value.captures))
+    any(g -> any(v -> _reads_value(v, c, changes), values(_captures(g))), _closures_in(f))
 end
 _reads_value(x::CanonicalExpr{typeof(getindex)}, c::_Change, changes) = begin
     base, index, all_indices = x, (), ()
@@ -481,7 +480,7 @@ _keep_array(v, changes; info) = begin
     written = findfirst(((name, entry),) -> _writes_into(name, entry, _seen_changes(changes)), arrays)
     if written !== nothing
         name = first(arrays[written])
-        return _refused(v, _given_back_message("a function", name, "1.0 * …"))
+        return _refused(v, _given_back_message(v, "a function", name))
     end
     left = _not_replaced(arrays, changes)
     length(left) == length(arrays) && return v
