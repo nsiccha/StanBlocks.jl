@@ -4,6 +4,14 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.167
+
+- **A vector bound that repeats a family's support now works like a
+  scalar bound.** You can pass a Julia vector to `restricted` or write the
+  vector in the model. When the family arguments are data, a prior draw
+  uses the family's vector generator without adding a truncation. When
+  an argument is a parameter, `restricted` keeps the vector in the model.
+
 ## v0.2.166
 
 - **Recheck models in which a helper writes into a vector after a likelihood has
