@@ -429,3 +429,57 @@ bound) under the normal.
         end
     end
 end
+
+@testitem "slic: repeating vector support keeps the family's sized draw" tags=[:slic, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block
+
+    # Two beta draws on adjacent intervals. There is deliberately no scalar
+    # draw or CDF: neither is needed to draw from the family's own support.
+    lo, hi = [0.0, 1.0], [1.0, 2.0]
+    family = ValueFamily(:adjacent, :lpdf,
+        :(adjacent_lpdf(x::vector[n], a::real)::real = sum(adjacent_lpdfs(x, a))),
+        :(adjacent_lpdfs(x::vector[n], a::real)::vector[n] =
+            [beta_lpdf(x[1], a, 1.0), beta_lpdf(x[2] - 1.0, a, 1.0)]),
+        :(adjacent_rng(vector[n], a::real)::vector[n] =
+            [beta_rng(a, 1.0), 1.0 + beta_rng(a, 1.0)]),
+        @__MODULE__; support=(; lower=lo, upper=hi))
+    function program(rhs; fit=false)
+        data = Dict{Symbol,Any}(:a0 => 2.0)
+        fit && (data[:y] = 0.5)
+        model = StanBlocks.SlicModel(quote
+            a ~ exponential(1.0)
+            w ~ $rhs
+            y ~ normal(sum(w), 1.0)
+        end, data, @__MODULE__)
+        code = stan_code(model)
+        @test stanc_check(code; warn_pedantic=false).ok
+        code
+    end
+    for lower in (lo, :([0.0, 1.0]), :(to_vector([0.0, 1.0])))
+        for arg in (:a0, :a), fit in (true, false)
+            code = program(:(restricted($family, $arg; n=2, lower=$lower)); fit)
+            if fit || arg === :a
+                @test occursin("vector<lower=", stan_block(code, "parameters"))
+                @test occursin("w ~ adjacent($arg);", stan_block(code, "model"))
+            else
+                @test occursin("w = adjacent_vector_rng(2, a0);", stan_block(code, "generated quantities"))
+            end
+            @test !occursin("conditioning", code)
+        end
+    end
+
+    # The call form and an ordinary family call use the same comparison on
+    # both sides. A difference in just one coordinate is still a real cut.
+    plain = program(:($family(a0; n=2)))
+    @test program(:(restricted($family(a0); n=2, upper=$hi))) == plain
+    @test program(:($family(a0; n=2, lower=$lo, upper=[1.0, 2.0]))) == plain
+    tighter = [0.0, 1.25]
+    code = program(:(restricted($family, a; n=2, lower=$tighter)))
+    @test occursin("vector<lower=[0.0, 1.25]', upper=[1.0, 2.0]'>[2] w;", stan_block(code, "parameters"))
+
+    # A data input can change even when its current entries match the support.
+    for bound in (StanBlocks._constraint_value(tighter), StanBlocks.maybedata(:limits, lo))
+        rhs = StanBlocks.CanonicalExpr(family; lower=bound, upper=StanBlocks._constraint_value(hi))
+        @test StanBlocks._truncation_bounds(rhs) == (; lower=bound)
+    end
+end

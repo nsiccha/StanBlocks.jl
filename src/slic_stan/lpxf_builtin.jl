@@ -193,18 +193,22 @@ _forward_call_kwargs(
     resolved_head::StanExpr2{<:types.func},
     before=Any[];
     info,
-) = begin
-    _check_call_keywords(_family_function(resolved_head), x)
-    spec = _distribution_hof(_family_function(resolved_head))
+) = _forward_function_kwargs(x, _family_function(resolved_head), before; info)
+_forward_function_kwargs(x, f, before; info) = begin
+    _check_call_keywords(f, x)
+    spec = _distribution_hof(f)
     optional = isnothing(spec) ? () :
         (get(spec, :optional_kwargs, ())..., get(spec, :forwarded_kwargs, ())...)
-    isempty(optional) && return _forward_keywords(x.kwargs, before; info)
+    isempty(optional) && (isempty(x.kwargs) || !_sampling_family(f)) &&
+        return _forward_keywords(x.kwargs, before; info)
     # A distribution HOF owns these kwargs at trace time. Explicit `nothing`
     # is equivalent to omission and must disappear before generic symbol/type
     # resolution; present bounds remain on the canonical call so `autotype`
     # can also use them as parameter constraints.
+    # A Julia vector spliced into a bound is one Stan literal. Generic
+    # forwarding would turn it into a Julia vector of separate StanExprs.
     kept = (;[
-        key => value
+        key => (key in BOUND_KEYS ? _constraint_value(value) : value)
         for (key, value) in pairs(x.kwargs)
         if !(key in optional && _is_compile_time_nothing(value))
     ]...)
@@ -1130,8 +1134,25 @@ end
 # reparameterisations, never truncations.
 _bound_value(x::StanExpr) = _bound_value(expr(x))
 _bound_value(x) = x
-_restates_implied_bound(user, implied) =
-    implied !== nothing && isequal(_bound_value(user), _bound_value(implied))
+# A traced vector literal wraps each entry in a StanExpr. A family's
+# `autokwargs` can supply the same entries as plain numbers. Compare only
+# literals, never the current values of data that can be rebound.
+_bound_vector_entries(x) = nothing
+_bound_vector_entries(x::VectExpr) = x.args
+_bound_vector_entries(x::CanonicalExpr{typeof(builtin.to_vector)}) =
+    length(x.args) == 1 ? _bound_vector_entries(_bound_value(only(x.args))) : nothing
+_restates_implied_bound(user, implied) = begin
+    implied === nothing && return false
+    a = _bound_value(_constraint_value(user))
+    b = _bound_value(_constraint_value(implied))
+    isequal(a, b) && return true
+    xs, ys = _bound_vector_entries(a), _bound_vector_entries(b)
+    (xs === nothing || ys === nothing || length(xs) != length(ys)) && return false
+    all(eachindex(xs)) do i
+        x = _bound_number(xs[i])
+        x !== nothing && isequal(x, _bound_number(ys[i]))
+    end
+end
 _truncation_bounds(rhs::CanonicalExpr) = begin
     isnothing(_distribution_hof(head(rhs))) || return (;)   # a HOF owns its own bounds
     # `flat(; lower=a)` declares the support of an improper uniform: it has no
