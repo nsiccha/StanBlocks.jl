@@ -194,14 +194,15 @@ _reads_changed(f::StanExpr2{<:types.closure}, changes) = _given_changed(f, chang
 # closure that was given one of them sees what is written into `w` afterwards, and `(w, 1.0)` holds
 # `w`, as `RaggedVector(w, ends)`, `reshape(w, 1, 2)` and a user's type do. Each such part counts for
 # itself, and anything else is a value (`_is_whole`).
-_given_parts(v) = ()
-_given_parts(v::StanExpr) = _given_parts(v, expr(v))
-_given_parts(v, x) = v isa StanExpr2{<:types.closure} ? map(last, _given_captures(v)) : ()
-_given_parts(v, x::CanonicalExpr) = _is_whole(v) ? () : x isa KwExpr ? x.args[2:2] : x.args
-_is_whole(v) = true
-_is_whole(v::StanExpr) = _is_whole(v, expr(v))
-_is_whole(v, x) = !(v isa StanExpr2{<:types.closure})
-_is_whole(v, x::Union{TupleExpr,NamedTupleExpr,KwExpr}) = false
+# `asked`: the methods whose results are being looked at (`_call_result`).
+_given_parts(v; asked=()) = ()
+_given_parts(v::StanExpr; asked=()) = _given_parts(v, expr(v); asked)
+_given_parts(v, x; asked=()) = v isa StanExpr2{<:types.closure} ? map(last, _given_captures(v)) : ()
+_given_parts(v, x::CanonicalExpr; asked=()) = _is_whole(v; asked) ? () : x isa KwExpr ? x.args[2:2] : x.args
+_is_whole(v; asked=()) = true
+_is_whole(v::StanExpr; asked=()) = _is_whole(v, expr(v); asked)
+_is_whole(v, x; asked=()) = !(v isa StanExpr2{<:types.closure})
+_is_whole(v, x::Union{TupleExpr,NamedTupleExpr,KwExpr}; asked=()) = false
 # A field of a construction passes only the selected part. Even in `c ? (w, w[1])[1] : w`,
 # the read of the second field must not turn the first one into a copy of the array.
 const _FieldRead = CanonicalExpr{<:Union{typeof(getfield),typeof(getindex)}}
@@ -213,16 +214,135 @@ _selected_part(v::StanExpr{<:_FieldRead}) = begin
     expr(source) isa Union{TupleExpr,NamedTupleExpr} || _is_construction(source, types.usertype) || return v
     _selected_part(_part(expr(source).args[expr(x.args[2])]))
 end
-_is_whole(v, x::_FieldRead) = _selected_part(v) === v
-_given_parts(v, x::_FieldRead) = _is_whole(v, x) ? () : (_selected_part(v),)
+_is_whole(v, x::_FieldRead; asked=()) = _selected_part(v) === v
+_given_parts(v, x::_FieldRead; asked=()) = _is_whole(v, x) ? () : (_selected_part(v),)
 _map_parts(g, v, x::_FieldRead; info) = g(_selected_part(v))
-_is_whole(v, x::TernaryExpr) = _is_number(v) || all(_is_value, x.args[2:3]) && _same_sizes(map(type, x.args[2:3])...)
+_is_whole(v, x::TernaryExpr; asked=()) = _is_number(v) || all(a -> _is_value(a; asked), x.args[2:3]) && _same_sizes(map(type, x.args[2:3])...)
 _same_sizes(a, b) = map(_template_key, stan_size(a)) == map(_template_key, stan_size(b))
-_is_whole(v, x::CanonicalExpr) = !(head(x) in (adjoint, transpose, builtin.reshape)) && !(head(x) isa StanExpr2{<:types.tokenof}) &&
-    !(head(x) in (builtin.to_vector, builtin.to_row_vector) && !_is_scalar_array(type(x.args[1])))
-_is_value(v) = _is_whole(v) && _array_entry(v) === nothing && !_is_refused(v)
+_is_whole(v, x::CanonicalExpr; asked=()) = !(head(x) in (adjoint, transpose, builtin.reshape)) && !(head(x) isa StanExpr2{<:types.tokenof}) &&
+    !(head(x) in (builtin.to_vector, builtin.to_row_vector) && !_is_scalar_array(type(x.args[1]))) && _call_result(v, x; asked) !== :itself
+# What a call of a function that Stan code has as a function gives. `nid(v) = v` gives back the array
+# that it was given, so the call stands for it (`:itself`). A function that does so in one case only,
+# or after other statements, may have (`:either`), and anything else is a new value (`:value`).
+_call_result(v, x; asked=()) = :value
+_call_result(v, x::CanonicalExpr; asked=()) = begin
+    head(x) isa Function && !_is_number(v) || return :value
+    # The types pick the method. What a call gives that gets a function depends on that one as well.
+    plain = all(_is_plain_argument, x.args)
+    method = (head(x), map(a -> _is_plain_argument(a) ? typeof(type(a)) : _template_key(a), x.args))
+    # A function that calls itself asks for the same method again. Its other returns decide then.
+    method in asked && return :value
+    length(asked) < 32 || return :either
+    known = _CALL_RESULTS
+    # What is found while another method is looked at can have left that one out.
+    keep = isempty(asked) && plain && ccall(:jl_generating_output, Cint, ()) == 0
+    world = Base.get_world_counter()
+    result = keep ? lock(() -> known.world == world ? get(known.results, method, nothing) : nothing, known.lock) : nothing
+    result === nothing || return result
+    result = _definition_result(_fundef(x, nothing), (asked..., method))
+    keep && lock(known.lock) do
+        known.world == world || (empty!(known.results); known.world = world)
+        known.results[method] = result
+    end
+    result
+end
+_is_plain_argument(a) = a isa StanExpr && center_type(type(a)) <: Union{types.complex,types.any_vector,types.matrix}
+# These results by method, until a definition changes.
+mutable struct _CallResults
+    lock::ReentrantLock
+    world::UInt
+    results::Dict{Any,Symbol}
+end
+const _CALL_RESULTS = _CallResults(ReentrantLock(), 0, Dict{Any,Symbol}())
+_definition_result(::Nothing, asked) = :value
+_definition_result(def, asked) = begin
+    given = Set{Symbol}(expr(a) for a in def.args if a isa StanExpr && expr(a) isa Symbol && !_is_number(a))
+    returned = _follow(def.body; asked).returned
+    any(((_, arrays),) -> any(a -> first(a) in given, arrays), returned) || return :value
+    _only_returns(def.body) && _stands_only(first(only(returned)), given; asked) ? :itself : :either
+end
+_only_returns(s) = s isa Union{Nothing,LineNumberNode,AbstractString,CanonicalExpr{Val{:return}}}
+_only_returns(s::Union{AbstractVector,CanonicalExpr{Val{:block}}}) = all(_only_returns, s isa AbstractVector ? s : s.args)
+# Whether nothing in it but the arrays themselves depends on what a write changes.
+_stands_only(v, given; asked) = !(v isa StanExpr{<:TernaryExpr}) && (_is_whole(v; asked) ?
+    v isa StanExpr && expr(v) isa Symbol || isdisjoint(_read_names(v), given) : all(a -> _stands_only(a, given; asked), _given_parts(v; asked)))
+# The arrays that a value can stand for, each as the variable and the index of the entry. `now` has
+# them for the variables that a body has bound so far.
+_arrays_behind(v, now; asked=()) = begin
+    arrays = Tuple{Symbol,Tuple}[]
+    _any_given(v; asked) do p
+        entry = p isa StanExpr && !_is_number(p) ? _array_entry(p) : return false
+        if entry === nothing
+            _call_result(p, expr(p); asked) === :either && foreach(a -> append!(arrays, _arrays_behind(a, now; asked)), expr(p).args)
+        else
+            name = _written_variable(p)
+            append!(arrays, haskey(now, name) ? [(origin, (around..., entry...)) for (origin, around) in now[name]] : [(name, entry)])
+        end
+        false
+    end
+    unique!(arrays)
+end
+# Follows the statements of a body: what each variable can stand for after them (`now`), and what
+# each `return` gives, with the arrays behind it.
+_follow(x; now=Dict{Symbol,Vector{Tuple{Symbol,Tuple}}}(), asked=()) = begin
+    to = (; returned=Tuple{Any,Vector{Tuple{Symbol,Tuple}}}[], asked,
+        # A variable that is written into is a copy, as in `u = v; u[1] = 0.0`.
+        written=Set{Symbol}(w.name for w in _written_entries(x) if w.index !== nothing))
+    _follow!(now, x, to)
+    (; to.returned, now)
+end
+_follow!(now, x, to) = now
+_follow!(now, x::StanExpr, to) = _follow!(now, expr(x), to)
+_follow!(now, x::Union{Tuple,AbstractVector}, to) = (foreach(s -> _follow!(now, s, to), x); now)
+_follow!(now, x::CanonicalExpr, to) = _follow!(now, x.args, to)
+_follow!(now, x::CanonicalExpr{Val{:return}}, to) = (push!(to.returned, (only(x.args), _arrays_behind(only(x.args), now; to.asked))); now)
+_follow!(now, x::AssignmentExpr, to) = begin
+    name = _assigned_variable(x)
+    name === nothing || (now[name] = name in to.written ? Tuple{Symbol,Tuple}[] : _arrays_behind(x.args[2], now; to.asked))
+    now
+end
+# In an inlined body, a new value for a variable is an update (`.=`). `u += v` gives a value.
+_follow!(now, x::UpdatingExpr, to) = begin
+    name = expr(x.args[1]) isa Symbol ? expr(x.args[1]) : nothing
+    name === nothing || (now[name] = head(x) === Symbol(".=") && !(name in to.written) ? _arrays_behind(x.args[2], now; to.asked) : Tuple{Symbol,Tuple}[])
+    now
+end
+# After a branch or a loop, a variable can also be what it was before.
+_follow!(now, x::Union{IfExpr,ElseIfExpr}, to) = begin
+    before = length(x.args) == 2 ? Any[now] : Any[]
+    ends = Any[before; Any[_follow!(copy(now), branch, to) for branch in x.args[2:end]]]
+    _join_ends!(now, ends)
+end
+_follow!(now, x::Union{ForExpr,WhileExpr}, to) = begin
+    round = _follow!(copy(now), x.args[2], to)
+    _join_ends!(now, Any[now, round, _follow!(copy(round), x.args[2], to)])
+end
+_join_ends!(now, ends) = begin
+    joined = mergewith((a, b) -> union(a, b), ends...)
+    merge!(now, joined)
+end
+_either_error(value, changes) = begin
+    value isa StanExpr && _call_result(value, expr(value)) === :either || return nothing
+    arrays = _arrays_behind(value, Dict{Symbol,Vector{Tuple{Symbol,Tuple}}}())
+    i = findfirst(((name, entry),) -> _writes_into(name, entry, _seen_changes(changes)), arrays)
+    i === nothing ? nothing : _given_back_message(string("`", short_expr(expr(value)), "`"), first(arrays[i]), string("1.0 * ", nameof(head(expr(value))), "(…)"))
+end
+# What is held of such a call can still be the array, if that has not got a new one (`_note_given_back`).
+_note_held_call(value, held, changes; info) = begin
+    value isa StanExpr && expr(held) isa Symbol && _call_result(value, expr(value)) === :either || return held
+    given_back = _trace_field(info, :given_back)
+    arrays = _not_replaced(_arrays_behind(value, given_back), changes)
+    isempty(arrays) || (given_back[expr(held)] = arrays)
+    held
+end
+_not_replaced(arrays, changes) = filter(((name, entry),) -> !_replaces(name, entry, filter(c -> c.certain, changes)), arrays)
+_given_back_message(call, name, own) = string(
+    "A closure or submodel was given the result of ", call, ", and `", name, "` is written into before it reads that. ",
+    "The function can give back `", name, "` itself, which Julia would then read with the write, or a value of its own. ",
+    "Stan code can't tell which. Give it `", own, "` for the value from before the write, or `", name, "` itself.")
+_is_value(v; asked=()) = _is_whole(v; asked) && _array_entry(v) === nothing && !_is_refused(v)
 # Whether `test` holds for a part, and `v` with `g(part)` for each.
-_any_given(test, v) = _is_whole(v) ? test(v) : any(a -> _any_given(test, a), _given_parts(v))
+_any_given(test, v; asked=()) = _is_whole(v; asked) ? test(v) : any(a -> _any_given(test, a; asked), _given_parts(v; asked))
 _map_given(g, v; info) = _is_whole(v) ? g(v) : _map_parts(a -> _map_given(g, a; info), v; info)
 _map_parts(g, v; info) = _map_parts(g, v, expr(v); info)
 _map_parts(g, v, x::CanonicalExpr; info) =
@@ -247,7 +367,8 @@ _held_captures(v, changes, held; info, around=nothing, guard=identity, path="") 
     _is_whole(v) && return get!(held, string(expr(v) isa Symbol ? "" : path, _template_key(v))) do
         why = _one_array_error(v, changes)
         why === nothing || return _refused(v, why)
-        around === nothing || expr(v) isa Symbol ? _held_before(_with_declared_sizes(v; info), changes; info) : _held_place(v, changes; info, guard)
+        _note_held_call(v, around === nothing || expr(v) isa Symbol ? _held_before(_with_declared_sizes(v; info), changes; info) :
+            _held_place(v, changes; info, guard), changes; info)
     end
     v isa StanExpr{<:TernaryExpr} || return _map_parts(a -> _held_captures(a, changes, held; info, around, guard, path), v; info)
     x, whole = expr(v), something(around, v)

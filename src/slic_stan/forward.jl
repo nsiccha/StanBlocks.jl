@@ -173,7 +173,7 @@ _held_before(value::StanExpr, changes; info) = begin
 end
 _check_one_array(value, entry, changes) = (why = _one_array_error(value, entry, changes); why === nothing || error(why))
 _one_array_error(value, changes) = _one_array_error(value, _array_entry(value), changes)
-_one_array_error(value, ::Nothing, changes) = nothing
+_one_array_error(value, ::Nothing, changes) = _either_error(value, changes)
 _one_array_error(value, entry, changes) = _replaces(value, entry, changes) && _writes_into(value, entry, _seen_changes(changes)) ? string(
     "`", _written_variable(value), "` is read before a call or in a loop that can both write into the array and put a ",
     "new one in its place. Julia keeps the old array with what was written into it, and Stan has only one. ",
@@ -352,9 +352,13 @@ _note_statement!(x::CanonicalExpr; info) = begin
     noted, f = _trace_field(info, :changes), head(x)
     noted !== nothing && f isa Symbol && _udf_assign_head(f) && !isempty(x.args) || return
     acc = _changed_names!(_no_changes(), Expr(f, _statement_syntax(x.args[1]), nothing))
-    arrays = _trace_field(info, :held_arrays)
+    arrays, given_back = _trace_field(info, :held_arrays), _trace_field(info, :given_back)
     note(n, index, replaced) = begin
         name = _stan_name(n; info)
+        index === nothing || isempty(get(given_back, name, ())) || error(
+            "A function or closure writes into the result of a function, which can be `", first(first(given_back[name])), "` itself. ",
+            "Julia would change `", first(first(given_back[name])), "` too, and Stan code has a copy. Give it `1.0 * …` for a value of its own, or `",
+            first(first(given_back[name])), "` itself.")
         if haskey(arrays, name)
             origin, entry, gone = arrays[name]
             _check_held_array(origin, gone)
@@ -428,7 +432,7 @@ _given_now(info) = (closures = _given_closures(info); closures === nothing ? Pai
 _closures_changed(changes; info, count=nothing) = begin
     closures = isempty(changes) ? nothing : _given_closures(info)
     closures === nothing && return Symbol[]
-    arrays = _trace_field(info, :held_arrays)
+    arrays, given_back = _trace_field(info, :held_arrays), _trace_field(info, :given_back)
     names = closures.names
     filter(count === nothing ? names : view(names, 1:min(count, length(names)))) do n
         n in keys(info) || return false
@@ -436,9 +440,11 @@ _closures_changed(changes; info, count=nothing) = begin
         known = get(closures.reads, n, nothing)
         if known === nothing || known[1] !== value
             read = _names_in!(Set{Symbol}(), _held_parts(value))
-            known = closures.reads[n] = (value, union!(read, (arrays[r][1] for r in read if haskey(arrays, r) && !arrays[r][3])))
+            behind = Symbol[first(a) for r in read for a in get(given_back, r, ())]
+            known = closures.reads[n] = (value, union!(read, (arrays[r][1] for r in read if haskey(arrays, r) && !arrays[r][3]), behind))
         end
-        any(c -> c.name in known[2], changes) && (_given_changed(value, changes) || _any_given(v -> _maybe_written(v, changes; info), value))
+        any(c -> c.name in known[2], changes) && (_given_changed(value, changes) ||
+            _any_given(v -> _maybe_written(v, changes; info) || _array_changed(v, changes; info), value))
     end
 end
 # Whether the changes write into an array that `v` holds a copy of, because another one can have
@@ -446,6 +452,28 @@ end
 _maybe_written(v, changes; info) = begin
     origin, entry, gone = get(_trace_field(info, :held_arrays), _written_variable(v), (nothing, (), true))
     !gone && any(c -> c.name === origin && c.index !== nothing && !c.old && !_other_entry(entry, c.index, changes), changes)
+end
+# The arrays that `v` stands for, if it is a variable that holds the result of a function, or an
+# entry of one (`_note_given_back`), and whether the changes reach them.
+_shared_arrays(v; info) = begin
+    given_back = _trace_field(info, :given_back)
+    haskey(given_back, _written_variable(v)) && _array_entry(v) !== nothing ? _arrays_behind(v, given_back) : Tuple{Symbol,Tuple}[]
+end
+_array_changed(v, changes; info) = any(((name, entry),) -> _writes_into(name, entry, changes) || _replaces(name, entry, changes), _shared_arrays(v; info))
+# Stops where they write into it. Where it gets replaced for certain, `v` keeps the old one, which
+# nothing can change any more.
+_keep_array(v, changes; info) = begin
+    arrays = _shared_arrays(v; info)
+    written = findfirst(((name, entry),) -> _writes_into(name, entry, _seen_changes(changes)), arrays)
+    if written !== nothing
+        name = first(arrays[written])
+        return _refused(v, _given_back_message("a function", name, "1.0 * …"))
+    end
+    left = _not_replaced(arrays, changes)
+    length(left) == length(arrays) && return v
+    held = _hold_source(v; info)
+    isempty(left) || (_trace_field(info, :given_back)[expr(held)] = left)
+    held
 end
 # Holds what the changes reach, after the first `place` statements that wait to be written.
 _hold_closures!(changes; info, place=nothing, count=nothing) = begin
@@ -455,6 +483,7 @@ _hold_closures!(changes; info, place=nothing, count=nothing) = begin
     start, held, noted = length(pending), Dict{String,Any}(), _trace_field(info, :held_names)
     for n in names
         value = _map_given(info[n]; info) do v
+            _array_changed(v, changes; info) && return _keep_array(v, changes; info)
             _maybe_written(v, changes; info) || return v
             _refused(v, string("`", arrays[_written_variable(v)][1], "` can get a new array and is written into afterwards. A closure that was given ",
                 "the array sees that only if it is still the same one, and Stan can't tell. Give the new one another name."))
@@ -607,7 +636,7 @@ _undo_statement(info) = begin
     context, own = _trace_context(info), Symbol[]
     around = Dict{Symbol,Any}(n => info[n] for n in keys(info))
     undo! = _undo_trace(info, own)
-    kept = map(f -> copy(getfield(context, f)), (; reassigned=:reassigned, branch_locals=:branch_locals, held_arrays=:held_arrays))
+    kept = map(f -> copy(getfield(context, f)), (; reassigned=:reassigned, branch_locals=:branch_locals, held_arrays=:held_arrays, given_back=:given_back))
     function ()
         append!(own, (n for n in keys(info) if !haskey(around, n)))
         undo!()
@@ -663,7 +692,7 @@ _trace_unsplit(trace, own; info) = begin
     context, place, undo! = _trace_context(info), length(pending), _undo_trace(info, own)
     # The same names again, also for the variables of the bodies inlined in this one.
     counter = context.inline_counter
-    kept = map(f -> copy(getfield(context, f)), (; reassigned=:reassigned, branch_locals=:branch_locals, held_arrays=:held_arrays))
+    kept = map(f -> copy(getfield(context, f)), (; reassigned=:reassigned, branch_locals=:branch_locals, held_arrays=:held_arrays, given_back=:given_back))
     # A variable of the function around a closure is bound there, and gets its block there.
     around = Set{Symbol}(keys(info))
     held_out(x) = x isa StanExpr && cv(x)
@@ -1224,9 +1253,34 @@ expand_inline!(x::CanonicalExpr, meta; info) = begin
     rv = _with_inline_module(info, get(meta, :mod, nothing)) do scoped_info
         _expand_inline!(x, meta; info=scoped_info)
     end
-    pending === nothing || rewritten === nothing ||
-        union!(rewritten, (w.name for i in place+1:length(pending) for w in _written_entries(pending[i])))
-    rv
+    (pending === nothing || rewritten === nothing) && return rv
+    stmts = pending[place+1:end]
+    # The last statement of a body that gives back nothing is `rv` itself.
+    union!(rewritten, (w.name for s in Any[stmts; Any[rv]] for w in _written_entries(s)))
+    _note_given_back(rv, stmts; info)
+end
+# Notes which arrays a variable of an inlined body stands for that the body gives back, as `u` in
+# `f(v) = begin u = v; u end`. Stan has a copy there. In Julia it is the caller's array, so who was
+# given it sees what is written into that one, and the other way round.
+_note_given_back(rv, stmts; info) = begin
+    known, names = _trace_field(info, :given_back), Set{Symbol}()
+    note!(v) = _any_given(v) do p
+        name = p isa StanExpr && !_is_number(p) && _array_entry(p) !== nothing ? _written_variable(p) : nothing
+        _is_inline_local_name(name) && push!(names, name)
+        false
+    end
+    note!(rv)
+    # A closure of the body reads its variables. Once the body has ended, they hold what they got.
+    inside = rv isa StanExpr2{<:types.closure} ? type(rv).info.value.captures : Dict{Symbol,Any}()
+    foreach(note!, values(inside))
+    isempty(names) && return rv
+    now = _follow(stmts; now=copy(known)).now
+    filter!(n -> !isempty(get(now, n, ())), names)
+    foreach(n -> known[n] = now[n], names)
+    ended = Symbol[k for (k, v) in inside if v isa StanExpr && !isdisjoint(_read_names(v), names)]
+    isempty(ended) && return rv
+    record = type(rv).info.value
+    _closure_stan_expr(merge(record, (; given=union(record.given, ended))))
 end
 _expand_inline!(x::CanonicalExpr, meta; info) = begin
     arg_names = collect(meta.arg_names)
