@@ -1220,6 +1220,8 @@ distribution_blocks(x::StanExpr{<:WhileExpr}; info) = _qual_blocks(_while_qual(e
 _if_qual(x::IfExpr, info) = begin
     written = filter!(k -> k in keys(info), _loop_writes(x.args[2:end]))
     q = foldl((q, c) -> _promote_qual(q, qual(c)), _check_reads(x); init=:undefined)
+    # An array the check reads may have moved after a later fill.
+    q === :data && _checks_parameter(x; info) && (q = :parameter)
     isempty(written) || return foldl((q, k) -> _promote_qual(q, qual(info[k])), written; init=q)
     q = foldl((q, c) -> _promote_qual(q, qual(c)), _if_conditions!(Any[], x); init=q)
     q === :undefined ? :data : q
@@ -1240,7 +1242,15 @@ distribution_blocks(x::StanExpr{<:IfExpr}; info) = _qual_blocks(_if_qual(expr(x)
 # block separation requires cloning its structural head around the relevant
 # statement subsets.
 _loop_distribution_blocks(::Union{LineNumberNode,Nothing}; info) = ()
+# When only checks run, the range itself can be the sole parameter read.
+# Keep the loop intact in the same block as that read.
+_checks_in_parameter_range(fe::ForExpr) = begin
+    any(c -> qual(c) === :parameter, _loop_range!(Any[], fe.args[1])) || return false
+    stmts = fe.args[2].args
+    all(s -> s isa Union{Nothing,LineNumberNode} || _is_void_call(s), stmts) && any(_is_void_call, stmts)
+end
 _loop_distribution_blocks(x::StanExpr{<:ForExpr}; info) = begin
+    _checks_in_parameter_range(expr(x)) && return _qual_blocks(_check_qual(expr(x), info), x; info)
     blocks = Symbol[]
     for stmt in expr(x).args[2].args
         append!(blocks, _loop_distribution_blocks(stmt; info))
@@ -1290,6 +1300,7 @@ _loop_distribution_stmt(x, ::Val; info) = x
 _loop_distribution_stmts(x, v::Val; info) = Any[_loop_distribution_stmt(x, v; info)]
 _loop_distribution_stmt(x::StanExpr{<:ForExpr}, v::Val; info) = begin
     fe = expr(x)
+    _checks_in_parameter_range(fe) && return x
     head, body = fe.args
     StanExpr(remake(fe, head, remake(body, _loop_select(body.args, v; info)...)), type(x))
 end
@@ -1355,7 +1366,10 @@ distribute!(x::StanExpr{<:ForExpr}; info) = begin
             )
         end
         for b in _loop_distribution_blocks(x; info)
-            loop = StanExpr(remake(fe, head, remake(body, _loop_select(body.args, Val(b); info)...)), type(x))
+            loop = _loop_distribution_stmt(x, Val(b); info)
+            b === :transformed_data && _checks_parameter(loop; info) && error(
+                "A loop computes data and checks a parameter in the same step. ",
+                "Compute the data in a separate loop, then check the parameter in a second loop.")
             push!(block(info, b), _ragged_scoped(b, loop; info); info)
         end
     finally
@@ -1481,10 +1495,19 @@ _declared_data(x::StanExpr) = get(type(x).info, :declared_data, false)
 # increasing elementwise, so the elements stay ordered, and each `_jacobian`
 # builtin adds its own log-Jacobian to the target. The builtins take arrays of
 # vectors too, so a plate's `array[n] ordered[k]` carrier lowers the same way.
-Base.push!(b::ParametersBlock, x::StanExpr{Symbol}; info) =
+Base.push!(b::ParametersBlock, x::StanExpr{Symbol}; info) = begin
+    # A data-only count computed alongside a parameter check can end up
+    # in the model block. A second binding of it may only be emitted in
+    # generated quantities. Neither is available to size a parameter.
+    for (n, _) in _read_entries(stan_size(type(x)))
+        n in keys(info) && info[n] isa StanExpr && qual(info[n]) in (:parameter, :quantities) && error(
+            "`", _plain_local(n), "` sizes parameter `", expr(x), "` but is computed after the parameters block. ",
+            "Compute the size from data separately from any check that reads a parameter.")
+    end
     center_type(x) === types.circular ? _declare_circular!(b, x; info) :
     _stick_cells(type(x)) ? _declare_stick_cells!(b, x; info) :
     _lowered_ordered(type(x)) ? _declare_lowered_ordered!(b, x; info) : _declare!(b, x; info)
+end
 _lowered_ordered(t::StanType) = _ordered_center(t) && !isempty(constraints(t))
 _unconstrained_info(t::StanType) = Base.structdiff(info(t), NamedTuple{CONSTRAINT_KEYS})
 _declare_lowered_ordered!(b, x; info) = begin

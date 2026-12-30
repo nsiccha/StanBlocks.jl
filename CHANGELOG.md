@@ -4,6 +4,18 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.164
+
+- **A check inside an inlined branch or loop can read a value that changes later.**
+  This includes partial sums and array entries. A loop that only runs checks
+  can also take its upper bound from a parameter. If a check prevents Stan
+  from computing an integer for a plate or a parameter size, StanBlocks now
+  explains how to separate the calculation from the check.
+- A submodel that writes through `w` in `sub(; w=v, v=3.0)` now updates
+  the caller's array even when the submodel has a scalar argument named `v`.
+  Previously Stan could reject the assignment because the array was declared
+  in an earlier block.
+
 ## v0.2.163
 
 - **Regenerate JAX exports that use `end` in a nested `getindex` or `view` call.**
