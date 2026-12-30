@@ -259,8 +259,10 @@ _owned_lists_only(x::Expr, own; info) = begin
     end
     args = Any[_owned_lists_only(a, own; info) for a in x.args]
     x.head === :call && args[1] === _owned_list || return Expr(x.head, args...)
-    tells(v) = v isa Symbol ? v in own || v in keys(info) && _can_hold_vectors(info[v]) : v isa StanExpr ? _can_hold_vectors(v) :
-        v isa Expr && any(tells, v.args)
+    # The function can assign `v` after the closure (`_with_later_values`), and a closure can give back a list.
+    known(v) = v in own || v in keys(info)
+    tells(v) = v isa Symbol ? v in own || !known(v) || _can_hold_vectors(info[v]) : v isa StanExpr ? _can_hold_vectors(v) :
+        Meta.isexpr(v, :call) ? !(v.args[1] isa Symbol) || known(v.args[1]) || any(tells, v.args[2:end]) : v isa Expr && any(tells, v.args)
     tells(args[2]) ? Expr(:call, args...) : args[2]
 end
 _collected_locals(x) = (own = Set{Symbol}(); _collect_locals!(x, own); own)

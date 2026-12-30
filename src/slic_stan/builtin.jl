@@ -3680,6 +3680,8 @@ end
 forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begin
     name, rhs = x.args
     name in keys(info) && _is_submodel_info(info) && return nothing
+    held = _with_held_group(rhs; info)
+    held === rhs || (rhs = held; x = remake(x, name, rhs))
     name in keys(info) && error(
         nameof(center_type(rhs)), ": rebinding `", _plain_local(name), "` is not supported. Stan code has it as ",
         join(keys(type(rhs).info.arg_types), ", ", " and "), ", whose sizes can't change. Give the new value another name.")
@@ -3688,8 +3690,7 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begi
     if haskey(type(rhs).info, :same_list)
         rhs = _without_mark(rhs, :same_list)
         # What a function computes from `b` is a list of its own.
-        computed = _is_called(rhs) || _is_construction(rhs) && (!(expr(_ragged_mem(rhs)) isa Union{Symbol,CanonicalExpr{typeof(getindex)}}) ||
-            _part_moves(expr(_ragged_mem(rhs)); info))
+        computed = _is_called(rhs) || _is_construction(rhs) && !(expr(_ragged_mem(rhs)) isa Union{Symbol,CanonicalExpr{typeof(getindex)}})
         shared === nothing || computed || (push!(shared, name); info[name] = rhs; return nothing)
         x = remake(x, name, rhs)
     end
@@ -3712,11 +3713,12 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begi
     info[name] = rhs
     nothing
 end
-# `y = x[k]` keeps the vectors of that `k`. Nobody can write into the data `x`, so a copy has the same values.
-_part_moves(memory; info) = false
-_part_moves(memory::CanonicalExpr{typeof(getindex)}; info) = begin
-    changes(a) = any(n -> _can_change(n; info), _read_names(a))
-    !changes(memory.args[1]) && any(changes, memory.args[2:end])
+# `y = x[k]` keeps the group of that `k`, so `k` is held. The index of a loop can't change in its round.
+_with_held_group(c; info) = c
+_with_held_group(c::StanExpr2{<:RaggedVector}; info) = begin
+    record = _nested_ragged_record(c)
+    assigned(n) = _can_change(n; info) && (k = _variable_key(info, n); k !== nothing && info[k] isa StanExpr && haskey(type(info[k]).info, :decl_role))
+    record === nothing || !any(assigned, _read_names(record.group)) ? c : _read_group(record, _hold_source(record.group; info); info)
 end
 _is_called(c) = expr(c) isa CanonicalExpr && !_is_construction(c) && !(expr(c) isa _FieldRead)
 # A local variable or a field of one, not an argument, which Stan code can't write into.
@@ -3739,8 +3741,7 @@ _with_own_memory(c::StanExpr2{<:_RaggedContainer}, name; info) = begin
     memory, shared, known = x.args[1], _trace_field(info, :shared_memory), _trace_field(info, :given_back)
     (pending === nothing || shared === nothing) && return c
     # Nobody can write into what a plate collects, and the plate around it knows its groups by this record.
-    record = _nested_ragged_record(c)
-    _is_model_decl_scope(info) && record !== nothing && !any(n -> _can_change(n; info), _read_names(record.group)) && return c
+    _is_model_decl_scope(info) && _nested_ragged_record(c) !== nothing && return c
     if _is_comprehension_name(expr(memory))
         # Under a name, Julia has copies of the vectors that are written into (`_note_statement!`). An
         # inlined body doesn't tell whether its caller writes into one that it was given.
@@ -3757,13 +3758,7 @@ _with_own_memory(c::StanExpr2{<:_RaggedContainer}, name; info) = begin
     _is_model_decl_scope(info) && expr(memory) isa Symbol && _is_fill_target(_current_variable(memory; info)) &&
         (info[own] = remake(info[own]; fresh_decl=true, decl_role=:fill))
     expr(memory) isa Symbol && haskey(known, expr(memory)) && (known[now] = copy(known[expr(memory)]); _forget_copied!(known, now, name))
-    # `x[k]` keeps the ends of its vectors too if `k` changes later.
-    held(a) = !(a isa StanExpr) || expr(a) isa Union{Symbol,Integer} || !any(n -> _can_change(n; info), _read_names(a)) ? a : begin
-        ends = _fresh_comprehension_result(info, :ends)
-        push!(pending, _trace_scratch_wrap(forward!(CanonicalExpr(:(=), ends, a); info); info))
-        info[ends]
-    end
-    forward!(CanonicalExpr(head(x), info[own], map(held, x.args[2:end])...); info)
+    forward!(CanonicalExpr(head(x), info[own], x.args[2:end]...); info)
 end
 # The body with the variable `name` knows its own arrays, and not whether two of its arguments are the same.
 _forget_copied!(known, memory, name) = _is_inline_local_name(name) ? haskey(known, memory) &&
@@ -4406,8 +4401,9 @@ expand_inline_or_trace(x::CanonicalExpr{<:_ScalarMinMax,<:Tuple{<:StanExpr2{<:ty
 # `x`'s own tables instead of rebuilding the shifted ends. `x[idx]` selects outer
 # groups as Julia's `vvv[idx]` does.
 _nested_ragged_record(rv) = get(type(rv).info, :nested_ragged_group, nothing)
-_read_group(x::StanExpr2{<:NestedRaggedVector}, e; info) = begin
-    mem, ends, groups = (_ragged_field(x, k; info) for k in 1:3)
+_read_group(x::StanExpr2{<:NestedRaggedVector}, e; info) =
+    _read_group(NamedTuple{(:mem, :ends, :groups)}(ntuple(k -> _ragged_field(x, k; info), 3)), e; info)
+_read_group((; mem, ends, groups)::NamedTuple, e; info) = begin
     span = _trace_group_span(mem, builtin.nested_ragged_start, builtin.nested_ragged_end, ends, groups, e; info)
     inner = _trace_stan_call(builtin.nested_ragged_ends, ends, groups, e; info)
     rv = forward!(CanonicalExpr(RaggedVector, span, inner); info)

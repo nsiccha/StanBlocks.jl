@@ -570,6 +570,7 @@ too (todo 1n39cpj).
         list_closure_twice = (26.5, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_twice(b, b) end)),
         list_closure_new = (4.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_new(b, b, x) end)),
         list_closure_here = (13.0, :(begin b = [2.0 * x for i in 1:2]; p = v -> begin c = b; e = ac_put(v, 7.0); c[1][1] + e end; p(b[1]) end)),
+        list_closure_later = (13.0, :(begin p = v -> begin c = b; e = ac_put(v, 7.0); c[1][1] + e end; b = [2.0 * x for i in 1:2]; p(b[1]) end)),
         list_closure_outside = (209.0, :(begin b = [2.0 * x for i in 1:2]; p = z -> begin c = b; s = c[1][1]; s end; e = p(1.0); b[1][1] = 7.0; 100.0 * e + 1.0 * p(1.0) + 2.0 end)),
         list_called = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_called(b, b[1]) end)),
         list_scaled_beside = (17.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_scaled_beside(b, b[1]) end)),
@@ -1023,6 +1024,10 @@ end
         # `y` has the vectors of the first group, also after `k` changed.
         @inline ac_group_first(x) = begin k = 1; y = x[k]; k = 2; y[1][1] end
         @inline ac_group_both(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
+        # Statements that read a parameter are in another block than those that read only data.
+        @inline ac_group_loop(x, m) = begin s = 0.0; for i in 1:2; y = x[i]; s = s + m * sum(y[1]); end; s end
+        @inline ac_group_while(x, m) = begin s = 0.0; k = 1; while k < 2; y = x[k]; k = k + 1; s = s + m * sum(y[1]); end; s end
+        @inline ac_group_chosen(x, m) = begin k = 1; if m > 0.0; k = 2; end; y = x[k]; k = 1; m * y[1][1] end
         ac_group_called(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
         ac_part_new(v::vector[n])::real = begin b = [i * v for i in 1:3]; k = 2; c = b[1:k]; k = 3; b[1][1] = 7.0; s = 0.0; for u in c; s = s + u[1]; end; s end
     end
@@ -1048,9 +1053,12 @@ end
     groups = [[[1.0, 5.0], [2.0]], [[3.0], [4.0], [6.0]]]
     model = @slic (; K=2, obs=0.2, groups=groups, start=[1.0], rates=[9.0, 1.0]) begin
         x::vector[K] ~ normal(0.0, 1.0)
-        obs ~ normal(x[1], 1.0)
+        obs ~ normal(ac_group_loop(groups, x[2]) + ac_group_while(groups, x[2]) + ac_group_chosen(groups, x[2]) + x[1] * ac_group_both(groups), 1.0)
         v_first = 0.0 * x[1] + ac_group_first(groups)
         v_both = 0.0 * x[1] + ac_group_both(groups)
+        v_loop = ac_group_loop(groups, x[2])
+        v_while = ac_group_while(groups, x[2])
+        v_chosen = ac_group_chosen(groups, x[2])
         v_called = 0.0 * x[1] + ac_group_called(groups)
         v_part = ac_part_new(x)
         v_solved = 0.0 * x[1] + ac_solved(start, to_array_1d([1.0]), rates)
@@ -1061,6 +1069,9 @@ end
     draw = DeffunDraws.draw(model, [1.0, 2.0])
     @test draw["v_first"] == ac_group_first(groups) == 1.0
     @test draw["v_both"] == ac_group_both(groups) == 26.0
+    @test draw["v_loop"] == ac_group_loop(groups, 2.0) == 18.0
+    @test draw["v_while"] == ac_group_while(groups, 2.0) == 12.0
+    @test draw["v_chosen"] == ac_group_chosen(groups, 2.0) == 6.0
     @test draw["v_called"] == ac_group_called(groups) == 26.0
     @test draw["v_part"] == ac_part_new([1.0, 2.0]) == 3.0
     @test draw["v_solved"] ≈ exp(-1.5) rtol=1e-3
