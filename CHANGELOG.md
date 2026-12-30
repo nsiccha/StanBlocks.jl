@@ -16,9 +16,13 @@ breaking digit).
   write into the vector.** With `nid(v) = v`, `h = mk(nid(w)); w[1] = 7.0; h(1.0)`
   used the old `w` in Stan code and the new one in Julia, without a message. Both
   now see the write. Where a function gives its argument back only in some cases,
-  or through a local variable, StanBlocks stops and asks for `1.0 * f(w)`, the
-  value from before the write, or `w` itself. The same applies to submodel inputs
-  and to a helper that writes into such a result.
+  through a local variable or inside a tuple or array, StanBlocks stops and asks
+  for `1.0 * f(w)`, the value from before the write, or `w` itself. The same
+  applies to submodel inputs and to a helper that writes into such a result.
+- **Recheck calls that get a closure if a variable which the closure reads changes
+  before the result is used.** With `apply(f, v) = f(v)`,
+  `h = mk(apply(u -> 2.0 * w, x)); w[1] = 7.0; h(1.0)` used the new `w` in Stan
+  code and the old one in Julia. Both now use the old one.
 
 ## v0.2.165
 

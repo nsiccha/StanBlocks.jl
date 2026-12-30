@@ -272,7 +272,12 @@ _reads_value(x::Union{Symbol,Expr}, c::_Change, changes) = _reads_value(x, c.nam
 _reads_value(xs::Union{Tuple,AbstractVector}, c::_Change, changes) = any(a -> _reads_value(a, c, changes), xs)
 _reads_value(x::StanExpr, c::_Change, changes) = _reads_value(expr(x), c, changes)
 _reads_value(x::CanonicalExpr, c::_Change, changes) = !_is_size_call(x) &&
-    (_reads_value(x.args, c, changes) || _reads_value(Tuple(values(x.kwargs)), c, changes))
+    (_reads_value(x.args, c, changes) || _reads_value(Tuple(values(x.kwargs)), c, changes) || head(x) isa Function && _reads_captured(x.args, c, changes))
+# A call can read what a closure captured that it was given.
+_reads_captured(args, c, changes) = any(args) do f
+    f isa StanExpr2{<:types.closure} && any(v -> v isa StanExpr2{<:types.closure} ? _reads_captured((v,), c, changes) : _reads_value(v, c, changes),
+        values(type(f).info.value.captures))
+end
 _reads_value(x::CanonicalExpr{typeof(getindex)}, c::_Change, changes) = begin
     base, index, all_indices = x, (), ()
     while base isa CanonicalExpr{typeof(getindex)}
@@ -299,11 +304,17 @@ _is_field(x) = false
 _is_field(x::CanonicalExpr{typeof(getfield)}) = true
 _is_field(x::CanonicalExpr{typeof(getindex)}) = (T = type(x.args[1]); length(x.args) == 2 && stan_ndim(T) == 0 &&
     center_type(T) <: types.tup && !(center_type(T) <: types.usertype) && expr(x.args[2]) isa Integer)
-_array_entry(x::CanonicalExpr{typeof(getindex)}, whole=true) = begin
-    _is_field(x) && return _field_entry(x)
+# Whether a read gives a field of a tuple or a whole entry of an array, not a slice or a number.
+_is_part(x, whole=true) = begin
+    _is_field(x) && return true
+    head(x) === getindex || return false
     left = l_ndim(type(x.args[1])) - (length(x.args) - 1)
     (whole ? left == 0 : left >= 0) && center_type(type(x.args[1])) <: types.any_vector &&
-        all(i -> center_type(type(i)) <: types.int && stan_ndim(type(i)) == 0, x.args[2:end]) || return nothing
+        all(i -> center_type(type(i)) <: types.int && stan_ndim(type(i)) == 0, x.args[2:end])
+end
+_array_entry(x::CanonicalExpr{typeof(getindex)}, whole=true) = begin
+    _is_field(x) && return _field_entry(x)
+    _is_part(x, whole) || return nothing
     around = _array_entry(x.args[1], false)
     around === nothing ? nothing : (around..., x.args[2:end]...)
 end
@@ -453,11 +464,14 @@ _maybe_written(v, changes; info) = begin
     origin, entry, gone = get(_trace_field(info, :held_arrays), _written_variable(v), (nothing, (), true))
     !gone && any(c -> c.name === origin && c.index !== nothing && !c.old && !_other_entry(entry, c.index, changes), changes)
 end
-# The arrays that `v` stands for, if it is a variable that holds the result of a function, or an
-# entry of one (`_note_given_back`), and whether the changes reach them.
+# The arrays that `v` stands for, if it is a variable that holds the result of a function, an entry
+# of one, or a call that got one (`_note_given_back`), and whether the changes reach them.
 _shared_arrays(v; info) = begin
     given_back = _trace_field(info, :given_back)
-    haskey(given_back, _written_variable(v)) && _array_entry(v) !== nothing ? _arrays_behind(v, given_back) : Tuple{Symbol,Tuple}[]
+    isempty(given_back) && return _Arrays()
+    _array_entry(v) === nothing && _call_result(v) !== :either && return _Arrays()
+    # What a call was given directly is no news (`_either_error`).
+    setdiff(_arrays_behind(v, given_back), _arrays_behind(v, _no_arrays()))
 end
 _array_changed(v, changes; info) = any(((name, entry),) -> _writes_into(name, entry, changes) || _replaces(name, entry, changes), _shared_arrays(v; info))
 # Stops where they write into it. Where it gets replaced for certain, `v` keeps the old one, which
@@ -483,8 +497,8 @@ _hold_closures!(changes; info, place=nothing, count=nothing) = begin
     start, held, noted = length(pending), Dict{String,Any}(), _trace_field(info, :held_names)
     for n in names
         value = _map_given(info[n]; info) do v
-            _array_changed(v, changes; info) && return _keep_array(v, changes; info)
-            _maybe_written(v, changes; info) || return v
+            _array_changed(v, changes; info) && (v = _keep_array(v, changes; info))
+            (_is_refused(v) || !_maybe_written(v, changes; info)) && return v
             _refused(v, string("`", arrays[_written_variable(v)][1], "` can get a new array and is written into afterwards. A closure that was given ",
                 "the array sees that only if it is still the same one, and Stan can't tell. Give the new one another name."))
         end
@@ -1263,24 +1277,29 @@ end
 # `f(v) = begin u = v; u end`. Stan has a copy there. In Julia it is the caller's array, so who was
 # given it sees what is written into that one, and the other way round.
 _note_given_back(rv, stmts; info) = begin
-    known, names = _trace_field(info, :given_back), Set{Symbol}()
-    note!(v) = _any_given(v) do p
-        name = p isa StanExpr && !_is_number(p) && _array_entry(p) !== nothing ? _written_variable(p) : nothing
+    known, names, changed = _trace_field(info, :given_back), Set{Symbol}(), Set{Symbol}()
+    _given_locals!(names, changed, rv)
+    isempty(names) && return rv
+    now = _follow(stmts; now=copy(known), changed).now
+    filter!(n -> any(a -> first(a) !== n, get(now, n, ())), names)
+    foreach(n -> known[n] = filter(a -> first(a) !== n, now[n]), names)
+    _with_ended(rv, names; info)
+end
+# The variables of an inlined body that its result stands for, and those that a closure in it writes into.
+_given_locals!(names, changed, v) = begin
+    _any_given(v) do p
+        p isa StanExpr && !_is_number(p) || return false
+        name = _array_entry(p) === nothing ? nothing : _written_variable(p)
         _is_inline_local_name(name) && push!(names, name)
+        name === nothing && _call_result(p) === :either && foreach(a -> _given_locals!(names, changed, a), _call_parts(p))
         false
     end
-    note!(rv)
-    # A closure of the body reads its variables. Once the body has ended, they hold what they got.
-    inside = rv isa StanExpr2{<:types.closure} ? type(rv).info.value.captures : Dict{Symbol,Any}()
-    foreach(note!, values(inside))
-    isempty(names) && return rv
-    now = _follow(stmts; now=copy(known)).now
-    filter!(n -> !isempty(get(now, n, ())), names)
-    foreach(n -> known[n] = now[n], names)
-    ended = Symbol[k for (k, v) in inside if v isa StanExpr && !isdisjoint(_read_names(v), names)]
-    isempty(ended) && return rv
-    record = type(rv).info.value
-    _closure_stan_expr(merge(record, (; given=union(record.given, ended))))
+    for f in _closures_in(v)
+        cl = type(f).info.value
+        foreach(a -> _given_locals!(names, changed, a), values(cl.captures))
+        written = _written_outside(cl.body, cl.arg_names)
+        union!(changed, (_written_variable(a) for (k, a) in cl.captures if k in written && _written_variable(a) !== nothing))
+    end
 end
 _expand_inline!(x::CanonicalExpr, meta; info) = begin
     arg_names = collect(meta.arg_names)
@@ -7442,23 +7461,28 @@ _loop_bounds(x::CanonicalExpr) = begin
     known = range isa CanonicalExpr && length(range.args) == 2 && head(range) in (:(:), Colon())
     Tuple((n, known ? map(_index_value, Tuple(range.args)) : (nothing, nothing), Ref(n)) for n in _round_names(x))
 end
+# An index that is computed: its text, the variable in `i + 1`, `i - 1` or `4 - i`, and what the
+# first two add to it.
+struct _Index
+    text::String
+    of::Union{Nothing,Symbol}
+    by::Union{Nothing,Int}
+end
 _outside(r, i, bounds) = r isa Integer && any(((n, (from, to)),) -> n === i && (from isa Integer && r < from || to isa Integer && r > to), bounds)
+_outside(r, i::_Index, bounds) = r isa Integer && i.by !== nothing && _outside(r - i.by, i.of, bounds)
 # The index of `a[i][j]` as `(i, j)`.
 _entry_index(x) = nothing
 _entry_index(x::StanExpr) = _entry_index(expr(x))
 _entry_index(x::CanonicalExpr) = nothing
 _entry_index(x::CanonicalExpr{typeof(getindex)}) = (something(_entry_index(x.args[1]), ())..., map(_index_value, Tuple(x.args[2:end]))...)
-# An index that is computed: its text, and the variable in `i + 1`, `i - 1` or `4 - i`.
-struct _Index
-    text::String
-    of::Union{Nothing,Symbol}
-end
 _index_value(x) = x
 _index_value(x::StanExpr) = _index_value(expr(x))
 _index_value(x::CanonicalExpr) = begin
     args = map(_index_value, Tuple(x.args))
     shifted = head(x) in (+, -, :+, :-) && length(args) == 2 && count(a -> a isa Integer, args) == 1 && count(a -> a isa Symbol, args) == 1
-    _Index(string(x), shifted ? only(a for a in args if a isa Symbol) : nothing)
+    shifted || return _Index(string(x), nothing, nothing)
+    by = only(a for a in args if a isa Integer)
+    _Index(string(x), only(a for a in args if a isa Symbol), head(x) in (+, :+) ? by : args[2] isa Integer ? -by : nothing)
 end
 # Whether each value of the variable `v` gives another index.
 _tells_apart(i, v) = i === v || i isa _Index && i.of === v

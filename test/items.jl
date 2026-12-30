@@ -3851,8 +3851,8 @@ end
 """
 Enzyme differentiates the Julia gamma-family methods, each derivative being
 the next member of the family, and each method infers a concrete result type.
-`tgamma`, and `digamma` at negative half-integers, are pinned broken until
-Enzyme can differentiate them.
+`tgamma` on older versions of Enzyme, and `digamma` at negative half-integers,
+are pinned broken until Enzyme can differentiate them.
 """
 @testitem "slic: @juliacompat gamma family is Enzyme differentiable" tags=[:slic, :ad] setup=[StanBlocksImports, EnzymeGradient, JuliaCompatGammaADFixtures] begin
     h = 1e-6
@@ -3863,9 +3863,9 @@ Enzyme can differentiate them.
         value, (d,) = gradient(ad_lg, x)
         @test value ≈ ad_lg(x) atol=1e-12
         @test d ≈ ad_dg(x) atol=1e-12
-        # Registered Enzyme cannot compile the derivative of `gamma`: it needs a C
-        # `digamma` that no library provides (Enzyme snag `gamma-derivative-e2043b60`).
-        @test gradient(ad_tg, x)[2][1] ≈ ad_tg(x) * ad_dg(x) rtol=1e-12 broken=!ENZYME_DOGFOOD
+        # Registered Enzyme before 0.13.243 cannot compile the derivative of `gamma`: it needs a
+        # C `digamma` that no library provides (Enzyme snag `gamma-derivative-e2043b60`).
+        @test gradient(ad_tg, x)[2][1] ≈ ad_tg(x) * ad_dg(x) rtol=1e-12 broken=(!ENZYME_DOGFOOD && pkgversion(Enzyme) < v"0.13.243")
         value, (d,) = gradient(ad_dg, x)
         @test value ≈ ad_dg(x) atol=1e-12
         # Registered Enzyme's derivative of `digamma` is NaN at negative

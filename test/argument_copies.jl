@@ -59,9 +59,13 @@ too (todo 1n39cpj).
         ac_plain_nested(v::vector[n])::vector[n] = begin ac_plain(v) end
         ac_plain_pair(v::vector[n]) = begin (v, 2.0) end
         ac_plain_apply(f, v) = begin f(v) end
+        ac_plain_two(a, b) = begin a end
+        ac_plain_all(vs...) = begin ac_plain_two(vs...) end
         # And these a new array.
         ac_plain_new(v::vector[n])::vector[n] = begin 2.0 * v end
         ac_plain_written(v::vector[n])::vector[n] = begin u = v; u[2] = 9.0; u end
+        ac_plain_typed_written(v::vector[n])::vector[n] = begin u::vector[n] = v; u[2] = 9.0; u end
+        ac_plain_filled(v::vector[n])::vector[n] = begin u = 0.0 * v; u[1:n] = v; u end
         ac_plain_rebound(v::vector[n])::vector[n] = begin u = v; u = 2.0 * u; u end
         ac_plain_new_rounds(v::vector[n], i::int)::vector[n] = begin i > 0 ? ac_plain_new_rounds(v, i - 1) : 2.0 * v end
         # Only a value or a statement of the function tells here.
@@ -70,12 +74,23 @@ too (todo 1n39cpj).
         ac_plain_local(v::vector[n])::vector[n] = begin u = v; u end
         ac_plain_rounds(v::vector[n], i::int)::vector[n] = begin i > 0 ? ac_plain_rounds(v, i - 1) : v end
         ac_plain_first(a) = begin a[1] end
+        ac_plain_field(v::vector[n])::vector[n] = begin ac_plain_pair(v)[1] end
+        ac_plain_typed(v::vector[n])::vector[n] = begin u::vector[n] = v; u end
+        ac_plain_stored(v::vector[n])::vector[2, n] = begin a::vector[2, n]; a[1] = v; a[2] = 2.0 * v; a end
+        ac_plain_passed(v::vector[n], m::int)::vector[n] = begin b = 2.0 * v; c = 3.0 * v; d = 4.0 * v; for i in 1:m; d = c; c = b; b = v; end; d end
         @inline ac_local(v) = begin u = v; u end
         @inline ac_local_written(v) = begin u = v; u[2] = 9.0; u end
         @inline ac_local_rebound(v) = begin u = v; u = 2.0 * u; u end
         @inline ac_local_maybe(v, c) = begin u = v; if c > 5.0; u = 2.0 * v; end; u end
         @inline ac_local_first(a) = begin u = a[1]; u end
         @inline ac_local_keeper(v) = begin u = v; z -> begin u end end
+        @inline ac_local_pair(v) = begin u = (v, 1.0); u[1] end
+        @inline ac_local_called(v) = begin u = v; ac_plain_local(u) end
+        @inline ac_local_nested(v) = begin u = v; g = z -> begin u end; y -> begin g(y) end end
+        @inline ac_local_beside(v) = begin u = v; (z -> begin u end, 1.0) end
+        # These read or write a copy, as `u` or `v` is written into.
+        @inline ac_local_state(v) = begin u = v; z -> begin u[1] = z; sum(u) end end
+        @inline ac_local_before(v, z) = begin u = v; v[1] = z; u end
         @inline ac_local_then_first(a) = begin u = a; u[1] end
         @inline ac_local_first_keeper(a) = begin u = a; z -> begin u[1] end end
         @inline ac_curried(a) = begin d -> begin v -> begin v[1] = a * d; a end end end
@@ -373,6 +388,8 @@ too (todo 1n39cpj).
         shared_function_pair = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_pair(w)); w[1] = 7.0; h(1.0)[1][1] end)),
         shared_function_apply = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(v -> begin v end, w)); w[1] = 7.0; h(1.0)[1] end)),
         shared_function_named = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(ac_plain, w)); w[1] = 7.0; h(1.0)[1] end)),
+        shared_function_all = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_all(w, x)); w[1] = 7.0; h(1.0)[1] end)),
+        shared_function_captured = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(u -> begin w end, x)); w[1] = 7.0; h(1.0)[1] end)),
         shared_function_rounds = (15.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain(w)); e = 0.0; for i in 1:2; w[1] = 5.0 * i; e = e + h(1.0)[1]; end; e end)),
         shared_function_then_new = (7.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain(w)); w[1] = 7.0; w = 3.0 * x; h(1.0)[1] end)),
         shared_function_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain(w)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
@@ -380,6 +397,11 @@ too (todo 1n39cpj).
         own_function = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_new(w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_apply = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(v -> begin 2.0 * v end, w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_named = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(ac_plain_new, w)); w[1] = 7.0; h(1.0)[1] end)),
+        own_function_captured = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_apply(u -> begin 2.0 * w end, x)); w[1] = 7.0; h(1.0)[1] end)),
+        own_function_typed_written = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_typed_written(w)); w[1] = 7.0; h(1.0)[1] end)),
+        own_function_filled = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_filled(w)); w[1] = 7.0; h(1.0)[1] end)),
+        own_function_slice = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_local(w)[1:2]); w[1] = 7.0; h(1.0)[1] end)),
+        own_field_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_pair(w)[1]); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_function_written = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_written(w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_rebound = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_rebound(w)); w[1] = 7.0; h(1.0)[1] end)),
         own_function_rounds = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_new_rounds(w, 2)); w[1] = 7.0; h(1.0)[1] end)),
@@ -392,6 +414,9 @@ too (todo 1n39cpj).
         own_local_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_local(w)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_local_other = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper(ac_local_first(a)); a[2][1] = 7.0; h(1.0)[1] end)),
         own_local_then_other = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper(ac_local_then_first(a)); a[2][1] = 7.0; h(1.0)[1] end)),
+        own_local_state = (7.0, :(begin w = 1.0 * x; h = ac_local_state(w); h(5.0) end)),
+        own_local_before = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_local_before(w, 5.0)); w[2] = 7.0; h(1.0)[2] end)),
+        own_local_called_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_local_called(w)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_local_assigned = (1.0, :(begin w = 1.0 * x; b = ac_local(w); w[1] = 7.0; b[1] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
         shared_chosen = (7.0, :(begin w = 1.0 * x; h = ac_keeper(x[1] > 0.0 ? w : 2.0 * x); w[1] = 7.0; h(1.0)[1] end)),
@@ -479,6 +504,7 @@ end
         @inline ac_fill_slice!(w, d) = begin w[1:2] = [d, 2.0 * d]; end
         @inline ac_set!(w, z) = begin w[1] = z; end
         @inline ac_set_rounds!(w, z) = begin for i in 1:2; w[i] = z; end; end
+        @inline ac_set_rest!(w) = begin for i in 1:2; w[i + 1] = 0.5 * w[i]; end; end
     end))
     Core.eval(A, :(ac_sub_reads = @slic begin ac_set!(w, z); r = v[1] * z; return r end))
     model(body...; data=(; d=0.25, y=0.2)) = Core.eval(A, :(@slic $data begin
@@ -506,6 +532,17 @@ end
         @test_throws "`w` changes after `o ~ …` has read it" Base.invokelatest(A.StanBlocks.stan_code,
             start(fill!, :(o ~ normal(sum(w) * m, 1.0)), :($set!(w, m)), :(y ~ normal(w[1] * m, 1.0))))
     end
+    # A loop that writes other entries is no change of what was read.
+    rest(j) = Core.eval(A, :(@slic (; o=0.1, y=0.2) begin
+        m ~ std_normal()
+        w::vector[3]
+        ac_set!(w, m)
+        o ~ normal(w[$j], 1.0)
+        ac_set_rest!(w)
+        y ~ normal(w[3], 1.0)
+    end))
+    @test A.StanBlocks.stan.stanc_check(String(Base.invokelatest(A.StanBlocks.stan_code, rest(1)))).ok
+    @test_throws "`w` changes after `o ~ …` has read it" Base.invokelatest(A.StanBlocks.stan_code, rest(2))
     m, d = 1.5, 0.25
     ragged = (; d, y=0.2, ends=[1, 2])
     # Nothing reads `w` after the last change.
@@ -585,14 +622,18 @@ end
     # Julia passes on the array itself, and Stan code can't tell whether these functions do.
     for (i, call) in enumerate((:(ac_plain_chosen(w, 1.0)), :(ac_plain_branch(w, 1.0)), :(ac_plain_local(w)), :(ac_plain_rounds(w, 2)),
             :(ac_plain_first((w, 1.0))),
+            :(ac_plain_pair(w)[1]), :(ac_plain_field(w)), :(ac_plain_typed(w)), :(ac_plain_passed(w, 3)), :(x[1] > 0.0 ? ac_plain_local(w) : 2.0 * x),
+            :(ac_local_pair(w)), :(ac_local_called(w)),
             :(ac_local(w)), :(ac_same(ac_local(w))), :(ac_local_maybe(w, 1.0)), :((ac_local(w), 1.0)[1])))
         given = :(begin w = 1.0 * x; h = ac_keeper($call); w[1] = 7.0; h(1.0)[1] end)
         @test_throws "The function can give back `w` itself" code(Symbol(:ac_copy_unsure_, i), given)
         # Nothing calls the closure after the write.
         @test !isempty(code(Symbol(:ac_copy_unread_, i), :(begin w = 1.0 * x; h = ac_keeper($call); e = h(1.0)[1]; w[1] = 7.0; e + w[2] end)))
     end
-    @test_throws "The function can give back `w` itself" code(:ac_copy_local_keeper,
-        :(begin w = 1.0 * x; h = ac_local_keeper(w); w[1] = 7.0; h(1.0)[1] end))
+    for (i, made) in enumerate((:(ac_local_keeper(w)), :(ac_local_nested(w)), :(ac_local_beside(w)[1]), :(ac_keeper(ac_plain_stored(w)[1]))))
+        @test_throws "The function can give back `w` itself" code(Symbol(:ac_copy_local_keeper_, i),
+            :(begin w = 1.0 * x; h = $made; w[1] = 7.0; h(1.0)[1] end))
+    end
     # What is held because `u` changes can still be `w`.
     @test_throws "The function can give back `w` itself" code(:ac_copy_unsure_beside,
         :(begin w = 1.0 * x; u = 1.0 * x; h = ac_keeper(ac_plain_chosen(w, u[1])); u[1] = 3.0; w[1] = 7.0; h(1.0)[1] end))
