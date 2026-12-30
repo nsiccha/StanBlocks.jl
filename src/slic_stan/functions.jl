@@ -3737,7 +3737,7 @@ begin
         names = _value_reads!(Set{Symbol}(), x.args[2])
         decides = isempty(names) ? false : _deffun_julia_written(Symbol[args[1]; collect(names)], facts)
         decides === false ? Expr(:(=), args...) :
-            Expr(:(=), args[1], Expr(:call, _owned_list, args[2], (Expr(:tuple, d...) for d in (decides === true ? () : decides))...))
+            Expr(:(=), args[1], Expr(:call, _owned_list, args[2], (Expr(:tuple, by, at isa Symbol ? QuoteNode(at) : at) for (by, at) in (decides === true ? () : decides))...))
     end
     _has_closure(x) = false
     _has_closure(x::Expr) = !(x.head in (:quote, :inert)) && (x.head === :-> || any(_has_closure, x.args))

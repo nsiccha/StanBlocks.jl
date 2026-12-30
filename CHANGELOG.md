@@ -24,6 +24,9 @@ breaking digit).
   does. `b[2][k] += f(b[1])` with a variable `k` stored into the wrong vector if `f`
   writes into `b[1]`. If a list gets a new vector, as in `b[1] = v`, while another
   argument still stands for the old one, StanBlocks stops with a message.
+- **Recheck `y = x[k]` on data with groups of vectors, if `k` changes later and `y` is
+  read after that.** Stan code read the vectors of the new `k`. `y` now keeps the
+  vectors of the `k` it was made with, as in Julia.
 - **Recheck loops over what an `@inline` function gives back**, as in
   `for v in same(a)`, if the body calls a function that writes into `a`. Julia goes
   through a copy, and Stan code now does too.

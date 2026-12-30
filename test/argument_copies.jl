@@ -1016,3 +1016,56 @@ end
     @test_logs (:warn, r"`ac_ordinary` gets a method here that writes into its argument") Core.eval(A, :(@deffun @juliacompat @inline ac_ordinary(v::vector[n], z) = begin v[1] = z; z end))
     @test_logs Core.eval(A, :(@deffun @juliacompat @inline ac_ordinary(v::vector[n], z, u) = begin v[1] = z; u end))
 end
+
+@testitem "slic: a solver's closure, a keyword and a changed index keep the values of the function" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws] begin
+    using StanBlocks
+    @deffun @juliacompat begin
+        # `y` has the vectors of the first group, also after `k` changed.
+        @inline ac_group_first(x) = begin k = 1; y = x[k]; k = 2; y[1][1] end
+        @inline ac_group_both(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
+        ac_group_called(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
+        ac_part_new(v::vector[n])::real = begin b = [i * v for i in 1:3]; k = 2; c = b[1:k]; k = 3; b[1][1] = 7.0; s = 0.0; for u in c; s = s + u[1]; end; s end
+    end
+    @deffun begin
+        # The function writes into `w`, and the solver's function returns what an `if` gives.
+        ac_solved(y0::vector[n], ts::real[m], k::vector[p])::real = begin
+            w = 1.0 * k
+            w[1] = 2.0
+            rhs = (t, u) -> begin r = if t > 0.5; w[1]; else; w[2]; end; -r * u end
+            ode_rk45(rhs, y0, 0.0, ts)[1][1]
+        end
+        ac_solved_with(f, y0::vector[n], ts::real[m], k::vector[p])::real = begin
+            s = f(k)
+            rhs = (t, u) -> begin r = k[1]; -r * u end
+            s * ode_rk45(rhs, y0, 0.0, ts)[1][1]
+        end
+        @inline ac_keyword(v; by) = begin v[1] + by[1] end
+        @inline ac_by_keyword(v, w) = begin s = ac_keyword(v; by=w); p = z -> begin k = w[1]; k * z end; s + p(2.0) end
+        @inline ac_by_short(v, by) = begin s = ac_keyword(v; by); p = z -> begin k = by[1]; k * z end; s + p(2.0) end
+        ac_keyword_call(x::vector[n])::real = begin ac_by_keyword(x, 2.0 * x) end
+        ac_short_call(x::vector[n])::real = begin ac_by_short(x, 2.0 * x) end
+    end
+    groups = [[[1.0, 5.0], [2.0]], [[3.0], [4.0], [6.0]]]
+    model = @slic (; K=2, obs=0.2, groups=groups, start=[1.0], rates=[9.0, 1.0]) begin
+        x::vector[K] ~ normal(0.0, 1.0)
+        obs ~ normal(x[1], 1.0)
+        v_first = 0.0 * x[1] + ac_group_first(groups)
+        v_both = 0.0 * x[1] + ac_group_both(groups)
+        v_called = 0.0 * x[1] + ac_group_called(groups)
+        v_part = ac_part_new(x)
+        v_solved = 0.0 * x[1] + ac_solved(start, to_array_1d([1.0]), rates)
+        v_with = ac_solved_with(v -> x[2] * sum(v), start, to_array_1d([1.0]), rates)
+        v_keyword = ac_keyword_call(x)
+        v_short = ac_short_call(x)
+    end
+    draw = DeffunDraws.draw(model, [1.0, 2.0])
+    @test draw["v_first"] == ac_group_first(groups) == 1.0
+    @test draw["v_both"] == ac_group_both(groups) == 26.0
+    @test draw["v_called"] == ac_group_called(groups) == 26.0
+    @test draw["v_part"] == ac_part_new([1.0, 2.0]) == 3.0
+    @test draw["v_solved"] ≈ exp(-1.5) rtol=1e-3
+    @test draw["v_with"] ≈ 20 * exp(-9.0) rtol=1e-2
+    @test draw["v_keyword"] == draw["v_short"] == 7.0
+    # The solver's function gets what it reads, and nothing of `f`.
+    @test occursin("ode_rk45(closure_", stan_code(model)) && occursin(r"vector closure_\d+\(\s*real t,\s*vector u,\s*vector k\s*\)", stan_code(model))
+end

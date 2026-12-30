@@ -3688,7 +3688,8 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begi
     if haskey(type(rhs).info, :same_list)
         rhs = _without_mark(rhs, :same_list)
         # What a function computes from `b` is a list of its own.
-        computed = _is_called(rhs) || _is_construction(rhs) && !(expr(_ragged_mem(rhs)) isa Union{Symbol,CanonicalExpr{typeof(getindex)}})
+        computed = _is_called(rhs) || _is_construction(rhs) && (!(expr(_ragged_mem(rhs)) isa Union{Symbol,CanonicalExpr{typeof(getindex)}}) ||
+            _part_moves(expr(_ragged_mem(rhs)); info))
         shared === nothing || computed || (push!(shared, name); info[name] = rhs; return nothing)
         x = remake(x, name, rhs)
     end
@@ -3711,6 +3712,12 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begi
     info[name] = rhs
     nothing
 end
+# `y = x[k]` keeps the vectors of that `k`. Nobody can write into the data `x`, so a copy has the same values.
+_part_moves(memory; info) = false
+_part_moves(memory::CanonicalExpr{typeof(getindex)}; info) = begin
+    changes(a) = any(n -> _can_change(n; info), _read_names(a))
+    !changes(memory.args[1]) && any(changes, memory.args[2:end])
+end
 _is_called(c) = expr(c) isa CanonicalExpr && !_is_construction(c) && !(expr(c) isa _FieldRead)
 # A local variable or a field of one, not an argument, which Stan code can't write into.
 _is_stored(c) = expr(c) isa Symbol ? get(type(c).info, :decl_role, nothing) === :derived : _is_field(expr(c)) && _is_stored(expr(c).args[1])
@@ -3732,7 +3739,8 @@ _with_own_memory(c::StanExpr2{<:_RaggedContainer}, name; info) = begin
     memory, shared, known = x.args[1], _trace_field(info, :shared_memory), _trace_field(info, :given_back)
     (pending === nothing || shared === nothing) && return c
     # Nobody can write into what a plate collects, and the plate around it knows its groups by this record.
-    _is_model_decl_scope(info) && haskey(type(c).info, :nested_ragged_group) && return c
+    record = _nested_ragged_record(c)
+    _is_model_decl_scope(info) && record !== nothing && !any(n -> _can_change(n; info), _read_names(record.group)) && return c
     if _is_comprehension_name(expr(memory))
         # Under a name, Julia has copies of the vectors that are written into (`_note_statement!`). An
         # inlined body doesn't tell whether its caller writes into one that it was given.
@@ -3749,7 +3757,13 @@ _with_own_memory(c::StanExpr2{<:_RaggedContainer}, name; info) = begin
     _is_model_decl_scope(info) && expr(memory) isa Symbol && _is_fill_target(_current_variable(memory; info)) &&
         (info[own] = remake(info[own]; fresh_decl=true, decl_role=:fill))
     expr(memory) isa Symbol && haskey(known, expr(memory)) && (known[now] = copy(known[expr(memory)]); _forget_copied!(known, now, name))
-    forward!(CanonicalExpr(head(x), info[own], x.args[2:end]...); info)
+    # `x[k]` keeps the ends of its vectors too if `k` changes later.
+    held(a) = !(a isa StanExpr) || expr(a) isa Union{Symbol,Integer} || !any(n -> _can_change(n; info), _read_names(a)) ? a : begin
+        ends = _fresh_comprehension_result(info, :ends)
+        push!(pending, _trace_scratch_wrap(forward!(CanonicalExpr(:(=), ends, a); info); info))
+        info[ends]
+    end
+    forward!(CanonicalExpr(head(x), info[own], map(held, x.args[2:end])...); info)
 end
 # The body with the variable `name` knows its own arrays, and not whether two of its arguments are the same.
 _forget_copied!(known, memory, name) = _is_inline_local_name(name) ? haskey(known, memory) &&
@@ -6231,8 +6245,9 @@ _pmx_adapter_call(x, cl; info) = begin
     _pmx_check_arguments(x, has_theta)
     # The short slots are a prefix of Torsten's, so `zip` names exactly those.
     user = Dict(zip(slots, cl.arg_names))
-    stmts = _block_statements(cl.body)
-    referenced = _syntax_names(cl.body)
+    body = _without_owned!(Any[], cl.body)
+    stmts = _block_statements(body)
+    referenced = _syntax_names(body)
     taken = union(referenced, cl.arg_names)
     caps = [_pmx_capture(x, name, v; info) for (name, v) in cl.captures]
     names = copy(user)

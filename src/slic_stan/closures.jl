@@ -152,6 +152,7 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
 
     bound = Set{Symbol}(arg_names)
     vararg_name !== nothing && push!(bound, vararg_name)
+    body = _owned_lists_only(body, union(bound, _collected_locals(body)); info)
     # A variable that the function assigns only after the closure (`_with_later_values`).
     later = Symbol[n for n in _outer_names(body, bound) if n isa Symbol && !(n in keys(info))]
     captures = _closure_scope_captures(body, bound; info)
@@ -248,6 +249,21 @@ _writes_at(f::StanExpr2{<:types.closure}, at; info) = begin
         f !== nothing && Base.invokelatest(_julia_writes, something(f), Val(k))
     end)
 end
+# A closure captures what its marks read (`_owned_in_closures`), so only those stay that tell something
+# about a list, or about a name of the closure, which can be one.
+_owned_lists_only(x, own; info) = x
+_owned_lists_only(x::Expr, own; info) = begin
+    x.head in (:quote, :inert) && return x
+    if x.head === :-> && length(x.args) == 2
+        return Expr(:->, x.args[1], _owned_lists_only(x.args[2], union(own, _lambda_names(x.args[1]), _collected_locals(x.args[2])); info))
+    end
+    args = Any[_owned_lists_only(a, own; info) for a in x.args]
+    x.head === :call && args[1] === _owned_list || return Expr(x.head, args...)
+    tells(v) = v isa Symbol ? v in own || v in keys(info) && _can_hold_vectors(info[v]) : v isa StanExpr ? _can_hold_vectors(v) :
+        v isa Expr && any(tells, v.args)
+    tells(args[2]) ? Expr(:call, args...) : args[2]
+end
+_collected_locals(x) = (own = Set{Symbol}(); _collect_locals!(x, own); own)
 # `b[1:2]` of a list has the same vectors too. Stan code copies their numbers from the memory.
 _is_list_part(x) = false
 _is_list_part(x::CanonicalExpr{typeof(getindex)}) = length(x.args) == 2 && x.args[2] isa StanExpr && _selects_vectors(expr(x.args[2]))
@@ -894,7 +910,7 @@ _fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:typ
     _attach_trace_context!(info, context)
     info[:__mod__] = cl.mod
 
-    body = _own_later_names(cl.body, get(cl, :later, ()))
+    body = _own_later_names(_without_owned!(Any[], cl.body), get(cl, :later, ()))
     foreach(n -> _outer_refusal(n, "Stan can't do that in a closure that a function such as a solver calls"),
         _changes_outside(body, cl.arg_names))
     body_with_return = ensure_xreturn(body)

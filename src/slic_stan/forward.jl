@@ -1595,9 +1595,12 @@ _same_lists(stmts, rename, names, owned; info) = begin
     anew(v, root) = Meta.isexpr(v, (:ref, :.)) && !_is_slice_of(v) && get(facts.counts, root, 0) > haskey(rename, root)
     # In a closure, the function around it decides (`_owned_in_closures`, `_shared_in_closures`).
     copied(x, roots) = (k = findfirst(((y, _),) -> y === x, owned); k === nothing ? writes(x.args[1]) || any(writes, roots) :
-        (d = owned[k][2]; isempty(d) || any(k -> k !== false && decides(k.args...), d)))
+        (d = owned[k][2]; isempty(d) || any(k -> k !== false && decides(k.args[1], _place(k.args[2])), d)))
     Any[x for (x, roots) in found if !(copied(x, roots) || any(root -> anew(x.args[2], root) || _is_slice_of(x.args[2]) && replaces(root), roots))]
 end
+# The place of a keyword argument is its name.
+_place(at) = at
+_place(at::QuoteNode) = at.value
 _can_hold_vectors(v) = v isa StanExpr && center_type(type(v)) <: Union{RaggedVector,types.tup}
 # A function `f(b, d)` can get the same list twice. Its closures then read one variable, in which a write
 # into `d` looks like one into `b`. So `c = b` in a closure is settled here, where the names still differ:
