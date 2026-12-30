@@ -4,6 +4,15 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.169
+
+- **Recheck fits that used a Boolean mask on a matrix axis in `@slic`.**
+  An all-true mask could silently repeat the first row or column. A false
+  entry could cause an index-zero error. `X[keep, :]`, `X[1, keep]` and
+  `X[rows_to_keep, cols_to_keep]` now select the true positions on each
+  axis. This also applies to comparisons such as `X[id .== 1, 2]`. Each
+  mask must match its axis length, including when you bind new data.
+
 ## v0.2.168
 
 - **Recheck fits that used a Boolean data vector as an index in `@slic`.**

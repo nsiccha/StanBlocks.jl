@@ -119,3 +119,65 @@ end
         -0.5 * (b^2 + sum(abs2, obs - expected) + 3log(2pi))
     @test_throws "one mask entry" stan_instantiate(traced(; groups=[groups; [[0.0]]]))
 end
+
+@testitem "slic: Boolean vectors select rows and columns independently" tags=[:slic, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    m = @slic begin
+        b ~ std_normal()
+        y ~ normal(b * X[r, 1], 1.0)
+        z ~ normal(b * X[r .== 1, 2], 1.0)
+        w ~ normal(b * X[1, c]', 1.0)
+        u ~ normal(b * (X[r, :] * weights), 1.0)
+        block = X[r, c]
+        v ~ normal(b * sum(block), 1.0)
+        t ~ normal(b * X[idx, 1], 1.0)
+    end
+    X = [2.0 -0.5; 1.5 0.25; -1.0 3.0]
+    weights, idx = [0.25, -0.5], [1, 1, 1]
+    obs = [0.2, -0.4, 0.6]
+    base = stan_model(m(; X, weights, idx, r=trues(3), c=trues(2),
+                         y=obs, z=obs, w=obs[1:2], u=obs, v=0.1, t=obs))
+    code = stan_code(base)
+    @test occursin("X[idx, 1]", code)
+    @test !occursin("findall(", split(code, "model {")[2])
+    b = 0.6
+    for (r, c) in ((trues(3), trues(2)), ([true, false, true], [false, true]),
+                   (falses(3), trues(2)), (trues(3), falses(2)), (falses(3), falses(2)))
+        y, w = obs[r], obs[1:2][c]
+        bound = base(; r, c, y, z=y, w, u=y)
+        @test stan_code(bound) == code
+        p = stan_instantiate(bound)
+        lp, grad = BridgeStan.log_density_gradient(p.model, [b]; propto=false)
+        design = [X[r, 1]; X[r, 2]; X[1, c]; X[r, :] * weights; sum(X[r, c]); X[idx, 1]]
+        residual = [y; y; w; y; 0.1; obs] - b * design
+        @test lp ≈ -0.5 * (b^2 + sum(abs2, residual) + (1 + length(design)) * log(2pi))
+        @test only(grad) ≈ sum(residual .* design) - b
+    end
+    # All selected positions are valid, but Julia requires one Boolean per axis entry.
+    for mask in ([true, false], [true, false, true, false])
+        @test_throws BoundsError X[mask, :]
+        @test_throws "one mask entry" stan_instantiate(base(; r=mask))
+    end
+    for mask in ([true], [true, false, false])
+        @test_throws BoundsError X[:, mask]
+        @test_throws "one mask entry" stan_instantiate(base(; c=mask))
+    end
+    @test_throws "one mask entry" stan_instantiate(base(; X=[X; X]))
+end
+
+@testitem "slic: Boolean indices use the original axis after scalar indices" tags=[:slic, :regression, :stanc] begin
+    using StanBlocks
+
+    # A matrix in an array has a third axis. A correlation matrix has two
+    # axes even though its declaration gives only one size.
+    m = @slic (; A=zeros(2, 4, 3), keep=[false, true, true], y=[0.1, 0.2]) begin
+        R::corr_matrix[3] ~ lkj_corr(2.0)
+        y ~ normal(A[1, 2, keep]' + R[1, keep]', 1.0)
+    end
+    code = stan_code(m)
+    @test occursin("findall(keep, A_d3)", code)
+    @test occursin("findall(keep, 3)", code)
+    @test StanBlocks.stanc_check(code).ok
+end
