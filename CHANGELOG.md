@@ -4,6 +4,27 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.166
+
+- **Recheck models in which a helper writes into a vector after a likelihood has
+  read it.** In `fill!(w, x); d ~ normal(sum(w), 1.0); set!(w, m); y ~ normal(w[1], 1.0)`,
+  the density of `d` silently used the changed `w` if the write was the last
+  statement of an `@inline` helper. This now stops with a message, as it did for
+  other helpers. If nothing read `w` after the change, Stan could refuse the
+  program. That now works.
+- **Recheck functions that give a closure the result of another function and then
+  write into the vector.** With `nid(v) = v`, `h = mk(nid(w)); w[1] = 7.0; h(1.0)`
+  used the old `w` in Stan code and the new one in Julia, without a message. Both
+  now see the write. Where a function gives its argument back only in some cases,
+  through a local variable or inside a tuple or array, StanBlocks stops and asks
+  for `1.0 * f(w)`, the value from before the write, or `w` itself. The same
+  applies to `rep_array(w, 2)` and to a slice `a[1:2]` of an array of vectors, to
+  submodel inputs, and to a helper that writes into such a result.
+- **Recheck calls that get a closure if a variable which the closure reads changes
+  before the result is used.** With `apply(f, v) = f(v)`,
+  `h = mk(apply(u -> 2.0 * w, x)); w[1] = 7.0; h(1.0)` used the new `w` in Stan
+  code and the old one in Julia. Both now use the old one.
+
 ## v0.2.165
 
 - **Recheck results if an inlined helper writes through one argument and
