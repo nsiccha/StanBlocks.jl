@@ -4190,19 +4190,11 @@ end
     end
 end
 
-# `v[mask]` with `mask :: bool[n]` (data or a comparison such as `cmt .== 1`)
-# is BOOLEAN-MASK selection, which Stan has no syntax for. Lower it
-# to ordinary integer indexing over the true-positions — `v[findall(mask)]` —
-# intercepting before the generic `int[n]` getindex tracetype (a `bool[n]` would
-# otherwise be read as an integer index list). To keep it zero-RUNTIME-cost we
-# HOIST `idx = findall(mask)` into its own statement rather than inlining the
-# `findall` call at the index site: a data-derived mask makes the binding
-# data-qualified, so `distribute!` routes it to `transformed data` (materialised
-# ONCE at startup, no per-iteration / no-AD recompute), and every use of that
-# `idx` is plain integer indexing. Falls back to the inline form outside a
-# statement context, and a SCALAR `bool` index (l_ndim 0) is NOT a mask — it
-# falls through to normal integer indexing. This getindex overload is the ONLY
-# way `bool` differs from `int`; everywhere else `bool[n]` dispatches as `int[n]`.
+# Stan sees a Boolean vector (data or a comparison such as `cmt .== 1`) as
+# an integer array. Replace each mask with its true positions before tracing
+# the integer indices. A scalar Boolean keeps ordinary integer indexing.
+# Hoist data-derived positions so `distribute!` computes them once in
+# transformed data, even when the indexed value depends on parameters.
 #
 # INSIDE A PLATE loop (`_plate_context(info) !== nothing`) the hoist is SUPPRESSED and
 # the `findall` stays inline: a per-cell mask is data-derived, so the hoisted `idx`
@@ -4217,11 +4209,26 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(getindex),<:Tuple{<:StanExpr2,<:S
 _getindex_bool_mask(x::CanonicalExpr; info) = begin
     value, mask = x.args
     stan_ndim(type(mask)) >= 1 || return fold_shape_query(_trace_stan_expr(x, info))
+    # A single index selects whole groups on ragged values.
+    idx = _mask_positions(mask, _broadcast_count(value); info)
+    forward!(CanonicalExpr(getindex, value, idx); info)
+end
+_mask_positions(mask, extent; info) = begin
     # Check the whole mask, including trailing false entries, on every binding.
-    # The outer size counts groups for ragged values and stays data even when
-    # the indexed vector depends on a parameter.
-    idx_val = forward!(CanonicalExpr(Base.findall, mask, _broadcast_count(value)); info)
-    forward!(CanonicalExpr(getindex, value, _hoist_index(idx_val, :boolmask_idx_; info)); info)
+    positions = forward!(CanonicalExpr(Base.findall, mask, extent); info)
+    _hoist_index(positions, :boolmask_idx_; info)
+end
+_is_bool_mask(i) = i isa StanExpr2{<:types.bool,1}
+_lower_axis_masks(x; info) = begin
+    value, indices = x.args[1], Base.tail(x.args)
+    any(_is_bool_mask, indices) || return x
+    # Use the original axes even when a scalar index drops a dimension.
+    # As for `:`, a constrained square matrix has two axes of the same size.
+    shape = index_shape(value)
+    lowered = map(enumerate(indices)) do (axis, i)
+        _is_bool_mask(i) ? _mask_positions(i, shape[axis]; info) : i
+    end
+    remake(x, value, lowered...)
 end
 # Bind an index computation to a fresh `<stem><id>` in its own statement, so a
 # data-derived one lands in `transformed data` (computed once) and every use reads
@@ -4462,6 +4469,7 @@ _check_integer_index(x, rv) = center_type(rv) === types.anything && foreach(
     i -> _check_integer(i, "The index of `$(_stan_snippet(x.args[1]))`", "an index"), x.args[2:end])
 expand_inline_or_trace(x::CanonicalExpr{typeof(getindex)}; info) = begin
     if !(length(x.args) == 2 && _is_scalar_int(x.args[2]))
+        length(x.args) > 2 && (x = _lower_axis_masks(x; info))
         rv = invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
         _check_integer_index(x, rv)
         return rv

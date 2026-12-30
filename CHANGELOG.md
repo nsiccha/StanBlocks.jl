@@ -4,7 +4,7 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
-## v0.2.169
+## v0.2.170
 
 - **Recheck functions that store another function's ragged result and then change
   what it was made from.** With `f(v, s) = [s * v for i in 1:2]`,
@@ -22,7 +22,8 @@ breaking digit).
   they were given.** In `b[1][1] + put(b, 7.0)`, where `put(b, z)` sets `b[1][1] = z`,
   Stan code read the first `b[1][1]` after the write. It now reads it before, as Julia
   does. `b[2][k] += f(b[1])` with a variable `k` stored into the wrong vector if `f`
-  writes into `b[1]`.
+  writes into `b[1]`. If a list gets a new vector, as in `b[1] = v`, while another
+  argument still stands for the old one, StanBlocks stops with a message.
 - **Recheck loops over what an `@inline` function gives back**, as in
   `for v in same(a)`, if the body calls a function that writes into `a`. Julia goes
   through a copy, and Stan code now does too.
@@ -41,6 +42,15 @@ breaking digit).
   passes on yours in Stan code too.
 - An index into the arguments `args...`, such as `args[3]` or `args[end]`, works in
   Stan code. If the index is not a number that is written out, a message says so.
+
+## v0.2.169
+
+- **Recheck fits that used a Boolean mask on a matrix axis in `@slic`.**
+  An all-true mask could silently repeat the first row or column. A false
+  entry could cause an index-zero error. `X[keep, :]`, `X[1, keep]` and
+  `X[rows_to_keep, cols_to_keep]` now select the true positions on each
+  axis. This also applies to comparisons such as `X[id .== 1, 2]`. Each
+  mask must match its axis length, including when you bind new data.
 
 ## v0.2.168
 
