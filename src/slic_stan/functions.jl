@@ -6700,8 +6700,11 @@ begin
         end
         if x.head === :generator
             x = _deffun_julia_own_sources((c, names, decides) -> _deffun_julia_owned(c, :_deffun_julia_own_entries, decides, names), x, written, reads, facts.scope)
-            return _deffun_julia_live_entries(recur(x.args[1]), _deffun_julia_entries(x, 2).args[2:end],
-                _generator_changes(x.args[1], facts), facts.scope)
+            changed = _generator_changes(x.args[1], facts)
+            # Two arguments can be the same vector. In `both(w, w)` a write through
+            # the second name changes the number read through the first one too.
+            isdisjoint(changed.written, facts.arguments) || union!(changed.written, facts.arguments)
+            return _deffun_julia_live_entries(recur(x.args[1]), _deffun_julia_entries(x, 2).args[2:end], changed, facts.scope)
         elseif x.head === :->
             _, params, body = _deffun_julia_closure(x)
             own = Symbol[n for p in params for n in _deffun_julia_parameter_names(p)]
@@ -7147,6 +7150,13 @@ begin
         foreach(a -> _deffun_julia_closure_names!(out, a, inside), x.args)
         out
     end
+    # A closure made by a call (`h = keep(w)`) needs the same mutable storage as
+    # a literal closure (`h = z -> w`). A new SVector on each write leaves h with the old one.
+    _deffun_julia_captured(body, facts) = begin
+        names = _deffun_julia_closure_names!(Set{Symbol}(), body)
+        foreach(read -> union!(names, read), values(facts.reads))
+        intersect!(names, facts.written)
+    end
     # The expressions an `int` helper returns, marked as size positions for its
     # size twin: the body's last expression (through `if` branches) and every
     # `return`. A closure keeps its own returns.
@@ -7341,7 +7351,7 @@ begin
         foreach(a -> _deffun_julia_declared!(declared, a), (args..., body))
         facts = _deffun_julia_writes(args, body, scope, declared.numeric)
         static = (; sizes=Dict{Symbol,Symbol}(), locals=union(locals, keys(counts)), row_result=false, held=true, facts.handed,
-            captured=intersect(facts.written, _deffun_julia_closure_names!(Set{Symbol}(), body)), declared...)
+            captured=_deffun_julia_captured(body, facts), declared...)
         body = _deffun_julia_mark_owned(_named_callees(body, facts.scope), facts)
         body = _deffun_julia_mark_rebinds(body, Dict{Symbol,Int}(n => 0 for n in names), 0, static.captured)
         _deffun_julia_transform(body, locals, def_mod, f, Any[names...], static)
@@ -7593,7 +7603,7 @@ begin
         rv_center, rv_dims = rv isa Union{Symbol,Expr} ? _deffun_julia_local_type(rv) : (nothing, Any[])
         row_result = rv_center === :row_vector && length(rv_dims) == 1
         static = (; sizes, locals=union(locals, keys(counts)), row_result, held=false, facts.handed,
-            captured=intersect(facts.written, _deffun_julia_closure_names!(Set{Symbol}(), julia_source_body)),
+            captured=_deffun_julia_captured(julia_source_body, facts),
             declared...)
         row_entries = Any[:($n = $stan._julia_row_entries($n)) for n in row_args]
         row_holds = Any[:($n = $stan._julia_row($n)) for n in row_args]

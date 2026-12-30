@@ -1319,10 +1319,37 @@ _trace_default(name, default, subst, given, x, meta; info) = begin
     foreach(((values, n), value) -> values[n] = value, places, before)
     traced
 end
+# Julia's a[i] takes a shallow copy when it leaves one or more array dimensions.
+# A store of a vector belongs to that copy. A store inside a vector reaches a itself.
+_partial_vectors(v) = v isa StanExpr{<:CanonicalExpr{typeof(getindex)}} &&
+    !_is_field(expr(v)) && l_ndim(type(v)) > 0 && center_type(type(v)) <: types.any_vector &&
+    _array_entry(v, false) !== nothing
+_held_vectors(v, changes; info) = begin
+    entry, name = _array_entry(v, false), _written_variable(v)
+    depth = length(entry) + l_ndim(type(v))
+    stored = written = false
+    for c in changes
+        c.name === name && !c.old || continue
+        c.index !== nothing && _other_entry(entry, c.index, changes) && continue
+        if c.index === nothing || length(c.index) < depth || length(c.index) == depth && c.replaced
+            stored = true
+        else
+            written = true
+        end
+    end
+    stored && written && error("A call on part of `", name, "` can both replace a vector and write into one. ",
+        "Pass the individual vector to the writer and use a separate local array for replacements.")
+    stored ? _hold_source(v; info) : _held_place(v, changes; info)
+end
 # The argument `name` as it was before the changes. A body that writes into it or assigns it
 # (`made`) means the variable itself, which has to be the same then.
 _held_argument(name, value, changes, made; info) = begin
     assigned = name in made.assigned
+    !assigned && _partial_vectors(value) && return _held_vectors(value, changes; info)
+    # A constructor given at the call site holds its fields just like a tuple.
+    # Preserve the vector itself while still saving computed fields before a write.
+    !assigned && value isa StanExpr && _is_construction(value, types.usertype) &&
+        return _map_parts(a -> _held_before(a, changes; info), value; info)
     assigned || name in made.written && !_is_number(value) || return _held_before(value, changes; info)
     _held_target(value, changes; info, instead="Give the new one another name.",
         why=_ -> "A function or closure $(assigned ? "assigns" : "writes into") its argument `$name`, and what it does or calls")
@@ -1368,7 +1395,9 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
     # How much was noted before the assignment of each statement.
     noted = Int[]
     is_view(n) = haskey(rename, n) && rename[n] in keys(info) && _is_view(info[rename[n]])
-    until(k) = noted[_last_use(kept[k], stmts, is_view)]
+    # Include the store itself if the last use is a replacement such as c[2] = v.
+    until(k) = kept[k] in made.written && _partial_vectors(names[kept[k]]) ?
+        length(_trace_field(info, :changes)) : noted[_last_use(kept[k], stmts, is_view)]
     changing(k) = kept[k] in made.written || kept[k] in made.assigned
     seen(k, changes) = changing(k) ? filter(c -> !c.handed, changes) : changes
     hold(k, value, changes) = _held_argument(kept[k], value, changes, made; info)
@@ -2016,7 +2045,61 @@ _forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
             end
         end
     end
-    remake(x, (whole ? _drop_unread(new_args; info, callable=_returned(info)) : new_args)...)
+    whole && (new_args = _drop_unread(new_args; info, callable=_returned(info)))
+    root_body && _check_model_copies(new_args; info)
+    remake(x, new_args...)
+end
+# A model binding emits a Stan copy. A user who writes b = w, changes w in an
+# inline call, then reads b can easily intend the Julia alias instead. Require
+# an explicit choice there. Locals of functions already copy in both languages.
+_check_model_copies(stmts; info) = begin
+    isempty(_trace_field(info, :versions, ())) && return
+    copies = Dict{Symbol,Vector{Tuple{Symbol,Tuple}}}()
+    changed = Dict{Symbol,Vector{Tuple{Symbol,Tuple}}}()
+    for s in stmts
+        if !isempty(changed)
+            for name in _read_names(s), (source, path) in get(changed, name, ())
+                _reads_copy(s, name, path) || continue
+                error("`", name, "` holds a copy of `", source, "` from before a later write. ",
+                    "Move the binding of `", name, "` after the write to use the new value, ",
+                    "or write `1.0 * ", source, "` in that binding to keep the old value.")
+            end
+        end
+        if !isempty(copies)
+            for w in _written_entries(s), (name, path) in pop!(copies, w.name, ())
+                push!(get!(Vector{Tuple{Symbol,Tuple}}, changed, name), (w.name, path))
+            end
+        end
+        name = _assigned_variable(s)
+        (name === nothing || _is_trace_scratch_name(name)) && continue
+        _model_copies!(copies, name, (), (s isa StanExpr ? expr(s) : s).args[2])
+    end
+end
+_model_copies!(copies, name, path, v) = nothing
+_model_copies!(copies, name, path, v::StanExpr) = begin
+    e = expr(v)
+    if e isa Symbol && _is_fill_target(v) && center_type(v) <: types.any_vector && l_ndim(type(v)) == 0
+        push!(get!(Vector{Tuple{Symbol,Tuple}}, copies, e), (name, path))
+    elseif e isa Union{TupleExpr,NamedTupleExpr} || _is_construction(v, types.usertype)
+        for (i, a) in enumerate(e.args)
+            _model_copies!(copies, name, (path..., i), _part(a))
+        end
+    end
+end
+_reads_copy(x, name, path) = false
+_reads_copy(x::StanExpr, name, path) = _reads_copy(expr(x), name, path)
+_reads_copy(x::Symbol, name, path) = x === name
+_reads_copy(x::CanonicalExpr, name, path) = begin
+    _is_size_call(x) && return false
+    if _is_traced_field(x)
+        from, fields = x, ()
+        while from isa CanonicalExpr && _is_traced_field(from)
+            fields = (expr(from.args[2]), fields...)
+            from = expr(from.args[1])
+        end
+        from === name && return all(i == j for (i, j) in zip(fields, path))
+    end
+    any(a -> _reads_copy(a, name, path), x.args) || any(a -> _reads_copy(a, name, path), values(x.kwargs))
 end
 # What a submodel gives back. A closure there is called after the body.
 _returned(info) = ()
