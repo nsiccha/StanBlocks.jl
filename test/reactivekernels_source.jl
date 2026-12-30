@@ -340,12 +340,16 @@ end
     using ReactiveKernels, ReactiveKernelsJAX
     const x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
     # `host` checks the NumPy code that prepares data too, and `jax=false` that code alone.
-    function check_recorded_values(bodies; host=false, jax=true)
+    # `before_values` runs once all bodies are defined, before the first is called.
+    function check_recorded_values(bodies; host=false, jax=true, before_values=nothing)
         names, targets = Symbol[], String[target for (target, on) in ("JAX" => jax, "NumPy" => host) if on]
         dir = mktempdir()
-        for (name, (value, body)) in bodies
-            kernel = Symbol(name, :_kernel)
+        for (name, (_, body)) in bodies
             @eval @deffun @juliacompat $name(x::vector[k], M::matrix[k, k])::real = $body
+        end
+        before_values === nothing || before_values()
+        for (name, (value, _)) in bodies
+            kernel = Symbol(name, :_kernel)
             @eval @kernel $kernel(x::Vector{Float64}, M::Matrix{Float64}) = begin
                 result = $name(x, M)
                 return result
@@ -1294,6 +1298,24 @@ body calls, and Stan's where that one doesn't take the arguments (todo 0rlb15d).
     end
     @test own_for_cpp(x) == 100.0
     @test occursin("double kernel(", string(cpp_source(own_in_cpp; want=:result)))
+end
+
+"""
+A body that is defined before one's own `square` and `exp` keeps Stan's, in the Julia method and in
+the source that ReactiveKernels gets (todo 0pooczp).
+"""
+@testitem "ReactiveKernels source keeps Stan's function where one's own comes later" tags=[:reactivekernels] setup=[RecordedSourceValues] begin
+    bodies = [
+        :late_dotted => (5.0, :(begin sum(square.(x)) end)),
+        :late_called => (4.0, :(begin square(x[2]) end)),
+        :late_dotted_base => (Base.exp(1.0) + Base.exp(2.0), :(begin sum(exp.(x)) end)),
+        :late_called_base => (Base.exp(1.0), :(begin exp(x[1]) end)),
+    ]
+    late = :(@deffun @juliacompat begin
+        square(v::real)::real = begin 100.0 * v end
+        exp(v::real)::real = begin 1000.0 * v end
+    end)
+    check_recorded_values(bodies; host=true, before_values=() -> Core.eval(@__MODULE__, late))
 end
 
 "The C++ target has no transposed vectors, so a row stays a plain vector where that is enough."

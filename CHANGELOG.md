@@ -4,6 +4,44 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.169
+
+- **Recheck functions that store another function's ragged result and then change
+  what it was made from.** With `f(v, s) = [s * v for i in 1:2]`,
+  `b = f(x, s); s = 5.0; b[1][1]` used the new `s` in Stan code and the old one in
+  Julia, without a message. Stan code called `f` again wherever `b` was read. The
+  result is now stored once, where it is assigned. A write into it, as in
+  `b[1][1] = 7.0`, works too, where Stan refused the program.
+- **Recheck models that read a ragged random draw more than once.** After
+  `b = f_rng(x)`, where `f_rng` gives back vectors in a comprehension, every read
+  of `b` was another draw. It is one draw now.
+- **Recheck `c = b` for a comprehension of vectors if one of them is written into.**
+  Stan code changed both, and Julia one. The same goes for `c = b[1:2]`,
+  `c = 3.0 .* b` and `c = t.a`.
+- **Recheck `@inline` functions and closures that write into a list of vectors that
+  they were given.** In `b[1][1] + put(b, 7.0)`, where `put(b, z)` sets `b[1][1] = z`,
+  Stan code read the first `b[1][1]` after the write. It now reads it before, as Julia
+  does. `b[2][k] += f(b[1])` with a variable `k` stored into the wrong vector if `f`
+  writes into `b[1]`.
+- **Recheck loops over what an `@inline` function gives back**, as in
+  `for v in same(a)`, if the body calls a function that writes into `a`. Julia goes
+  through a copy, and Stan code now does too.
+- **Recheck closures that are given a comprehension of vectors, or one vector of it.**
+  With `h = mk([w for i in 1:2]); w[1] = 7.0; h(1.0)`, Julia sees the write and Stan
+  code did not. StanBlocks now stops and asks for `1.0 * w` in the comprehension, which
+  is the value from before the write. New vectors, as in `[2.0 * w for i in 1:2]`,
+  work as before. With `h = mk(b[1]); b[1] = 3.0 * x; h(1.0)`, Stan code used the new
+  vector and Julia the old one. Both now use the old one. `h = mk(b[1:2])` followed
+  by a write into `b[1]` stops with a message.
+- **Recheck the Julia method of a function that uses a name of Stan's before you
+  define your own function of that name.** `square.(v)`, `exp(z)` and `exp.(v)`
+  called yours in Julia and Stan's in Stan code. Both now call Stan's, as the
+  warning about the order says. Define yours first if you mean it. An `@inline`
+  function that calls `square` and also passes it on, as in `apply(square, z)`, now
+  passes on yours in Stan code too.
+- An index into the arguments `args...`, such as `args[3]` or `args[end]`, works in
+  Stan code. If the index is not a number that is written out, a message says so.
+
 ## v0.2.168
 
 - **Recheck fits that used a Boolean data vector as an index in `@slic`.**

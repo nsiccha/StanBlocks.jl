@@ -1199,6 +1199,32 @@ struct _JuliaOwnFunction{T,S} <: Function end
 @inline (::_JuliaOwnFunction{T,S})(args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...)
 @inline Core.kwcall(kwargs::NamedTuple, ::_JuliaOwnFunction{T,S}, args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...; kwargs...)
 _julia_own_function(name::Symbol, mod) = _JuliaOwnFunction{Val{_JuliaOwn{_plain_spelling(name)}},_JuliaCallScope{mod,true}}()
+# Stan's function where a body writes `square.(x)` and its module had no `square` when the body was
+# defined. By its name, Julia would call one that the module defines later (`_warn_late_own`).
+struct _JuliaStanFunction{name,S} <: Function end
+@inline (::_JuliaStanFunction{name,S})(args::Vararg{Any,N}) where {name,S,N} = jcall(Val{name}(), S(), args...)
+@inline Core.kwcall(kwargs::NamedTuple, ::_JuliaStanFunction{name,S}, args::Vararg{Any,N}) where {name,S,N} = jcall(Val{name}(), S(), args...; kwargs...)
+# What such a name means for good: Stan's function, or the one that the module got from another
+# module, such as `exp`. `nothing` for a name that Stan doesn't have, or that is the module's own.
+_julia_lasting_function(name, mod; recorded) = begin
+    name isa Symbol && mod isa Module && !Base.isoperator(name) && _is_known_name(name) && _own_deffun(name, mod; reject=false) === nothing || return nothing
+    _module_binds(mod, name) && return _julia_lasting_global(name, mod)
+    _is_builtin_name(name) || return nothing
+    recorded ? GlobalRef(builtin, name) : _JuliaStanFunction{name,_JuliaCallScope{mod,true}}()
+end
+_julia_lasting_global(name, mod) = begin
+    f = _module_global(mod, name)
+    f isa Function || return nothing
+    from = parentmodule(f)
+    from !== mod && isdefined(from, name) && getglobal(from, name) === f ? GlobalRef(from, name) : nothing
+end
+# The module where a call finds that function, if `jcall` has no method of its own for it.
+_julia_lasting_module(name, mod) = begin
+    mod isa Module && Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && !Base.isoperator(name) && _is_known_name(name) &&
+        _own_deffun(name, mod; reject=false) === nothing && _module_binds(mod, name) || return mod
+    lasting = _julia_lasting_global(name, mod)
+    lasting === nothing ? mod : lasting.mod
+end
 # What `inv(x)` calls where `inv` is a variable and also one's own function (`_held_or_own`). The
 # type of the variable tells, so nothing is left of the choice in the compiled code.
 const _JuliaValue = Union{Number,AbstractArray,Tuple,NamedTuple,AbstractString,Symbol,Nothing,Missing}
@@ -3687,17 +3713,22 @@ begin
         x.head in (:for, :generator) || return Expr(x.head, args...)
         body = x.head === :for ? args[2] : args[1]
         changed = _changed_names!(_no_changes(), body)
-        held(s) = Meta.isexpr(s, :(=), 2) ? Expr(:(=), s.args[1], _held_source(s.args[2], changed)) : s
+        # A comprehension goes through what a function gives back itself.
+        calls = x.head === :for && _calls_function(body)
+        held(s) = Meta.isexpr(s, :(=), 2) ? Expr(:(=), s.args[1], _held_source(s.args[2], changed, calls)) : s
         x.head === :generator && return Expr(:generator, body, map(held, args[2:end])...)
         Expr(:for, Meta.isexpr(args[1], :block) ? Expr(:block, map(held, _block_statements(args[1]))...) : held(args[1]), body)
     end
-    _held_source(x, changed) = x
-    _held_source(x::Expr, changed) = begin
+    _calls_function(x) = false
+    _calls_function(x::Expr) = x.head === :call && !(x.args[1] isa Symbol && Base.isoperator(x.args[1])) || any(_calls_function, x.args)
+    _held_source(x, changed, calls) = x
+    _held_source(x::Expr, changed, calls) = begin
         if x.head === :call && x.args[1] in (:enumerate, :zip, :(:))
-            return Expr(:call, x.args[1], Any[_held_source(a, changed) for a in x.args[2:end]]...)
+            return Expr(:call, x.args[1], Any[_held_source(a, changed, calls) for a in x.args[2:end]]...)
         end
         reads = _value_reads!(Set{Symbol}(), x)
-        any(in(union(changed.assigned, changed.written)), reads) ? Expr(:call, _loop_source, x, x.head === :call) : x
+        any(in(union(changed.assigned, changed.written)), reads) ? Expr(:call, _loop_source, x, x.head === :call) :
+            x.head === :call && !isempty(reads) && calls ? Expr(:call, _called_source, x) : x
     end
     # What a loop's body does with the entry `a[i]` that the loop goes through: `stored`, a new
     # vector in its place (`a[1] = v`), after which Julia goes on through the old one, and
@@ -4088,7 +4119,9 @@ begin
             own = _is_own_spelling(f)
             tag = own ? :($Val{$_JuliaOwn{$(QuoteNode(_plain_spelling(f)))}}()) : :($Val{$(QuoteNode(f))}())
             held = _deffun_julia_may_hold(f, def_mod)
-            scope = :($stan._JuliaCallScope{$def_mod,$(rows || held || own)}())
+            # One's own function that is defined later has no part in this call (`_warn_late_own`).
+            home = own || held ? def_mod : _julia_lasting_module(f, def_mod)
+            scope = :($stan._JuliaCallScope{$home,$(rows || held || own)}())
             called = own ? :_julia_own_call : isnothing(static) ? (held ? :_julia_source_call : :jcall) : held ? :_julia_held_call :
                 f in (:map, :jmap) && !isempty(positional) && _deffun_julia_passes(positional[1], locals, def_mod) ? :_julia_held_map : :jcall
             Expr(:call, :($stan.$called), params..., tag, scope, positional...)
@@ -5774,6 +5807,11 @@ begin
             name = _plain_spelling(x.args[1])
             return :($stan._julia_own_broadcast($Val{$stan._JuliaOwn{$(QuoteNode(name))}}(), $stan._JuliaCallScope{$def_mod,true}(),
                 $(map(recur, x.args[2].args)...)))
+        elseif _is_dotted_call(x) && x.args[1] isa Symbol && !(x.args[1] in locals) &&
+                (lasting = _julia_lasting_function(x.args[1], def_mod; recorded=isnothing(static))) !== nothing
+            args = map(recur, x.args[2].args)
+            return isnothing(static) || !_deffun_julia_plain_args(x.args[2].args) ? Expr(:., lasting, Expr(:tuple, args...)) :
+                :($stan._julia_broadcast($lasting, $(args...)))
         elseif !isnothing(static) && x.head === :. && length(x.args) == 2 &&
                 Meta.isexpr(x.args[2], :tuple) && _deffun_julia_plain_args(x.args[2].args)
             # `f.(x...)`: a broadcast over rows is a row (`_julia_broadcast`).
@@ -8661,7 +8699,8 @@ sig_expr(x::StanExpr2{<:types.closure}) =
 # no such name.
 _reject_undefined_usertype_call(@nospecialize(x::CanonicalExpr)) = begin
     i = findfirst(a -> a isa StanExpr2{<:types.usertype} && !always_inline(a), x.args)
-    isnothing(i) && return
+    # A block isn't a call. It can declare a variable of such a type.
+    (isnothing(i) || x isa BlockExpr) && return
     which(Base.show, Tuple{IO,typeof(x)}) === which(Base.show, Tuple{IO,CanonicalExpr}) || return
     T = center_type(x.args[i]).name.name
     error(

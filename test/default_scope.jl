@@ -151,6 +151,65 @@ end
     end
 end
 
+"""
+A function calls the same `square` and `exp` in Julia and in Stan code, whether one's own is defined
+after it, before it, or not at all. By their names, the Julia method called one's own that came
+later (todo 0pooczp).
+"""
+@testmodule OwnFunctionOrder begin
+    using StanBlocks
+    const CALLS = :(@deffun @juliacompat begin
+        of_apply(f, a::real)::real = begin f(a) end
+        of_dotted(v::vector[k])::real = begin sum(square.(v)) end
+        of_dotted_base(v::vector[k])::real = begin sum(exp.(v)) end
+        of_called(v::vector[k])::real = begin square(v[1]) + exp(v[1]) end
+        of_closure(v::vector[k])::real = begin of_apply(z -> square(z) + exp(z), v[1]) end
+        of_operator(v::vector[k])::real = begin sum(square.(2.0 .* v)) end
+        of_comprehension(v::vector[k])::real = begin sum([square(z) + exp(z) for z in v]) end
+        @inline of_dotted_inline(v) = begin sum(square.(v)) + sum(exp.(v)) end
+        @inline of_called_inline(v) = begin square(v[1]) + exp(v[1]) end
+        @inline of_closure_inline(v) = begin of_apply(z -> square(z) + exp(z), v[1]) end
+    end)
+    # A function that is passed on by its name is one's own, also if that comes later. Julia has no
+    # `square` without one.
+    const PASSES = :(@deffun @juliacompat begin
+        of_passed(v::vector[k])::real = begin of_apply(square, v[2]) end
+        of_both(v::vector[k])::real = begin of_apply(z -> square(z), v[1]) + of_apply(square, v[2]) end
+        @inline of_both_inline(v) = begin of_apply(z -> square(z), v[1]) + of_apply(square, v[2]) end
+        @inline of_beside_inline(v) = begin square(v[1]) + of_apply(square, v[2]) end
+        @inline of_both_base_inline(v) = begin of_apply(z -> exp(z), v[1]) + of_apply(exp, v[2]) end
+    end)
+    const OWN = :(@deffun @juliacompat begin
+        square(v::real)::real = begin 100.0 * v end
+        exp(v::real)::real = begin 1000.0 * v end
+    end)
+    made(name, blocks...) = Core.eval(@__MODULE__, Expr(:module, true, name, Expr(:block, :(using StanBlocks), blocks...)))
+    made(:Later, CALLS, PASSES, OWN)
+    made(:Alone, CALLS)
+    made(:First, OWN, CALLS, PASSES)
+    const E1, E2 = Base.exp(1.0), Base.exp(2.0)
+    const STANS = (of_dotted=5.0, of_dotted_base=E1 + E2, of_called=1.0 + E1, of_closure=1.0 + E1, of_operator=20.0,
+        of_comprehension=5.0 + E1 + E2, of_dotted_inline=5.0 + E1 + E2, of_called_inline=1.0 + E1, of_closure_inline=1.0 + E1)
+    const OWNS = (of_dotted=300.0, of_dotted_base=3000.0, of_called=1100.0, of_closure=1100.0, of_operator=600.0,
+        of_comprehension=3300.0, of_dotted_inline=3300.0, of_called_inline=1100.0, of_closure_inline=1100.0)
+    const VALUES = (
+        Later=(; STANS..., of_passed=200.0, of_both=201.0, of_both_inline=201.0, of_beside_inline=201.0, of_both_base_inline=E1 + 2000.0),
+        Alone=STANS,
+        First=(; OWNS..., of_passed=200.0, of_both=300.0, of_both_inline=300.0, of_beside_inline=300.0, of_both_base_inline=3000.0))
+end
+
+@testitem "slic: a function calls the same function in Julia and in Stan, wherever one's own is defined" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnFunctionOrder, DeffunDraws] begin
+    x = [1.0, 2.0]
+    @testset "$order" for (order, values) in pairs(OwnFunctionOrder.VALUES)
+        M = getproperty(OwnFunctionOrder, order)
+        stan = DeffunDraws.named(M, x, keys(values))
+        @testset "$f" for (f, value) in pairs(values)
+            @test getproperty(M, f)(x) ≈ value
+            @test stan[f] ≈ value
+        end
+    end
+end
+
 @testitem "slic: a default reads no variable of the model" tags=[:slic, :bridgestan, :regression] setup=[DefaultScope, DeffunDraws] begin
     using StanBlocks
     D = DefaultScope

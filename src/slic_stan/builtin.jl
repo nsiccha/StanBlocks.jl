@@ -3681,12 +3681,101 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begi
     name, rhs = x.args
     name in keys(info) && _is_submodel_info(info) && return nothing
     name in keys(info) && error(
-        nameof(center_type(rhs)), ": rebinding `", name, "` is not supported — it is a ",
-        "SLIC-side compile-time pairing of its components (",
-        join(keys(type(rhs).info.arg_types), ", "), ").")
+        nameof(center_type(rhs)), ": rebinding `", _plain_local(name), "` is not supported. Stan code has it as ",
+        join(keys(type(rhs).info.arg_types), ", ", " and "), ", whose sizes can't change. Give the new value another name.")
+    shared = _trace_field(info, :shared_memory)
+    # `c = b` in an inlined body that writes into neither is `b` itself in Julia (`_same_lists`).
+    if haskey(type(rhs).info, :same_list)
+        rhs = _without_mark(rhs, :same_list)
+        # What a function computes from `b` is a list of its own.
+        computed = _is_called(rhs) || _is_construction(rhs) && !(expr(_ragged_mem(rhs)) isa Union{Symbol,CanonicalExpr{typeof(getindex)}})
+        shared === nothing || computed || (push!(shared, name); info[name] = rhs; return nothing)
+        x = remake(x, name, rhs)
+    end
+    shared === nothing || delete!(shared, name)
+    if !_is_model_decl_scope(info) || _is_inline_local_name(name)
+        # What a function gives back is computed once, where it is assigned. Bound like a constructor,
+        # every read would call the function again, with what its arguments hold by then. In Julia,
+        # `c = b` copies if one of them is written into.
+        if _is_called(rhs) || _is_stored(rhs)
+            traced = invoke(forward!, Tuple{AssignmentExpr{Symbol,<:StanExpr}}, x; info)
+            name in keys(info) && (info[name] = _with_present_sizes(info[name]; info))
+            return traced
+        end
+        _is_construction(rhs) && (rhs = _with_own_memory(rhs, name; info))
+    elseif _is_called(rhs) && _draws_random(rhs)
+        return invoke(forward!, Tuple{AssignmentExpr{Symbol,<:StanExpr}}, x; info)
+    elseif _is_construction(rhs)
+        rhs = _with_own_memory(rhs, name; info)
+    end
     info[name] = rhs
     nothing
 end
+_is_called(c) = expr(c) isa CanonicalExpr && !_is_construction(c) && !(expr(c) isa _FieldRead)
+# A local variable or a field of one, not an argument, which Stan code can't write into.
+_is_stored(c) = expr(c) isa Symbol ? get(type(c).info, :decl_role, nothing) === :derived : _is_field(expr(c)) && _is_stored(expr(c).args[1])
+# What is computed from the list has the size that the list has, also if the count that gave it changes.
+_with_present_sizes(c; info) = c
+_with_present_sizes(c::StanExpr2{<:RaggedVector}; info) = begin
+    T = type(c)
+    (_is_model_decl_scope(info) || !any(n -> _can_change(n; info), _read_names(map(stan_size, Tuple(values(T.info.arg_types)))))) && return c
+    sized(i, A) = StanType(center_type(A), (_trace_stan_call(length, _ragged_field(c, i; info); info),), A.info)
+    A = T.info.arg_types
+    StanExpr(expr(c), StanType(center_type(T), stan_size(T), merge(T.info, (; arg_types=NamedTuple{keys(A)}(map(sized, (1, 2), values(A)))))))
+end
+# A list of vectors is a construction over the memory that a comprehension fills. Under another name
+# it is a copy in Julia, if one of the two is written into, and `b[1:2]` and `2.0 .* b` are new
+# vectors. So each name gets a memory of its own, unless nobody else has it (`_share_memory!`).
+_with_own_memory(c, name; info) = c
+_with_own_memory(c::StanExpr2{<:_RaggedContainer}, name; info) = begin
+    x, pending = expr(c), _get_inline_pending(info)
+    memory, shared, known = x.args[1], _trace_field(info, :shared_memory), _trace_field(info, :given_back)
+    (pending === nothing || shared === nothing) && return c
+    if _is_comprehension_name(expr(memory))
+        # Under a name, Julia has copies of the vectors that are written into (`_note_statement!`). An
+        # inlined body doesn't tell whether its caller writes into one that it was given.
+        expr(memory) in shared || return (push!(shared, expr(memory)); _forget_copied!(known, expr(memory), name); c)
+    elseif expr(memory) isa Symbol || !any(n -> _can_change(n; info), _read_names(memory))
+        return c
+    end
+    own = _fresh_comprehension_result(info)
+    push!(pending, _trace_scratch_wrap(forward!(CanonicalExpr(:(=), own, memory); info); info))
+    # A submodel's variable has another name in Stan code.
+    now = expr(info[own])
+    push!(shared, now)
+    # In a model, only an array that was declared can be written into, and so can its copy.
+    _is_model_decl_scope(info) && expr(memory) isa Symbol && _is_fill_target(_current_variable(memory; info)) &&
+        (info[own] = remake(info[own]; fresh_decl=true, decl_role=:fill))
+    expr(memory) isa Symbol && haskey(known, expr(memory)) && (known[now] = copy(known[expr(memory)]); _forget_copied!(known, now, name))
+    forward!(CanonicalExpr(head(x), info[own], x.args[2:end]...); info)
+end
+# The body with the variable `name` knows its own arrays, and not whether two of its arguments are the same.
+_forget_copied!(known, memory, name) = _is_inline_local_name(name) ? haskey(known, memory) &&
+    filter!(a -> _inline_body(first(a)) != _inline_body(name), known[memory]) : delete!(known, memory)
+_inline_body(n) = (m = match(r"__il_\d+$", String(n)); m === nothing ? "" : m.match)
+# An argument keeps its value, and so does a variable of a model, unless it was declared to be filled.
+_can_change(n; info) = _is_comprehension_name(n) || _is_inline_local_name(n) || (k = _variable_key(info, n); k !== nothing && info[k] isa StanExpr &&
+    (_is_model_decl_scope(info) ? _is_fresh_decl(info[k]) : get(type(info[k]).info, :decl_role, nothing) !== nothing))
+# The variables of an inlined body are gone after it, so a list that it gives back is nobody else's.
+_release_memory!(value, stmts; info) = nothing
+_release_memory!(value::StanExpr2{<:RaggedVector}, stmts; info) = begin
+    shared = _trace_field(info, :shared_memory)
+    shared !== nothing && _is_construction(value) && any(s -> _assigned_variable(s) === expr(_ragged_mem(value)) || _declares(s, expr(_ragged_mem(value))), stmts) &&
+        delete!(shared, expr(_ragged_mem(value)))
+    nothing
+end
+_declares(s, name) = false
+_declares(s::StanExpr, name) = _declares(expr(s), name)
+_declares(s::DeclExpr, name) = expr(s.args[1]) === name
+_declares(s::CanonicalExpr{typeof(_loop_scratch)}, name) = _declares(only(s.args), name)
+# A list stands for its memory and the group ends, so a change of a vector in it is none of the list.
+_reads_changed(value::StanExpr2{<:_PairedContainer}, changes) = _is_construction(value) ? any(a -> _reads_changed(a, changes), expr(value).args) :
+    invoke(_reads_changed, Tuple{StanExpr,Any}, value, changes)
+_held_before(value::StanExpr2{<:_PairedContainer}, changes; info) = !_is_construction(value) ?
+    invoke(_held_before, Tuple{StanExpr,Any}, value, changes; info) : !_reads_changed(value, changes) ? value :
+    forward!(CanonicalExpr(head(expr(value)), map(a -> _held_before(a, changes; info), expr(value).args)...); info)
+_share_memory!(value; info) = (shared = _trace_field(info, :shared_memory); shared === nothing ||
+    union!(shared, Iterators.filter(_is_comprehension_name, _names_in!(Set{Symbol}(), value))); nothing)
 
 # A container StanExpr is a COMPILE-TIME CONSTRUCTION iff its `expr` is the
 # constructor `CanonicalExpr` — the model-body case a verbatim-bind produces.
