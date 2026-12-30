@@ -3731,6 +3731,8 @@ _with_own_memory(c::StanExpr2{<:_RaggedContainer}, name; info) = begin
     x, pending = expr(c), _get_inline_pending(info)
     memory, shared, known = x.args[1], _trace_field(info, :shared_memory), _trace_field(info, :given_back)
     (pending === nothing || shared === nothing) && return c
+    # Nobody can write into what a plate collects, and the plate around it knows its groups by this record.
+    _is_model_decl_scope(info) && haskey(type(c).info, :nested_ragged_group) && return c
     if _is_comprehension_name(expr(memory))
         # Under a name, Julia has copies of the vectors that are written into (`_note_statement!`). An
         # inlined body doesn't tell whether its caller writes into one that it was given.

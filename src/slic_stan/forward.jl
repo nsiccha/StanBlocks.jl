@@ -179,7 +179,7 @@ _check_one_array(value, entry, changes) = (why = _one_array_error(value, entry, 
 _one_array_error(value, changes) = _one_array_error(value, _array_entry(value), changes)
 _one_array_error(value, ::Nothing, changes) = _either_error(value, changes)
 _one_array_error(value, entry, changes) = _replaces(value, entry, changes) && _writes_into(value, entry, _seen_changes(changes)) ? string(
-    "`", _written_variable(value), "` is read before a call or in a loop that can both write into the array and put a ",
+    uppercasefirst(_shown_name(_written_variable(value))), " is read before a call or in a loop that can both write into the array and put a ",
     "new one in its place. Julia keeps the old array with what was written into it, and Stan has only one. ",
     "Give the new one another name.") : nothing
 # A variable that holds an array while its name gets another one. A write into the variable is
@@ -197,9 +197,11 @@ _hold_array(value, entry, changes; info) = begin
     info[expr(held)] = remake(info[expr(held)]; fresh_decl=true, decl_role=:fill)
 end
 _check_held_array(name, gone) = gone || error(
-    "A function or closure changes an argument that stands for `", name, "`, and a call or statement before that ",
-    "can put a new one in the place of `", name, "`. Julia goes on with the old one then, and Stan has only ",
+    "A function or closure changes an argument that stands for ", _shown_name(name), ", and a call or statement before that ",
+    "can put a new one in ", _is_comprehension_name(name) ? "its place" : "the place of $(_shown_name(name))", ". Julia goes on with the old one then, and Stan has only ",
     "the new one. Give the new one another name.")
+# How a message calls a variable. The memory of a list of vectors has no name that the user knows.
+_shown_name(name) = _is_comprehension_name(name) ? "a vector of a comprehension" : string("`", _plain_local(name), "`")
 _held_before(values::Union{Tuple,AbstractVector}, changes; info) = map(v -> _held_before(v, changes; info), values)
 _hold_value(x, value; info) = _hold_source(value; info)
 # A range is no variable, but its ends are. A field of a named tuple is held under its name.
@@ -1529,7 +1531,11 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
         stmts = _with_stan_calls(stmts, Set{Symbol}(keys(names)); info)
         _definition_names!(names, stmts, reader, default; info)
     end
-    same = _same_lists(stmts, rename, names; info)
+    owned = Any[]
+    stmts = Any[_without_owned!(owned, s) for s in stmts]
+    haskey(meta, :captures) || (stmts = Any[_shared_in_closures(s, n -> !haskey(rename, n) && _can_hold_vectors(get(names, n, nothing)), nothing) for s in stmts])
+    # `same` has these very statements, so nothing may copy them between here and `_with_same_lists`.
+    same = _same_lists(stmts, rename, names, owned; info)
     kept, made, assigned = _kept_arguments!(names, stmts, rename, arg_set; info)
     append!(kept, (k for k in values_given if any(s -> _read_count(k, s) > 0, stmts)))
     # How much was noted before the assignment of each statement.
@@ -1561,23 +1567,24 @@ end
 # the body writes into one of the two, itself or by a function that it calls, so what the Julia method
 # knows of these writes decides here too (`_deffun_julia_writes`). Only where it copies for certain is
 # there a copy here: a body doesn't tell whether another argument is the same list.
-_same_lists(stmts, rename, names; info) = begin
+_same_lists(stmts, rename, names, owned; info) = begin
     found = Any[]
-    can_hold(v) = !(v isa StanExpr) || center_type(type(v)) <: Union{RaggedVector,types.tup}
-    given_list(n) = (v = get(names, n, nothing); v isa StanExpr && can_hold(v))
+    given_list(n) = _can_hold_vectors(get(names, n, nothing))
     _any_binding(stmts) do x
         n, v = x.args
         haskey(rename, n) || return
         root = _syntax_root(v)
         # `f(b)` can be `b` itself.
-        root isa Symbol ? can_hold(get(names, root, nothing)) && push!(found, (x, [root])) :
+        root isa Symbol ? (!(get(names, root, nothing) isa StanExpr) || given_list(root)) && push!(found, (x, [root])) :
             Meta.isexpr(v, :call) && (roots = filter(given_list, collect(Symbol, _syntax_names(v))); isempty(roots) || push!(found, (x, roots)))
     end
     isempty(found) && return found
     body = Expr(:block, stmts...)
     given = Any[n for n in keys(names) if !haskey(rename, n)]
     facts = _deffun_julia_writes(given, body, _writes_scope(get_module(info)), Dict{Symbol,Int}())
-    decides(by, at) = by === nothing || (haskey(names, by) ? _writes_at(names[by], at; info) :
+    # In a closure, the function that decides can stand there itself by now.
+    decides(by, at) = by === nothing || (!(by isa Union{Symbol,Expr,GlobalRef}) ? _writes_at(by, at; info) :
+        haskey(names, by) ? _writes_at(names[by], at; info) :
         (f = _module_path(by, get_module(info)); f !== nothing && Base.invokelatest(_julia_writes, something(f), Val(at))))
     writes(n) = n in facts.written || (d = get(facts.handed, n, false); d isa Bool ? d : any(k -> decides(k...), d))
     # A new vector in the place of `d[1]` isn't in `b[1:2]`, even if `d` is `b`.
@@ -1586,14 +1593,48 @@ _same_lists(stmts, rename, names; info) = begin
         any(((d, index, _),) -> length(index) == 1 && _list_variable(get(names, d, nothing)) === b, stores))
     # After `t = …`, `t[1]` is another list. A list itself gets no new value.
     anew(v, root) = Meta.isexpr(v, (:ref, :.)) && !_is_slice_of(v) && get(facts.counts, root, 0) > haskey(rename, root)
-    Any[x for (x, roots) in found if !(writes(x.args[1]) || any(roots) do root
-        writes(root) || anew(x.args[2], root) || _is_slice_of(x.args[2]) && replaces(root)
-    end)]
+    # In a closure, the function around it decides (`_owned_in_closures`, `_shared_in_closures`).
+    copied(x, roots) = (k = findfirst(((y, _),) -> y === x, owned); k === nothing ? writes(x.args[1]) || any(writes, roots) :
+        (d = owned[k][2]; isempty(d) || any(k -> k !== false && decides(k.args...), d)))
+    Any[x for (x, roots) in found if !(copied(x, roots) || any(root -> anew(x.args[2], root) || _is_slice_of(x.args[2]) && replaces(root), roots))]
+end
+_can_hold_vectors(v) = v isa StanExpr && center_type(type(v)) <: Union{RaggedVector,types.tup}
+# A function `f(b, d)` can get the same list twice. Its closures then read one variable, in which a write
+# into `d` looks like one into `b`. So `c = b` in a closure is settled here, where the names still differ:
+# without a mark of `_owned_in_closures`, the function writes into neither.
+_shared_in_closures(x, is_list, own) = x
+_shared_in_closures(x::Expr, is_list, own) = begin
+    x.head in (:quote, :inert) && return x
+    if x.head === :-> && length(x.args) == 2
+        inner = union(something(own, Set{Symbol}()), _lambda_names(x.args[1]))
+        _collect_locals!(x.args[2], inner)
+        return Expr(:->, x.args[1], _shared_in_closures(x.args[2], is_list, inner))
+    end
+    x.head === :for && return Expr(:for, x.args[1], _shared_in_closures(x.args[2], is_list, own))
+    x.head === :generator && return Expr(:generator, _shared_in_closures(x.args[1], is_list, own), x.args[2:end]...)
+    args = Any[_shared_in_closures(a, is_list, own) for a in x.args]
+    binds = own !== nothing && x.head === :(=) && length(args) == 2 && args[1] isa Symbol
+    binds && !(Meta.isexpr(args[2], :call) && args[2].args[1] === _owned_list) || return Expr(x.head, args...)
+    root = _syntax_root(args[2])
+    roots = root isa Symbol ? (root,) : Meta.isexpr(args[2], :call) ? _syntax_names(args[2]) : ()
+    any(n -> !(n in own) && is_list(n), roots) ? Expr(:(=), args[1], Expr(:call, _owned_list, args[2], false)) : Expr(:(=), args...)
 end
 # The variable that has the vectors of a list.
 _list_variable(v) = v isa StanExpr2{<:RaggedVector} ? _written_variable(_is_construction(v) ? _ragged_mem(v) : v) : nothing
 # Whether a function that a body gets as an argument writes into its own argument `at` (closures.jl).
 _writes_at(f, at; info) = f isa Function && Base.invokelatest(_julia_writes, f, Val(at))
+# Takes the marks of `_owned_in_closures` (functions.jl) off again, and notes the bindings that had one.
+_without_owned!(owned, x) = x
+_without_owned!(owned, x::Expr) = begin
+    x.head in (:->, :quote, :inert) && return x
+    y = Expr(x.head, Any[_without_owned!(owned, a) for a in x.args]...)
+    Meta.isexpr(y, :(=), 2) && Meta.isexpr(y.args[2], :call) && y.args[2].args[1] === _owned_list || return y
+    y.args[2], decides = y.args[2].args[2], y.args[2].args[3:end]
+    push!(owned, (y, decides))
+    y
+end
+_owned_list(x, decides...) = x
+forward!(x::CanonicalExpr{typeof(_owned_list)}; info) = forward!(first(x.args); info)
 # Marks such a binding for the assignment of the list (builtin.jl).
 _same_list(x) = x
 forward!(x::CanonicalExpr{typeof(_same_list)}; info) = begin

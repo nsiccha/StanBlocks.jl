@@ -35,6 +35,12 @@ too (todo 1n39cpj).
         @inline ac_list_closure(b, u) = begin p = z -> begin c = b; e = ac_put(u, z); c[1][1] + e end; p(7.0) end
         @inline ac_list_chosen(b, d, u, z) = begin if z > 0.0; c = b; e = ac_put(u, 7.0); s = c[1][1] + e; else; c = d; s = c[1][1]; end; s end
         @inline ac_list_part_local(b, u) = begin c = b[1:2]; r = 2.0 * u; r[1] = 0.0; e = ac_put(u, 7.0); c[1][1] + e end
+        @inline ac_list_closure_given(b) = begin p = v -> begin c = b; e = ac_put(v, 7.0); c[1][1] + e end; p(b[1]) end
+        @inline ac_list_closure_called(b) = begin p = v -> begin c = ac_same(b); e = ac_put(v, 7.0); c[1][1] + e end; p(b[1]) end
+        @inline ac_list_closure_by(f, b) = begin p = v -> begin c = b; e = f(v, 7.0); c[1][1] + e end; p(b[1]) end
+        @inline ac_list_closure_twice(b, d) = begin p = z -> begin c = d; b[2][1] = z; 10.0 * c[1][1] + c[2][1] end; p(6.5) end
+        @inline ac_list_closure_new(b, d, v) = begin p = z -> begin c = ac_same(b); d[1] = z * v; c[1][1] end; p(4.0) end
+        @inline ac_list_put_and_new(b, u, d, v) = begin c = b; b[1][1] = 8.0; e = ac_new_list(d, 5.0 * v); c[1][1] + u[1] end
         @inline ac_list_called(b, u) = begin c = ac_same(b); e = ac_put(u, 7.0); c[1][1] + e end
         @inline ac_list_scaled_beside(b, u) = begin c = 3.0 .* b; e = ac_put(u, 7.0); c[1][1] + e end
         @inline ac_list_part_other(b, d, u, v) = begin c = b[1:2]; d[1] = v; e = ac_put(u, 7.0); c[1][1] + e end
@@ -558,6 +564,13 @@ too (todo 1n39cpj).
         list_closure = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure(b, b[1]) end)),
         list_chosen = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_chosen(b, b, b[1], 1.0) end)),
         list_part_local = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_part_local(b, b[1]) end)),
+        list_closure_given = (13.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_given(b) end)),
+        list_closure_called = (13.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_called(b) end)),
+        list_closure_by = (13.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_by(ac_put, b) end)),
+        list_closure_twice = (26.5, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_twice(b, b) end)),
+        list_closure_new = (4.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_new(b, b, x) end)),
+        list_closure_here = (13.0, :(begin b = [2.0 * x for i in 1:2]; p = v -> begin c = b; e = ac_put(v, 7.0); c[1][1] + e end; p(b[1]) end)),
+        list_closure_outside = (209.0, :(begin b = [2.0 * x for i in 1:2]; p = z -> begin c = b; s = c[1][1]; s end; e = p(1.0); b[1][1] = 7.0; 100.0 * e + 1.0 * p(1.0) + 2.0 end)),
         list_called = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_called(b, b[1]) end)),
         list_scaled_beside = (17.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_scaled_beside(b, b[1]) end)),
         list_part_other = (18.0, :(begin b = [2.0 * x for i in 1:2]; d = [3.0 * x for i in 1:2]; ac_list_part_other(b, d, b[1], 3.0 * x) end)),
@@ -768,6 +781,9 @@ end
         :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; w[1] = 5.0 * i; e = e + h(1.0)[1]; w = 2.0 * x; end; e end))
     @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_vector,
         :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); for i in 1:2; w[1] = 5.0 * i; w = 2.0 * x; end; h(1.0)[1] end))
+    # The memory of a comprehension has no name that the user knows.
+    @test_throws "A vector of a comprehension is read before a call or in a loop that can both write into the array" code(:ac_copy_both_list,
+        :(begin b = [2.0 * x for i in 1:2]; ac_list_put_and_new(b, b[1], b, x) end))
     # The write is in a function, and only the new array is seen by its name.
     @test_throws "`w` can get a new array and is written into afterwards" code(:ac_copy_both_called,
         :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; e += ac_put(w, 5.0) + h(1.0)[1]; w = 2.0 * x; end; e end))

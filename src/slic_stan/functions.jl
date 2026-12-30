@@ -3719,6 +3719,28 @@ begin
         x.head === :generator && return Expr(:generator, body, map(held, args[2:end])...)
         Expr(:for, Meta.isexpr(args[1], :block) ? Expr(:block, map(held, _block_statements(args[1]))...) : held(args[1]), body)
     end
+    # Where a function writes into the list `b`, itself or by a call of a closure in it, `c = b` in one
+    # of its closures is a copy in Julia. The closure's own body doesn't show that, so such a binding gets
+    # what decides it (`_same_lists`): nothing where it is certain, else functions and argument places.
+    _owned_in_closures(body, args, mod) = _has_closure(body) ?
+        _owned_in_closures(body, _deffun_julia_writes(Any[a for a in args if a isa Symbol], body, _writes_scope(mod), Dict{Symbol,Int}()), false) : body
+    _owned_in_closures(x, facts, inside::Bool) = x
+    _owned_in_closures(x::Expr, facts, inside::Bool) = begin
+        recur(a, inside=inside) = _owned_in_closures(a, facts, inside)
+        x.head in (:quote, :inert) && return x
+        x.head === :-> && length(x.args) == 2 && return Expr(:->, x.args[1], recur(x.args[2], true))
+        # `v = b` in `for v in b` is no binding of the list.
+        x.head === :for && return Expr(:for, x.args[1], recur(x.args[2]))
+        x.head === :generator && return Expr(:generator, recur(x.args[1]), x.args[2:end]...)
+        args = Any[recur(a) for a in x.args]
+        inside && x.head === :(=) && length(args) == 2 && args[1] isa Symbol || return Expr(x.head, args...)
+        names = _value_reads!(Set{Symbol}(), x.args[2])
+        decides = isempty(names) ? false : _deffun_julia_written(Symbol[args[1]; collect(names)], facts)
+        decides === false ? Expr(:(=), args...) :
+            Expr(:(=), args[1], Expr(:call, _owned_list, args[2], (Expr(:tuple, d...) for d in (decides === true ? () : decides))...))
+    end
+    _has_closure(x) = false
+    _has_closure(x::Expr) = !(x.head in (:quote, :inert)) && (x.head === :-> || any(_has_closure, x.args))
     _calls_function(x) = false
     _calls_function(x::Expr) = x.head === :call && !(x.args[1] isa Symbol && Base.isoperator(x.args[1])) || any(_calls_function, x.args)
     _held_source(x, changed, calls) = x
@@ -8398,6 +8420,7 @@ begin
             body = _held_sources(body)
             inline_body_ast = _own_loop_names(inline_body_ast, copy(around), in_use)
             inline_body_ast = _held_sources(inline_body_ast)
+            body, inline_body_ast = _owned_in_closures(body, arg_names, def_mod), _owned_in_closures(inline_body_ast, arg_names, def_mod)
             # `void` UDFs run for side effects only — don't wrap the trailing
             # expression in a `return`, and force the inferred return type.
             if rv != :void
