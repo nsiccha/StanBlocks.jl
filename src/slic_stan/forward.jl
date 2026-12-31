@@ -618,10 +618,11 @@ _in_rounds(trace, x; info) = begin
     while true
         undo! = _undo_statement(info)
         traced = _in_held_rounds(trace, x; info)
-        loosened = _loosened_since(tight; info)
-        isempty(loosened) && return traced
-        undo!()
+        loosened = Dict{Symbol,StanType}(n => _is_whole_array(T) ? _common_type(tight[n], T) : T for (n, T) in _loosened_since(tight; info))
+        settled = all(((n, T),) -> _tightness(T) == _tightness(tight[n]), loosened)
+        settled || undo!()
         foreach(((n, T),) -> _set_shape!(n, T; info), loosened)
+        settled && return traced
         merge!(tight, loosened)
     end
 end
@@ -1050,6 +1051,7 @@ forward!(x::CanonicalExpr; info) = begin
         args, _forward_call_kwargs(x, resolved_head, view(args, read_before); info)
     end
     resolved = _own_callees(x, CanonicalExpr(resolved_head, args...; kwargs...); info)
+    head(resolved) === getindex && _check_settled_index(resolved)
     s = _expr_stack(info)
     first_own = own === nothing && _hof_spec_of(builtin_head) === nothing ? _called_own(sym) : nothing
     if first_own !== nothing
@@ -2814,7 +2816,7 @@ _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
     branches = _in_branches(x; info) do
         tight = _tight_types(info)
         then = _forward_model_branch!(x.args[2]; info)
-        length(x.args) == 3 ? (then, _in_else(() -> _forward_model_else!(x.args[3], conds; info), tight; info)) : (then,)
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_model_else!(x.args[3], conds; info), tight; info)) : (_or_as_before!(tight; info); (then,))
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -2899,7 +2901,7 @@ _forward_if_chain!(x::Union{IfExpr,ElseIfExpr}, scope; info) = begin
     branches = _in_branches(x; info) do
         tight = _tight_types(info)
         then = _forward_branch!(x.args[2], scope; info)
-        length(x.args) == 3 ? (then, _in_else(() -> _forward_else!(x.args[3], scope; info), tight; info)) : (then,)
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_else!(x.args[3], scope; info), tight; info)) : (_or_as_before!(tight; info); (then,))
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -2921,7 +2923,7 @@ _forward_branch!(x, scope; info) = begin
         for (name, value) in introduced
             records = get(scope.records, name, ())
             for (i, (branch, T)) in enumerate(records)
-                branch == scope.branch && (records[i] = (branch, _common_type(T, type(value))))
+                branch == scope.branch && (records[i] = (branch, _with_reading(_common_type(T, type(value)), type(value))))
             end
         end
     end
@@ -3529,7 +3531,8 @@ _forward_updating_assignment!(x::CanonicalExpr; info) = begin
     rv = _trace_stan_expr(remake(x, args...), info)
     _tombstone_reassigned!(x.args[1]; info)
     _maybe_mark_reassigned!(x.args[1], rv; info)
-    _loosen!(_base_lhs_symbol(x.args[1]), args[1], x isa CanonicalExprV{:(.=)} && args[2] isa StanExpr ? type(args[2]) : nothing; info)
+    _loosen!(_base_lhs_symbol(x.args[1]), args[1], x isa CanonicalExprV{:(.=)} && args[2] isa StanExpr ? _as_stored(args[1], type(args[2])) :
+        _updated_type(x, args[1]); info)
     rv
 end
 _is_model_entry(x; info) = _is_model_decl_scope(info) && _entry_index(x) !== nothing && !_is_inline_local_name(_base_lhs_symbol(x))
@@ -3576,6 +3579,11 @@ _loosen!(name::Symbol, target, U; info) = begin
     name in keys(info) && _can_loosen(info[name]) || return
     T = type(info[name])
     whole = expr(target) isa Symbol
+    if _is_whole_array(T) && whole && U !== nothing
+        _set_shape!(name, _with_reading(_common_type(T, U), U); info)
+        return
+    end
+    _is_constrained(T) || return
     # An array that is declared and then filled has the type of its declaration.
     whole || _decl_role(T) in (:derived, :none) || get(T.info, :from_value, false) || return
     # An entry `s[1]` of an array of vectors can get another `simplex`.
@@ -3594,6 +3602,8 @@ end
 # `T` as far as a value of type `U` has it too: without a bound that `U` hasn't, and without a
 # constrained type that it isn't. An `int` and a `real` give a `real`, as in Stan.
 _common_type(T, U) = begin
+    _is_whole_array(T) && _is_whole_array(U) && _reading(T) !== _reading(U) &&
+        return StanType(types.int, stan_size(T), (; _unconstrained_info(T)..., mask_or_positions=true))
     own, other = _local_center(center_type(T)), _local_center(center_type(U))
     own !== other && own <: other <: types.complex && return StanType(other, stan_size(T), _unconstrained_info(T))
     center_type(U) <: center_type(T) || return _local_decl_type(T)
@@ -3607,7 +3617,28 @@ _common_type(T, U) = begin
 end
 _without_bounds(T) = StanType(center_type(T), stan_size(T), _unconstrained_info(T))
 _can_loosen(x) = false
-_can_loosen(x::StanExpr) = _decl_role(x) !== :sampled && !hasvalue(x) && _is_constrained(type(x))
+_can_loosen(x::StanExpr) = _decl_role(x) !== :sampled && !hasvalue(x) && (_is_constrained(type(x)) || _is_whole_array(type(x)))
+# An array of Booleans and one of integers are the same in Stan code, `array[n] int`. As an index the
+# first is a mask in Julia and the second holds positions. So a variable that gets a new value is read
+# as that value is. After a branch or a loop it can be either, and then it is no index.
+_is_whole_array(T) = center_type(T) <: types.int && stan_ndim(T) > 0
+_reading(T) = isdefined(getfield(T, :info), :mask_or_positions) ? :either : center_type(T) <: types.bool ? :mask : :positions
+_with_reading(T, U) = _is_whole_array(T) && _is_whole_array(U) && _reading(T) !== _reading(U) ?
+    StanType(center_type(U), stan_size(T), merge(Base.structdiff(T.info, NamedTuple{(:mask_or_positions,)}),
+        _reading(U) === :either ? (; mask_or_positions=true) : (;))) : T
+# `q .= p` stores into the array that `q` is, and `q += p` makes a new one.
+_as_stored(target, U) = _is_whole_array(type(target)) && _is_whole_array(U) ? _with_reading(U, type(target)) : U
+_updated_type(x, target) = target isa StanExpr && _is_whole_array(type(target)) && expr(target) isa Symbol && !startswith(String(head(x)), ".") ? StanType(types.int, stan_size(target)) : nothing
+_check_settled_index(x) = foreach(i -> _check_settled(i, x.args[1]), Base.tail(Tuple(x.args)))
+_check_settled(i, value) = nothing
+_check_settled(i::StanExpr, value) = if _is_whole_array(type(i)) && _reading(type(i)) === :either
+    error("`", _stan_snippet(i), "` is an index of `", _stan_snippet(value), "`. It holds Booleans or integers, depending on a branch or on how ",
+        "often a loop runs. Julia selects the entries at `true` in the first case, and takes the integers as positions in the ",
+        "second. Stan code can only do one of them. For positions, start with integers, as in `q = 1 .* mask`. For a mask, compare, as in `q .== 1`.")
+elseif expr(i) isa CanonicalExpr{typeof(getindex)}
+    # A part of it, as in `x[q[1:2]]`.
+    _is_whole_array(type(i)) && _check_settled(expr(i).args[1], value)
+end
 # Asked of every variable at each call, branch and loop. Most variables have a type of their own in
 # Julia, for which `haskey(T.info, k)` would be compiled each time.
 Base.@nospecializeinfer _is_constrained(@nospecialize(T)) = begin
@@ -3615,10 +3646,11 @@ Base.@nospecializeinfer _is_constrained(@nospecialize(T)) = begin
     _local_center(center_type(T)) !== center_type(T) || any(k -> isdefined(known, k), CONSTRAINT_KEYS) ||
         isdefined(known, :arg_types) && any(_is_constrained, values(getfield(known, :arg_types)))
 end
-_tightness(T) = (center_type(T), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
+_tightness(T) = (center_type(T), isdefined(getfield(T, :info), :mask_or_positions), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
 # Gives the variable the type `T` with what is known about its Stan block.
 _set_shape!(name, T; info) = begin
-    known = _unconstrained_info(type(info[name]))
+    known = Base.structdiff(_unconstrained_info(type(info[name])), NamedTuple{(:mask_or_positions,)})
+    isdefined(getfield(T, :info), :mask_or_positions) && (known = merge(known, (; mask_or_positions=true)))
     haskey(T.info, :arg_types) && (known = merge(known, (; T.info.arg_types)))
     info[name] = StanExpr(expr(info[name]), StanType(center_type(T), stan_size(T), (; known..., constraints(T)...)))
     nothing
@@ -3633,8 +3665,13 @@ _in_else(trace, tight; info) = begin
     then = _loosened_since(tight; info)
     foreach(n -> _set_shape!(n, tight[n]; info), keys(then))
     traced = trace()
+    _or_as_before!(filter(((n, _),) -> !haskey(then, n), tight); info)
     foreach(((n, T),) -> _set_shape!(n, _common_type(T, type(info[n])); info), then)
     traced
+end
+# If a branch didn't run, a variable that it assigns has the value from before the `if`.
+_or_as_before!(tight; info) = foreach(_loosened_since(tight; info)) do (n, T)
+    _is_whole_array(T) && _set_shape!(n, _common_type(tight[n], T); info)
 end
 # A helper loop carries values between iterations: in `for i …; t += s; s += b;
 # end`, `t += s` was traced while `s` still read as data. So once a loop that
@@ -4187,7 +4224,7 @@ _forward_ragged_obs_broadcast!(name, rhs_raw; info) = begin
     # `vector` (snag ragged-int-obser-771dd259). `_likelihood` stays real — it
     # holds per-group density scalars.
     _mem_at = get(type(info[name]).info, :arg_types, nothing)
-    gen_elt = (_mem_at !== nothing && center_type(_mem_at.mem) === types.int) ? :int : :vector
+    gen_elt = (_mem_at !== nothing && center_type(_mem_at.mem) <: types.int) ? :int : :vector
     rhs_raw = _ragged_law_memory_hoist(rhs_raw, name, id; info)
     stmts = Any[
         :(for $g in 1:length($name)
@@ -6195,10 +6232,12 @@ _plate_outer_decl(f, T::StanType, outer) = begin
         # An integer cell (`k = 2p + 1`, or a step-invariant index a nested scan
         # lifts out of its recurrence) stays an integer, usable as an index:
         # `array[outer…] int`, laid out like the real cells' axes.
-        int = center_type(T) <: types.int
-        length(outer) == 1 && return Expr(:(::), f, _plate_type_expr(int ? :int : :vector, outer))
+        # An entry of Boolean data does too, and stays Boolean. A comparison is
+        # stored as a real, for `X * cell`.
+        int = center_type(T) === types.int ? :int : isdefined(T.info, :entry) ? :bool : nothing
+        length(outer) == 1 && return Expr(:(::), f, _plate_type_expr(something(int, :vector), outer))
         sizes = Any[outer[3:end]...; outer[1]; outer[2]]
-        return Expr(:(::), f, _plate_type_expr(int ? :int : :matrix, sizes))
+        return Expr(:(::), f, _plate_type_expr(something(int, :matrix), sizes))
     end
     if shape in (:array_vector, :matrix, :int_array)
         # SLIC `vector[outer..., T, K]` renders as the Stan declaration
@@ -8702,7 +8741,9 @@ _forward_loop_core!(;
             cell_accessors[f] = Expr(:ref, f, global_idxs...)
             _scan_vector_steps_decl(f, T, outer_for_f)
         else
-            _plate_outer_decl(f, T, outer_for_f)
+            # The steps of a recurrence that starts with a Boolean are integers.
+            _plate_outer_decl(f, scan_carried(f) && stan_ndim(T) == 0 && center_type(T) <: types.int && isdefined(T.info, :entry) ?
+                StanType(types.int; Base.structdiff(T.info, NamedTuple{(:entry,)})...) : T, outer_for_f)
         end
         emitted = forward!(canonical(decl); info=tgt)
         emitted = _plate_constrain_decl(f, emitted, cons; info=tgt)
@@ -9567,7 +9608,7 @@ _declare_obs_shadow!(g::Symbol, y::Symbol; info, pending) = begin
                 Expr(:(::), g_root, Expr(:ref, :vector, stan_size(base)...))
         elseif center_type(base) <: Union{RaggedVector,NestedRaggedVector}
             mem_ct = center_type(type(base).info.arg_types.mem)
-            Expr(:(::), g_root, Expr(:ref, mem_ct === types.int ? :int : :vector, :(num_elements($y_root.mem))))
+            Expr(:(::), g_root, Expr(:ref, mem_ct <: types.int ? :int : :vector, :(num_elements($y_root.mem))))
         else
             Expr(:(::), g_root, Expr(:ref, nameof(center_type(base)), stan_size(base)...))
         end

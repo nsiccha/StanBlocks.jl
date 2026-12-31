@@ -10,14 +10,26 @@ breaking digit).
   `flags` a Boolean matrix, `x[flags[:, 1]]` read `x[1]` for every `true` and stopped with an
   index error at a `false`. An all-true column therefore gave a wrong value without a message.
   It selects the true positions now, as in Julia, and a mask of the wrong length stops with a
-  message, also when you bind new data. The same goes for Boolean arrays with more axes, for
-  the matrices in a list of Boolean matrices, for `reshape` of Boolean data, and in functions
-  and plates.
+  message, also when you bind new Boolean data. The same goes for Boolean arrays with more
+  axes, for the matrices in a list of Boolean matrices, for `reshape` of Boolean data, for
+  such a slice that a function gets, and for entries that a plate collects, as in
+  `keep[i] = flags[i, 1]`.
 - **Recheck fits that use `x[f .* g]` with two Boolean vectors**, or `min.`, `max.` or `abs.`
   of them. The result is a mask in Julia, and Stan code took it as positions.
-- The descriptor gives `:bool` as the type of a Boolean matrix, as it does for a Boolean
-  vector. `stan_interface` gives `"int"` as the element type of a list of Boolean vectors. It
-  said `"real"` since v0.2.168.
+- **Recheck functions in which a mask becomes integers**, as in `q = f .== 1; q = q .+ 1;
+  x[q]`. Stan code still took `q` as a mask. An index means now what the last value means. If
+  that depends on a branch or on how often a loop runs, `x[q]` stops with a message. That can
+  stop a function that worked. For positions, start with `q = 1 .* f`, and for a mask write
+  `x[q .== 1]`.
+- Known differences: a model reads an index as the data that it was built with, so build it
+  again to change from integers to Booleans or back. These still give positions in Stan code
+  and a mask in Julia: a product with a single Boolean, as in `x[f .* on]`, and a Boolean
+  value of a function or variable that is declared as `int`.
+- The descriptor gives `:bool` as the type of a Boolean matrix and of its predictive draws, as
+  it does for a Boolean vector. `stan_interface` gives `"int"` as the element type of a list
+  of Boolean vectors. It said `"real"` since v0.2.168.
+- A list of Boolean vectors can be observed, as in `keep ~ bernoulli_logit(a)`. It was refused
+  as real since v0.2.168.
 
 ## v0.2.174
 

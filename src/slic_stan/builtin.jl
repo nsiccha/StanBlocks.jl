@@ -4029,7 +4029,7 @@ end
 # slice (int for an integer ragged observation), so a discrete family over an
 # integer ragged observation now lowers exactly like a real one (snag
 # ragged-int-obser-771dd259 — the integer ragged carrier).
-_ragged_carrier_kind(ct) = ct === types.int ? :lpmf : :lpdf
+_ragged_carrier_kind(ct) = ct <: types.int ? :lpmf : :lpdf
 _assert_ragged_family_carrier(rhs::CanonicalExpr, ct) = begin
     family = _ragged_base_family(rhs)
     kind = _probability_kind(family)

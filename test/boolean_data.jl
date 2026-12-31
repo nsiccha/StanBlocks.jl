@@ -314,3 +314,110 @@ end
     @test data["groups"]["ragged"]["element"] == "int"
     @test [f["type"] for f in data["mats"]["fields"]] == ["bool", "int", "int", "int"]
 end
+
+@testmodule MaskOrPositions begin
+    using StanBlocks
+    # `q` gets a new value, and an index means what that value means. Both start from the column `f`.
+    const SETTLED = (;
+        shifted=:(begin q = f; q = q .+ 1; sum(x[q]) end),
+        counted=:(begin q = 1 .* f; for j in 2:n; q = q .+ F[:, j]; end; sum(x[q]) end),
+        compared=:(begin q = f; for j in 2:n; q = q .+ F[:, j]; end; sum(x[q .== 1]) end),
+        summed=:(begin q = f; for j in 2:n; q = q .+ F[:, j]; end; 1.0 * sum(q) end),
+        started=:(begin q = f .== 1; q = q .+ F[:, 2]; sum(x[q]) end),
+        listed=:(begin q = [F[i, 1] for i in 1:m]; q = q .+ F[:, 2]; sum(x[q]) end),
+        product=:(begin q = f .* F[:, 1]; r = q; q = q .+ 1; sum(x[q]) + 10.0 * sum(x[r]) end),
+        masked=:(begin q = 1 .+ f; q = f; sum(x[q]) end),
+        rounds=:(begin s = 0.0; for j in 1:n; q = F[:, j]; s += sum(x[q]); q = q .+ 1; s += 10.0 * sum(x[q]); end; s end),
+        branches=:(begin q = f; if F[1, 1] == 1; q = f .+ 1; else; q = 1 .* q; end; sum(x[q]) end),
+        masks=:(begin q = f; if F[1, 1] == 1; q = F[:, 2]; end; sum(x[q]) end))
+    # Here `q` can hold either one.
+    const EITHER = (;
+        after_loop=:(begin q = f; for j in 2:n; q = q .+ F[:, j]; end; sum(x[q]) end),
+        in_loop=:(begin q = f; s = 0.0; for j in 1:n; s += sum(x[q]); q = q .+ 1; end; s end),
+        after_while=:(begin q = f; i = 0; while i < 2; q = q .+ 1; i += 1; end; sum(x[q]) end),
+        after_if=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; sum(x[q]) end),
+        after_else=:(begin q = f; if F[1, 1] == 1; s = 1.0; else; q = q .+ 1; end; sum(x[q]) end),
+        to_mask=:(begin q = 1 .+ f; if F[1, 1] == 1; q = f; end; sum(x[q]) end),
+        part=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; sum(x[q[1:2]]) end),
+        rows=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; sum(X[q, 1]) end))
+    call(name) = Symbol(:mp_, name)
+    for (name, body) in pairs(merge(SETTLED, EITHER)), (inline, f) in ((false, call(name)), (true, Symbol(call(name), :_inline)))
+        def = :(@juliacompat $f(F::int[m, n], f::int[m], x::vector[k], X::matrix[k, l])::real = $body)
+        @eval @deffun $(inline ? :(@inline $def) : def)
+    end
+    # The mean of `y[i]` is what the `i`-th function gives.
+    model(names) = Core.eval(@__MODULE__, :(@slic begin
+        b ~ std_normal()
+        $((:($(Symbol(:y_, i)) ~ normal(b * $f(F, F[:, 1], x, X), 1.0)) for (i, f) in enumerate(names))...)
+    end))
+end
+
+@testitem "slic: a local that gets a new value is a mask or holds positions as that value does" setup=[MaskOrPositions] tags=[:slic, :juliacompat, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+    using .MaskOrPositions: MaskOrPositions, SETTLED, EITHER, call, model
+
+    x, X, b = [1.5, 0.75, -0.5], [1.0 2.0; 0.5 -1.5; 3.0 0.25], 0.6
+    names = [f for name in keys(SETTLED) for f in (call(name), Symbol(call(name), :_inline))]
+    ys = (; (Symbol(:y_, i) => 0.1 * i for i in eachindex(names))...)
+    # In `counted` and `started` each row has a `true`, so that all positions exist.
+    base = stan_model(model(names)(; F=trues(3, 2), x, X, ys...))
+    for F in (trues(3, 2), [true false; false true; true true])
+        means = [getglobal(MaskOrPositions, f)(F, F[:, 1], x, X) for f in names]
+        @test means[1] == sum(x[F[:, 1] .+ 1])
+        p = stan_instantiate(base(; F))
+        @test BridgeStan.log_density(p.model, [b]; propto=false) ≈
+            -0.5 * (b^2 + sum(abs2, collect(values(ys)) - b * means) + (length(ys) + 1) * log(2pi))
+    end
+    @testset "$name" for name in keys(EITHER), f in (call(name), Symbol(call(name), :_inline))
+        @test_throws "It holds Booleans or integers, depending on a branch" stan_code(model([f])(; F=trues(3, 2), x, X, y_1=0.1))
+    end
+end
+
+@testitem "slic: a plate stores a comparison as a real and an entry of Boolean data as a mask" tags=[:slic, :plate, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    m = @slic begin
+        b ~ std_normal()
+        @plate for i in 1:3
+            high[i] = w[i] > 0.5
+            keep[i] = flags[i, 1]
+            flag = flags[i, 1] * flags[i, 2]
+            both[i] = flag
+        end
+        @plate for i in 1:3, j in 1:2
+            copy[i, j] = flags[i, j]
+        end
+        @scan begin
+            count[1] = flags[1, 1]
+            for t in 2:3
+                count[t] = 1 + flags[t, 1]
+            end
+        end
+        y ~ normal(b * (X * high), 1.0)
+        z ~ normal(b * (sum(x[keep]) + 10.0 * sum(x[both]) + 100.0 * sum(x[copy[:, 2]]) + 1000.0 * sum(x[count]) +
+            dot_product(x, high)), 1.0)
+    end
+    x, X, w = [1.5, 0.75, -0.5], [1.0 2.0 0.5; 0.5 -1.5 1.0; 3.0 0.25 2.0], [0.4, 0.9, 1.0]
+    y, z, b = [0.3, 0.2, -0.6], 0.7, 0.6
+    base = stan_model(m(; x, X, w, y, z, flags=trues(3, 2)))
+    for F in (trues(3, 2), [true false; false true; true true])
+        high = w .> 0.5
+        means = [X * high; sum(x[F[:, 1]]) + 10.0 * sum(x[F[:, 1] .* F[:, 2]]) + 100.0 * sum(x[F[:, 2]]) +
+            1000.0 * sum(x[[1; 1 .+ F[2:3, 1]]]) + sum(x .* high)]
+        @test BridgeStan.log_density(stan_instantiate(base(; flags=F)).model, [b]; propto=false) ≈
+            -0.5 * (b^2 + sum(abs2, [y; z] - b * means) + 5log(2pi))
+    end
+end
+
+@testitem "slic: a list of Boolean vectors can be observed" tags=[:slic, :ragged, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    density(keep) = BridgeStan.log_density(stan_instantiate(stan_model(@slic (; keep) begin
+        a ~ std_normal()
+        keep ~ bernoulli_logit(a)
+    end)).model, [0.6]; propto=false)
+    @test density([[true, false], [true]]) ≈ density([[1, 0], [1]]) ≈ -0.5 * (0.6^2 + log(2pi)) - 2log1p(exp(-0.6)) - log1p(exp(0.6))
+end

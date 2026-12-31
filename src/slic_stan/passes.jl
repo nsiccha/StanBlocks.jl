@@ -167,8 +167,13 @@ Base.@nospecializeinfer _stan_expr(@nospecialize(x::CanonicalExpr), context) = b
     # argument: `normal(0, 1; lower=a + s)` is the `truncated` law, whose lowering
     # takes the bound positionally (todo 1k3hvkc).
     marked = any(cv, args) || any(cv, values(x.kwargs)) || cv(tt)
+    _is_boolean_entry(x, tt) && return StanExpr(x, remake(tt; qual=q, cv=marked, entry=true))
     StanExpr(x, remake(tt; qual=q, cv=marked))
 end
+# An entry of Boolean data, or what `*`, `min`, `max` and `abs` make of Booleans. A plate stores
+# it as an integer, and a comparison as a real.
+Base.@nospecializeinfer _is_boolean_entry(@nospecialize(x::CanonicalExpr), @nospecialize(T)) =
+    center_type(T) === types.bool && stan_ndim(T) == 0 && head(x) in (getindex, *, min, max, abs)
 stan_expr(x::CanonicalExpr) = _stan_expr(x, TraceContext())
 # Every compiler-internal conversion that runs while a trace is active must use
 # the trace's context. Starting a standalone context here would restart the anon
