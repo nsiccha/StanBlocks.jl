@@ -202,13 +202,15 @@ end
 # a module-global counter would (a) data-race under concurrent tracing and (b)
 # make the emitted Stan depend on how many prior inlines/closures ran this
 # session — non-deterministic generation that also defeats the `hash(stan_code)`
-# cache. Both counters therefore live on the root model's explicit TraceContext.
+# cache. The counters therefore live on the root model's explicit TraceContext.
 _next_inline_id(info) = _next_trace_id!(info, :inline_counter)
 _next_closure_id(info) = _next_trace_id!(info, :closure_counter)
+# A copy that nothing reads is dropped (forward.jl `_drop_unread`), and then no other name may change.
+_next_copy_id(info) = _next_trace_id!(info, :copy_counter)
 _next_anon_id(context::TraceContext) = _next_trace_id!(context, :anon_counter)
-# `<stem><id>` for the next inline id whose name nothing in the trace binds.
-_fresh_inline_name(stem, info) = while true
-    name = Symbol(stem, _next_inline_id(info))
+# `<stem><id>` for the next id whose name nothing in the trace binds.
+_fresh_inline_name(stem, info, next_id=_next_inline_id) = while true
+    name = Symbol(stem, next_id(info))
     name in keys(info) || return name
 end
 

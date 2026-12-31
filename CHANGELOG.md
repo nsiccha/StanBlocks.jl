@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.177
+
+- **Remove unread lists of vectors from the outputs.** Since 0.2.170, a model with
+  `z = 2.0 * rv`, for the groups `rv` of a plate, stored the vectors of `z` even if nothing
+  reads `z`. The same goes for `z = both[idx]`, where `both` joins the groups of two plates.
+  They were written to every draw as `comprehension_result__lc_<number>`. They are gone, and
+  such a program has the same text as before 0.2.170. Densities and all other outputs were
+  right.
+- If something does read `z`, its vectors are still stored once. That variable is now called
+  `copied_comprehension_result__lc_<number>`, and the numbers in other names that StanBlocks
+  makes up, such as `ragged_select_index_<number>`, are those from before 0.2.170 again. If
+  you store fits by the program text, fits of such models from 0.2.170 or later are sampled
+  again.
+
 ## v0.2.176
 
 - You can now read a value through a Boolean mask, as in `sum(x[mask])`, in a

@@ -87,3 +87,68 @@ a whole RaggedVector is refused when the program is built.
         @test occursin("f(x.mem)", e) && occursin("f(x[g])", e)
     end
 end
+
+"""
+`z = 2.0 * a` and `z = both[idx]`, where `both` joins the groups of two plates, get a memory of their
+own, since an array that a plate fills can change. From 0.2.170 on, that memory was stored even if nothing
+read `z`, as a variable of `generated quantities` that Stan writes to every draw (snag
+`unread-ragged-se-40f4e0ae`).
+"""
+@testitem "slic: a list of groups that nothing reads is not stored" tags=[:slic, :ragged, :plate, :regression, :bridgestan] setup=[StanBlocksImports, DeffunDraws] begin
+    data = (; ys=[[1.0, 2.0], [3.0, 4.0, 5.0], [6.0]], ends=[2, 5, 6, 8, 11, 12], idx=[4, 1, 5], swap=[2, 1], y1=0.4)
+    @deffun begin
+        first_group(r::RaggedVector)::real = sum(r[1])
+        @inline doubled(r::RaggedVector) = begin unused = 3.0 * r; 2.0 * r end
+    end
+    part = @slic begin
+        unused = 2.0 * both
+        q = both[idx]
+        return sum(q[2])
+    end
+    model(statements...) = StanBlocks.stan.SlicModel(quote
+        a ~ plate(ys; outer = (3,)) do y; m ~ normal(0, 1); y .* m end
+        b ~ plate(ys; outer = (3,)) do y; k ~ normal(0, 1); y .* k end
+        y1 ~ normal(sum(a.mem) + sum(b.mem), 1.0)
+        both = RaggedVector(append_row(a.mem, b.mem), ends)
+        $(statements...)
+    end, Dict{Symbol,Any}(pairs(data)), @__MODULE__)
+    stored(statements...) = length(unique(m.match for m in
+        eachmatch(r"\w*comprehension_result__lc_\d+", stan_code(model(statements...)))))
+    θ = [0.7, -0.4, 1.3, 0.2, 0.9, -1.1]
+    cells = θ .* [data.ys; data.ys]
+
+    unread = (; joined=[], computed=[:(z1 = 2.0 * a)], selected=[:(z2 = both[idx])],
+        twice=[:(z3 = both[idx]), :(q3 = 2.0 * z3)], inline=[:(z4 = doubled(a))])
+    @testset "unread: $label" for (label, statements) in pairs(unread)
+        @test stored(statements...) == 0
+    end
+    # What is read is stored, also through a second list, a function or a submodel. `both` counts too.
+    read = (;
+        computed=([:(z5 = 2.0 * a), :(w5 = sum(z5[2]))], 1, 2 * sum(cells[2])),
+        selected=([:(z6 = both[idx]), :(w6 = sum(z6[1]) + 10.0 * sum(z6[2]))], 2, sum(cells[4]) + 10 * sum(cells[1])),
+        argument=([:(z7 = both[idx]), :(w7 = first_group(z7))], 2, sum(cells[4])),
+        twice=([:(z8 = both[idx]), :(q8 = 2.0 * z8), :(w8 = sum(q8[3]))], 3, 2 * sum(cells[5])),
+        one_of_two=([:(z9 = both[idx]), :(q9 = 2.0 * a), :(w9 = sum(q9[1]))], 1, 2 * sum(cells[1])),
+        inline=([:(z10 = doubled(a)), :(w10 = sum(z10[2]))], 1, 2 * sum(cells[2])),
+        submodel=([:(w11 ~ part(; both, idx))], 2, sum(cells[1])),
+    )
+    @testset "read: $label" for (label, (statements, copies, _)) in pairs(read)
+        @test stored(statements...) == copies
+    end
+
+    # The same draws, whether a list that nothing reads is there or not.
+    plain = DeffunDraws.draw(model(), θ)
+    @test DeffunDraws.draw(model(reduce(vcat, values(unread))...), θ) == plain
+    draw = DeffunDraws.draw(model(reduce(vcat, first.(values(read)))...), θ)
+    for (statements, _, value) in values(read)
+        @test draw[string(last(statements).args[Meta.isexpr(last(statements), :call) ? 2 : 1])] ≈ value
+    end
+    @test all(draw[name] == value for (name, value) in plain)
+
+    # A list that is not stored leaves the numbers in all other names as they are.
+    numbered(statements...) = Set(m.match for m in
+        eachmatch(r"\w+__(?:il|lc|vi)_\d+|ragged_select_\w+_\d+", stan_code(model(statements...))))
+    later = :(w = sum((ys[swap])[1]))
+    @test !isempty(numbered(later))
+    @test numbered(:(z = 2.0 * a), later) == numbered(later)
+end
