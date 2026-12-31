@@ -341,6 +341,7 @@ a comprehension (todo 0ue6n2j). An array of matrices is one array of numbers in 
             s
         end
         av_sized(a)::vector[length(a)] = begin rep_vector(1.0, length(a)) end
+        av_sums(a, i::int, j::int) = begin [sum(v) for v in a[i:j]] end
     end
     # A Julia method takes no array of vectors by its type, so this one is for Stan alone.
     @deffun av_typed(a::vector[n, k])::real = begin 1.0 * length(a) end
@@ -380,6 +381,17 @@ a comprehension (todo 0ue6n2j). An array of matrices is one array of numbers in 
         visited_list = (6.0, :(begin b = [2.0 * x for i in 1:3]; av_visited(b) end)),
         counted = (3.0, :(begin a = rep_array(x, 3); av_counted(a) end)),
         sized = (3.0, :(begin a = rep_array(x, 3); sum(av_sized(a)) end)),
+        # `m` has another value when `av_sized` is called.
+        sized_later = (4.0, :(begin
+            m = 2
+            a::vector[2, m, k]
+            for i in 1:2, j in 1:m
+                a[i, j] = x
+            end
+            m = 3
+            sum(av_sized(a)) + 0.0 * m
+        end)),
+        sized_none = (0.0, :(begin a = rep_array(x, 3); i = 3; j = 1; 1.0 * num_elements(av_sums(a, i, j)) end)),
         in_expression = (7.0, :(begin a = rep_array(x, 3); 1.0 * (2 * length(a) + 1) end)),
         # These hold numbers, and `length` counts them, as Julia's does.
         numbers = (2.0, :(begin 1.0 * length(x) end)),

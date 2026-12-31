@@ -565,6 +565,13 @@ dimensions select a row or an entry of the array, in reads and in writes.
         end)),
         :count_elements => (42.0, :(begin 1.0 * num_elements(x) + 10.0 * num_elements(M) end)),
         :count_lengths => (42.0, :(begin 1.0 * length(x) + 10.0 * length(M) end)),
+        :count_declared => (812.0, :(begin
+            A::real[2, k, 3]
+            A[1, 1, 1] = x[1]
+            B::matrix[2, k, k]
+            B[1] = M
+            1.0 * length(A) + 100.0 * length(B)
+        end)),
     ])
 end
 
@@ -817,6 +824,7 @@ end
     @deffun @juliacompat first_rows(A)::real = 1.0 * rows(A[1])
     @deffun @juliacompat handed_on(A)::real = first_rows(A)
     @deffun @juliacompat count_vectors(A)::real = 1.0 * length(A)
+    @deffun @juliacompat apply_to(f, A)::real = 1.0 * f(A)
     @deffun @juliacompat either_rows(A, B, s)::real = begin
         C = s > 0.0 ? A : B
         1.0 * rows(C[1])
@@ -981,6 +989,17 @@ end
             A::row_vector[2, k]
             A[1] = x'; A[2] = 2.0 * x'
             count_vectors(A)
+        end)),
+        (:refused_length_as_function, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            apply_to(length, A)
+        end)),
+        (:refused_length_renamed, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            h = length
+            1.0 * h(A)
         end)),
         (:refused_new_method, "`new_method`, or a function it calls, has another method since this function was defined",
             :(begin A = new_method(x); 1.0 * rows(A[1]) end)),

@@ -55,11 +55,16 @@ _deanon_size_expr(_, s, _, tok) = s
 _deanon_element_count(e::CanonicalExpr, x, tok) = begin
     _is_count_query(e) || return nothing
     a = only(e.args)
-    # The second dimension of an array of vectors is counted by its first entry (`_vector_count`).
-    a isa StanExpr{Symbol} || head(e) === _array_entries && a isa StanExpr{<:CanonicalExpr{typeof(getindex)}} || return nothing
+    a isa StanExpr{Symbol} || head(e) === _array_entries && _is_parameter_entry(a) || return nothing
     arg = _deanon_size_expr(expr(a), a, x, tok)
     arg === a ? nothing : _declared_count(head(e), arg)
 end
+# The first entry of an array of vectors with two dimensions, which counts the second one
+# (`_vector_count`). Only a parameter needs its declared size there: in the body of a function
+# a name in that size can have another value by now.
+_is_parameter_entry(a) = false
+_is_parameter_entry(a::StanExpr{<:CanonicalExpr{typeof(getindex)}}) =
+    length(expr(a).args) == 2 && expr(expr(a).args[2]) == 1 && qual(expr(a).args[1]) in (:parameter, :quantities)
 # A size can also count a local directly, as in rep_vector(0.0, length(x)).
 # Use its declared count only in size metadata. The values of x can depend
 # on parameters, and inside a loop even its size can depend on them.

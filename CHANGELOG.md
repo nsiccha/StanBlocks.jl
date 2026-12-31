@@ -15,9 +15,12 @@ breaking digit).
   array that is declared to hold matrices, as in `a::matrix[3, k, k]`, still counts all numbers.
   Known difference: for `a = rep_array(M, 3)` with a matrix or an array of numbers `M`, the
   Julia method gives 3 now, and Stan code still counts all numbers.
-- JAX code holds an array of vectors as a matrix. So `length` of a value with two dimensions
-  stops there with a message, unless it is an argument that is declared as a matrix. Write
-  `num_elements(A)` for all numbers, or the declared size, such as `n` for `A::vector[n, k]`.
+- JAX and C++ code hold an array of vectors as a matrix. So `length` of a value with two or
+  more dimensions stops there with a message, unless its type is declared as a matrix or as
+  plain numbers, as in `M::matrix[n, k]`. A name that is assigned again without a type does
+  not count as declared. Write `num_elements(A)` for all numbers, or the declared size, such
+  as `n` for `A::vector[n, k]`. Known gap: a function with keywords still counts all numbers
+  of an array of row vectors there.
 - `num_elements(a)` still counts all numbers, as in Stan. For vectors of different lengths
   the Julia method multiplied the number of vectors by the length of the first one. It adds
   the lengths now. Stan code stopped with an internal error for a comprehension or for data
