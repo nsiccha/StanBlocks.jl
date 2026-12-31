@@ -5172,6 +5172,9 @@ begin
             end
             typed = Meta.isexpr(target, :(::), 2) && !isnothing(_deffun_julia_declared_kind(target.args[2]))
             owner = Meta.isexpr(target, :(::), 2) ? target.args[1] : _deffun_julia_write_root(target)
+            # A Julia local with a declared type can still be given a value of another one.
+            typed || x.head !== :(=) || foreach(name -> name isa Symbol && push!(out.again, name),
+                Meta.isexpr(target, (:tuple, :parameters)) ? _deffun_julia_targets(target) : (target,))
             if typed || owner in declared
             elseif target isa Symbol
                 give(target, x.head === :(=) ? value : _deffun_julia_updated(x))
@@ -5212,7 +5215,8 @@ begin
         Symbol[n for a in p.args for n in _deffun_julia_parameter_names(a)] : Symbol[]
     # The kinds of all names of a body (`_deffun_julia_kind`), from those of its arguments.
     _deffun_julia_source_kinds(body, names, arguments) = begin
-        out = (; given=Dict{Symbol,Vector{Any}}(), closures=Dict{Symbol,Vector{Any}}(), calls=Dict{Symbol,Vector{Any}}())
+        out = (; given=Dict{Symbol,Vector{Any}}(), closures=Dict{Symbol,Vector{Any}}(), calls=Dict{Symbol,Vector{Any}}(),
+            again=Set{Symbol}())
         _deffun_julia_given!(out, body)
         # A name that is bound to something else as well is any function.
         closures = filter(((name, _),) -> !haskey(out.given, name) && !haskey(arguments, name), out.closures)
@@ -5230,7 +5234,7 @@ begin
         for (name, values) in out.given
             all(v -> Meta.isexpr(v, :__deffun_julia_declared__), values) && !haskey(arguments, name) || continue
             allequal(map(v -> v.args[2], values)) && (depths[name] = values[1].args[2])
-            all(v -> v.args[3], values) && push!(names.dense, name)
+            all(v -> v.args[3], values) && !(name in out.again) && push!(names.dense, name)
         end
         names = (; names..., kinds, depths, closures, parameters)
         names.peers.arrays || return names

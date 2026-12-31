@@ -995,6 +995,7 @@ end
             A[1] = x'; A[2] = 2.0 * x'
             apply_to(length, A)
         end)),
+        (:refused_length_assigned_again, counted, :(begin A::matrix[k, k] = M; A = multiples(x); 1.0 * length(A) end)),
         (:refused_length_renamed, counted, :(begin
             A::row_vector[2, k]
             A[1] = x'; A[2] = 2.0 * x'

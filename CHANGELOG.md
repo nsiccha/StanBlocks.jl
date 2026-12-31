@@ -19,8 +19,8 @@ breaking digit).
   more dimensions stops there with a message, unless its type is declared as a matrix or as
   plain numbers, as in `M::matrix[n, k]`. A name that is assigned again without a type does
   not count as declared. Write `num_elements(A)` for all numbers, or the declared size, such
-  as `n` for `A::vector[n, k]`. Known gap: a function with keywords still counts all numbers
-  of an array of row vectors there.
+  as `n` for `A::vector[n, k]`. Known gaps for an array of row vectors: `length.(A)`, and a
+  function with keywords or with a method for a matrix, still take it for a matrix there.
 - `num_elements(a)` still counts all numbers, as in Stan. For vectors of different lengths
   the Julia method multiplied the number of vectors by the length of the first one. It adds
   the lengths now. Stan code stopped with an internal error for a comprehension or for data
