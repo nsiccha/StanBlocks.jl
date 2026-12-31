@@ -2506,9 +2506,8 @@ _fresh_value_index(info) = _fresh_inline_name(:value_index__vi_, info)
 
 # Loop bound: `1:length(container)`. `length` dispatches per container type —
 # `num_elements(x)` for vectors/arrays, `cols(X)` / `num_elements(ends)` for the
-# view usertypes. An array of vectors, row vectors or matrices is the exception:
-# its `length` counts all numbers, as `num_elements` does, while the loop goes
-# through its entries, Stan's `size(x)` (todo 13u7ojs).
+# view usertypes. For an array of vectors, row vectors or matrices, the loop goes
+# through its entries, Stan's `size(x)` (todo 13u7ojs), which `length` counts too.
 #
 # Inside a UDF the result is sized `num_elements(x)` for an argument `x`; at a
 # call site that size is the argument's declared shape (`vector[K] theta` gives
@@ -6655,8 +6654,9 @@ end
 # Stan admits only data there. For a parameter `lev::vector[n]`, `length(lev)`
 # emits `num_elements(lev)`: a non-data size in `parameters`, out of scope in
 # `transformed data` (snag `per-cell-scan-le-8b202289`). Its declared count `n`
-# is data and equal, so the count is spelled by it. A data `length(x)`, and an
-# `x` without exactly one declared axis, keep the spelling as written.
+# is data and equal, so the count is spelled by it, and so is the first one of an
+# array of vectors `vector[n, k]`. A data `length(x)`, and any other `x` without
+# exactly one declared axis, keep the spelling as written.
 _plate_data_count(d; info) = begin
     c = _plate_as_canonical(d)
     (isexpr(c, :length) && length(c.args) == 1) || return d
@@ -6667,8 +6667,8 @@ _plate_data_count(d; info) = begin
         T = _plate_probe_iterable_type(only(c.args), probe)
         T === nothing && return d
         sizes = _plate_iterable_sizes(T)
-        length(sizes) == 1 || return d
-        s = first(only(sizes))
+        length(sizes) == 1 || _is_array_of_containers(T) || return d
+        s = first(first(sizes))
         s !== nothing && qual(s) === :data ? s : d
     end
 end

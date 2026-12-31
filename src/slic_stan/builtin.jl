@@ -3951,6 +3951,9 @@ expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex)
     c = _open_container(only(x.args); info)
     _is_construction(c) ? _construction_length(c; info) : _trace_container_read(x; info)
 end
+# `num_elements(rv)` → the numbers in all groups, as of an array of vectors (todo 0ue6n2j).
+expand_inline_or_trace(x::CanonicalExpr{typeof(builtin.num_elements),<:Tuple{<:StanExpr2{<:_RaggedContainer}}}; info) =
+    _trace_stan_call(builtin.num_elements, _ragged_field(_open_container(only(x.args); info), 1; info); info)
 _construction_length(rv::StanExpr2{<:RaggedVector}; info) = begin
     nested = _nested_ragged_record(rv)
     nested === nothing ? _trace_stan_call(length, _ragged_ends(rv); info) :
@@ -4535,7 +4538,12 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(getindex)}; info) = begin
     rv = invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
     _is_field(x) ? _or_data_part(rv; info) : rv
 end
+# `length(a)` of an array of vectors or matrices is the number of its entries `a[i]`, as a loop over
+# it counts them (`_is_array_of_containers`). Stan's `num_elements`, which `length` prints as
+# elsewhere, counts the numbers in all of them (todo 0ue6n2j).
 expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex),typeof(builtin.num_elements)}}; info) = begin
+    head(x) !== builtin.num_elements && length(x.args) == 1 && _is_array_of_containers(type(x.args[1])) &&
+        return _trace_stan_call(_array_entries, x.args[1]; info)
     g = length(x.args) == 1 ? _ragged_group(x.args[1]; info) : nothing
     g === nothing ? invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info) :
         _trace_stan_call(builtin.ragged_length, g.ends, g.group; info)

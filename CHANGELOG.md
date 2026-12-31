@@ -4,6 +4,22 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## Unreleased
+
+- **Recheck functions and models that use `length` of a list or an array of vectors.** It is
+  the number of vectors now, everywhere, as in Julia. For `b = [2.0 * x for i in 1:3]` with
+  two numbers in `x`, Stan code gave 3 and the Julia method 6. For an array that is declared,
+  as in `a::vector[3, k]`, both gave 6, and both give 3 now. The same goes for arrays of
+  row vectors and of matrices. The Julia method was wrong for comprehensions and for data
+  with groups of vectors since v0.2.135, and `for i in 1:length(x)` over such data could
+  stop with a `BoundsError`.
+- `num_elements(a)` still counts all numbers, as in Stan. For vectors of different lengths
+  the Julia method multiplied the number of vectors by the length of the first one. It adds
+  the lengths now. Stan code stopped with an internal error for a comprehension or for data
+  with groups of vectors, and gives that number too.
+- A plate can go over a parameter that is an array of vectors, as in `plate(theta)` with
+  `theta::vector[N, K]`. Stan refused the size of its variables.
+
 ## v0.2.170
 
 - **Recheck functions that store another function's ragged result and then change

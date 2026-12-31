@@ -1532,11 +1532,10 @@ _julia_dims(x::AbstractArray{<:AbstractArray}) =
 jcall(::Val{:rows}, ::_JuliaScope, x) = size(x, 1)
 jcall(::Val{:cols}, ::_JuliaScope, x) = size(x, 2)
 jcall(::Val{:num_elements}, ::_JuliaScope, x) = _julia_size_int(_julia_num_elements(x))
-jcall(::Val{:length}, ::_JuliaRowScope, x::AbstractArray{<:AbstractArray}) = _julia_size_int(_julia_num_elements(x))
 # Methods, not a test of `eltype(x)`, which ReactiveKernels does not translate.
 _julia_num_elements(x) = _julia_static_length(x)
-_julia_num_elements(x::AbstractArray{<:AbstractArray}) =
-    isempty(x) ? 0 : length(x) * _julia_size_int(_julia_num_elements(first(x)))
+# The vectors of a list can have different lengths.
+_julia_num_elements(x::AbstractArray{<:AbstractArray}) = sum(v -> _julia_size_int(_julia_num_elements(v)), x; init=0)
 # Static sizes (snag `juliacompat-fixe-b2a30659`). The `@juliacompat` lowering
 # passes a size it can know when the helper compiles as StaticArrays' static
 # axis `SOneTo{n}`: an integer literal, a signature dimension or `rows`/`cols`/
@@ -1719,6 +1718,9 @@ const _JuliaEntryArray = Union{AbstractArray{<:Number,3},AbstractArray{<:Number,
 _julia_loop_entries(x::_JuliaEntryArray) = (_julia_loop_entry(x, i) for i in axes(x, 1))
 _julia_loop_entry(x, i) = x[i]
 _julia_loop_entry(x::_JuliaEntryArray, i) = x[i, ntuple(_ -> Colon(), Val(ndims(x) - 1))...]
+# `length` counts these entries (`_is_array_of_containers`, forward.jl), `num_elements` the numbers.
+jcall(::Val{:length}, ::_JuliaRowScope, x::AbstractArray{<:AbstractArray}) = size(x, 1)
+jcall(::Val{:length}, ::_JuliaRowScope, x::Union{AbstractArray{<:Number,3},AbstractArray{<:Number,4}}) = size(x, 1)
 # The same where the body writes into `x`. A write gives a static array a new value, which
 # `x` does not have, so each round reads its entry from the variable (`now`), or from the
 # entry `now[I...]` of an array of static vectors, where `x` is `now[I...]` before the loop.

@@ -183,7 +183,7 @@ round read past the end of an array of two vectors (todo 13u7ojs).
             for xi in x
                 s += xi
             end
-            s + 10.0 * length(x) + 100.0 * length(al_pair(x))
+            s + 10.0 * length(x) + 100.0 * num_elements(al_pair(x))
         end
         # The loop writes into the array it goes through. Each round has a copy of its
         # vector, taken when the round begins.
@@ -309,4 +309,138 @@ end
     @test @inferred(al_written(x)) isa Float64
     @test @inferred(al_enumerate_matrices(x)) isa Float64
     @test [only(draw[names .== "sums.$i"]) for i in 1:2] ≈ [7.0, 14.0]
+end
+
+"""
+`length` of a list or an array of vectors is the number of its vectors, in Julia and in Stan code, and
+so is the number of rounds of a loop over it. The Julia method counted the numbers in all vectors, and
+Stan code did so for a declared array, but not for a comprehension (todo 0ue6n2j).
+"""
+@testmodule ArrayOfVectorLengths begin
+    using StanBlocks
+    @deffun @juliacompat begin
+        av_plain(v::vector[k], s::real) = begin [s * v for i in 1:3] end
+        av_untyped(a)::real = begin 1.0 * length(a) end
+        @inline av_inline(a) = begin 1.0 * length(a) end
+        av_elements(a)::real = begin 1.0 * num_elements(a) end
+        @inline av_inline_elements(a) = begin 1.0 * num_elements(a) end
+        av_visited(a)::real = begin
+            s = 0.0
+            for i in 1:length(a)
+                s += a[i][1]
+            end
+            s
+        end
+        av_counted(a)::real = begin
+            s = 0.0
+            for v in a
+                s += 1.0
+            end
+            s
+        end
+        av_sized(a)::vector[length(a)] = begin rep_vector(1.0, length(a)) end
+    end
+    # A Julia method takes no array of vectors by its type, so this one is for Stan alone.
+    @deffun av_typed(a::vector[n, k])::real = begin 1.0 * length(a) end
+    # `x` has two numbers.
+    const CASES = (
+        comprehension = (3.0, :(begin b = [2.0 * x for i in 1:3]; 1.0 * length(b) end)),
+        comprehension_lengths = (2.0, :(begin b = [x[1:i] for i in 1:2]; 1.0 * length(b) end)),
+        comprehension_one = (1.0, :(begin b = [x[1:i] for i in 1:2]; 1.0 * length(b[1]) end)),
+        given_back = (3.0, :(begin b = av_plain(x, 2.0); 1.0 * length(b) end)),
+        declared = (3.0, :(begin a::vector[3, k]; for i in 1:3; a[i] = x; end; 1.0 * length(a) end)),
+        declared_entry = (2.0, :(begin a::vector[3, k]; for i in 1:3; a[i] = x; end; 1.0 * length(a[1]) end)),
+        declared_rows = (3.0, :(begin a::row_vector[3, k]; for i in 1:3; a[i] = x'; end; 1.0 * length(a) end)),
+        declared_matrices = (3.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; 1.0 * length(a) end)),
+        declared_matrix = (4.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; 1.0 * length(a[1]) end)),
+        grid = (3.0, :(begin a::vector[3, 4, k]; for i in 1:3; for j in 1:4; a[i, j] = x; end; end; 1.0 * length(a) end)),
+        grid_entry = (4.0, :(begin a::vector[3, 4, k]; for i in 1:3; for j in 1:4; a[i, j] = x; end; end; 1.0 * length(a[1]) end)),
+        repeated = (3.0, :(begin a = rep_array(x, 3); 1.0 * length(a) end)),
+        slice = (2.0, :(begin a = rep_array(x, 3); 1.0 * length(a[2:3]) end)),
+        untyped = (3.0, :(begin a = rep_array(x, 3); av_untyped(a) end)),
+        untyped_list = (3.0, :(begin b = [2.0 * x for i in 1:3]; av_untyped(b) end)),
+        inline = (3.0, :(begin a = rep_array(x, 3); av_inline(a) end)),
+        inline_list = (3.0, :(begin b = [2.0 * x for i in 1:3]; av_inline(b) end)),
+        closure = (3.0, :(begin a = rep_array(x, 3); h = z -> begin z * length(a) end; h(1.0) end)),
+        visited = (3.0, :(begin a = rep_array(x, 3); av_visited(a) end)),
+        visited_list = (6.0, :(begin b = [2.0 * x for i in 1:3]; av_visited(b) end)),
+        counted = (3.0, :(begin a = rep_array(x, 3); av_counted(a) end)),
+        sized = (3.0, :(begin a = rep_array(x, 3); sum(av_sized(a)) end)),
+        in_expression = (7.0, :(begin a = rep_array(x, 3); 1.0 * (2 * length(a) + 1) end)),
+        # These hold numbers, and `length` counts them, as Julia's does.
+        numbers = (2.0, :(begin 1.0 * length(x) end)),
+        row = (2.0, :(begin r = x'; 1.0 * length(r) end)),
+        matrix = (4.0, :(begin A = x * x'; 1.0 * length(A) end)),
+        table = (12.0, :(begin a::real[3, 4]; for i in 1:3; for j in 1:4; a[i, j] = x[1]; end; end; 1.0 * length(a) end)),
+        integers = (12.0, :(begin a::int[3, 4]; for i in 1:3; for j in 1:4; a[i, j] = i; end; end; 1.0 * length(a) end)),
+        # `num_elements` is Stan's own function and counts all numbers.
+        elements = (6.0, :(begin a::vector[3, k]; for i in 1:3; a[i] = x; end; 1.0 * num_elements(a) end)),
+        elements_list = (6.0, :(begin b = [2.0 * x for i in 1:3]; 1.0 * num_elements(b) end)),
+        elements_lengths = (3.0, :(begin b = [x[1:i] for i in 1:2]; 1.0 * num_elements(b) end)),
+        elements_untyped = (3.0, :(begin b = [x[1:i] for i in 1:2]; av_elements(b) end)),
+        elements_inline = (3.0, :(begin b = [x[1:i] for i in 1:2]; av_inline_elements(b) end)),
+        elements_matrices = (12.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; 1.0 * num_elements(a) end)),
+    )
+    for (name, (_, body)) in pairs(CASES)
+        Core.eval(@__MODULE__, :(@deffun @juliacompat $(Symbol(:av_f_, name))(x::vector[k])::real = $body))
+    end
+end
+
+@testitem "slic: length of a list or an array of vectors counts the vectors" tags=[:slic, :deffun, :juliacompat, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, ArrayOfVectorLengths, DeffunDraws] begin
+    A, x = ArrayOfVectorLengths, [1.0, 2.0]
+    names = map(name -> Symbol(:av_f_, name), keys(A.CASES))
+    stan = DeffunDraws.named(A, x, names)
+    @testset "$f" for (f, (want, _)) in zip(names, A.CASES)
+        @test getproperty(A, f)(x) == want
+        @test stan[f] == want
+    end
+    # Data with groups of vectors and a parameter that is an array of vectors, in a model and in a
+    # function of one's own. The numbers are `length(g)`, `num_elements(g)` and `length(g[1])`.
+    data = (
+        same = ([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], 3.0, 6.0, 2.0),
+        other = ([[1.0, 5.0], [2.0]], 2.0, 3.0, 2.0),
+        nested = ([[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0], [9.0, 1.0]]], 2.0, 10.0, 2.0),
+    )
+    reads(g) = [Symbol(:here_, g) => :(1.0 * length($g)), Symbol(:called_, g) => :(av_untyped($g)),
+        Symbol(:elements_, g) => :(1.0 * num_elements($g)), Symbol(:called_elements_, g) => :(av_elements($g)),
+        Symbol(:first_, g) => :(1.0 * length($g[1])), Symbol(:first_elements_, g) => :(1.0 * num_elements($g[1]))]
+    model = Core.eval(A, :(@slic (; K=2, N=3, obs=0.2, $((Expr(:kw, g, first(v)) for (g, v) in pairs(data))...)) begin
+        theta::vector[N, K] ~ flat()
+        obs ~ normal(theta[1][1], 1.0)
+        n = 1.0 * length(theta)
+        typed = av_typed(theta)
+        $((:($name = $call + 0.0 * theta[1][1]) for g in keys(data) for (name, call) in reads(g))...)
+    end))
+    draw = DeffunDraws.draw(model, collect(1.0:6.0))
+    @test draw["n"] == draw["typed"] == 3.0
+    @testset "$g" for (g, (value, vectors, numbers, one)) in pairs(data)
+        @test draw["here_$g"] == draw["called_$g"] == A.av_untyped(value) == length(value) == vectors
+        @test draw["elements_$g"] == draw["called_elements_$g"] == A.av_elements(value) == numbers
+        @test draw["first_$g"] == A.av_untyped(value[1]) == one
+        @test draw["first_elements_$g"] == A.av_elements(value[1])
+    end
+end
+
+@testitem "slic: a plate over a parameter that is an array of vectors has a data size" tags=[:slic, :plate, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles, stan_block
+    over = @slic (; K=2, N=3, y=[0.1, 0.2, 0.3]) begin
+        theta::vector[N, K] ~ flat()
+        mu ~ plate(theta) do t
+            z ~ normal(t[1], 1.0)
+            z + t[2]
+        end
+        y ~ normal(mu, 1.0)
+    end
+    counted = @slic (; K=2, N=3, y=[0.1, 0.2, 0.3]) begin
+        theta::vector[N, K] ~ flat()
+        mu ~ plate(; outer=length(theta)) do i
+            z ~ normal(theta[i][1], 1.0)
+            z + theta[i][2]
+        end
+        y ~ normal(mu, 1.0)
+    end
+    for model in (over, counted)
+        @test occursin("vector[N] mu_z;", stan_block(stan_code(model), "parameters"))
+        @test stanc_compiles(model)
+    end
 end
