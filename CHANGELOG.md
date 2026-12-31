@@ -13,6 +13,8 @@ breaking digit).
   method was wrong for comprehensions and for data with groups of vectors since v0.2.135, and
   `for i in 1:length(x)` over such data could stop with a `BoundsError`. The `length` of an
   array that is declared to hold matrices, as in `a::matrix[3, k, k]`, still counts all numbers.
+  Known difference: for `a = rep_array(M, 3)` with a matrix or an array of numbers `M`, the
+  Julia method gives 3 now, and Stan code still counts all numbers.
 - JAX code holds an array of vectors as a matrix. So `length` of a value with two dimensions
   stops there with a message, unless it is an argument that is declared as a matrix. Write
   `num_elements(A)` for all numbers, or the declared size, such as `n` for `A::vector[n, k]`.

@@ -426,7 +426,7 @@ end
     model = Core.eval(A, :(@slic (; K=2, N=3, obs=0.2, $((Expr(:kw, g, first(v)) for (g, v) in pairs(data))...)) begin
         theta::vector[N, K] ~ flat()
         grid::vector[2, N, K] ~ flat()
-        obs ~ normal(theta[1][1], 1.0)
+        obs ~ normal(theta[1][1] + grid[1, 1][1], 1.0)
         n = 1.0 * length(theta)
         typed = av_typed(theta)
         # Stan takes only data as a size here: `N`, and `2 * N` for the grid.
