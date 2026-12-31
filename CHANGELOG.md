@@ -20,6 +20,16 @@ breaking digit).
 - A plate can go over a parameter that is an array of vectors, as in `plate(theta)` with
   `theta::vector[N, K]`. Stan refused the size of its variables.
 
+## v0.2.171
+
+- **Recheck fits that divide two integers with a dot in `@slic` or
+  `@deffun`.** `n ./ k` on two integer numbers silently rounded toward
+  zero, so `1 ./ 8` was 0 and `3 ./ 2` was 1. It now gives 0.125 and 1.5,
+  as in Julia and as `n / k` already did. `(n .* k) / m` was rounded as
+  well. Dividing integer arrays elementwise was already right. `n .* k` is
+  now an integer, so you can use it as a size or an index. `n ./ k` is still
+  refused there: write `n ÷ k`.
+
 ## v0.2.170
 
 - **Recheck functions that store another function's ragged result and then change
