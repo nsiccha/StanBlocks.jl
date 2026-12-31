@@ -86,7 +86,7 @@ _declared_count(h, arg::StanExpr) = begin
     # One size per axis (`index_shape`: a square `cholesky_factor_corr[K]` is
     # `K × K`), each an integer expression or a literal.
     sizes = collect(Any, index_shape(arg))
-    (ct <: types.any_vector || ct <: types.matrix || ct === types.real || ct === types.int) &&
+    (ct <: types.any_vector || ct <: types.matrix || ct === types.real || ct <: types.int) &&
         !isempty(sizes) && length(sizes) == stan_ndim(T) + (ct <: types.square_matrix) &&
         all(s -> s isa Integer || s isa StanExpr2{<:types.int,0}, sizes) || return nothing
     h === _array_entries && return first(sizes)
@@ -167,7 +167,7 @@ Base.@nospecializeinfer _stan_expr(@nospecialize(x::CanonicalExpr), context) = b
     # argument: `normal(0, 1; lower=a + s)` is the `truncated` law, whose lowering
     # takes the bound positionally (todo 1k3hvkc).
     marked = any(cv, args) || any(cv, values(x.kwargs)) || cv(tt)
-    StanExpr(x, remake(tt; qual=q, cv=marked))
+    StanExpr(x, remake(tt; qual=q, cv=marked, _whole_marks(x, tt)...))
 end
 stan_expr(x::CanonicalExpr) = _stan_expr(x, TraceContext())
 # Every compiler-internal conversion that runs while a trace is active must use

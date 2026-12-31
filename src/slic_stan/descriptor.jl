@@ -38,7 +38,7 @@ StanBlocks.stan_descriptor).
 - `stan_name::Symbol` — its emitted Stan name and JSON data key. Reserved
   identifiers are escaped; `name` remains available to SLIC callers.
 - `type::Symbol` — the declared Stan center type (`:real`, `:int`, `:vector`,
-  `:matrix`, `:simplex`, …).
+  `:matrix`, `:simplex`, …). Boolean arrays are `:bool`; Stan has them as `int`.
 - `size::Tuple` — the declared size expressions, outermost first. Entries are
   expressions over logical SLIC names: a literal, a `Symbol` naming another
   input, or a larger expression. Resolve a symbolic entry against the other

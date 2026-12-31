@@ -287,8 +287,11 @@ mutable struct TraceContext
     shared_memory::Set{Symbol}
     # The variables of inlined bodies that get one value only (builtin.jl `_is_settled`).
     settled::Set{Symbol}
+    # Every `break` and `continue` of the loop being traced, with the types of the variables there
+    # (forward.jl `_in_rounds`).
+    loop_exits::Vector{Any}
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}(), IdDict{Any,Any}(), Symbol[], Dict{Symbol,Any}(), Dict{Symbol,Int}(), 0, Set{Any}(), Dict{Symbol,Vector{Tuple{Symbol,Tuple,Bool}}}(), Set{Symbol}(), Set{Symbol}())
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}(), IdDict{Any,Any}(), Symbol[], Dict{Symbol,Any}(), Dict{Symbol,Int}(), 0, Set{Any}(), Dict{Symbol,Vector{Tuple{Symbol,Tuple,Bool}}}(), Set{Symbol}(), Set{Symbol}(), Any[])
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value
@@ -1021,10 +1024,13 @@ _integer_vector_stan_type(expr, value, element=types.int; kwargs...) = StanType(
 stan_type(expr, value::AbstractVector{Bool}; kwargs...) = _integer_vector_stan_type(expr, value, types.bool; kwargs...)
 stan_type(expr, value::AbstractVector{<:Integer}; kwargs...) = _integer_vector_stan_type(expr, value; kwargs...)
 stan_type(expr, value::AbstractMatrix{<:Integer}; kwargs...) = StanType(
-    types.int,
+    _integer_element(value),
     stan_expr.((Symbol(expr, "_m"), Symbol(expr, "_n"), ), size(value));
     value, kwargs..., qual=:data
 )
+# A column of Boolean data is a mask (`x[flags[:, 1]]`), so an array keeps its element type.
+_integer_element(::AbstractArray{<:Integer}) = types.int
+_integer_element(::AbstractArray{Bool}) = types.bool
 # A rank-3+ array is the equal-rank container: a real one is
 # `matrix[d1, …, dN]`, whose final two dimensions are the native matrix and
 # every leading one a Stan array prefix (`array[A_d1] matrix[A_d2, A_d3] A;`) —
@@ -1040,7 +1046,7 @@ end
 stan_type(expr, value::AbstractArray{<:Real}; kwargs...) =
     StanType(types.matrix, _array_sizes(expr, value); value, kwargs...)
 stan_type(expr, value::AbstractArray{<:Integer}; kwargs...) =
-    StanType(types.int, _array_sizes(expr, value); value, kwargs..., qual=:data)
+    StanType(_integer_element(value), _array_sizes(expr, value); value, kwargs..., qual=:data)
 # String literals — used as messages for `reject` / `print`. The
 # `value` carries the raw text; the rendered form quotes it.
 stan_type(expr, value::AbstractString; kwargs...) = StanType(types.anything; value, kwargs..., qual=:data)
@@ -1088,7 +1094,8 @@ Encode a vector of matrices as a ragged matrix: a `NamedTuple` with
 (each matrix's size). Integer matrices keep integer memory, as a dense
 `Matrix{<:Integer}` is `array[m, n] int` and a ragged `Vector{Vector{Int}}` keeps its
 integer `mem`; the g-th group is then an `array[rows[g], cols[g]] int`, not a real
-`matrix` (snag `pass-a-vector-ma-b68fc7c9`). `Bool` memory is stored as `Int`.
+`matrix` (snag `pass-a-vector-ma-b68fc7c9`). `Bool` memory stays `Bool`, so that a column
+of a group is a mask; Stan gets it as 0 and 1.
 
 Passing a `Vector{<:AbstractMatrix{<:Real}}` directly as a data kwarg to a `SlicModel`
 applies this transformation automatically.
@@ -1116,6 +1123,7 @@ to_ragged(x::AbstractVector{<:AbstractVector{<:AbstractVector{T}}}) where {T<:Re
 )
 _ragged_matrix_eltype(::Type{T}) where {T<:Real} = float(T)
 _ragged_matrix_eltype(::Type{T}) where {T<:Integer} = promote_type(T, Int)
+_ragged_matrix_eltype(::Type{Bool}) = Bool
 # `stan_type(expr, ::AbstractVector{<:AbstractVector{<:Real}})` and its matrix twin —
 # ragged DATA ingest — live in `builtin.jl` (after `RaggedVector`/`RaggedMatrix` are
 # defined), minting a nominal `RaggedVector`/`RaggedMatrix` so ragged data is a

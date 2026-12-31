@@ -551,6 +551,8 @@ import Statistics
     # compressed-row form (w = nonzero values, v = column indices, u = row start
     # pointers). Result size is the int arg `m` (size-from-int-arg, cf. range).
     csr_matrix_times_vector(m::int, n::int, w::vector[nw], v::int[nv], u::int[nu], b::vector[nb])::vector[m]
+    rep_array(x::bool, n)::bool[n]
+    rep_array(x::bool, m, n)::bool[m, n]
     rep_array(x::int, n)::int[n]
     rep_array(x::int, m, n)::int[m, n]
     rep_array(x::real, n)::real[n]
@@ -598,6 +600,7 @@ import Statistics
     append_col(x::row_vector[n], y::real)::row_vector[n+1]
     append_col(x::real, y::row_vector[n])::row_vector[n+1]
     append_array(lhs::anything[m],rhs::anything[n])::real[m+n]
+    append_array(lhs::bool[m],rhs::bool[n])::bool[m+n]
     append_array(lhs::int[m],rhs::int[n])::int[m+n]
     append_array(lhs::anything[m],rhs::real)::real[m+1]
     append_row(lhs::vector[m],rhs::real)::vector[m+1]
@@ -2938,6 +2941,10 @@ import Statistics
         y
     end
 end
+# `reshape` keeps the element type, so a column of reshaped Boolean data is a mask, and
+# so is a column of one group of a list of Boolean matrices (`_ragged_matrix_group`).
+_tracetype_by_head(::typeof(builtin.reshape), x::CanonicalExpr{typeof(builtin.reshape),<:Tuple{<:StanExpr2{<:types.bool,1},<:StanExpr2{<:types.int,0},<:StanExpr2{<:types.int,0}}}, context) =
+    StanType(types.bool, (x.args[2], x.args[3]))
 
 # The other companions of the six bounded combinators above. All are the same
 # reductions of the scalar density and the scalar draw, so only the names, the
@@ -4025,7 +4032,7 @@ end
 # slice (int for an integer ragged observation), so a discrete family over an
 # integer ragged observation now lowers exactly like a real one (snag
 # ragged-int-obser-771dd259 — the integer ragged carrier).
-_ragged_carrier_kind(ct) = ct === types.int ? :lpmf : :lpdf
+_ragged_carrier_kind(ct) = ct <: types.int ? :lpmf : :lpdf
 _assert_ragged_family_carrier(rhs::CanonicalExpr, ct) = begin
     family = _ragged_base_family(rhs)
     kind = _probability_kind(family)
@@ -5644,6 +5651,17 @@ end
     Union{typeof.((+, -, *))...} => begin
         (int, int) => int
     end
+    # The product, minimum and maximum of two Booleans are Boolean in Julia, so
+    # `x[f .* h]` selects the entries where both hold.
+    Union{typeof.((*, min, max))...} => begin
+        (bool, bool) => bool
+    end
+    typeof(.*) => begin
+        (bool, bool) => bool
+    end
+    typeof(abs) => begin
+        (bool,) => bool
+    end
     Union{typeof.((+, -, ^, *, /))...} => begin
         (real,) => real
         (vector[n],) => vector[n]
@@ -5693,10 +5711,16 @@ end
     end
     typeof(getindex) => begin 
         (int[m], int) => int
+        (bool[m], int) => bool
+        (bool[m,n], int, int) => bool
         # A plate reads a mask as a range of flat storage (ragged) or a
-        # whole row (fixed width). Both reads must preserve the mask type.
+        # whole row (fixed width). A model also takes a column or a block of a
+        # Boolean matrix. All these reads must preserve the mask type.
         (bool[m], int[n]) => bool[n]
         (bool[m,n], int) => bool[n]
+        (bool[m,n], int[o], int) => bool[o]
+        (bool[m,n], int, int[o]) => bool[o]
+        (bool[m,n], int[o], int[p]) => bool[o, p]
         (int[m], int[n]) => int[n]
         (int[m,n], int) => int[n]
         (int[m,n], int[o], int) => int[o]

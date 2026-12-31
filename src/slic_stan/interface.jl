@@ -102,8 +102,9 @@ A `"data"` entry:
 - `"slic_name"` — the original SLIC binding; `"name"` is its emitted Stan
   spelling. Use `slic_name` to collect caller data and `name` as the JSON key.
 - `"name"`, `"type"` (the descriptor's center type: `"real"`, `"int"`,
-  `"vector"`, `"matrix"`, `"RaggedVector"`, `"ntup"`, …) and `"size"` (each
-  declared size as Stan source text).
+  `"vector"`, `"matrix"`, `"RaggedVector"`, `"ntup"`, …; `"bool"` is an array of
+  Booleans, which the JSON has as 0 and 1) and `"size"` (each declared size as Stan
+  source text).
 - `"supplied"` — `true` for a value the caller provides, `false` for one
   computed from another; `"computed"` then names the rule
   `{"rule": "size", "of": <input>, "component": [<field names>], "axis": <k>}`:
@@ -350,7 +351,7 @@ _with_ragged!(entry, type::Symbol, fields) =
 # A ragged input's element type and component keys: its `mem` row is `vector`
 # for real values, `int` for integers (`ModelInput.fields`).
 _interface_ragged(fields) = OrderedDict{String,Any}(
-    "element" => fields.mem.type === :int ? "int" : "real",
+    "element" => fields.mem.type in (:int, :bool) ? "int" : "real",
     "values" => string(findfirst(==(:mem), keys(fields))),
     "ends" => string(findfirst(==(:ends), keys(fields))),
 )
