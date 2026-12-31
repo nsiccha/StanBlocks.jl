@@ -12,27 +12,53 @@
 # created because this process may not write its directory (`_unwritable`). A
 # lock file that exists still reads as taken there, so a live holder is waited
 # for first, as by any waiter; only a dead one is not reclaimed.
-function _with_build_lock(f, path; dead_age=60, poll=10, unwritable=nothing)
-    lock = try
-        mkpath(dirname(path))
-        _acquire_build_lock(path, dead_age, poll)
-    catch err
-        (unwritable !== nothing && _unwritable(err)) || rethrow()
-        return unwritable()
-    end
-    try
-        f()
-    finally
-        close(lock)
+# `notice`: seconds after which a waiter reports once what it waits for.
+#
+# An interrupt (Ctrl-C) may end the wait or `f`, but not the steps that take or
+# release a lock. Pidfile has no protection there: an interrupt right after it
+# creates the file, or between stopping its refresh and removing it, leaves a
+# lock no waiter may reclaim, since its holder lives and has it open. So SIGINT
+# is deferred outside the wait and `f`; Julia raises it once the lock is
+# released. (It forces one through if about four arrive within a second.)
+function _with_build_lock(f, path; dead_age=60, poll=10, notice=60, unwritable=nothing)
+    disable_sigint() do
+        lock = try
+            mkpath(dirname(path))
+            _acquire_build_lock(path, dead_age, poll, notice)
+        catch err
+            (unwritable !== nothing && _unwritable(err)) || rethrow()
+            nothing
+        end
+        lock === nothing && return reenable_sigint(unwritable)
+        try
+            reenable_sigint(f)
+        finally
+            close(lock)
+        end
     end
 end
 
-function _acquire_build_lock(path, dead_age, poll)
+# The caller defers SIGINT; only the wait itself can be interrupted.
+function _acquire_build_lock(path, dead_age, poll, notice)
+    started, reported = time(), false
     while true
         lock = Pidfile.trymkpidlock(path; refresh=dead_age / 6)
         lock === false || return lock
-        _reclaim_dead_build_lock(path, dead_age) || _wait_build_lock_change(path, poll)
+        _reclaim_dead_build_lock(path, dead_age) && continue
+        if !reported && time() - started >= notice
+            reported = _report_build_lock_wait(path, time() - started)
+        end
+        reenable_sigint(() -> _wait_build_lock_change(path, poll))
     end
+end
+
+# Whether the wait was reported; not if the lock was released meanwhile.
+function _report_build_lock_wait(path, waited)
+    record, _ = @something _read_build_lock(path) return false
+    holder = isempty(record) ? "unknown: the lock file is empty" : record
+    @info "StanBlocks has waited $(round(Int, waited)) s for a build lock. Its holder (process id and \
+        host) may still be compiling. If it runs no build, stop that process or delete the lock file." path holder
+    true
 end
 
 function _wait_build_lock_change(path, poll)
@@ -98,13 +124,13 @@ function _open_for_write_elsewhere(path)
     end
 end
 
-# The record of a lock whose holder died on this host, or `nothing`. A remote
-# host, a live holder, or a foreign format leaves the lock to its holder.
-function _dead_build_lock_record(path, dead_age)
+# The record of a lock file and the seconds since its last refresh, or
+# `nothing` if there is no such file.
+function _read_build_lock(path)
     # Read through libuv, as stdlib Pidfile does: on Windows it opens with
     # delete sharing, so this read cannot block a reclaimer's rename. An
     # IOStream `open` there denies it, failing that rename with EBUSY.
-    record, age = try
+    try
         file = Base.Filesystem.open(path, Base.Filesystem.JL_O_RDONLY)
         try
             (read(file, String), time() - mtime(file))
@@ -115,6 +141,12 @@ function _dead_build_lock_record(path, dead_age)
         err isa Base.IOError && err.code == Base.UV_ENOENT && return nothing
         rethrow()
     end
+end
+
+# The record of a lock whose holder died on this host, or `nothing`. A remote
+# host, a live holder, or a foreign format leaves the lock to its holder.
+function _dead_build_lock_record(path, dead_age)
+    record, age = @something _read_build_lock(path) return nothing
     age > dead_age || return nothing
     # Pidfile writes "<pid> <host>" right after creating the file; an empty
     # file's holder died in between unless it still has the file open.
@@ -178,7 +210,9 @@ External builders sharing that tree, such as a replay of emitted Stan source
 through `BridgeStan.compile_model`, may build those shared files and use it to
 exclude StanBlocks' toolchain builds and each other. The lock is never expired
 while its holder runs; a lock left by a process that died on this host is
-reclaimed.
+reclaimed. An interrupt (Ctrl-C) ends `f` or the wait for the lock, and leaves
+no lock behind. A wait of over a minute is reported once, with the lock file
+and its holder.
 
 A tree StanBlocks may not write (a read-only mount or store path, another
 user's install) cannot hold this lock, and nothing StanBlocks runs builds its
