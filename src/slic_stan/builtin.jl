@@ -4538,15 +4538,22 @@ expand_inline_or_trace(x::CanonicalExpr{typeof(getindex)}; info) = begin
     rv = invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info)
     _is_field(x) ? _or_data_part(rv; info) : rv
 end
-# `length(a)` of an array of vectors or matrices is the number of its entries `a[i]`, as a loop over
-# it counts them (`_is_array_of_containers`). Stan's `num_elements`, which `length` prints as
-# elsewhere, counts the numbers in all of them (todo 0ue6n2j).
+# `length(a)` of an array of vectors is the number of vectors, as in Julia. Stan's `num_elements`,
+# which `length` prints as elsewhere, counts the numbers in all of them (todo 0ue6n2j).
 expand_inline_or_trace(x::CanonicalExpr{<:Union{typeof(length),typeof(lastindex),typeof(builtin.num_elements)}}; info) = begin
-    head(x) !== builtin.num_elements && length(x.args) == 1 && _is_array_of_containers(type(x.args[1])) &&
-        return _trace_stan_call(_array_entries, x.args[1]; info)
+    head(x) === length && length(x.args) == 1 && _is_vector_array(type(x.args[1])) &&
+        return _vector_count(x.args[1]; info)
     g = length(x.args) == 1 ? _ragged_group(x.args[1]; info) : nothing
     g === nothing ? invoke(expand_inline_or_trace, Tuple{CanonicalExpr}, x; info) :
         _trace_stan_call(builtin.ragged_length, g.ends, g.group; info)
+end
+# With two dimensions of vectors, those of one entry times the entries. An empty array has no `a[1]`.
+_vector_count(a; info) = begin
+    n = _trace_stan_call(_array_entries, a; info)
+    l_ndim(type(a)) == 1 && return n
+    one, zero = _literal_expr(1), _literal_expr(0)
+    inner = _vector_count(_trace_stan_call(getindex, a, one; info); info)
+    _trace_stan_expr(CanonicalExpr(:ternary, _trace_stan_call(==, n, zero; info), zero, _trace_stan_call(*, n, inner; info)), info)
 end
 
 # --- Elementwise arithmetic on RaggedVector operands --------------------------

@@ -1718,9 +1718,6 @@ const _JuliaEntryArray = Union{AbstractArray{<:Number,3},AbstractArray{<:Number,
 _julia_loop_entries(x::_JuliaEntryArray) = (_julia_loop_entry(x, i) for i in axes(x, 1))
 _julia_loop_entry(x, i) = x[i]
 _julia_loop_entry(x::_JuliaEntryArray, i) = x[i, ntuple(_ -> Colon(), Val(ndims(x) - 1))...]
-# `length` counts these entries (`_is_array_of_containers`, forward.jl), `num_elements` the numbers.
-jcall(::Val{:length}, ::_JuliaRowScope, x::AbstractArray{<:AbstractArray}) = size(x, 1)
-jcall(::Val{:length}, ::_JuliaRowScope, x::Union{AbstractArray{<:Number,3},AbstractArray{<:Number,4}}) = size(x, 1)
 # The same where the body writes into `x`. A write gives a static array a new value, which
 # `x` does not have, so each round reads its entry from the variable (`now`), or from the
 # entry `now[I...]` of an array of static vectors, where `x` is `now[I...]` before the loop.
@@ -1791,9 +1788,10 @@ _julia_source_diverts(m::Method, i, T) = begin
     P = Base.rewrap_unionall(P, m.sig)
     typeintersect(P, T) !== Union{} && typeintersect(P, AbstractArray{<:AbstractVector,ndims(T)-1}) === Union{}
 end
-# A loop over such an array, or over an array of matrices, would run over its numbers.
-const _JULIA_SOURCE_LOOP = "a loop runs over the entries of an array of vectors or matrices; " *
-    "write it over their indices, such as `for i in 1:size(A, 1)`"
+# A loop over such an array, or over an array of matrices, would run over its numbers,
+# and `length` would count them.
+const _JULIA_SOURCE_LOOP = "a loop runs over the entries of an array of vectors or matrices, or `length` counts them; " *
+    "write the loop over their indices, such as `for i in 1:size(A, 1)`, and `size(A, 1)` for the number of vectors"
 _julia_source_entries(kind::Val, x, gives...) =
     _julia_source_loops(typeof(kind), typeof(x), map(typeof, gives)) ? throw(ArgumentError(_JULIA_SOURCE_LOOP)) : x
 _julia_source_loops(K, T, gives) = !(T <: Union{Number,AbstractVector}) &&
@@ -4802,8 +4800,13 @@ begin
         elseif x.head === :block && names.plain && !isempty(x.args)
             return Expr(:block, map(recur, x.args[1:end-1])..., same(x.args[end]))
         elseif x.head === :call && x.args[1] in _DEFFUN_JULIA_UNORIENTED && _deffun_julia_own_call(x.args[1], names)
-            return Expr(:call, x.args[1], map(a -> a isa Symbol && a in names.untyped ? a :
-                _deffun_julia_source_places(a, (; names..., plain=true, summed=true)), x.args[2:end])...)
+            # The matrix that stands for an array of vectors has another `length`, but the same sum.
+            counts = x.args[1] === :length
+            return Expr(:call, x.args[1], map(x.args[2:end]) do a
+                value = !counts && a isa Symbol && a in names.untyped ? a :
+                    _deffun_julia_source_places(a, (; names..., plain=true, summed=!counts))
+                counts && _deffun_julia_guarded(_deffun_julia_kind(a, names)) ? entries_of(a, value) : value
+            end...)
         elseif names.plain && !isnothing(_deffun_julia_elementwise_args(x, names))
             args = map(operand, _deffun_julia_elementwise_args(x, names))
             return x.head === :. ? Expr(:., x.args[1] isa Symbol ? x.args[1] : recur(x.args[1]), Expr(:tuple, args...)) :

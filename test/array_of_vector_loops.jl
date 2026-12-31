@@ -312,9 +312,10 @@ end
 end
 
 """
-`length` of a list or an array of vectors is the number of its vectors, in Julia and in Stan code, and
-so is the number of rounds of a loop over it. The Julia method counted the numbers in all vectors, and
-Stan code did so for a declared array, but not for a comprehension (todo 0ue6n2j).
+`length` of a list or an array of vectors is the number of its vectors in Stan code, as in Julia. The
+Julia method counted the numbers in all vectors, and Stan code did so for a declared array, but not for
+a comprehension (todo 0ue6n2j). An array of matrices is one array of numbers in Julia, and keeps its
+`length`.
 """
 @testmodule ArrayOfVectorLengths begin
     using StanBlocks
@@ -324,6 +325,7 @@ Stan code did so for a declared array, but not for a comprehension (todo 0ue6n2j
         @inline av_inline(a) = begin 1.0 * length(a) end
         av_elements(a)::real = begin 1.0 * num_elements(a) end
         @inline av_inline_elements(a) = begin 1.0 * num_elements(a) end
+        av_apply(f, a)::real = begin 1.0 * f(a) end
         av_visited(a)::real = begin
             s = 0.0
             for i in 1:length(a)
@@ -351,10 +353,15 @@ Stan code did so for a declared array, but not for a comprehension (todo 0ue6n2j
         declared = (3.0, :(begin a::vector[3, k]; for i in 1:3; a[i] = x; end; 1.0 * length(a) end)),
         declared_entry = (2.0, :(begin a::vector[3, k]; for i in 1:3; a[i] = x; end; 1.0 * length(a[1]) end)),
         declared_rows = (3.0, :(begin a::row_vector[3, k]; for i in 1:3; a[i] = x'; end; 1.0 * length(a) end)),
-        declared_matrices = (3.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; 1.0 * length(a) end)),
+        declared_matrices = (12.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; 1.0 * length(a) end)),
         declared_matrix = (4.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; 1.0 * length(a[1]) end)),
-        grid = (3.0, :(begin a::vector[3, 4, k]; for i in 1:3; for j in 1:4; a[i, j] = x; end; end; 1.0 * length(a) end)),
+        grid = (12.0, :(begin a::vector[3, 4, k]; for i in 1:3; for j in 1:4; a[i, j] = x; end; end; 1.0 * length(a) end)),
         grid_entry = (4.0, :(begin a::vector[3, 4, k]; for i in 1:3; for j in 1:4; a[i, j] = x; end; end; 1.0 * length(a[1]) end)),
+        grid_of_grids = (24.0, :(begin
+            a::vector[2, 3, 4, k]
+            for i in 1:2; for j in 1:3; for l in 1:4; a[i, j, l] = x; end; end; end
+            1.0 * length(a)
+        end)),
         repeated = (3.0, :(begin a = rep_array(x, 3); 1.0 * length(a) end)),
         slice = (2.0, :(begin a = rep_array(x, 3); 1.0 * length(a[2:3]) end)),
         untyped = (3.0, :(begin a = rep_array(x, 3); av_untyped(a) end)),
@@ -362,6 +369,14 @@ Stan code did so for a declared array, but not for a comprehension (todo 0ue6n2j
         inline = (3.0, :(begin a = rep_array(x, 3); av_inline(a) end)),
         inline_list = (3.0, :(begin b = [2.0 * x for i in 1:3]; av_inline(b) end)),
         closure = (3.0, :(begin a = rep_array(x, 3); h = z -> begin z * length(a) end; h(1.0) end)),
+        selected = (4.0, :(begin b = [i * x for i in 1:3]; 1.0 * length(b[[3, 1, 2, 1]]) end)),
+        scaled = (3.0, :(begin b = [i * x for i in 1:3]; 1.0 * length(2.0 .* b) end)),
+        in_tuple = (3.0, :(begin t = (; b = [i * x for i in 1:3], v = x); 1.0 * length(t.b) end)),
+        list_rows = (3.0, :(begin b = [i * x' for i in 1:3]; 1.0 * length(b) end)),
+        list_matrices = (3.0, :(begin b = [i * x * x' for i in 1:3]; 1.0 * length(b) end)),
+        applied = (3.0, :(begin a = rep_array(x, 3); av_apply(length, a) end)),
+        applied_grid = (12.0, :(begin a::vector[3, 4, k]; for i in 1:3; for j in 1:4; a[i, j] = x; end; end; av_apply(length, a) end)),
+        applied_matrices = (12.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; av_apply(length, a) end)),
         visited = (3.0, :(begin a = rep_array(x, 3); av_visited(a) end)),
         visited_list = (6.0, :(begin b = [2.0 * x for i in 1:3]; av_visited(b) end)),
         counted = (3.0, :(begin a = rep_array(x, 3); av_counted(a) end)),
@@ -373,6 +388,9 @@ Stan code did so for a declared array, but not for a comprehension (todo 0ue6n2j
         matrix = (4.0, :(begin A = x * x'; 1.0 * length(A) end)),
         table = (12.0, :(begin a::real[3, 4]; for i in 1:3; for j in 1:4; a[i, j] = x[1]; end; end; 1.0 * length(a) end)),
         integers = (12.0, :(begin a::int[3, 4]; for i in 1:3; for j in 1:4; a[i, j] = i; end; end; 1.0 * length(a) end)),
+        cube = (24.0, :(begin a::real[2, 3, 4]; for i in 1:2; for j in 1:3; for l in 1:4; a[i, j, l] = 1.0; end; end; end; 1.0 * length(a) end)),
+        no_columns = (0.0, :(begin A = rep_matrix(0.0, 2, 0); 1.0 * length(A) end)),
+        no_entries = (0.0, :(begin r = rep_row_vector(0.0, 0); 1.0 * length(r) end)),
         # `num_elements` is Stan's own function and counts all numbers.
         elements = (6.0, :(begin a::vector[3, k]; for i in 1:3; a[i] = x; end; 1.0 * num_elements(a) end)),
         elements_list = (6.0, :(begin b = [2.0 * x for i in 1:3]; 1.0 * num_elements(b) end)),
@@ -403,6 +421,7 @@ end
     )
     reads(g) = [Symbol(:here_, g) => :(1.0 * length($g)), Symbol(:called_, g) => :(av_untyped($g)),
         Symbol(:elements_, g) => :(1.0 * num_elements($g)), Symbol(:called_elements_, g) => :(av_elements($g)),
+        Symbol(:visited_, g) => :(av_visited($(g === :nested ? :($g[1]) : g))),
         Symbol(:first_, g) => :(1.0 * length($g[1])), Symbol(:first_elements_, g) => :(1.0 * num_elements($g[1]))]
     model = Core.eval(A, :(@slic (; K=2, N=3, obs=0.2, $((Expr(:kw, g, first(v)) for (g, v) in pairs(data))...)) begin
         theta::vector[N, K] ~ flat()
@@ -416,12 +435,14 @@ end
     @testset "$g" for (g, (value, vectors, numbers, one)) in pairs(data)
         @test draw["here_$g"] == draw["called_$g"] == A.av_untyped(value) == length(value) == vectors
         @test draw["elements_$g"] == draw["called_elements_$g"] == A.av_elements(value) == numbers
+        # A loop over `1:length(g)` stopped with a `BoundsError` in Julia.
+        @test draw["visited_$g"] == A.av_visited(g === :nested ? value[1] : value) == sum(first, g === :nested ? value[1] : value)
         @test draw["first_$g"] == A.av_untyped(value[1]) == one
         @test draw["first_elements_$g"] == A.av_elements(value[1])
     end
 end
 
-@testitem "slic: a plate over a parameter that is an array of vectors has a data size" tags=[:slic, :plate, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+@testitem "slic: a plate over a parameter that is an array of vectors has a data size" tags=[:slic, :plate, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup, DeffunDraws] begin
     using .StanBlocksTestSetup: stanc_compiles, stan_block
     over = @slic (; K=2, N=3, y=[0.1, 0.2, 0.3]) begin
         theta::vector[N, K] ~ flat()
@@ -443,4 +464,8 @@ end
         @test occursin("vector[N] mu_z;", stan_block(stan_code(model), "parameters"))
         @test stanc_compiles(model)
     end
+    # The columns of `theta` are its vectors, and Stan's order goes through `theta[1]` first.
+    theta, z = [1.0 2.0 3.0; 10.0 20.0 30.0], [0.5, 0.25, 0.125]
+    draw = DeffunDraws.draw(over, [vec(theta); z])
+    @test [draw["mu.$i"] for i in 1:3] == z .+ theta[2, :]
 end

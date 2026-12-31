@@ -9,10 +9,11 @@ breaking digit).
 - **Recheck functions and models that use `length` of a list or an array of vectors.** It is
   the number of vectors now, everywhere, as in Julia. For `b = [2.0 * x for i in 1:3]` with
   two numbers in `x`, Stan code gave 3 and the Julia method 6. For an array that is declared,
-  as in `a::vector[3, k]`, both gave 6, and both give 3 now. The same goes for arrays of
-  row vectors and of matrices. The Julia method was wrong for comprehensions and for data
-  with groups of vectors since v0.2.135, and `for i in 1:length(x)` over such data could
-  stop with a `BoundsError`.
+  as in `a::vector[3, k]` or `a::row_vector[3, k]`, both gave 6, and both give 3 now. The Julia
+  method was wrong for comprehensions and for data with groups of vectors since v0.2.135, and
+  `for i in 1:length(x)` over such data could stop with a `BoundsError`. Nothing changes for
+  arrays of matrices such as `a::matrix[3, k, k]`, whose `length` counts all numbers. In JAX
+  code, `length` of an array of vectors stops with a message: write `size(a, 1)`.
 - `num_elements(a)` still counts all numbers, as in Stan. For vectors of different lengths
   the Julia method multiplied the number of vectors by the length of the first one. It adds
   the lengths now. Stan code stopped with an internal error for a comprehension or for data

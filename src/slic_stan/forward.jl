@@ -2510,7 +2510,8 @@ _fresh_value_index(info) = _fresh_inline_name(:value_index__vi_, info)
 # Loop bound: `1:length(container)`. `length` dispatches per container type —
 # `num_elements(x)` for vectors/arrays, `cols(X)` / `num_elements(ends)` for the
 # view usertypes. For an array of vectors, row vectors or matrices, the loop goes
-# through its entries, Stan's `size(x)` (todo 13u7ojs), which `length` counts too.
+# through its entries, Stan's `size(x)` (todo 13u7ojs). `length` counts what it does in
+# Julia, where an array of matrices is one array of numbers (`_is_vector_array`).
 #
 # Inside a UDF the result is sized `num_elements(x)` for an argument `x`; at a
 # call site that size is the argument's declared shape (`vector[K] theta` gives
@@ -2524,6 +2525,8 @@ _entry_count(container) =
 _is_array_of_containers(t) =
     center_type(t) <: Union{types.any_vector,types.matrix} && l_ndim(t) >= 1 ||
     _is_scalar_array(t) && l_ndim(t) >= 3
+# An array of vectors or row vectors, in Julia an array whose entries are the vectors.
+_is_vector_array(t) = center_type(t) <: types.any_vector && l_ndim(t) >= 1
 # Prints as Stan's `size`. `size` itself is not used, since Julia's gives a tuple.
 _array_entries(x::AbstractVector) = length(x)
 _array_entries(x::AbstractArray) = size(x, 1)
@@ -6670,7 +6673,7 @@ _plate_data_count(d; info) = begin
         T = _plate_probe_iterable_type(only(c.args), probe)
         T === nothing && return d
         sizes = _plate_iterable_sizes(T)
-        length(sizes) == 1 || _is_array_of_containers(T) || return d
+        length(sizes) == 1 || _is_vector_array(T) && l_ndim(T) == 1 || return d
         s = first(first(sizes))
         s !== nothing && qual(s) === :data ? s : d
     end

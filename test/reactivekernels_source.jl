@@ -564,6 +564,7 @@ dimensions select a row or an entry of the array, in reads and in writes.
             1000.0 * num_elements(B[1]) + B[1, 2, 1, 1] - 1000.0
         end)),
         :count_elements => (42.0, :(begin 1.0 * num_elements(x) + 10.0 * num_elements(M) end)),
+        :count_lengths => (42.0, :(begin 1.0 * length(x) + 10.0 * length(M) end)),
     ])
 end
 
@@ -815,6 +816,7 @@ end
     # These take it for one, or hand it to one that does.
     @deffun @juliacompat first_rows(A)::real = 1.0 * rows(A[1])
     @deffun @juliacompat handed_on(A)::real = first_rows(A)
+    @deffun @juliacompat count_vectors(A)::real = 1.0 * length(A)
     @deffun @juliacompat either_rows(A, B, s)::real = begin
         C = s > 0.0 ? A : B
         1.0 * rows(C[1])
@@ -963,6 +965,10 @@ end
         (:refused_slice, passed, :(begin B = first_two(multiples(x)); 1.0 * rows(B[1]) end)),
         (:refused_method, "a function that has a method for a matrix as well", :(first_sum(multiples(x)) - 1.0)),
         (:refused_loop, "a loop runs over the entries of an array of vectors", :(sum([v[1] for v in multiples(x)]) - 1.0)),
+        # The source holds an array of vectors as a matrix, whose `length` is another one.
+        (:refused_length, "or `length` counts them", :(1.0 * length(multiples(x)))),
+        (:refused_length_later, "or `length` counts them", :(begin A = multiples(x); 1.0 * length(A) end)),
+        (:refused_length_handed_on, passed, :(count_vectors(multiples(x)))),
         (:refused_new_method, "`new_method`, or a function it calls, has another method since this function was defined",
             :(begin A = new_method(x); 1.0 * rows(A[1]) end)),
         (:refused_later, read, :(begin A = multiples_later(x); 1.0 * rows(A[1]) end)),
