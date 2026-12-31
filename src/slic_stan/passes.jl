@@ -86,7 +86,7 @@ _declared_count(h, arg::StanExpr) = begin
     # One size per axis (`index_shape`: a square `cholesky_factor_corr[K]` is
     # `K × K`), each an integer expression or a literal.
     sizes = collect(Any, index_shape(arg))
-    (ct <: types.any_vector || ct <: types.matrix || ct === types.real || ct === types.int) &&
+    (ct <: types.any_vector || ct <: types.matrix || ct === types.real || ct <: types.int) &&
         !isempty(sizes) && length(sizes) == stan_ndim(T) + (ct <: types.square_matrix) &&
         all(s -> s isa Integer || s isa StanExpr2{<:types.int,0}, sizes) || return nothing
     h === _array_entries && return first(sizes)

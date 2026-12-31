@@ -208,3 +208,109 @@ end
     @test occursin("findall(keep, 3)", code)
     @test StanBlocks.stanc_check(code).ok
 end
+
+@testitem "slic: slices of Boolean matrices select true positions on every binding" tags=[:slic, :ragged, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    # Each term reads another shape. The powers of ten keep their sums apart.
+    m = @slic begin
+        b ~ std_normal()
+        column = flags[:, j]
+        y ~ normal(b * (sum(x[flags[:, j]]) + 10.0 * sum(x[column]) + 100.0 * sum(x[1:2][flags[3, :]]) +
+            1000.0 * sum(x[2:3][flags[2:3, 1]])), 1.0)
+        z ~ normal(b * (sum(x[cube[2, :, j]]) + 10.0 * sum(x[mats[j][:, 1]]) + 100.0 * sum(x[reshape(six, 3, 2)[:, j]]) +
+            1000.0 * sum(X[flags[:, j], 2]) + 10000.0 * sum(x[flags[:, 1] .* flags[:, 2]]) +
+            100000.0 * sum(x[max.(flags[:, 1], flags[:, 2])])), 1.0)
+        w ~ normal(b * (sum(x[places[:, j]]) + 10.0 * sum(flags[:, j]) + 100.0 * flags[1, 2]), 1.0)
+    end
+    x, X = [1.5, 0.75, -0.5], [1.0 2.0; 0.5 -1.5; 3.0 0.25]
+    y, z, w, b = 0.4, -0.3, 0.2, 0.6
+    places = [1 3; 1 1; 1 2]
+    cube(F) = permutedims(cat(.!F, F; dims=3), (3, 1, 2))
+    six(F) = vec(F)
+    bind(F) = (; flags=F, cube=cube(F), mats=[F, .!F], six=six(F))
+    expected(F, j) = begin
+        G = Matrix{Bool}(F)
+        first_sum = sum(x[G[:, j]]) + 10.0 * sum(x[G[:, j]]) + 100.0 * sum(x[1:2][G[3, :]]) + 1000.0 * sum(x[2:3][G[2:3, 1]])
+        second_sum = sum(x[cube(G)[2, :, j]]) + 10.0 * sum(x[bind(G).mats[j][:, 1]]) + 100.0 * sum(x[G[:, j]]) +
+            1000.0 * sum(X[G[:, j], 2]) + 10000.0 * sum(x[G[:, 1] .* G[:, 2]]) + 100000.0 * sum(x[max.(G[:, 1], G[:, 2])])
+        third_sum = sum(x[places[:, j]]) + 10.0 * sum(G[:, j]) + 100.0 * G[1, 2]
+        -0.5 * (b^2 + (y - b * first_sum)^2 + (z - b * second_sum)^2 + (w - b * third_sum)^2 + 4log(2pi))
+    end
+    mixed = [true false; false true; true true]
+    base = stan_model(m(; x, X, y, z, w, places, j=1, bind(trues(3, 2))...))
+    code = stan_code(base)
+    @test occursin("x[places[:, j]]", code)
+    for F in (trues(3, 2), mixed, BitMatrix(mixed), falses(3, 2)), j in 1:2
+        bound = base(; j, bind(F)...)
+        @test stan_code(bound) == code
+        @test BridgeStan.log_density(stan_instantiate(bound).model, [b]; propto=false) ≈ expected(F, j)
+    end
+    # Two rows are too few for the three entries of `x`, although all positions exist.
+    for F in (mixed[1:2, :], [mixed; false false])
+        @test_throws BoundsError x[F[:, 1]]
+        short = @slic (; x, flags=mixed, y) begin
+            b ~ std_normal()
+            y ~ normal(b * sum(x[flags[:, 1]]), 1.0)
+        end
+        @test_throws "one mask entry" stan_instantiate(stan_model(short)(; flags=F))
+    end
+end
+
+@testmodule BooleanMatrixFunctions begin
+    using StanBlocks
+    @deffun begin
+        @juliacompat picked(x::vector[n], flags::int[n, k], j::int)::real = sum(x[flags[:, j]])
+        @juliacompat collected(x::vector[n], flags::int[n, k])::real = begin
+            mask = [flags[i, 1] for i in 1:n]
+            sum(x[mask])
+        end
+    end
+end
+
+@testitem "slic: functions and plates select by a column of a Boolean matrix" setup=[BooleanMatrixFunctions] tags=[:slic, :plate, :juliacompat, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+    using .BooleanMatrixFunctions: picked, collected
+
+    m = @slic begin
+        b ~ std_normal()
+        y ~ normal(b * (picked(x, flags, 2) + 10.0 * collected(x, flags)), 1.0)
+        @plate for j in 1:2
+            mask = flags[:, j]
+            z[j] ~ normal(b * (sum(x[mask]) + 10.0 * sum(mask) + 100.0 * sum(x[flags[:, j]])), 1.0)
+        end
+        @plate for i in 1:3
+            flag = flags[i, 1]
+            w[i] ~ normal(b * x[flag + 1], 1.0)
+        end
+    end
+    x, z, w, y, b = [1.5, 0.75, -0.5], [0.4, -0.1], [0.3, 0.2, -0.6], 0.7, 0.6
+    base = stan_model(m(; x, y, z, w, flags=trues(3, 2)))
+    for F in (trues(3, 2), [true false; false true; true true], falses(3, 2))
+        @test picked(x, F, 2) == sum(x[F[:, 2]])
+        @test collected(x, F) == sum(x[F[:, 1]])
+        means = [picked(x, F, 2) + 10.0 * collected(x, F);
+            [101.0 * sum(x[F[:, j]]) + 10.0 * sum(F[:, j]) for j in 1:2]; [x[F[i, 1] + 1] for i in 1:3]]
+        p = stan_instantiate(base(; flags=F))
+        @test BridgeStan.log_density(p.model, [b]; propto=false) ≈
+            -0.5 * (b^2 + sum(abs2, [y; z; w] - b * means) + 7log(2pi))
+    end
+end
+
+@testitem "slic: the descriptor and the interface describe Boolean arrays" tags=[:slic, :descriptor, :regression] begin
+    using StanBlocks
+
+    F = [true false; false true]
+    m = stan_model(@slic (; F, groups=[[true], [false, true]], mats=[F, F], y=0.3) begin
+        b ~ std_normal()
+        y ~ normal(b * F[1, 1] + groups[1][1] + mats[1][1, 1], 1.0)
+    end)
+    input = only(i for i in stan_descriptor(m).inputs if i.name === :F)
+    @test input.type === :bool
+    @test input.value == F
+    data = Dict(d["name"] => d for d in stan_interface(m)["data"])
+    @test data["groups"]["ragged"]["element"] == "int"
+    @test [f["type"] for f in data["mats"]["fields"]] == ["bool", "int", "int", "int"]
+end

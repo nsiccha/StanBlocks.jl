@@ -2938,6 +2938,10 @@ import Statistics
         y
     end
 end
+# `reshape` keeps the element type, so a column of reshaped Boolean data is a mask, and
+# so is a column of one group of a list of Boolean matrices (`_ragged_matrix_group`).
+_tracetype_by_head(::typeof(builtin.reshape), x::CanonicalExpr{typeof(builtin.reshape),<:Tuple{<:StanExpr2{<:types.bool,1},<:StanExpr2{<:types.int,0},<:StanExpr2{<:types.int,0}}}, context) =
+    StanType(types.bool, (x.args[2], x.args[3]))
 
 # The other companions of the six bounded combinators above. All are the same
 # reductions of the scalar density and the scalar draw, so only the names, the
@@ -5644,6 +5648,17 @@ end
     Union{typeof.((+, -, *))...} => begin
         (int, int) => int
     end
+    # The product, minimum and maximum of two Booleans are Boolean in Julia, so
+    # `x[f .* h]` selects the entries where both hold.
+    Union{typeof.((*, min, max))...} => begin
+        (bool, bool) => bool
+    end
+    typeof(.*) => begin
+        (bool, bool) => bool
+    end
+    typeof(abs) => begin
+        (bool,) => bool
+    end
     Union{typeof.((+, -, ^, *, /))...} => begin
         (real,) => real
         (vector[n],) => vector[n]
@@ -5693,10 +5708,16 @@ end
     end
     typeof(getindex) => begin 
         (int[m], int) => int
+        (bool[m], int) => bool
+        (bool[m,n], int, int) => bool
         # A plate reads a mask as a range of flat storage (ragged) or a
-        # whole row (fixed width). Both reads must preserve the mask type.
+        # whole row (fixed width). A model also takes a column or a block of a
+        # Boolean matrix. All these reads must preserve the mask type.
         (bool[m], int[n]) => bool[n]
         (bool[m,n], int) => bool[n]
+        (bool[m,n], int[o], int) => bool[o]
+        (bool[m,n], int, int[o]) => bool[o]
+        (bool[m,n], int[o], int[p]) => bool[o, p]
         (int[m], int[n]) => int[n]
         (int[m,n], int) => int[n]
         (int[m,n], int[o], int) => int[o]

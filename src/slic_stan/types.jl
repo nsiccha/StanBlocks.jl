@@ -1021,10 +1021,13 @@ _integer_vector_stan_type(expr, value, element=types.int; kwargs...) = StanType(
 stan_type(expr, value::AbstractVector{Bool}; kwargs...) = _integer_vector_stan_type(expr, value, types.bool; kwargs...)
 stan_type(expr, value::AbstractVector{<:Integer}; kwargs...) = _integer_vector_stan_type(expr, value; kwargs...)
 stan_type(expr, value::AbstractMatrix{<:Integer}; kwargs...) = StanType(
-    types.int,
+    _integer_element(value),
     stan_expr.((Symbol(expr, "_m"), Symbol(expr, "_n"), ), size(value));
     value, kwargs..., qual=:data
 )
+# A column of Boolean data is a mask (`x[flags[:, 1]]`), so an array keeps its element type.
+_integer_element(::AbstractArray{<:Integer}) = types.int
+_integer_element(::AbstractArray{Bool}) = types.bool
 # A rank-3+ array is the equal-rank container: a real one is
 # `matrix[d1, …, dN]`, whose final two dimensions are the native matrix and
 # every leading one a Stan array prefix (`array[A_d1] matrix[A_d2, A_d3] A;`) —
@@ -1040,7 +1043,7 @@ end
 stan_type(expr, value::AbstractArray{<:Real}; kwargs...) =
     StanType(types.matrix, _array_sizes(expr, value); value, kwargs...)
 stan_type(expr, value::AbstractArray{<:Integer}; kwargs...) =
-    StanType(types.int, _array_sizes(expr, value); value, kwargs..., qual=:data)
+    StanType(_integer_element(value), _array_sizes(expr, value); value, kwargs..., qual=:data)
 # String literals — used as messages for `reject` / `print`. The
 # `value` carries the raw text; the rendered form quotes it.
 stan_type(expr, value::AbstractString; kwargs...) = StanType(types.anything; value, kwargs..., qual=:data)
@@ -1088,7 +1091,8 @@ Encode a vector of matrices as a ragged matrix: a `NamedTuple` with
 (each matrix's size). Integer matrices keep integer memory, as a dense
 `Matrix{<:Integer}` is `array[m, n] int` and a ragged `Vector{Vector{Int}}` keeps its
 integer `mem`; the g-th group is then an `array[rows[g], cols[g]] int`, not a real
-`matrix` (snag `pass-a-vector-ma-b68fc7c9`). `Bool` memory is stored as `Int`.
+`matrix` (snag `pass-a-vector-ma-b68fc7c9`). `Bool` memory stays `Bool`, so that a column
+of a group is a mask; Stan gets it as 0 and 1.
 
 Passing a `Vector{<:AbstractMatrix{<:Real}}` directly as a data kwarg to a `SlicModel`
 applies this transformation automatically.
@@ -1116,6 +1120,7 @@ to_ragged(x::AbstractVector{<:AbstractVector{<:AbstractVector{T}}}) where {T<:Re
 )
 _ragged_matrix_eltype(::Type{T}) where {T<:Real} = float(T)
 _ragged_matrix_eltype(::Type{T}) where {T<:Integer} = promote_type(T, Int)
+_ragged_matrix_eltype(::Type{Bool}) = Bool
 # `stan_type(expr, ::AbstractVector{<:AbstractVector{<:Real}})` and its matrix twin —
 # ragged DATA ingest — live in `builtin.jl` (after `RaggedVector`/`RaggedMatrix` are
 # defined), minting a nominal `RaggedVector`/`RaggedMatrix` so ragged data is a

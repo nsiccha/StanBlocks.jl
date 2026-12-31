@@ -4,6 +4,21 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.175
+
+- **Recheck fits that use a column, row or block of a Boolean matrix as an index.** With
+  `flags` a Boolean matrix, `x[flags[:, 1]]` read `x[1]` for every `true` and stopped with an
+  index error at a `false`. An all-true column therefore gave a wrong value without a message.
+  It selects the true positions now, as in Julia, and a mask of the wrong length stops with a
+  message, also when you bind new data. The same goes for Boolean arrays with more axes, for
+  the matrices in a list of Boolean matrices, for `reshape` of Boolean data, and in functions
+  and plates.
+- **Recheck fits that use `x[f .* g]` with two Boolean vectors**, or `min.`, `max.` or `abs.`
+  of them. The result is a mask in Julia, and Stan code took it as positions.
+- The descriptor gives `:bool` as the type of a Boolean matrix, as it does for a Boolean
+  vector. `stan_interface` gives `"int"` as the element type of a list of Boolean vectors. It
+  said `"real"` since v0.2.168.
+
 ## v0.2.174
 
 - **Recheck functions and models that use `length` of a list or an array of vectors.** It is

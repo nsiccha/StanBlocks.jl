@@ -6195,7 +6195,7 @@ _plate_outer_decl(f, T::StanType, outer) = begin
         # An integer cell (`k = 2p + 1`, or a step-invariant index a nested scan
         # lifts out of its recurrence) stays an integer, usable as an index:
         # `array[outer…] int`, laid out like the real cells' axes.
-        int = center_type(T) === types.int
+        int = center_type(T) <: types.int
         length(outer) == 1 && return Expr(:(::), f, _plate_type_expr(int ? :int : :vector, outer))
         sizes = Any[outer[3:end]...; outer[1]; outer[2]]
         return Expr(:(::), f, _plate_type_expr(int ? :int : :matrix, sizes))
