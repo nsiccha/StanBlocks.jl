@@ -1180,7 +1180,10 @@ _lower_container_broadcast(x::CanonicalExpr; info) = begin
 end
 _lower_elementwise_broadcast(x::CanonicalExpr; info) = begin
     rv = _lower_container_broadcast(x; info)
-    isnothing(rv) ? _lower_scalar_array_broadcast(x; info) : rv
+    isnothing(rv) && (rv = _lower_scalar_array_broadcast(x; info))
+    # Between two numbers the dot changes nothing, so `n ./ k` divides as `n / k`
+    # does (snag `dotted-integer-q-41eefc8a`).
+    isnothing(rv) ? _quotient_lowering(_broadcast_op(head(x)))(x; info) : rv
 end
 # Julia's `vec` flattens a matrix column-major and makes a column of a row,
 # which is what Stan's `to_vector` does (snag `slic-outer-produ-79489225`). It

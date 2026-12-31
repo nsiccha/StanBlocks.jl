@@ -4,6 +4,16 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.170
+
+- **Recheck fits that divide two integers with a dot in `@slic` or
+  `@deffun`.** `n ./ k` on two integer numbers silently rounded toward
+  zero, so `1 ./ 8` was 0 and `3 ./ 2` was 1. It now gives 0.125 and 1.5,
+  as in Julia and as `n / k` already did. `(n .* k) / m` was rounded as
+  well. Dividing integer arrays elementwise was already right. A size,
+  index or other place that needs an integer now refuses `n ./ k`: write
+  `n ÷ k`. `n .* k` is now an integer, so you can use it there.
+
 ## v0.2.169
 
 - **Recheck fits that used a Boolean mask on a matrix axis in `@slic`.**

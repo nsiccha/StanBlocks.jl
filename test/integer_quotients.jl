@@ -76,6 +76,72 @@ positions of the second item below.
 end
 
 """
+A dot between two numbers changes nothing in Julia, so `n ./ k` on two integers
+is the real quotient too (snag `dotted-integer-q-41eefc8a`). It was emitted as
+Stan's `n ./ k`, which rounds toward zero, and `n .* k` was typed `real`, so
+`(n .* k) / m` skipped the promotion and was rounded as well.
+"""
+@testitem "slic: two integers divide as in Julia with a dot too" tags=[:slic, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stan_block, stanc_compiles
+    @deffun @juliacompat iqd_quot(n::int, k::int)::real = n ./ k
+    errmsg(m) = try (stan_code(m); "") catch e; sprint(showerror, e) end
+
+    n, k, m, c, d = 1, 8, 3, [7, 2], [2, 3]
+    model = @slic (; n, k, m, c, d, y = 0.3) begin
+        b ~ normal(0.0, 1.0)
+        product = n .* k
+        literals = b + 1 ./ 8
+        quotient = b + n ./ k
+        negative = b + -k ./ m
+        entries = b + c[1] ./ c[2]
+        of_product = b + (n .* k) ./ m
+        undotted = b + (n .* k) / m
+        nested = b + (k ./ m) ./ m
+        arrays = b + sum(c ./ d)
+        scaled = b + sum(c ./ 2)
+        called = b + iqd_quot(n, k)
+        y ~ normal(b * (1 ./ 8) + b * (n ./ k), 1.0)
+    end
+    code = stan_code(model)
+    @test occursin("((1 * 1.0) / 8)", code)
+    @test occursin("((n * 1.0) / k)", code)
+    @test occursin("return ((n * 1.0) / k);", stan_block(code, "functions"))
+    @test occursin("int product = (n .* k);", code)
+    @test stanc_compiles(model)
+    @test Base.invokelatest(iqd_quot, n, k) === 0.125
+
+    p = instantiate(stan_model(model))
+    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+    values = BridgeStan.param_constrain(p.model, [0.0]; include_tp=true, include_gq=true,
+        rng=BridgeStan.StanRNG(p.model, 1))
+    at_zero(name) = values[findfirst(==(name), names)]
+    @test at_zero("literals") == 1 ./ 8
+    @test at_zero("quotient") == n ./ k
+    @test at_zero("negative") ≈ -k ./ m
+    @test at_zero("entries") == c[1] ./ c[2]
+    @test at_zero("of_product") ≈ (n .* k) ./ m
+    @test at_zero("undotted") ≈ (n .* k) / m
+    @test at_zero("nested") ≈ (k ./ m) ./ m
+    @test at_zero("arrays") ≈ sum(c ./ d)
+    @test at_zero("scaled") ≈ sum(c ./ 2)
+    @test at_zero("called") == 0.125
+    # The density reads the quotient: the mean at `b = 2` is 0.5, not 0.
+    logpdf(x, mu) = -0.5 * (x - mu)^2 - 0.5 * log(2pi)
+    @test BridgeStan.log_density(p.model, [2.0]; propto=false) ≈ logpdf(2.0, 0.0) + logpdf(0.3, 0.5)
+
+    # A place that needs an integer refuses the quotient, naming `÷`, and takes
+    # the product.
+    message = errmsg(@slic((; m = 2, y = 0.3), begin
+        x ~ std_normal(; n = 4); y ~ normal(x[4 ./ m], 1.0)
+    end))
+    @test occursin("The index of `x`", message)
+    @test occursin("write `÷` for integer division", message)
+    @test stanc_compiles(@slic((; m = 2, y = 0.3), begin
+        x ~ std_normal(; n = 4); y ~ normal(x[2 .* m], 1.0)
+    end))
+end
+
+"""
 A range bound, an index, a declared or built size and an `::int` result need an
 integer too (snag `integer-slash-as-1d583c5c`). A real there traced and only
 stanc refused it, against the generated program. Each refusal has a `÷` twin

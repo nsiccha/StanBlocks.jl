@@ -5631,6 +5631,12 @@ end
         (int[n], real, vector[n]) => int[n]
         (int[n], vector[n], vector[n]) => int[n]
     end
+    # Stan's `int .* int` is an integer, as in Julia. Typed `real`, `(n .* k) / 2`
+    # skipped the promotion of `_lower_integer_quotient` (forward.jl) and Stan
+    # rounded it. (`n ./ k` is lowered to the real quotient before it is typed.)
+    typeof(.*) => begin
+        (int, int) => int
+    end
     # Stan's elementwise operators `.*` / `./` / `.^` (`elt_multiply`,
     # `elt_divide`, `pow`) take two operands of one native container type, or a
     # container and a scalar, and return that container — the complete
