@@ -390,6 +390,75 @@ end
     end
 end
 
+@testitem "slic: a result has the type of every return, and an integer that gets a comparison is stored as one" tags=[:slic, :plate, :juliacompat, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    @deffun @juliacompat begin
+        # The branch that nothing follows gives a real.
+        br_third(i::int, b::real) = begin
+            if i > 100; return i; end
+            if i > 50; z = 2; else; return b; end
+            return i + z
+        end
+        br_only(i::int, b::real) = begin
+            if i > 100; return i; end
+            if i > 50; return b; end
+            return i
+        end
+        # A mask from each `return`.
+        br_masks(F::int[m, n]) = begin
+            if F[1, 2] == 0; return F[:, 1]; end
+            if F[2, 1] == 0; z = 2; else; return F[:, 2]; end
+            return F[:, 1]
+        end
+        # A mask from one `return` and positions from another.
+        br_either(F::int[m, n]) = begin
+            if F[1, 2] == 0; return F[:, 1]; end
+            if F[2, 1] == 0; z = 2; else; return 1 .+ F[:, 2]; end
+            return F[:, 1]
+        end
+        br_either_only(F::int[m, n]) = begin
+            if F[1, 2] == 0; return F[:, 1]; end
+            if F[2, 1] == 0; return 1 .+ F[:, 2]; end
+            return F[:, 1]
+        end
+        br_flag(w::real) = begin r = 0; r = w > 0.5; return r end
+        br_flag_returns(w::real) = begin r = 0; r = w > 0.5; if w > 0.9; return r; end; return w > 0.2 end
+        br_flag_later(w::real) = begin r = 0; r = w > 0.5; if w > 0.9; return w > 0.2; end; return r end
+        @inline br_flag_inline(w) = begin r = 0; r = w > 0.5; r end
+        @inline br_flag_branch(w) = begin r = 0; if w > 0.3; r = w > 0.5; end; r end
+        @inline br_flag_pair(w) = begin t = (0, 1.0); t = (w > 0.5, 2.0); t[1] end
+    end
+    flags = (br_flag, br_flag_returns, br_flag_later, br_flag_inline, br_flag_branch, br_flag_pair)
+    m = @slic begin
+        b ~ std_normal()
+        @plate for i in 1:3
+            k1[i] = br_flag(w[i])
+            k2[i] = br_flag_returns(w[i])
+            k3[i] = br_flag_later(w[i])
+            k4[i] = br_flag_inline(w[i])
+            k5[i] = br_flag_branch(w[i])
+            k6[i] = br_flag_pair(w[i])
+        end
+        y ~ normal(b * (br_third(level, 0.25) + 10.0 * br_only(level, 0.25) + 100.0 * sum(x[br_masks(F)])), 1.0)
+        z ~ normal(b * (x[k1[at] + 1] + 10.0 * x[k2[at] + 1] + 100.0 * x[k3[at] + 1] + 1000.0 * x[k4[at] + 1] +
+            10000.0 * x[k5[at] + 1] + 100000.0 * x[k6[at] + 1]), 1.0)
+    end
+    x, w, y, z, b = [1.5, 0.75, -0.5], [0.4, 0.95, 0.6], 0.7, -0.4, 0.6
+    base = stan_model(m(; x, w, y, z, level=60, at=1, F=trues(3, 2)))
+    for (level, F) in ((60, trues(3, 2)), (20, [true false; false true; true true]), (120, [true true; false true; true false])), at in 1:3
+        first_mean = br_third(level, 0.25) + 10.0 * br_only(level, 0.25) + 100.0 * sum(x[br_masks(F)])
+        second_mean = sum(10.0^(p - 1) * x[f(w[at]) + 1] for (p, f) in enumerate(flags))
+        @test BridgeStan.log_density(stan_instantiate(base(; level, at, F)).model, [b]; propto=false) ≈
+            -0.5 * (b^2 + (y - b * first_mean)^2 + (z - b * second_mean)^2 + 3log(2pi))
+    end
+    for either in ((@slic begin b ~ std_normal(); y ~ normal(b * sum(x[br_either(F)]), 1.0) end),
+            (@slic begin b ~ std_normal(); y ~ normal(b * sum(x[br_either_only(F)]), 1.0) end))
+        @test_throws "It holds Booleans or integers, depending on a branch" stan_code(either(; x, y, F=trues(3, 2)))
+    end
+end
+
 @testitem "slic: a plate stores a comparison as a real and an entry of Boolean data as a mask" tags=[:slic, :plate, :regression, :bridgestan] begin
     using StanBlocks
     import BridgeStan

@@ -3604,6 +3604,9 @@ end
 _common_type(T, U) = begin
     _is_integral(T) && _is_integral(U) && _reading(T) !== _reading(U) &&
         return StanType(types.int, stan_size(T), (; _unconstrained_info(T)..., mask_or_positions=true))
+    # A Boolean number that a plate stores as an integer (`_whole_marks`) stays one.
+    _is_integral(T) && _is_integral(U) && isdefined(getfield(U, :info), :entry) && !isdefined(getfield(T, :info), :entry) &&
+        return StanType(center_type(T), stan_size(T), (; _unconstrained_info(T)..., entry=true))
     own, other = _local_center(center_type(T)), _local_center(center_type(U))
     own !== other && own <: other <: types.complex && return StanType(other, stan_size(T), _unconstrained_info(T))
     center_type(U) <: center_type(T) || return _local_decl_type(T)
@@ -3627,8 +3630,9 @@ Base.@nospecializeinfer _has_reading(@nospecialize(T)) = _is_integral(T) ||
     center_type(T) <: types.tup && any(_has_reading, values(getfield(T, :info).arg_types))
 _reading(T) = isdefined(getfield(T, :info), :mask_or_positions) ? :either : center_type(T) <: types.bool ? :mask : :positions
 _with_reading(T, U) = if _is_integral(T) && _is_integral(U)
+    # A plate stores a number that was an integer as one, also with the value of a comparison.
     _reading(T) === _reading(U) ? T : StanType(center_type(U), stan_size(T), merge(Base.structdiff(T.info, NamedTuple{(:mask_or_positions,)}),
-        _reading(U) === :either ? (; mask_or_positions=true) : (;)))
+        _reading(U) === :either ? (; mask_or_positions=true) : _reading(U) === :mask && stan_ndim(T) == 0 ? (; entry=true) : (;)))
 elseif center_type(T) <: types.tup && center_type(U) <: types.tup && length(T.info.arg_types) == length(U.info.arg_types)
     own = T.info.arg_types
     parts = map(_with_reading, Tuple(values(own)), Tuple(values(U.info.arg_types)))
@@ -3671,14 +3675,17 @@ end
 _tightness(T) = (center_type(T), isdefined(getfield(T, :info), :mask_or_positions), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
 # Gives the variable the type `T` with what is known about its Stan block.
 _set_shape!(name, T; info) = begin
-    known = Base.structdiff(_unconstrained_info(type(info[name])), NamedTuple{(:mask_or_positions,)})
+    known = Base.structdiff(_unconstrained_info(type(info[name])), NamedTuple{(:mask_or_positions, :entry)})
     isdefined(getfield(T, :info), :mask_or_positions) && (known = merge(known, (; mask_or_positions=true)))
+    isdefined(getfield(T, :info), :entry) && (known = merge(known, (; entry=true)))
     haskey(T.info, :arg_types) && (known = merge(known, (; T.info.arg_types)))
     info[name] = StanExpr(expr(info[name]), StanType(center_type(T), stan_size(T), (; known..., constraints(T)...)))
     nothing
 end
 # The variables that a write could loosen, with their types, and those that have been since.
-_tight_types(info) = Dict{Symbol,StanType}(n => type(info[n]) for n in keys(info) if _can_loosen(info[n]))
+# The result is none: it has the type that holds for every `return`, also for one in a branch that no
+# later statement follows (`_forward_return!`).
+_tight_types(info) = Dict{Symbol,StanType}(n => type(info[n]) for n in keys(info) if n !== RV_NAME && _can_loosen(info[n]))
 _loosened_since(tight; info) = Dict{Symbol,StanType}(n => type(info[n]) for (n, T) in tight if
     n in keys(info) && _tightness(type(info[n])) != _tightness(T))
 # Traces an `else` with `trace`. It starts with the types from before the `if`, and after it a variable
