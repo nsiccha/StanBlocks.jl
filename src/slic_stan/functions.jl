@@ -1206,11 +1206,10 @@ struct _JuliaStanFunction{name,S} <: Function end
 @inline Core.kwcall(kwargs::NamedTuple, ::_JuliaStanFunction{name,S}, args::Vararg{Any,N}) where {name,S,N} = jcall(Val{name}(), S(), args...; kwargs...)
 # What such a name means for good: Stan's function, or the one that the module got from another
 # module, such as `exp`. `nothing` for a name that Stan doesn't have, or that is the module's own.
-_julia_lasting_function(name, mod; recorded) = begin
+_julia_lasting_function(name, mod) = begin
     name isa Symbol && mod isa Module && !Base.isoperator(name) && _is_known_name(name) && _own_deffun(name, mod; reject=false) === nothing || return nothing
     _module_binds(mod, name) && return _julia_lasting_global(name, mod)
-    _is_builtin_name(name) || return nothing
-    recorded ? GlobalRef(builtin, name) : _JuliaStanFunction{name,_JuliaCallScope{mod,true}}()
+    _is_builtin_name(name) ? _JuliaStanFunction{name,_JuliaCallScope{builtin,true}}() : nothing
 end
 _julia_lasting_global(name, mod) = begin
     f = _module_global(mod, name)
@@ -1221,7 +1220,9 @@ end
 # The module where a call finds that function, if `jcall` has no method of its own for it.
 _julia_lasting_module(name, mod) = begin
     mod isa Module && Base.moduleroot(mod) !== Base.moduleroot(@__MODULE__) && !Base.isoperator(name) && _is_known_name(name) &&
-        _own_deffun(name, mod; reject=false) === nothing && _module_binds(mod, name) || return mod
+        _own_deffun(name, mod; reject=false) === nothing || return mod
+    # Such as `normal_lcdf_stable`, which no module gets by `using StanBlocks`.
+    _module_binds(mod, name) || return _is_builtin_name(name) && !isempty(methods(getglobal(builtin, name))) ? builtin : mod
     lasting = _julia_lasting_global(name, mod)
     lasting === nothing ? mod : lasting.mod
 end
@@ -4140,10 +4141,10 @@ begin
         if f isa Symbol && !(f in locals)
             own = _is_own_spelling(f)
             tag = own ? :($Val{$_JuliaOwn{$(QuoteNode(_plain_spelling(f)))}}()) : :($Val{$(QuoteNode(f))}())
-            held = _deffun_julia_may_hold(f, def_mod)
             # One's own function that is defined later has no part in this call (`_warn_late_own`).
-            home = own || held ? def_mod : _julia_lasting_module(f, def_mod)
-            scope = :($stan._JuliaCallScope{$home,$(rows || held || own)}())
+            home = own ? def_mod : _julia_lasting_module(f, def_mod)
+            held = home !== builtin && _deffun_julia_may_hold(f, def_mod)
+            scope = :($stan._JuliaCallScope{$(held ? def_mod : home),$(rows || held || own)}())
             called = own ? :_julia_own_call : isnothing(static) ? (held ? :_julia_source_call : :jcall) : held ? :_julia_held_call :
                 f in (:map, :jmap) && !isempty(positional) && _deffun_julia_passes(positional[1], locals, def_mod) ? :_julia_held_map : :jcall
             Expr(:call, :($stan.$called), params..., tag, scope, positional...)
@@ -5830,7 +5831,7 @@ begin
             return :($stan._julia_own_broadcast($Val{$stan._JuliaOwn{$(QuoteNode(name))}}(), $stan._JuliaCallScope{$def_mod,true}(),
                 $(map(recur, x.args[2].args)...)))
         elseif _is_dotted_call(x) && x.args[1] isa Symbol && !(x.args[1] in locals) &&
-                (lasting = _julia_lasting_function(x.args[1], def_mod; recorded=isnothing(static))) !== nothing
+                (lasting = _julia_lasting_function(x.args[1], def_mod)) !== nothing
             args = map(recur, x.args[2].args)
             return isnothing(static) || !_deffun_julia_plain_args(x.args[2].args) ? Expr(:., lasting, Expr(:tuple, args...)) :
                 :($stan._julia_broadcast($lasting, $(args...)))

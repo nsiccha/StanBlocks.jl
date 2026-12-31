@@ -165,6 +165,8 @@ later (todo 0pooczp).
         of_called(v::vector[k])::real = begin square(v[1]) + exp(v[1]) end
         of_closure(v::vector[k])::real = begin of_apply(z -> square(z) + exp(z), v[1]) end
         of_operator(v::vector[k])::real = begin sum(square.(2.0 .* v)) end
+        # StanBlocks has this one, and `using StanBlocks` doesn't give it to a module.
+        of_unexported(v::vector[k])::real = begin normal_lcdf_stable(v[1], 1.0, 1.0) end
         of_comprehension(v::vector[k])::real = begin sum([square(z) + exp(z) for z in v]) end
         @inline of_dotted_inline(v) = begin sum(square.(v)) + sum(exp.(v)) end
         @inline of_called_inline(v) = begin square(v[1]) + exp(v[1]) end
@@ -182,15 +184,16 @@ later (todo 0pooczp).
     const OWN = :(@deffun @juliacompat begin
         square(v::real)::real = begin 100.0 * v end
         exp(v::real)::real = begin 1000.0 * v end
+        normal_lcdf_stable(v::real, m::real, s::real)::real = begin 10.0 * v end
     end)
     made(name, blocks...) = Core.eval(@__MODULE__, Expr(:module, true, name, Expr(:block, :(using StanBlocks), blocks...)))
     made(:Later, CALLS, PASSES, OWN)
     made(:Alone, CALLS)
     made(:First, OWN, CALLS, PASSES)
     const E1, E2 = Base.exp(1.0), Base.exp(2.0)
-    const STANS = (of_dotted=5.0, of_dotted_base=E1 + E2, of_called=1.0 + E1, of_closure=1.0 + E1, of_operator=20.0,
+    const STANS = (of_dotted=5.0, of_dotted_base=E1 + E2, of_called=1.0 + E1, of_closure=1.0 + E1, of_operator=20.0, of_unexported=-Base.log(2.0),
         of_comprehension=5.0 + E1 + E2, of_dotted_inline=5.0 + E1 + E2, of_called_inline=1.0 + E1, of_closure_inline=1.0 + E1)
-    const OWNS = (of_dotted=300.0, of_dotted_base=3000.0, of_called=1100.0, of_closure=1100.0, of_operator=600.0,
+    const OWNS = (of_dotted=300.0, of_dotted_base=3000.0, of_called=1100.0, of_closure=1100.0, of_operator=600.0, of_unexported=10.0,
         of_comprehension=3300.0, of_dotted_inline=3300.0, of_called_inline=1100.0, of_closure_inline=1100.0)
     const VALUES = (
         Later=(; STANS..., of_passed=200.0, of_both=201.0, of_both_inline=201.0, of_beside_inline=201.0, of_both_base_inline=E1 + 2000.0),

@@ -46,6 +46,11 @@ breaking digit).
   warning about the order says. Define yours first if you mean it. An `@inline`
   function that calls `square` and also passes it on, as in `apply(square, z)`, now
   passes on yours in Stan code too.
+  This also holds for functions that StanBlocks has and doesn't export, such as
+  `normal_lcdf_stable(v, 0.0, 1.0)`. In a module without one of that name, the Julia
+  method failed with an `UndefVarError`. It works now.
+- ReactiveKernels can translate `square.(v)` in a `@juliacompat` body if your own
+  `square` only takes vectors. The call means Stan's, and the translation to JAX failed.
 - An index into the arguments `args...`, such as `args[3]` or `args[end]`, works in
   Stan code. If the index is not a number that is written out, a message says so.
 

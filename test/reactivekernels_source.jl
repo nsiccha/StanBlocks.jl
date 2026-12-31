@@ -1287,6 +1287,7 @@ body calls, and Stan's where that one doesn't take the arguments (todo 0rlb15d).
         :own_of_base => (24.0, :(begin sum(exp(x)) end)),
         :own_reverse => (42.0, :(begin v = reverse(x); v[1] + 10.0 * v[2] end)),
         :own_dotted => (30.0, :(begin sum(inv.(x)) end)),
+        :own_not_for_entries => (5.0, :(begin sum(square.(x)) end)),
         :own_in_own => (12.0, :(begin sum(cumulative_sum(x)) end)),
         :own_inline => (21.0, :(begin sum(inv_logit(x)) end)),
         :own_as_value => (9.0, :(begin h = square; sum(h(x)) end)),
@@ -1308,8 +1309,9 @@ the source that ReactiveKernels gets (todo 0pooczp).
     bodies = [
         :late_dotted => (5.0, :(begin sum(square.(x)) end)),
         :late_called => (4.0, :(begin square(x[2]) end)),
-        :late_dotted_base => (Base.exp(1.0) + Base.exp(2.0), :(begin sum(exp.(x)) end)),
-        :late_called_base => (Base.exp(1.0), :(begin exp(x[1]) end)),
+        # One's own gives 0. JAX rounds `exp(1.0)` differently.
+        :late_dotted_base => (2.0, :(begin sum(exp.(0.0 * x)) end)),
+        :late_called_base => (1.0, :(begin exp(0.0 * x[1]) end)),
     ]
     late = :(@deffun @juliacompat begin
         square(v::real)::real = begin 100.0 * v end

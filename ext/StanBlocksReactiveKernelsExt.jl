@@ -88,9 +88,9 @@ function held_source(f, argument_types)
 end
 
 own_or_stan(scope, own, types) = begin
-    name = only(own.parameters)
-    mod = StanBlocks._julia_takes_types(getglobal(scope.parameters[1], name), types) ? scope.parameters[1] : StanBlocks.builtin
-    GlobalRef(mod, name)
+    mod, name = scope.parameters[1], only(own.parameters)
+    StanBlocks._julia_takes_types(getglobal(mod, name), types) ? GlobalRef(mod, name) :
+        StanBlocks._JuliaStanFunction{name,typeof(StanBlocks._julia_stan_scope(scope()))}()
 end
 
 function picked_source(f, types)
@@ -139,6 +139,10 @@ function deffun_source(f, argument_types::Type{<:Tuple})
             names = Tuple(Symbol(:argument_, i) for i in 1:length(argument_types.parameters))
             T, scope = typeof(f).parameters
             return TraceableSource(names, :(_julia_own_call($(T()), $(scope()), $(names...))), StanBlocks)
+        elseif f isa StanBlocks._JuliaStanFunction
+            names = Tuple(Symbol(:argument_, i) for i in 1:length(argument_types.parameters))
+            name, scope = typeof(f).parameters
+            return TraceableSource(names, :(jcall($(Val(name)), $(scope()), $(names...))), StanBlocks)
         end
         recorded_source(which(f, argument_types), argument_types)
     end
