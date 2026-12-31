@@ -552,6 +552,7 @@ import Statistics
     # pointers). Result size is the int arg `m` (size-from-int-arg, cf. range).
     csr_matrix_times_vector(m::int, n::int, w::vector[nw], v::int[nv], u::int[nu], b::vector[nb])::vector[m]
     rep_array(x::bool, n)::bool[n]
+    rep_array(x::bool, m, n)::bool[m, n]
     rep_array(x::int, n)::int[n]
     rep_array(x::int, m, n)::int[m, n]
     rep_array(x::real, n)::real[n]

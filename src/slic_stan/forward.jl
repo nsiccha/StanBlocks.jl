@@ -611,21 +611,29 @@ end
 # the loop changes is held before it. What it assigns by its name is known at once. Where a call
 # in it changes more, it is traced once more.
 _in_rounds(trace, x; info) = begin
-    tight = _tight_types(info)
-    (isempty(tight) || _trace_field(info, :changes) === nothing || _get_inline_pending(info) === nothing) &&
-        return _in_held_rounds(trace, x; info)
+    tight, exits = _tight_types(info), Any[]
+    rounds() = _with_trace_state(() -> _in_held_rounds(trace, x; info), info, :loop_exits, empty!(exits))
+    (isempty(tight) || _trace_field(info, :changes) === nothing || _get_inline_pending(info) === nothing) && return rounds()
     # The first round can start with a `simplex` that a later one doesn't. Each needs the same code.
     while true
         undo! = _undo_statement(info)
-        traced = _in_held_rounds(trace, x; info)
+        traced = rounds()
         loosened = Dict{Symbol,StanType}(n => _has_reading(T) ? _common_type(tight[n], T) : T for (n, T) in _loosened_since(tight; info))
+        # The next round can start after a `continue` too, and what follows the loop after a `break`.
+        _join_exits!(loosened, tight, exits, ContinueExpr)
         settled = all(((n, T),) -> _tightness(T) == _tightness(tight[n]), loosened)
-        settled || undo!()
+        settled ? _join_exits!(loosened, tight, exits, BreakExpr) : undo!()
         foreach(((n, T),) -> _set_shape!(n, T; info), loosened)
         settled && return traced
         merge!(tight, loosened)
     end
 end
+_join_exits!(types, tight, exits, kind) = for (x, left) in exits, (n, T) in left
+    x isa kind && haskey(tight, n) || continue
+    now = get(types, n, tight[n])
+    _tightness(T) == _tightness(now) || (types[n] = _common_type(now, T))
+end
+_note_exit!(x; info) = (exits = _trace_field(info, :loop_exits); exits === nothing || push!(exits, (x, _tight_types(info))); nothing)
 _in_held_rounds(trace, x; info) = begin
     round() = _with_trace_state(trace, info, :inlined, min(2, 2 * _trace_field(info, :inlined, 0)))
     noted, given = _trace_field(info, :changes), _given_now(info)
@@ -3532,7 +3540,7 @@ _forward_updating_assignment!(x::CanonicalExpr; info) = begin
     _tombstone_reassigned!(x.args[1]; info)
     _maybe_mark_reassigned!(x.args[1], rv; info)
     _loosen!(_base_lhs_symbol(x.args[1]), args[1], x isa CanonicalExprV{:(.=)} && args[2] isa StanExpr ? _as_stored(args[1], type(args[2])) :
-        _updated_type(x, args[1]); info)
+        _updated_type(x, args...); info)
     rv
 end
 _is_model_entry(x; info) = _is_model_decl_scope(info) && _entry_index(x) !== nothing && !_is_inline_local_name(_base_lhs_symbol(x))
@@ -3640,10 +3648,15 @@ elseif center_type(T) <: types.tup && center_type(U) <: types.tup && length(T.in
 else
     T
 end
-# `q .= p` stores into the array that `q` is, and `q += p` makes a new one.
+# `q .= p` stores into the array that `q` is, and `q += p` makes a new one. The product of two
+# Booleans is one.
 _as_stored(target, U) = _is_integral(type(target)) && _is_integral(U) ? _with_reading(U, type(target)) : U
-_updated_type(x, target) = target isa StanExpr && _is_integral(type(target)) && expr(target) isa Symbol && !startswith(String(head(x)), ".") ?
-    StanType(types.int, stan_size(target)) : nothing
+_updated_type(x, target, value) = begin
+    target isa StanExpr && _is_integral(type(target)) && expr(target) isa Symbol && !startswith(String(head(x)), ".") || return nothing
+    readings = map(a -> a isa StanExpr && _is_integral(type(a)) ? _reading(type(a)) : :positions, (target, value))
+    x isa CanonicalExprV{Symbol("*=")} && !(:positions in readings) || return StanType(types.int, stan_size(target))
+    :either in readings ? StanType(types.int, stan_size(target), (; mask_or_positions=true)) : StanType(types.bool, stan_size(target))
+end
 # What is known of a result that holds whole numbers, besides its type. An entry of Boolean data, or what
 # `*`, `min`, `max` and `abs` make of Booleans, is stored by a plate as an integer, and a comparison as a
 # real. A part of an array that can be a mask or hold positions can be either too.
@@ -3711,7 +3724,7 @@ _or_as_before!(tight, branch; info) = foreach(_loosened_since(tight; info)) do (
 end
 # Whether nothing after `x` runs once `x` has run.
 _always_leaves(x) = false
-_always_leaves(::Union{ReturnExpr,CanonicalExprV{:reject},CanonicalExprV{:fatal_error}}) = true
+_always_leaves(::Union{ReturnExpr,BreakExpr,ContinueExpr,CanonicalExprV{:reject},CanonicalExprV{:fatal_error}}) = true
 _always_leaves(x::BlockExpr) = any(_always_leaves, x.args)
 _always_leaves(x::Union{IfExpr,ElseIfExpr}) = length(x.args) == 3 && all(_always_leaves, x.args[2:3])
 # A helper loop carries values between iterations: in `for i …; t += s; s += b;
@@ -10632,8 +10645,9 @@ end
 forward!(x::DocumentExpr; info) = remake(x, forward!(x.args; info)...)
 # A node that traces to itself over its traced arguments.
 forward!(x::Union{TupleExpr,NamedTupleExpr,BracesExpr,VectExpr,TernaryExpr,LogicalAndExpr,
-        LogicalOrExpr,BreakExpr,ContinueExpr}; info) =
+        LogicalOrExpr}; info) =
     _trace_stan_expr(remake(x, _forward_in_order(x; info)...), info)
+forward!(x::Union{BreakExpr,ContinueExpr}; info) = (_note_exit!(x; info); _trace_stan_expr(x, info))
 forward!(x::KwExpr; info) = _trace_stan_expr(remake(x, x.args[1], forward!(x.args[2]; info)), info)
 # Dotted CALLS (`f.(args...)`) share the `:.,` head with property access
 # (`obj.field`): `Expr(:., f, Expr(:tuple, args...))` vs `Expr(:., obj,

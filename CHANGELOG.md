@@ -18,16 +18,16 @@ breaking digit).
   of them. The result is a mask in Julia, and Stan code took it as positions.
 - **Recheck functions in which a mask becomes integers**, as in `q = f .== 1; q = q .+ 1;
   x[q]`. Stan code still took `q` as a mask. An index means now what the last value means. If
-  that depends on a branch, on `c ? f : p` or on how often a loop runs, `x[q]` stops with a
-  message. That can stop a function that worked. For positions, start with `q = 1 .* f`, and
-  for a mask write `x[q .== 1]`. There is no message if such a `q` goes to another function
-  first, or if a new array is made of it, as in `x[max.(q, q)]`.
+  that depends on a branch, on `c ? f : p`, or on how often a loop runs and where it is left,
+  `x[q]` stops with a message. That can stop a function that worked. For positions, start with
+  `q = 1 .* f`, and for a mask write `x[q .== 1]`. There is no message if such a `q` goes to
+  another function first, or if a new array is made of it, as in `x[max.(q, q)]`.
 - `rep_array(flags[1, 1], n)` and `append_array(f, g)` of Booleans are masks too, as in Julia.
 - Known differences: a model reads an index as the data that it was built with, so build it
   again to change from integers to Booleans or back. These still give positions in Stan code
-  and a mask in Julia: a dotted call with a single Boolean that is data or written out, as in
-  `x[f .* on]` or `x[min.(f, true)]`, `÷` of two Booleans, and a Boolean value of a function or
-  variable that is declared as `int`.
+  and a mask in Julia: a dotted call with a single Boolean that is data, as in `x[f .* on]`,
+  what is made of a written-out Boolean, as in `x[min.(f, true)]` or `x[rep_array(true, 3)]`,
+  `÷` of two Booleans, and a Boolean value of a function or variable that is declared as `int`.
 - The descriptor gives `:bool` as the type of a Boolean matrix and of its predictive draws, as
   it does for a Boolean vector. `stan_interface` gives `"int"` as the element type of a list
   of Boolean vectors. It said `"real"` since v0.2.168.

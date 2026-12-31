@@ -336,12 +336,18 @@ end
         pair=:(begin t = (f, 2.0); t = (f .+ 1, 3.0); t[2] * sum(x[t[1]]) end),
         named_pair=:(begin t = (; q=f, r=2.0); t = (; q=f .+ 1, r=3.0); t.r * sum(x[t.q]) end),
         ternary=:(begin q = F[1, 1] == 1 ? F[:, 2] : f; sum(x[q]) end),
+        number_product=:(begin b = F[1, 1]; b *= F[2, 1]; sum(x[[b for i in 1:k]]) end),
+        number_scaled=:(begin b = F[1, 1]; b *= 2; sum(x[[b for i in 1:k]]) end),
         repeated=:(begin q = rep_array(F[1, 1], m); sum(x[q]) end),
+        repeated_twice=:(begin q = rep_array(F[1, 1], m, n); sum(x[q[:, 1]]) end),
         appended=:(begin q = append_array(F[1:2, 1], F[3:3, 2]); sum(x[q]) end))
     # Stan code can't have these in the function that calls them.
     const RETURNS = (;
         returned=:(begin q = f; if F[1, 2] == 0; q = q .+ 1; return 1.0 * sum(q); end; sum(x[q]) end),
-        returned_else=:(begin q = f; if F[1, 2] == 0; q = 1 .+ q; else; return 1.0 * sum(q); end; sum(x[q]) end))
+        returned_else=:(begin q = f; if F[1, 2] == 0; q = 1 .+ q; else; return 1.0 * sum(q); end; sum(x[q]) end),
+        left_as_mask=:(begin q = f; for j in 1:n; q = 1 .+ f; q = F[:, 2]; if F[2, j] == 0; break; end; q = 1 .+ f; q = f; end; sum(x[q]) end),
+        used_after_exit=:(begin q = f; s = 0.0; for j in 1:n; if F[2, j] == 0; q = 1 .+ f; s += sum(x[q]); break; end; s += 10.0 * sum(x[q]); end; s end),
+        skipped=:(begin s = 0.0; for j in 1:n; q = 1 .+ f; if F[2, j] == 0; continue; end; s += sum(x[q]); q = f; s += 10.0 * sum(x[q]); end; s end))
     # Here `q` can hold either one.
     const EITHER = (;
         after_loop=:(begin q = f; for j in 2:n; q = q .+ F[:, j]; end; sum(x[q]) end),
@@ -354,10 +360,20 @@ end
         rows=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; sum(X[q, 1]) end),
         in_pair=:(begin t = (f, 2.0); if F[1, 1] == 1; t = (f .+ 1, 3.0); end; sum(x[t[1]]) end),
         named_part=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; r = q[1:2]; sum(x[r]) end),
-        in_ternary=:(begin sum(x[F[1, 1] == 1 ? f : 1 .+ f]) end))
+        in_ternary=:(begin sum(x[F[1, 1] == 1 ? f : 1 .+ f]) end),
+        while_left=:(begin q = f; j = 1; while j < 3; q = f .+ F[:, 2]; if x[1] > 5.0; break; end; q = F[:, 2]; j += 1; end; sum(x[q]) end),
+        while_skipped=:(begin q = f; j = 0; while j < 2; j += 1; q = f .+ F[:, 2]; if x[1] > 5.0; continue; end; q = F[:, 2]; end; sum(x[q]) end))
+    # The loop is left, or its next round starts, with another value than at the end of its body.
+    const EITHER_EXIT = (;
+        left=:(begin q = f; for j in 1:n; q = f .+ F[:, 2]; if x[1] > 5.0; break; end; q = F[:, j]; end; sum(x[q]) end),
+        left_in_branch=:(begin q = f; for j in 1:n; if x[1] > 5.0; q = 1 .+ f; break; end; q = F[:, j]; end; sum(x[q]) end),
+        left_in_else=:(begin q = f; for j in 1:n; if x[1] < 5.0; q = F[:, j]; else; q = 1 .+ f; break; end; end; sum(x[q]) end),
+        left_nested=:(begin q = f; for j in 1:n; if x[1] > 5.0; q = 1 .+ f; if x[2] > 0.0; break; end; q = f; end; for i in 1:2; if x[2] > 0.0; break; end; end; end; sum(x[q]) end),
+        skipped_to_end=:(begin q = f; for j in 1:n; q = f .+ F[:, 2]; if x[1] > 5.0; continue; end; q = F[:, j]; end; sum(x[q]) end),
+        skipped_to_next=:(begin q = f; s = 0.0; for j in 1:n; s += sum(x[q]); q = 1 .+ f; if x[1] > 5.0; continue; end; q = f; end; s end))
     call(name) = Symbol(:mp_, name)
-    for (name, body) in pairs(merge(SETTLED, RETURNS, EITHER)), (inline, f) in ((false, call(name)), (true, Symbol(call(name), :_inline)))
-        inline && haskey(RETURNS, name) && continue
+    for (name, body) in pairs(merge(SETTLED, RETURNS, EITHER, EITHER_EXIT)), (inline, f) in ((false, call(name)), (true, Symbol(call(name), :_inline)))
+        inline && (haskey(RETURNS, name) || haskey(EITHER_EXIT, name)) && continue
         def = :(@juliacompat $f(F::int[m, n], f::int[m], x::vector[k], X::matrix[k, l])::real = $body)
         @eval @deffun $(inline ? :(@inline $def) : def)
     end
@@ -371,7 +387,7 @@ end
 @testitem "slic: a local that gets a new value is a mask or holds positions as that value does" setup=[MaskOrPositions] tags=[:slic, :juliacompat, :regression, :bridgestan] begin
     using StanBlocks
     import BridgeStan
-    using .MaskOrPositions: MaskOrPositions, SETTLED, RETURNS, EITHER, call, model
+    using .MaskOrPositions: MaskOrPositions, SETTLED, RETURNS, EITHER, EITHER_EXIT, call, model
 
     x, X, b = [1.5, 0.75, -0.5], [1.0 2.0; 0.5 -1.5; 3.0 0.25], 0.6
     names = [[f for name in keys(SETTLED) for f in (call(name), Symbol(call(name), :_inline))]; [call(name) for name in keys(RETURNS)]]
@@ -385,7 +401,8 @@ end
         @test BridgeStan.log_density(p.model, [b]; propto=false) ≈
             -0.5 * (b^2 + sum(abs2, collect(values(ys)) - b * means) + (length(ys) + 1) * log(2pi))
     end
-    @testset "$name" for name in keys(EITHER), f in (call(name), Symbol(call(name), :_inline))
+    either = [[f for name in keys(EITHER) for f in (call(name), Symbol(call(name), :_inline))]; [call(name) for name in keys(EITHER_EXIT)]]
+    @testset "$f" for f in either
         @test_throws "It holds Booleans or integers, depending on a branch" stan_code(model([f])(; F=trues(3, 2), x, X, y_1=0.1))
     end
 end
