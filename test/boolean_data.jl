@@ -329,7 +329,19 @@ end
         masked=:(begin q = 1 .+ f; q = f; sum(x[q]) end),
         rounds=:(begin s = 0.0; for j in 1:n; q = F[:, j]; s += sum(x[q]); q = q .+ 1; s += 10.0 * sum(x[q]); end; s end),
         branches=:(begin q = f; if F[1, 1] == 1; q = f .+ 1; else; q = 1 .* q; end; sum(x[q]) end),
-        masks=:(begin q = f; if F[1, 1] == 1; q = F[:, 2]; end; sum(x[q]) end))
+        masks=:(begin q = f; if F[1, 1] == 1; q = F[:, 2]; end; sum(x[q]) end),
+        number=:(begin b = F[1, 1]; b = b + 1; sum(x[[b for i in 1:k]]) end),
+        number_updated=:(begin b = F[1, 1]; b += 1; sum(x[[b for i in 1:k]]) end),
+        counted_number=:(begin s = F[1, 1]; for i in 2:m; s = s + F[i, 1]; end; sum(x[[s for i in 1:2]]) end),
+        pair=:(begin t = (f, 2.0); t = (f .+ 1, 3.0); t[2] * sum(x[t[1]]) end),
+        named_pair=:(begin t = (; q=f, r=2.0); t = (; q=f .+ 1, r=3.0); t.r * sum(x[t.q]) end),
+        ternary=:(begin q = F[1, 1] == 1 ? F[:, 2] : f; sum(x[q]) end),
+        repeated=:(begin q = rep_array(F[1, 1], m); sum(x[q]) end),
+        appended=:(begin q = append_array(F[1:2, 1], F[3:3, 2]); sum(x[q]) end))
+    # Stan code can't have these in the function that calls them.
+    const RETURNS = (;
+        returned=:(begin q = f; if F[1, 2] == 0; q = q .+ 1; return 1.0 * sum(q); end; sum(x[q]) end),
+        returned_else=:(begin q = f; if F[1, 2] == 0; q = 1 .+ q; else; return 1.0 * sum(q); end; sum(x[q]) end))
     # Here `q` can hold either one.
     const EITHER = (;
         after_loop=:(begin q = f; for j in 2:n; q = q .+ F[:, j]; end; sum(x[q]) end),
@@ -339,9 +351,13 @@ end
         after_else=:(begin q = f; if F[1, 1] == 1; s = 1.0; else; q = q .+ 1; end; sum(x[q]) end),
         to_mask=:(begin q = 1 .+ f; if F[1, 1] == 1; q = f; end; sum(x[q]) end),
         part=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; sum(x[q[1:2]]) end),
-        rows=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; sum(X[q, 1]) end))
+        rows=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; sum(X[q, 1]) end),
+        in_pair=:(begin t = (f, 2.0); if F[1, 1] == 1; t = (f .+ 1, 3.0); end; sum(x[t[1]]) end),
+        named_part=:(begin q = f; if F[1, 1] == 1; q = q .+ 1; end; r = q[1:2]; sum(x[r]) end),
+        in_ternary=:(begin sum(x[F[1, 1] == 1 ? f : 1 .+ f]) end))
     call(name) = Symbol(:mp_, name)
-    for (name, body) in pairs(merge(SETTLED, EITHER)), (inline, f) in ((false, call(name)), (true, Symbol(call(name), :_inline)))
+    for (name, body) in pairs(merge(SETTLED, RETURNS, EITHER)), (inline, f) in ((false, call(name)), (true, Symbol(call(name), :_inline)))
+        inline && haskey(RETURNS, name) && continue
         def = :(@juliacompat $f(F::int[m, n], f::int[m], x::vector[k], X::matrix[k, l])::real = $body)
         @eval @deffun $(inline ? :(@inline $def) : def)
     end
@@ -355,12 +371,12 @@ end
 @testitem "slic: a local that gets a new value is a mask or holds positions as that value does" setup=[MaskOrPositions] tags=[:slic, :juliacompat, :regression, :bridgestan] begin
     using StanBlocks
     import BridgeStan
-    using .MaskOrPositions: MaskOrPositions, SETTLED, EITHER, call, model
+    using .MaskOrPositions: MaskOrPositions, SETTLED, RETURNS, EITHER, call, model
 
     x, X, b = [1.5, 0.75, -0.5], [1.0 2.0; 0.5 -1.5; 3.0 0.25], 0.6
-    names = [f for name in keys(SETTLED) for f in (call(name), Symbol(call(name), :_inline))]
+    names = [[f for name in keys(SETTLED) for f in (call(name), Symbol(call(name), :_inline))]; [call(name) for name in keys(RETURNS)]]
     ys = (; (Symbol(:y_, i) => 0.1 * i for i in eachindex(names))...)
-    # In `counted` and `started` each row has a `true`, so that all positions exist.
+    # Each row has a `true`, so that all positions exist in `counted`, `started` and `listed`.
     base = stan_model(model(names)(; F=trues(3, 2), x, X, ys...))
     for F in (trues(3, 2), [true false; false true; true true])
         means = [getglobal(MaskOrPositions, f)(F, F[:, 1], x, X) for f in names]
@@ -389,6 +405,9 @@ end
         @plate for i in 1:3, j in 1:2
             copy[i, j] = flags[i, j]
         end
+        @plate for i in 1:3
+            other[i] = i == 1 ? flags[i, 1] : flags[i, 2]
+        end
         @scan begin
             count[1] = flags[1, 1]
             for t in 2:3
@@ -397,7 +416,7 @@ end
         end
         y ~ normal(b * (X * high), 1.0)
         z ~ normal(b * (sum(x[keep]) + 10.0 * sum(x[both]) + 100.0 * sum(x[copy[:, 2]]) + 1000.0 * sum(x[count]) +
-            dot_product(x, high)), 1.0)
+            dot_product(x, high) + 10000.0 * x[other[2] + 1]), 1.0)
     end
     x, X, w = [1.5, 0.75, -0.5], [1.0 2.0 0.5; 0.5 -1.5 1.0; 3.0 0.25 2.0], [0.4, 0.9, 1.0]
     y, z, b = [0.3, 0.2, -0.6], 0.7, 0.6
@@ -405,7 +424,7 @@ end
     for F in (trues(3, 2), [true false; false true; true true])
         high = w .> 0.5
         means = [X * high; sum(x[F[:, 1]]) + 10.0 * sum(x[F[:, 1] .* F[:, 2]]) + 100.0 * sum(x[F[:, 2]]) +
-            1000.0 * sum(x[[1; 1 .+ F[2:3, 1]]]) + sum(x .* high)]
+            1000.0 * sum(x[[1; 1 .+ F[2:3, 1]]]) + sum(x .* high) + 10000.0 * x[F[2, 2] + 1]]
         @test BridgeStan.log_density(stan_instantiate(base(; flags=F)).model, [b]; propto=false) ≈
             -0.5 * (b^2 + sum(abs2, [y; z] - b * means) + 5log(2pi))
     end

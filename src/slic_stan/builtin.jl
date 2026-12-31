@@ -551,6 +551,7 @@ import Statistics
     # compressed-row form (w = nonzero values, v = column indices, u = row start
     # pointers). Result size is the int arg `m` (size-from-int-arg, cf. range).
     csr_matrix_times_vector(m::int, n::int, w::vector[nw], v::int[nv], u::int[nu], b::vector[nb])::vector[m]
+    rep_array(x::bool, n)::bool[n]
     rep_array(x::int, n)::int[n]
     rep_array(x::int, m, n)::int[m, n]
     rep_array(x::real, n)::real[n]
@@ -598,6 +599,7 @@ import Statistics
     append_col(x::row_vector[n], y::real)::row_vector[n+1]
     append_col(x::real, y::row_vector[n])::row_vector[n+1]
     append_array(lhs::anything[m],rhs::anything[n])::real[m+n]
+    append_array(lhs::bool[m],rhs::bool[n])::bool[m+n]
     append_array(lhs::int[m],rhs::int[n])::int[m+n]
     append_array(lhs::anything[m],rhs::real)::real[m+1]
     append_row(lhs::vector[m],rhs::real)::vector[m+1]

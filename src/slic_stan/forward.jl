@@ -618,7 +618,7 @@ _in_rounds(trace, x; info) = begin
     while true
         undo! = _undo_statement(info)
         traced = _in_held_rounds(trace, x; info)
-        loosened = Dict{Symbol,StanType}(n => _is_whole_array(T) ? _common_type(tight[n], T) : T for (n, T) in _loosened_since(tight; info))
+        loosened = Dict{Symbol,StanType}(n => _has_reading(T) ? _common_type(tight[n], T) : T for (n, T) in _loosened_since(tight; info))
         settled = all(((n, T),) -> _tightness(T) == _tightness(tight[n]), loosened)
         settled || undo!()
         foreach(((n, T),) -> _set_shape!(n, T; info), loosened)
@@ -2816,7 +2816,7 @@ _forward_model_if!(x::Union{IfExpr,ElseIfExpr}, conds; info) = begin
     branches = _in_branches(x; info) do
         tight = _tight_types(info)
         then = _forward_model_branch!(x.args[2]; info)
-        length(x.args) == 3 ? (then, _in_else(() -> _forward_model_else!(x.args[3], conds; info), tight; info)) : (_or_as_before!(tight; info); (then,))
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_model_else!(x.args[3], conds; info), tight, x.args[2:3]; info)) : (_or_as_before!(tight, x.args[2]; info); (then,))
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -2901,7 +2901,7 @@ _forward_if_chain!(x::Union{IfExpr,ElseIfExpr}, scope; info) = begin
     branches = _in_branches(x; info) do
         tight = _tight_types(info)
         then = _forward_branch!(x.args[2], scope; info)
-        length(x.args) == 3 ? (then, _in_else(() -> _forward_else!(x.args[3], scope; info), tight; info)) : (_or_as_before!(tight; info); (then,))
+        length(x.args) == 3 ? (then, _in_else(() -> _forward_else!(x.args[3], scope; info), tight, x.args[2:3]; info)) : (_or_as_before!(tight, x.args[2]; info); (then,))
     end
     _trace_stan_expr(remake(x, cond, branches...), info)
 end
@@ -3579,7 +3579,7 @@ _loosen!(name::Symbol, target, U; info) = begin
     name in keys(info) && _can_loosen(info[name]) || return
     T = type(info[name])
     whole = expr(target) isa Symbol
-    if _is_whole_array(T) && whole && U !== nothing
+    if _has_reading(T) && whole && U !== nothing
         _set_shape!(name, _with_reading(_common_type(T, U), U); info)
         return
     end
@@ -3602,7 +3602,7 @@ end
 # `T` as far as a value of type `U` has it too: without a bound that `U` hasn't, and without a
 # constrained type that it isn't. An `int` and a `real` give a `real`, as in Stan.
 _common_type(T, U) = begin
-    _is_whole_array(T) && _is_whole_array(U) && _reading(T) !== _reading(U) &&
+    _is_integral(T) && _is_integral(U) && _reading(T) !== _reading(U) &&
         return StanType(types.int, stan_size(T), (; _unconstrained_info(T)..., mask_or_positions=true))
     own, other = _local_center(center_type(T)), _local_center(center_type(U))
     own !== other && own <: other <: types.complex && return StanType(other, stan_size(T), _unconstrained_info(T))
@@ -3617,28 +3617,50 @@ _common_type(T, U) = begin
 end
 _without_bounds(T) = StanType(center_type(T), stan_size(T), _unconstrained_info(T))
 _can_loosen(x) = false
-_can_loosen(x::StanExpr) = _decl_role(x) !== :sampled && !hasvalue(x) && (_is_constrained(type(x)) || _is_whole_array(type(x)))
+_can_loosen(x::StanExpr) = _decl_role(x) !== :sampled && !hasvalue(x) && (_is_constrained(type(x)) || _has_reading(type(x)))
 # An array of Booleans and one of integers are the same in Stan code, `array[n] int`. As an index the
 # first is a mask in Julia and the second holds positions. So a variable that gets a new value is read
-# as that value is. After a branch or a loop it can be either, and then it is no index.
-_is_whole_array(T) = center_type(T) <: types.int && stan_ndim(T) > 0
+# as that value is, and so is a number, of which an array can be made. After a branch or a loop it can
+# be either, and then it is no index.
+_is_integral(T) = center_type(T) <: types.int
+Base.@nospecializeinfer _has_reading(@nospecialize(T)) = _is_integral(T) ||
+    center_type(T) <: types.tup && any(_has_reading, values(getfield(T, :info).arg_types))
 _reading(T) = isdefined(getfield(T, :info), :mask_or_positions) ? :either : center_type(T) <: types.bool ? :mask : :positions
-_with_reading(T, U) = _is_whole_array(T) && _is_whole_array(U) && _reading(T) !== _reading(U) ?
-    StanType(center_type(U), stan_size(T), merge(Base.structdiff(T.info, NamedTuple{(:mask_or_positions,)}),
-        _reading(U) === :either ? (; mask_or_positions=true) : (;))) : T
+_with_reading(T, U) = if _is_integral(T) && _is_integral(U)
+    _reading(T) === _reading(U) ? T : StanType(center_type(U), stan_size(T), merge(Base.structdiff(T.info, NamedTuple{(:mask_or_positions,)}),
+        _reading(U) === :either ? (; mask_or_positions=true) : (;)))
+elseif center_type(T) <: types.tup && center_type(U) <: types.tup && length(T.info.arg_types) == length(U.info.arg_types)
+    own = T.info.arg_types
+    parts = map(_with_reading, Tuple(values(own)), Tuple(values(U.info.arg_types)))
+    remake(T; arg_types=own isa NamedTuple ? NamedTuple{keys(own)}(parts) : parts)
+else
+    T
+end
 # `q .= p` stores into the array that `q` is, and `q += p` makes a new one.
-_as_stored(target, U) = _is_whole_array(type(target)) && _is_whole_array(U) ? _with_reading(U, type(target)) : U
-_updated_type(x, target) = target isa StanExpr && _is_whole_array(type(target)) && expr(target) isa Symbol && !startswith(String(head(x)), ".") ? StanType(types.int, stan_size(target)) : nothing
+_as_stored(target, U) = _is_integral(type(target)) && _is_integral(U) ? _with_reading(U, type(target)) : U
+_updated_type(x, target) = target isa StanExpr && _is_integral(type(target)) && expr(target) isa Symbol && !startswith(String(head(x)), ".") ?
+    StanType(types.int, stan_size(target)) : nothing
+# What is known of a result that holds whole numbers, besides its type. An entry of Boolean data, or what
+# `*`, `min`, `max` and `abs` make of Booleans, is stored by a plate as an integer, and a comparison as a
+# real. A part of an array that can be a mask or hold positions can be either too.
+Base.@nospecializeinfer _whole_marks(@nospecialize(x::CanonicalExpr), @nospecialize(T)) = begin
+    _is_integral(T) || return (;)
+    f, args = head(x), x isa TernaryExpr ? x.args[2:3] : x.args
+    reading(a) = a isa StanExpr && _is_integral(type(a)) ? _reading(type(a)) : :positions
+    either = f === getindex || f === builtin.reshape ? reading(args[1]) === :either :
+        x isa TernaryExpr ? reading(args[1]) !== reading(args[2]) || reading(args[1]) === :either :
+        f in (*, Base.BroadcastFunction(*), min, max, abs) && any(a -> reading(a) === :either, args) && !any(a -> reading(a) === :positions, args)
+    either && return (; mask_or_positions=true)
+    center_type(T) === types.bool && stan_ndim(T) == 0 || return (;)
+    stored = x isa TernaryExpr ? any(a -> a isa StanExpr && isdefined(getfield(type(a), :info), :entry), args) : f in (getindex, *, min, max, abs)
+    stored ? (; entry=true) : (;)
+end
 _check_settled_index(x) = foreach(i -> _check_settled(i, x.args[1]), Base.tail(Tuple(x.args)))
 _check_settled(i, value) = nothing
-_check_settled(i::StanExpr, value) = if _is_whole_array(type(i)) && _reading(type(i)) === :either
-    error("`", _stan_snippet(i), "` is an index of `", _stan_snippet(value), "`. It holds Booleans or integers, depending on a branch or on how ",
-        "often a loop runs. Julia selects the entries at `true` in the first case, and takes the integers as positions in the ",
-        "second. Stan code can only do one of them. For positions, start with integers, as in `q = 1 .* mask`. For a mask, compare, as in `q .== 1`.")
-elseif expr(i) isa CanonicalExpr{typeof(getindex)}
-    # A part of it, as in `x[q[1:2]]`.
-    _is_whole_array(type(i)) && _check_settled(expr(i).args[1], value)
-end
+_check_settled(i::StanExpr, value) = _is_integral(type(i)) && stan_ndim(type(i)) > 0 && _reading(type(i)) === :either && error(
+    "`", _stan_snippet(i), "` is an index of `", _stan_snippet(value), "`. It holds Booleans or integers, depending on a branch or on how ",
+    "often a loop runs. Julia selects the entries at `true` in the first case, and takes the integers as positions in the ",
+    "second. Stan code can only do one of them. For positions, start with integers, as in `q = 1 .* mask`. For a mask, compare, as in `q .== 1`.")
 # Asked of every variable at each call, branch and loop. Most variables have a type of their own in
 # Julia, for which `haskey(T.info, k)` would be compiled each time.
 Base.@nospecializeinfer _is_constrained(@nospecialize(T)) = begin
@@ -3660,19 +3682,30 @@ _tight_types(info) = Dict{Symbol,StanType}(n => type(info[n]) for n in keys(info
 _loosened_since(tight; info) = Dict{Symbol,StanType}(n => type(info[n]) for (n, T) in tight if
     n in keys(info) && _tightness(type(info[n])) != _tightness(T))
 # Traces an `else` with `trace`. It starts with the types from before the `if`, and after it a variable
-# has the type that holds for each branch.
-_in_else(trace, tight; info) = begin
+# has the type that holds for each of the `branches`.
+_in_else(trace, tight, branches; info) = begin
     then = _loosened_since(tight; info)
     foreach(n -> _set_shape!(n, tight[n]; info), keys(then))
     traced = trace()
-    _or_as_before!(filter(((n, _),) -> !haskey(then, n), tight); info)
-    foreach(((n, T),) -> _set_shape!(n, _common_type(T, type(info[n])); info), then)
+    left, right = map(_returns, branches)
+    for n in union(keys(then), keys(_loosened_since(tight; info)))
+        T, U = get(then, n, tight[n]), type(info[n])
+        if _has_reading(T) && left !== right
+            _set_shape!(n, left ? U : T; info)
+        elseif haskey(then, n) || _has_reading(T)
+            _set_shape!(n, _common_type(T, U); info)
+        end
+    end
     traced
 end
-# If a branch didn't run, a variable that it assigns has the value from before the `if`.
-_or_as_before!(tight; info) = foreach(_loosened_since(tight; info)) do (n, T)
-    _is_whole_array(T) && _set_shape!(n, _common_type(tight[n], T); info)
+# If the only branch didn't run, or if it returned, a variable has the value from before the `if`.
+_or_as_before!(tight, branch; info) = foreach(_loosened_since(tight; info)) do (n, T)
+    _has_reading(T) && _set_shape!(n, _returns(branch) ? tight[n] : _common_type(tight[n], T); info)
 end
+_returns(x) = false
+_returns(::Union{ReturnExpr,CanonicalExprV{:reject},CanonicalExprV{:fatal_error}}) = true
+_returns(x::BlockExpr) = any(_returns, x.args)
+_returns(x::Union{IfExpr,ElseIfExpr}) = length(x.args) == 3 && all(_returns, x.args[2:3])
 # A helper loop carries values between iterations: in `for i …; t += s; s += b;
 # end`, `t += s` was traced while `s` still read as data. So once a loop that
 # updates a rebound local is traced, every inline local it writes takes the
