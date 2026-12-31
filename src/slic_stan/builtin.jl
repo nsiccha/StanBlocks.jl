@@ -3773,7 +3773,8 @@ _can_change(n; info) = !_is_settled(n; info) && (_is_comprehension_name(n) || _i
 # A number that the body assigns once keeps its value, and so does the index of a loop in its round.
 _is_settled(n; info) = begin
     key, settled = _variable_key(info, n), _trace_field(info, :settled)
-    (key === nothing || settled === nothing || stan_ndim(info[key]) > 0) && return false
+    # A list or a tuple can be written into, which is no assignment of its name.
+    (key === nothing || settled === nothing || !_is_number(info[key])) && return false
     _is_inline_local_name(key) ? key in settled : any(f -> f.info === info, _stmt_frames(info)) &&
         maximum(f -> f.info === info ? _times_assigned(f.stmts, key) : 0, _stmt_frames(info)) == 1
 end
@@ -3782,11 +3783,21 @@ _note_settled!(rename, stmts; info) = begin
     settled = _trace_field(info, :settled)
     settled === nothing || foreach(((n, own),) -> _times_assigned(stmts, n) == 1 ? push!(settled, own) : delete!(settled, own), pairs(rename))
 end
-_times_assigned(x, name) = 0
-_times_assigned(xs::Union{Tuple,AbstractVector}, name) = sum(x -> _times_assigned(x, name), xs; init=0)
-_times_assigned(x::StanExpr, name) = _times_assigned(expr(x), name)
-_times_assigned(x::Union{CanonicalExpr,Expr}, name) =
-    (_is_assigning(_statement_head(x)) && _assigns(x.args[1], name)) + _times_assigned(x.args, name)
+# What only loops assign is another variable in each of them, so the largest count of one loop holds.
+_times_assigned(x, name) = (n = _assignments(x, name); n.here == 0 ? n.most : n.here + n.inside)
+_assignments(x, name) = (here=0, inside=0, most=0)
+_assignments(xs::Union{Tuple,AbstractVector}, name) = foldl(xs; init=(here=0, inside=0, most=0)) do n, x
+    m = _assignments(x, name)
+    (here=n.here + m.here, inside=n.inside + m.inside, most=max(n.most, m.most))
+end
+_assignments(x::StanExpr, name) = _assignments(expr(x), name)
+_assignments(x::Union{CanonicalExpr,Expr}, name) = begin
+    _statement_head(x) in (:for, :while, :generator) && return (n = _times_assigned(x.args, name); (here=0, inside=n, most=n))
+    assigning = _is_assigning(_statement_head(x))
+    n = _assignments(assigning ? x.args[2:end] : x.args, name)
+    # `k::int` without a value belongs to what is around the loops that assign `k`.
+    (assigning ? _assigns(x.args[1], name) : _statement_head(x) === :(::) && _assigns(x, name)) ? merge(n, (; here=n.here + 1)) : n
+end
 _is_assigning(head) = head in (:(=), :+=, :-=, :*=, :/=, :^=, :÷=, :%=, Symbol(".="))
 _statement_head(x::Expr) = x.head
 _statement_head(x::CanonicalExpr) = head(x)

@@ -1037,6 +1037,11 @@ end
         @inline ac_group_closure(x) = begin k = 1; h = z -> begin k = 2; z end; y = x[k]; e = h(1.0); sum(y[1]) + 0.0 * e end
         @inline ac_group_named(x) = begin p = (; k=1, n=3); (; k, n) = p; y = x[k]; k = 2; sum(y[1]) + n end
         @inline ac_group_updated(x) = begin k = 1; y = x[k]; k += 1; sum(y[1]) end
+        ac_group_field(x) = begin p::int[2]; p[1] = 1; p[2] = 2; t = (; g=p, n=1); y = x[t.g[1]]; t.g[1] = 2; sum(y[1]) end
+        # Each loop has an index of its own, and what it computes from that belongs to the block that needs it.
+        @inline ac_group_two_loops(x, m) = begin out::vector[2]; s = 0.0; for i in 1:2; y = x[i]; out[i] = m * sum(y[1]); end; for i in 1:2; s = s + m * i; end; sum(out) + s end
+        @inline ac_fill_reversed(v, m) = begin out::vector[2]; for i in 1:2; l = 3 - i; out[i] = m * v[l]; end; sum(out) + 10.0 * out[1] end
+        @inline ac_group_fill(x, m, g) = begin out::vector[2]; k = 1; if g > 0; k = 2; end; for i in 1:2; y = x[k]; out[i] = m * y[i][1]; end; sum(out) end
         ac_group_called(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
         ac_part_new(v::vector[n])::real = begin b = [i * v for i in 1:3]; k = 2; c = b[1:k]; k = 3; b[1][1] = 7.0; s = 0.0; for u in c; s = s + u[1]; end; s end
     end
@@ -1048,6 +1053,7 @@ end
             rhs = (t, u) -> begin r = if t > 0.5; w[1]; else; w[2]; end; -r * u end
             ode_rk45(rhs, y0, 0.0, ts)[1][1]
         end
+        ac_group_declared(x)::real = begin k::int; h = z -> begin k = z; 1.0 * z end; e = h(1); y = x[k]; e = e + h(2); y[1][1] + 0.0 * e end
         ac_solved_with(f, y0::vector[n], ts::real[m], k::vector[p])::real = begin
             s = f(k)
             rhs = (t, u) -> begin r = k[1]; -r * u end
@@ -1076,6 +1082,11 @@ end
         v_closure = 0.0 * x[1] + ac_group_closure(groups)
         v_named = 0.0 * x[1] + ac_group_named(groups)
         v_updated = 0.0 * x[1] + ac_group_updated(groups)
+        v_field = 0.0 * x[1] + ac_group_field(groups)
+        v_two_loops = ac_group_two_loops(groups, x[2])
+        v_reversed = ac_fill_reversed(rates, x[2])
+        v_fill = ac_group_fill(groups, x[2], 1)
+        v_declared = 0.0 * x[1] + ac_group_declared(groups)
         v_called = 0.0 * x[1] + ac_group_called(groups)
         v_part = ac_part_new(x)
         v_solved = 0.0 * x[1] + ac_solved(start, to_array_1d([1.0]), rates)
@@ -1097,6 +1108,12 @@ end
     @test draw["v_closure"] == ac_group_closure(groups) == 6.0
     @test draw["v_named"] == ac_group_named(groups) == 9.0
     @test draw["v_updated"] == ac_group_updated(groups) == 6.0
+    # The Julia method can't write into the array in a named tuple.
+    @test draw["v_field"] == 6.0
+    @test draw["v_two_loops"] == ac_group_two_loops(groups, 2.0) == 24.0
+    @test draw["v_reversed"] == ac_fill_reversed([9.0, 1.0], 2.0) == 40.0
+    @test draw["v_fill"] == ac_group_fill(groups, 2.0, 1) == 14.0
+    @test draw["v_declared"] == 1.0
     @test draw["v_called"] == ac_group_called(groups) == 26.0
     @test draw["v_part"] == ac_part_new([1.0, 2.0]) == 3.0
     @test draw["v_solved"] ≈ exp(-1.5) rtol=1e-3

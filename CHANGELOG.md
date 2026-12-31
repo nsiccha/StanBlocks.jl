@@ -27,6 +27,9 @@ breaking digit).
 - **Recheck `y = x[k]` on data with groups of vectors, if `k` changes later and `y` is
   read after that.** Stan code read the vectors of the new `k`. `y` now keeps the
   vectors of the `k` it was made with, as in Julia.
+- An `@inline` function can fill an array with parameters in a loop that also computes
+  something from data, as in `l = 3 - i; out[i] = m * v[l]`. Stan refused the program,
+  because `l` was in another block.
 - **Recheck loops over what an `@inline` function gives back**, as in
   `for v in same(a)`, if the body calls a function that writes into `a`. Julia goes
   through a copy, and Stan code now does too.

@@ -3651,7 +3651,8 @@ _settle_loop_rebinds!(body, cond=nothing, checks=(); info) = begin
     cond isa StanExpr && push!(conds, cond)
     # A guarded `break` or `continue` decides how the loop runs, as its condition does.
     _exit_guards!(conds, body)
-    _settle_writes!(body, conds; info) || return body
+    # So is one in a loop that fills an array: `l = 3 - i; out[i] = m * x[l]` needs `l` in the block of `m`.
+    _settle_writes!(body, conds; info) || _is_model_decl_scope(info) && any(_fills_entry, body.args) || return body
     remake(body, Any[_is_inline_binding(s) ? CanonicalExpr(_loop_scratch, s) : s for s in body.args]...)
 end
 # Does a traced loop body leave its own loop early? Nested loops keep theirs.
@@ -3692,7 +3693,12 @@ _settle_writes!(x, conds; info) = begin
     end
     true
 end
-_is_inline_binding(x) = (n = _loop_scratch_name(x); n isa Symbol && _is_inline_local_name(n))
+_is_inline_binding(x) = (n = _loop_scratch_name(x); n isa Symbol && _is_trace_scratch_name(n))
+_fills_entry(x) = false
+_fills_entry(xs::Union{Tuple,AbstractVector}) = any(_fills_entry, xs)
+_fills_entry(x::StanExpr) = _fills_entry(expr(x))
+_fills_entry(x::CanonicalExpr) = _fills_entry(x.args)
+_fills_entry(x::Union{AssignmentExpr,UpdatingExpr}) = !(x.args[1] isa Symbol || x.args[1] isa StanExpr && expr(x.args[1]) isa Symbol)
 # The inline locals a traced loop body binds, updates or fills, at any depth.
 _inline_loop_writes(x) = filter!(_is_inline_local_name, _loop_writes(x))
 _loop_writes(x) = _loop_writes!(OrderedSet{Symbol}(), x)
