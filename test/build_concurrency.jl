@@ -510,6 +510,55 @@ end
     end
 end
 
+@testitem "build lock: an interrupt leaves no lock behind" tags=[:slic, :regression] begin
+    # Snag interrupt-leaks-533959a8: Ctrl-C while a build took or released its
+    # lock left the file with a live process, and every later build waited for it.
+    using StanBlocks
+    Sys.iswindows() && return  # no SIGINT can be sent to another process there
+    worker = joinpath(@__DIR__, "fixtures", "build_lock_interrupts.jl")
+    implementation = joinpath(dirname(pathof(StanBlocks)), "slic_stan", "build.jl")
+    # Pkg.test hides @stdlib from children; resolve it through the test manifest.
+    project = dirname(Base.active_project())
+    mktempdir() do dir
+        path = joinpath(dir, ".stanblocks-build.pid")
+        rounds = 20
+        output = read(`$(Base.julia_cmd()) --startup-file=no --project=$project $worker $implementation $path $rounds`, String)
+        ended, leaked = parse.(Int, match(r"^ENDED (\d+) LEAKED (\d+)$"m, output).captures)
+        @test ended > rounds ÷ 2  # the interrupts did arrive
+        @test leaked == 0
+        # An interrupted build releases its lock.
+        @test occursin(r"^BUILD true false$"m, output)
+        # An interrupted waiter stops waiting and leaves the holder's lock alone.
+        @test occursin(r"^WAIT true false true$"m, output)
+        # The same session can build again.
+        @test occursin(r"^AFTER built false$"m, output)
+    end
+end
+
+@testitem "build lock: a long wait names the lock file and its holder once" tags=[:slic, :regression] begin
+    using StanBlocks
+    using Test: TestLogger
+    using Logging: with_logger
+    acquire(path, logger; notice...) = with_logger(logger) do
+        Threads.@spawn StanBlocks._with_build_lock(() -> "built", path; poll=0.1, notice...)
+    end
+    mktempdir() do dir
+        path = joinpath(dir, ".stanblocks-build.pid")
+        holder = StanBlocks.Pidfile.mkpidlock(path)
+        reported, silent = TestLogger(), TestLogger()
+        waiters = [acquire(path, reported; notice=0.5), acquire(path, silent)]
+        sleep(2)
+        @test !any(istaskdone, waiters)
+        close(holder)
+        @test fetch.(waiters) == ["built", "built"]
+        @test isempty(silent.logs)  # a short wait stays silent
+        log = only(reported.logs)
+        @test occursin("waited", log.message)
+        @test log.kwargs[:path] == path
+        @test log.kwargs[:holder] == "$(getpid()) $(gethostname())"
+    end
+end
+
 @testitem "artifact library: a published library loads while another build holds the toolchain lock" tags=[:slic, :regression] begin
     # Snag toolchain-build-ec701757: every call read its build context under the
     # host-wide toolchain lock, so loading an already-built library queued

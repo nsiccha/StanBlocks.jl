@@ -4,6 +4,17 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.173
+
+- **Ctrl-C during a build no longer blocks later builds.** An interrupt that came
+  while StanBlocks took or released a build lock left the lock file behind. Every
+  later `stan_instantiate` or `stan_library` of the same account then waited until
+  that Julia session ended, without a message. The interrupt now arrives once the
+  lock is released. If a session of an older version still holds such a file, end
+  the session or delete the file.
+- A build that has waited a minute for another one now says so once, with the lock
+  file and the process that holds it.
+
 ## v0.2.172
 
 - In an `@slic` plate, you can now name a Boolean vector such as
