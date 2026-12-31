@@ -6514,8 +6514,9 @@ _plate_probe(info::StanModel) =
     StanModel((; meta(info)..., plate_probe=true), copy(vars(info)), blocks(info))
 # Whether `info` is traced inside a compiler-owned loop around it: an enclosing
 # loop's emit trace (its promotion context) or its discovery probe (a probe model).
-_plate_in_enclosing_loop(info) =
-    _plate_context(info) !== nothing || get(meta(_plate_root_info(info)), :plate_probe, false)
+_plate_in_enclosing_loop(info) = _plate_context(info) !== nothing || _in_plate_probe(info)
+_in_plate_probe(info::Union{StanModel,SubModel}) = get(meta(_plate_root_info(info)), :plate_probe, false)
+_in_plate_probe(_) = false
 _plate_probe(info::SubModel) = SubModel(_plate_probe(parent(info)), name(info), copy(locals(info)))
 _plate_hide_flat!(probe::StanModel, owner) =
     foreach(k -> delete!(vars(probe), k), [k for (k, v) in pairs(vars(probe)) if _plate_flat_owner(v) === owner])
@@ -6835,6 +6836,16 @@ _plate_probe_hoistable(e; info) = _with_trace_state(info, :inline_pending, Any[]
     _plate_hoistable_center(center_type(v))
 end
 
+# A nested loop is traced twice, in its enclosing loop's discovery probe and in that
+# loop's emit trace, and both must lift the same values: the enclosing loop stores
+# one value per cell of its own for a binding that the probe lifted, and one per round
+# of the nested loop for any other. In the emit trace such a binding is bound already,
+# as the enclosing loop's cell, and the trace's `hoisted` table says that it was lifted.
+_plate_lifted_by_probe(name; info) = begin
+    entry = _plate_context_entry(name; info)
+    entry !== nothing && haskey(_trace_field(info, :hoisted), entry.global_name)
+end
+
 # Emits each lifted binding into `info` + `pending` (so it lands before the loop
 # in the enclosing block) and returns the rewritten `(body_stmts, ret_expr)`.
 # Runs BEFORE `_plate_discover`, so a lifted name is already in `info` when
@@ -6865,7 +6876,8 @@ _plate_hoist_invariants(body_stmts, ret_expr, rv, params, idxs; info, keep=Set{S
         name = (s isa Expr && s.head === :(=) && s.args[1] isa Symbol) ? s.args[1] : nothing
         # `keep`: the sugar's model-scope arrays (`y[i] = f(shared)` desugars to a
         # bare `y = …`) — the user declared an array, so never lift them to a scalar.
-        if name !== nothing && !(name in keys(info)) && !(name in keep) && !stays(s.args[2]) &&
+        if name !== nothing && (!(name in keys(info)) || _plate_lifted_by_probe(name; info)) &&
+            !(name in keep) && !stays(s.args[2]) &&
             _plate_is_invariant(s.args[2], varying) && _plate_probe_hoistable(s.args[2]; info)
             emit_hoist!(s)
             delete!(varying, name)
@@ -8251,10 +8263,9 @@ _forward_loop_core!(;
     # between those scopes (stanc "Identifier not in scope"). So drop it from the
     # promoted set and INLINE its defining `name = rhs` into every use,
     # recomputing the index in whichever block routes the use. The boolean-mask
-    # SUGAR (`y[c .== 1]`) has no source binding to inline — its `findall` is kept
-    # inline inside a plate by `expand_inline_or_trace` (builtin.jl) for the same
-    # reason — so here we only drop its discovered `boolmask_idx_*` entry. (Snag
-    # plate-cell-int: a per-cell index array feeding cmt-keyed do-block obs.)
+    # SUGAR (`y[c .== 1]`) has no binding to drop: its `findall` stays inline in
+    # both traces of a plate (`_hoist_index`, builtin.jl) for the same reason.
+    # (Snag plate-cell-int: a per-cell index array feeding cmt-keyed do-block obs.)
     #
     # A SAMPLED (`~`-defined) `int[K]` cell is NOT an index array — it is a
     # per-cell integer RESPONSE (an omitted response column in a kernel plate).
@@ -8283,8 +8294,6 @@ _forward_loop_core!(;
     # int array cannot be stored (Stan has no int parameters): a cell-level one is
     # inlined, and one inside a called submodel stays a loop local, which
     # `distribute!` routes with the parameter-dependent statements that read it.
-    # Nor is a compiler hoist (`_hoist_index`, marked `index_hoist`) stored: only
-    # the discovery probe makes it, so it is dropped like the sugar's index above.
     # A cell-level pure ALIAS (`r = c`, `r = cs[i]`) computes nothing, so it
     # keeps the inline path: storing it would only copy data, and the aliased
     # program stays identical to the direct one (snag plate-cell-local-6cbd9608).
@@ -8295,8 +8304,7 @@ _forward_loop_core!(;
         fi !== nothing && s isa Expr && s.head === :(=) && _plate_alias_rhs(s.args[2]) &&
             push!(alias_names, _plate_global_name(info, fi[1]))
     end
-    stores_data_int(f, T) = qual(T) === :data && stan_ndim(T) == 1 &&
-        !get(T.info, :index_hoist, false) && !(f in alias_names) && (
+    stores_data_int(f, T) = qual(T) === :data && stan_ndim(T) == 1 && !(f in alias_names) && (
         !_plate_is_ragged_cell(T, cell_positions) ||
             (length(outer_dims) == 1 && !(info isa SubModel)))
     inline_int_names = Set{Symbol}(
@@ -10152,7 +10160,8 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
         for f in unique(locals)
             hygienic = hygiene[f] =
                 _plate_fresh_name!(Symbol(ns, :_, f), Iterators.flatten((values(hygiene), arrays)); info)
-            owned(hygienic) || continue
+            # One that the probe lifted out of this loop has no inner axis: it is lifted again.
+            owned(hygienic) && !_plate_lifted_by_probe(hygienic; info) || continue
             any(s -> (l = _stmt_lhs(s); l isa Expr && l.head === :(::) && l.args[1] === f), body_raw) &&
                 error(label, ": a typed local (`", f, "::…`) inside a nested annotated loop is not supported yet.")
             # `f ~ vcat(…)` declares `f::vector[n]` (`_forward_vcat!`), a typed local too.
