@@ -93,7 +93,8 @@ def file_results(log, args):
     if header.split() not in (["Pass", "Total", "Time"], ["Pass", "Broken", "Total", "Time"]):
         raise ValueError(header)
     rows = {}
-    for name, cells in re.findall(r"^    (\S+\.jl) +\|([^\n]+)$", log, re.M):
+    # A file is a row below `test`. If it is the only one, its row is `test/name`.
+    for name, cells in re.findall(r"^  (?:test/|  )(\S+\.jl) +\|([^\n]+)$", log, re.M):
         counts = list(map(int, cells.split()[:-1]))
         passed, *broken, total = counts
         if name in rows or len(broken) > 1 or passed <= 0 or passed + sum(broken) != total:
