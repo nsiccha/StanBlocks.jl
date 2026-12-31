@@ -564,6 +564,14 @@ dimensions select a row or an entry of the array, in reads and in writes.
             1000.0 * num_elements(B[1]) + B[1, 2, 1, 1] - 1000.0
         end)),
         :count_elements => (42.0, :(begin 1.0 * num_elements(x) + 10.0 * num_elements(M) end)),
+        :count_lengths => (42.0, :(begin 1.0 * length(x) + 10.0 * length(M) end)),
+        :count_declared => (812.0, :(begin
+            A::real[2, k, 3]
+            A[1, 1, 1] = x[1]
+            B::matrix[2, k, k]
+            B[1] = M
+            1.0 * length(A) + 100.0 * length(B)
+        end)),
     ])
 end
 
@@ -815,6 +823,8 @@ end
     # These take it for one, or hand it to one that does.
     @deffun @juliacompat first_rows(A)::real = 1.0 * rows(A[1])
     @deffun @juliacompat handed_on(A)::real = first_rows(A)
+    @deffun @juliacompat count_vectors(A)::real = 1.0 * length(A)
+    @deffun @juliacompat apply_to(f, A)::real = 1.0 * f(A)
     @deffun @juliacompat either_rows(A, B, s)::real = begin
         C = s > 0.0 ? A : B
         1.0 * rows(C[1])
@@ -933,6 +943,7 @@ end
     held = "a tuple that holds an array of vectors is passed to a function that can take the array for a matrix"
     passed, read = "an array of vectors is passed to a function that takes the argument for a matrix",
         "a row is read from a value that can be a matrix or an array of vectors here"
+    counted = "`length` is given a value that can be a matrix or an array of vectors here"
     for (name, message, body) in [
         (:refused_undeclared, passed, :(first_rows(multiples(x)))),
         (:refused_handed_on, passed, :(handed_on(multiples(x)))),
@@ -963,6 +974,34 @@ end
         (:refused_slice, passed, :(begin B = first_two(multiples(x)); 1.0 * rows(B[1]) end)),
         (:refused_method, "a function that has a method for a matrix as well", :(first_sum(multiples(x)) - 1.0)),
         (:refused_loop, "a loop runs over the entries of an array of vectors", :(sum([v[1] for v in multiples(x)]) - 1.0)),
+        # The source holds an array of vectors as a matrix, whose `length` is another one.
+        (:refused_length, counted, :(1.0 * length(multiples(x)))),
+        (:refused_length_later, counted, :(begin A = multiples(x); 1.0 * length(A) end)),
+        (:refused_length_handed_on, counted, :(count_vectors(multiples(x)))),
+        (:refused_length_field, counted, :(begin t = (; a = multiples(x), b = M); 1.0 * length(t.a) end)),
+        (:refused_length_slice, counted, :(begin A = multiples(x); 1.0 * length(A[1:2]) end)),
+        (:refused_length_rows, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            1.0 * length(A)
+        end)),
+        (:refused_length_rows_handed_on, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            count_vectors(A)
+        end)),
+        (:refused_length_as_function, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            apply_to(length, A)
+        end)),
+        (:refused_length_assigned_again, counted, :(begin A::matrix[k, k] = M; A = multiples(x); 1.0 * length(A) end)),
+        (:refused_length_renamed, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            h = length
+            1.0 * h(A)
+        end)),
         (:refused_new_method, "`new_method`, or a function it calls, has another method since this function was defined",
             :(begin A = new_method(x); 1.0 * rows(A[1]) end)),
         (:refused_later, read, :(begin A = multiples_later(x); 1.0 * rows(A[1]) end)),

@@ -4,6 +4,30 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.174
+
+- **Recheck functions and models that use `length` of a list or an array of vectors.** It is
+  the number of vectors now, everywhere, as in Julia. For `b = [2.0 * x for i in 1:3]` with
+  two numbers in `x`, Stan code gave 3 and the Julia method 6. For an array that is declared,
+  as in `a::vector[3, k]` or `a::row_vector[3, k]`, both gave 6, and both give 3 now. The Julia
+  method was wrong for comprehensions and for data with groups of vectors since v0.2.135, and
+  `for i in 1:length(x)` over such data could stop with a `BoundsError`. The `length` of an
+  array that is declared to hold matrices, as in `a::matrix[3, k, k]`, still counts all numbers.
+  Known difference: for `a = rep_array(M, 3)` with a matrix or an array of numbers `M`, the
+  Julia method gives 3 now, and Stan code still counts all numbers.
+- JAX and C++ code hold an array of vectors as a matrix. So `length` of a value with two or
+  more dimensions stops there with a message, unless its type is declared as a matrix or as
+  plain numbers, as in `M::matrix[n, k]`. A name that is assigned again without a type does
+  not count as declared. Write `num_elements(A)` for all numbers, or the declared size, such
+  as `n` for `A::vector[n, k]`. Known gaps for an array of row vectors: `length.(A)`, and a
+  function with keywords or with a method for a matrix, still take it for a matrix there.
+- `num_elements(a)` still counts all numbers, as in Stan. For vectors of different lengths
+  the Julia method multiplied the number of vectors by the length of the first one. It adds
+  the lengths now. Stan code stopped with an internal error for a comprehension or for data
+  with groups of vectors, and gives that number too.
+- A plate can go over a parameter that is an array of vectors, as in `plate(theta)` with
+  `theta::vector[N, K]`. Stan refused the size of its variables.
+
 ## v0.2.173
 
 - **Ctrl-C during a build no longer blocks later builds.** An interrupt that came

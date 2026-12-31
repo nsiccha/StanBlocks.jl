@@ -1532,11 +1532,10 @@ _julia_dims(x::AbstractArray{<:AbstractArray}) =
 jcall(::Val{:rows}, ::_JuliaScope, x) = size(x, 1)
 jcall(::Val{:cols}, ::_JuliaScope, x) = size(x, 2)
 jcall(::Val{:num_elements}, ::_JuliaScope, x) = _julia_size_int(_julia_num_elements(x))
-jcall(::Val{:length}, ::_JuliaRowScope, x::AbstractArray{<:AbstractArray}) = _julia_size_int(_julia_num_elements(x))
 # Methods, not a test of `eltype(x)`, which ReactiveKernels does not translate.
 _julia_num_elements(x) = _julia_static_length(x)
-_julia_num_elements(x::AbstractArray{<:AbstractArray}) =
-    isempty(x) ? 0 : length(x) * _julia_size_int(_julia_num_elements(first(x)))
+# The vectors of a list can have different lengths.
+_julia_num_elements(x::AbstractArray{<:AbstractArray}) = sum(v -> _julia_size_int(_julia_num_elements(v)), x; init=0)
 # Static sizes (snag `juliacompat-fixe-b2a30659`). The `@juliacompat` lowering
 # passes a size it can know when the helper compiles as StaticArrays' static
 # axis `SOneTo{n}`: an integer literal, a signature dimension or `rows`/`cols`/
@@ -1791,12 +1790,17 @@ _julia_source_diverts(m::Method, i, T) = begin
 end
 # A loop over such an array, or over an array of matrices, would run over its numbers.
 const _JULIA_SOURCE_LOOP = "a loop runs over the entries of an array of vectors or matrices; " *
-    "write it over their indices, such as `for i in 1:size(A, 1)`"
+    "write it over their indices, such as `for i in 1:n` for `A::vector[n, k]`"
 _julia_source_entries(kind::Val, x, gives...) =
     _julia_source_loops(typeof(kind), typeof(x), map(typeof, gives)) ? throw(ArgumentError(_JULIA_SOURCE_LOOP)) : x
 _julia_source_loops(K, T, gives) = !(T <: Union{Number,AbstractVector}) &&
     (K <: Union{Val{:array},Val{:numbers},Val{:unsure}} || T <: AbstractArray && ndims(T) > 2 ||
         any(_julia_source_gives_array, gives))
+# `length` would count its numbers, and not its vectors as in Stan. Nothing tells it from a matrix.
+const _JULIA_SOURCE_LENGTH = "`length` is given a value that can be a matrix or an array of vectors here; " *
+    "write `num_elements(A)` for all its numbers, or its declared size, such as `n` for `A::vector[n, k]`"
+_julia_source_length(x) = _julia_source_counts(typeof(x)) ? length(x) : throw(ArgumentError(_JULIA_SOURCE_LENGTH))
+_julia_source_counts(T) = !(T <: AbstractArray) || T <: Union{AbstractVector,LinearAlgebra.AdjOrTransAbsVec}
 # How many rounds a loop over the entry `x` of such an array has.
 _julia_source_rounds(x::AbstractVector) = length(x)
 _julia_source_rounds(x) = throw(ArgumentError(_JULIA_SOURCE_LOOP))
@@ -4605,6 +4609,8 @@ begin
     # same holds for a local that is only used in such places (`names.uses`).
     _deffun_julia_source_places(x, names) = x
     _deffun_julia_source_places(x::Symbol, names) = begin
+        # Handed on as a function, it is given a value there.
+        x === :length && _deffun_julia_own_call(x, names) && return GlobalRef(StanBlocks, :_julia_source_length)
         x in names.untyped && (names.assumed[x] = (2, 2, Set{Symbol}()))
         names.plain && return x
         push!(names.uses, x)
@@ -4800,7 +4806,10 @@ begin
         elseif x.head === :block && names.plain && !isempty(x.args)
             return Expr(:block, map(recur, x.args[1:end-1])..., same(x.args[end]))
         elseif x.head === :call && x.args[1] in _DEFFUN_JULIA_UNORIENTED && _deffun_julia_own_call(x.args[1], names)
-            return Expr(:call, x.args[1], map(a -> a isa Symbol && a in names.untyped ? a :
+            # The matrix that stands for an array of vectors has another `length`, but the same sum.
+            certain(a) = a in names.dense || _deffun_julia_orientation(a, names) in (:row, :column)
+            f = x.args[1] !== :length || all(certain, x.args[2:end]) ? x.args[1] : GlobalRef(StanBlocks, :_julia_source_length)
+            return Expr(:call, f, map(a -> a isa Symbol && a in names.untyped ? a :
                 _deffun_julia_source_places(a, (; names..., plain=true, summed=true)), x.args[2:end])...)
         elseif names.plain && !isnothing(_deffun_julia_elementwise_args(x, names))
             args = map(operand, _deffun_julia_elementwise_args(x, names))
@@ -4935,7 +4944,8 @@ begin
         orientations = copy(names.orientations)
         foreach(name -> orientations[name] = nothing, bound)
         (; names..., orientations, judged=IdDict{Any,Any}(), scope=setdiff(names.scope, bound), row_vectors=setdiff(names.row_vectors, bound),
-            ranks=filter(((name, _),) -> !(name in bound), names.ranks), numbers=setdiff(names.numbers, bound))
+            ranks=filter(((name, _),) -> !(name in bound), names.ranks), numbers=setdiff(names.numbers, bound),
+            dense=setdiff(names.dense, bound))
     end
     # The values a body binds to each name, and `nothing` for one that is not written there.
     # `inner` collects those that closures bind.
@@ -5105,14 +5115,14 @@ begin
         x.head in (:->, :function, :do) || foreach(a -> _deffun_julia_closure_results!(out, a), x.args)
         out
     end
-    # The kind and the number of dimensions of a declared type, or `nothing` for one that
-    # does not tell.
+    # The kind and the number of dimensions of a declared type, and whether it is one array of
+    # numbers in Julia too (`names.dense`), or `nothing` for a type that does not tell.
     _deffun_julia_declared_kind(t) = begin
         t isa Union{Symbol,Expr} || return nothing
         ct, dims = _deffun_julia_local_type(t)
         ct isa Symbol || return nothing
         n = max(length(dims), _julia_matrix_type(ct) ? 2 : 0)
-        given(kind) = Expr(:__deffun_julia_declared__, kind, n)
+        given(kind) = Expr(:__deffun_julia_declared__, kind, n, _julia_matrix_type(ct) || ct in (:real, :int, :complex))
         _julia_matrix_type(ct) || ct === :row_vector && n > 1 ? given(:matrix) :
             ct in (:real, :int, :complex) ? given(n > 1 ? :numbers : nothing) :
             _julia_vector_type(ct) || ct === :anything && n > 1 ? given(n > 1 ? :array : nothing) : nothing
@@ -5162,6 +5172,9 @@ begin
             end
             typed = Meta.isexpr(target, :(::), 2) && !isnothing(_deffun_julia_declared_kind(target.args[2]))
             owner = Meta.isexpr(target, :(::), 2) ? target.args[1] : _deffun_julia_write_root(target)
+            # A Julia local with a declared type can still be given a value of another one.
+            typed || x.head !== :(=) || foreach(name -> name isa Symbol && push!(out.again, name),
+                Meta.isexpr(target, (:tuple, :parameters)) ? _deffun_julia_targets(target) : (target,))
             if typed || owner in declared
             elseif target isa Symbol
                 give(target, x.head === :(=) ? value : _deffun_julia_updated(x))
@@ -5202,7 +5215,8 @@ begin
         Symbol[n for a in p.args for n in _deffun_julia_parameter_names(a)] : Symbol[]
     # The kinds of all names of a body (`_deffun_julia_kind`), from those of its arguments.
     _deffun_julia_source_kinds(body, names, arguments) = begin
-        out = (; given=Dict{Symbol,Vector{Any}}(), closures=Dict{Symbol,Vector{Any}}(), calls=Dict{Symbol,Vector{Any}}())
+        out = (; given=Dict{Symbol,Vector{Any}}(), closures=Dict{Symbol,Vector{Any}}(), calls=Dict{Symbol,Vector{Any}}(),
+            again=Set{Symbol}())
         _deffun_julia_given!(out, body)
         # A name that is bound to something else as well is any function.
         closures = filter(((name, _),) -> !haskey(out.given, name) && !haskey(arguments, name), out.closures)
@@ -5218,8 +5232,9 @@ begin
         foreach(name -> get!(kinds, name, nothing), keys(out.given))
         foreach(name -> haskey(names.known_dims, name) && (depths[name] = names.known_dims[name]), parameters)
         for (name, values) in out.given
-            all(v -> Meta.isexpr(v, :__deffun_julia_declared__), values) && allequal(map(v -> v.args[2], values)) &&
-                !haskey(arguments, name) && (depths[name] = values[1].args[2])
+            all(v -> Meta.isexpr(v, :__deffun_julia_declared__), values) && !haskey(arguments, name) || continue
+            allequal(map(v -> v.args[2], values)) && (depths[name] = values[1].args[2])
+            all(v -> v.args[3], values) && !(name in out.again) && push!(names.dense, name)
         end
         names = (; names..., kinds, depths, closures, parameters)
         names.peers.arrays || return names
@@ -7713,14 +7728,17 @@ begin
         # What the arguments hold. Callers see to it that one without a type is no array of
         # vectors where that matters (`names.assumed`).
         kinds, untyped = Dict{Symbol,Any}(name => nothing for name in seen_dims), Set{Symbol}()
-        known_dims = Dict{Symbol,Int}()
+        # An array of row vectors is read as a matrix is, but is not one array of numbers in Julia.
+        known_dims, dense = Dict{Symbol,Int}(), Set{Symbol}()
         for a in flat_args
             name = _julia_arg_name(a)
             name isa Symbol || continue
             kind = Meta.isexpr(a, :(::)) ? _deffun_julia_declared_kind(a.args[end]) : nothing
             isnothing(kind) && push!(untyped, name)
             kinds[name] = isnothing(kind) ? :matrix : kind.args[1]
-            isnothing(kind) || (known_dims[name] = _deffun_julia_declared_dims(a.args[end]))
+            isnothing(kind) && continue
+            known_dims[name] = _deffun_julia_declared_dims(a.args[end])
+            kind.args[3] && get(own.counts, name, 0) == 0 && push!(dense, name)
         end
         numbers = Set{Symbol}(a.args[1] for a in flat_args if Meta.isexpr(a, :(::), 2) && a.args[1] isa Symbol &&
             a.args[2] in (:real, :int) && get(own.counts, a.args[1], 0) == 0)
@@ -7728,7 +7746,7 @@ begin
         positions = Dict{Symbol,Int}(_julia_arg_name(a) => i for (i, a) in enumerate(first.(mapped_pos)) if _julia_arg_name(a) isa Symbol)
         names = _deffun_julia_source_facts(recorded, _deffun_julia_source_kinds(recorded, (; ranks=_deffun_julia_source_ranks(recorded,
                 [(_julia_arg_name(a), item[2]) for (a, item) in zip(flat_args, mapped)], own.declared.numeric, own.counts),
-            locals=union(own.locals, keys(own.counts)), own.declared.oriented, own.declared.arrays, row_vectors, row_result, integers=keys(integers), numbers,
+            locals=union(own.locals, keys(own.counts)), own.declared.oriented, own.declared.arrays, row_vectors, row_result, integers=keys(integers), numbers, dense,
             containers=Set{Symbol}(), orientations=Dict{Symbol,Any}(), scope=Set{Symbol}(arg_names), assumed, untyped, positions, known_dims,
             judged=IdDict{Any,Any}(), generic=Dict{Symbol,Bool}(), functions=Dict{Symbol,Bool}(), rows=true, plain=false, summed=false, def_mod, peers), kinds))
         # Which locals are used where a row matters: fewer of them, once those that only
