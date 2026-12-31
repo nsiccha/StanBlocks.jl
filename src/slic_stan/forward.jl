@@ -623,6 +623,7 @@ _in_rounds(trace, x; info) = begin
         _join_exits!(loosened, tight, exits, ContinueExpr)
         settled = all(((n, T),) -> _tightness(T) == _tightness(tight[n]), loosened)
         settled ? _join_exits!(loosened, tight, exits, BreakExpr) : undo!()
+        settled && x isa WhileExpr && x.args[1] === true && _only_breaks!(loosened, tight, exits)
         foreach(((n, T),) -> _set_shape!(n, T; info), loosened)
         settled && return traced
         merge!(tight, loosened)
@@ -632,6 +633,13 @@ _join_exits!(types, tight, exits, kind) = for (x, left) in exits, (n, T) in left
     x isa kind && haskey(tight, n) || continue
     now = get(types, n, tight[n])
     _tightness(T) == _tightness(now) || (types[n] = _common_type(now, T))
+end
+# Only a `break` ends a `while true`.
+_only_breaks!(types, tight, exits) = begin
+    breaks = [left for (x, left) in exits if x isa BreakExpr]
+    isempty(breaks) || for n in keys(tight)
+        all(left -> haskey(left, n) && _has_reading(left[n]), breaks) && (types[n] = mapreduce(left -> left[n], _common_type, breaks))
+    end
 end
 _note_exit!(x; info) = (exits = _trace_field(info, :loop_exits); exits === nothing || push!(exits, (x, _tight_types(info))); nothing)
 _in_held_rounds(trace, x; info) = begin
@@ -2931,7 +2939,7 @@ _forward_branch!(x, scope; info) = begin
         for (name, value) in introduced
             records = get(scope.records, name, ())
             for (i, (branch, T)) in enumerate(records)
-                branch == scope.branch && (records[i] = (branch, _with_reading(_common_type(T, type(value)), type(value))))
+                branch == scope.branch && (records[i] = (branch, _with_reading(_common_type(T, type(value)), type(value), T)))
             end
         end
     end
@@ -3588,7 +3596,7 @@ _loosen!(name::Symbol, target, U; info) = begin
     T = type(info[name])
     whole = expr(target) isa Symbol
     if _has_reading(T) && whole && U !== nothing
-        _set_shape!(name, _with_reading(_common_type(T, U), U); info)
+        _set_shape!(name, _with_reading(_common_type(T, U), U, T); info)
         return
     end
     _is_constrained(T) || return
@@ -3610,11 +3618,10 @@ end
 # `T` as far as a value of type `U` has it too: without a bound that `U` hasn't, and without a
 # constrained type that it isn't. An `int` and a `real` give a `real`, as in Stan.
 _common_type(T, U) = begin
-    _is_integral(T) && _is_integral(U) && _reading(T) !== _reading(U) &&
-        return StanType(types.int, stan_size(T), (; _unconstrained_info(T)..., mask_or_positions=true))
-    # A Boolean number that a plate stores as an integer (`_whole_marks`) stays one.
-    _is_integral(T) && _is_integral(U) && isdefined(getfield(U, :info), :entry) && !isdefined(getfield(T, :info), :entry) &&
-        return StanType(center_type(T), stan_size(T), (; _unconstrained_info(T)..., entry=true))
+    if _is_integral(T) && _is_integral(U)
+        reading, whole = _reading(T) === _reading(U) ? _reading(T) : :either, _stored_whole(T) || _stored_whole(U)
+        reading === _reading(T) && whole === _stored_whole(T) || return _integral_type(T, reading, whole)
+    end
     own, other = _local_center(center_type(T)), _local_center(center_type(U))
     own !== other && own <: other <: types.complex && return StanType(other, stan_size(T), _unconstrained_info(T))
     center_type(U) <: center_type(T) || return _local_decl_type(T)
@@ -3637,13 +3644,24 @@ _is_integral(T) = center_type(T) <: types.int
 Base.@nospecializeinfer _has_reading(@nospecialize(T)) = _is_integral(T) ||
     center_type(T) <: types.tup && any(_has_reading, values(getfield(T, :info).arg_types))
 _reading(T) = isdefined(getfield(T, :info), :mask_or_positions) ? :either : center_type(T) <: types.bool ? :mask : :positions
-_with_reading(T, U) = if _is_integral(T) && _is_integral(U)
-    # A plate stores a number that was an integer as one, also with the value of a comparison.
-    _reading(T) === _reading(U) ? T : StanType(center_type(U), stan_size(T), merge(Base.structdiff(T.info, NamedTuple{(:mask_or_positions,)}),
-        _reading(U) === :either ? (; mask_or_positions=true) : _reading(U) === :mask && stan_ndim(T) == 0 ? (; entry=true) : (;)))
+# How a plate stores a whole number (`_plate_outer_decl`): a comparison as a real, for `X * cell`, and
+# anything else as an integer. The first value of a variable decides that. `entry` marks a Boolean that
+# is stored as an integer, and `real_cell` a number that is stored as a real although it is no Boolean now.
+const _READING_MARKS = (:mask_or_positions, :entry, :real_cell)
+_stored_whole(T) = stan_ndim(T) > 0 || (_reading(T) === :mask ? isdefined(getfield(T, :info), :entry) : !isdefined(getfield(T, :info), :real_cell))
+_reading_marks(T, reading, whole) = begin
+    either = reading === :either ? (; mask_or_positions=true) : (;)
+    stan_ndim(T) > 0 || whole === (reading !== :mask) ? either : whole ? (; entry=true) : (; either..., real_cell=true)
+end
+_integral_type(T, reading, whole) = StanType(reading === :mask ? types.bool : types.int, stan_size(T),
+    merge(Base.structdiff(_unconstrained_info(T), NamedTuple{_READING_MARKS}), _reading_marks(T, reading, whole)))
+# `T` with the reading of `U`, stored as `first` is.
+_with_reading(T, U, first=T) = if _is_integral(T) && _is_integral(U)
+    reading, whole = _reading(U), _stored_whole(first)
+    reading === _reading(T) && whole === _stored_whole(T) ? T : _integral_type(T, reading, whole)
 elseif center_type(T) <: types.tup && center_type(U) <: types.tup && length(T.info.arg_types) == length(U.info.arg_types)
     own = T.info.arg_types
-    parts = map(_with_reading, Tuple(values(own)), Tuple(values(U.info.arg_types)))
+    parts = map(_with_reading, Tuple(values(own)), Tuple(values(U.info.arg_types)), Tuple(values(first.info.arg_types)))
     remake(T; arg_types=own isa NamedTuple ? NamedTuple{keys(own)}(parts) : parts)
 else
     T
@@ -3667,10 +3685,9 @@ Base.@nospecializeinfer _whole_marks(@nospecialize(x::CanonicalExpr), @nospecial
     either = f === getindex || f === builtin.reshape ? reading(args[1]) === :either :
         x isa TernaryExpr ? reading(args[1]) !== reading(args[2]) || reading(args[1]) === :either :
         f in (*, Base.BroadcastFunction(*), min, max, abs) && any(a -> reading(a) === :either, args) && !any(a -> reading(a) === :positions, args)
-    either && return (; mask_or_positions=true)
-    center_type(T) === types.bool && stan_ndim(T) == 0 || return (;)
-    stored = x isa TernaryExpr ? any(a -> a isa StanExpr && isdefined(getfield(type(a), :info), :entry), args) : f in (getindex, *, min, max, abs)
-    stored ? (; entry=true) : (;)
+    whole = !(x isa TernaryExpr) ? _reading(T) !== :mask || f in (getindex, *, min, max, abs) :
+        any(a -> a isa StanExpr && _is_integral(type(a)) ? _stored_whole(type(a)) : _reading(T) !== :mask, args)
+    _reading_marks(T, either ? :either : _reading(T), whole)
 end
 _check_settled_index(x) = foreach(i -> _check_settled(i, x.args[1]), Base.tail(Tuple(x.args)))
 _check_settled(i, value) = nothing
@@ -3688,9 +3705,8 @@ end
 _tightness(T) = (center_type(T), isdefined(getfield(T, :info), :mask_or_positions), keys(constraints(T)), map(_tightness, get(info(T), :arg_types, ())))
 # Gives the variable the type `T` with what is known about its Stan block.
 _set_shape!(name, T; info) = begin
-    known = Base.structdiff(_unconstrained_info(type(info[name])), NamedTuple{(:mask_or_positions, :entry)})
-    isdefined(getfield(T, :info), :mask_or_positions) && (known = merge(known, (; mask_or_positions=true)))
-    isdefined(getfield(T, :info), :entry) && (known = merge(known, (; entry=true)))
+    known = Base.structdiff(_unconstrained_info(type(info[name])), NamedTuple{_READING_MARKS})
+    foreach(k -> isdefined(getfield(T, :info), k) && (known = merge(known, NamedTuple{(k,)}((true,)))), _READING_MARKS)
     haskey(T.info, :arg_types) && (known = merge(known, (; T.info.arg_types)))
     info[name] = StanExpr(expr(info[name]), StanType(center_type(T), stan_size(T), (; known..., constraints(T)...)))
     nothing
@@ -6288,7 +6304,7 @@ _plate_outer_decl(f, T::StanType, outer) = begin
         # `array[outer…] int`, laid out like the real cells' axes.
         # An entry of Boolean data does too, and stays Boolean. A comparison is
         # stored as a real, for `X * cell`.
-        int = center_type(T) === types.int ? :int : isdefined(T.info, :entry) ? :bool : nothing
+        int = !(_is_integral(T) && _stored_whole(T)) ? nothing : _reading(T) === :mask ? :bool : :int
         length(outer) == 1 && return Expr(:(::), f, _plate_type_expr(something(int, :vector), outer))
         sizes = Any[outer[3:end]...; outer[1]; outer[2]]
         return Expr(:(::), f, _plate_type_expr(something(int, :matrix), sizes))

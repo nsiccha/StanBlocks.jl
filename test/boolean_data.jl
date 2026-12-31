@@ -338,6 +338,7 @@ end
         ternary=:(begin q = F[1, 1] == 1 ? F[:, 2] : f; sum(x[q]) end),
         number_product=:(begin b = F[1, 1]; b *= F[2, 1]; sum(x[[b for i in 1:k]]) end),
         number_scaled=:(begin b = F[1, 1]; b *= 2; sum(x[[b for i in 1:k]]) end),
+        forever=:(begin q = f; j = 0; while true; j += 1; q = 1 .+ f; if j == 2; break; end; end; sum(x[q]) end),
         repeated=:(begin q = rep_array(F[1, 1], m); sum(x[q]) end),
         repeated_twice=:(begin q = rep_array(F[1, 1], m, n); sum(x[q[:, 1]]) end),
         appended=:(begin q = append_array(F[1:2, 1], F[3:3, 2]); sum(x[q]) end))
@@ -446,6 +447,12 @@ end
         @inline br_flag_inline(w) = begin r = 0; r = w > 0.5; r end
         @inline br_flag_branch(w) = begin r = 0; if w > 0.3; r = w > 0.5; end; r end
         @inline br_flag_pair(w) = begin t = (0, 1.0); t = (w > 0.5, 2.0); t[1] end
+        # These start as a comparison, which a plate stores as a real.
+        br_real(w::real, i::int) = begin r = w > 0.5; if i == 1; r = false; end; return r end
+        br_real_entry(F::int[m, n], w::real, i::int) = begin r = w > 0.5; if i == 1; r = F[i, 1]; end; return r end
+        br_real_product(w::real) = begin r = w > 0.5; r = r * (w > 0.2); return r end
+        br_real_count(w::real) = begin r = w > 0.5; for j in 1:2; r += 1; end; return r end
+        @inline br_real_inline(w, i) = begin r = w > 0.5; if i == 1; r = false; end; r end
     end
     flags = (br_flag, br_flag_returns, br_flag_later, br_flag_inline, br_flag_branch, br_flag_pair)
     m = @slic begin
@@ -457,18 +464,27 @@ end
             k4[i] = br_flag_inline(w[i])
             k5[i] = br_flag_branch(w[i])
             k6[i] = br_flag_pair(w[i])
+            r1[i] = br_real(w[i], i)
+            r2[i] = br_real_entry(F, w[i], i)
+            r3[i] = br_real_product(w[i])
+            r4[i] = br_real_count(w[i])
+            r5[i] = br_real_inline(w[i], i)
         end
+        u ~ normal(b * (dot_product(r1, x) + 10.0 * dot_product(r2, x) + 100.0 * dot_product(r3, x) +
+            1000.0 * dot_product(r4, x) + 10000.0 * dot_product(r5, x)), 1.0)
         y ~ normal(b * (br_third(level, 0.25) + 10.0 * br_only(level, 0.25) + 100.0 * sum(x[br_masks(F)])), 1.0)
         z ~ normal(b * (x[k1[at] + 1] + 10.0 * x[k2[at] + 1] + 100.0 * x[k3[at] + 1] + 1000.0 * x[k4[at] + 1] +
             10000.0 * x[k5[at] + 1] + 100000.0 * x[k6[at] + 1]), 1.0)
     end
-    x, w, y, z, b = [1.5, 0.75, -0.5], [0.4, 0.95, 0.6], 0.7, -0.4, 0.6
-    base = stan_model(m(; x, w, y, z, level=60, at=1, F=trues(3, 2)))
+    x, w, y, z, u, b = [1.5, 0.75, -0.5], [0.4, 0.95, 0.6], 0.7, -0.4, 0.2, 0.6
+    base = stan_model(m(; x, w, y, z, u, level=60, at=1, F=trues(3, 2)))
     for (level, F) in ((60, trues(3, 2)), (20, [true false; false true; true true]), (120, [true true; false true; true false])), at in 1:3
         first_mean = br_third(level, 0.25) + 10.0 * br_only(level, 0.25) + 100.0 * sum(x[br_masks(F)])
         second_mean = sum(10.0^(p - 1) * x[f(w[at]) + 1] for (p, f) in enumerate(flags))
+        third_mean = sum(x[i] * (br_real(w[i], i) + 10.0 * br_real_entry(F, w[i], i) + 100.0 * br_real_product(w[i]) +
+            1000.0 * br_real_count(w[i]) + 10000.0 * br_real_inline(w[i], i)) for i in 1:3)
         @test BridgeStan.log_density(stan_instantiate(base(; level, at, F)).model, [b]; propto=false) ≈
-            -0.5 * (b^2 + (y - b * first_mean)^2 + (z - b * second_mean)^2 + 3log(2pi))
+            -0.5 * (b^2 + (y - b * first_mean)^2 + (z - b * second_mean)^2 + (u - b * third_mean)^2 + 4log(2pi))
     end
     for either in ((@slic begin b ~ std_normal(); y ~ normal(b * sum(x[br_either(F)]), 1.0) end),
             (@slic begin b ~ std_normal(); y ~ normal(b * sum(x[br_either_only(F)]), 1.0) end))
