@@ -1,4 +1,4 @@
-"""Run the measured part of CI group 1 in parallel, checking every file."""
+"""Run the measured files of a numbered CI group in parallel, checking every file."""
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -8,9 +8,10 @@ import sys
 import tempfile
 
 
-# Balanced by file time in jobs 162639676087 and 162732492555, then tested
-# together in 162821177475. Only list files without timing-sensitive tests.
+# Only list files without timing-sensitive tests.
 BATCHES = [
+    # Group 1, balanced by file time in jobs 162639676087 and 162732492555, then
+    # tested together in 162821177475.
     [
         "deterministic_scans.jl",
         "function_compositions.jl",
@@ -40,6 +41,32 @@ BATCHES = [
         "row_vector_shapes.jl",
         "skew_emg_cdf.jl",
     ],
+    # Group 2, balanced by file time in job 163298679086. The first file takes more
+    # than an hour, as Julia compiles the translation of each of its programs.
+    ["argument_copies.jl"],
+    [
+        "boolean_data.jl",
+        "deffun_rebound_args.jl",
+        "function_keywords.jl",
+        "laplace.jl",
+        "loop_locals.jl",
+        "missing_scans.jl",
+        "nested_plates.jl",
+        "ragged_entry_observations.jl",
+        "record_methods.jl",
+        "values_free_scans.jl",
+    ],
+    [
+        "closure_scope.jl",
+        "cv_submodel_keyword_cells.jl",
+        "dirichlet_multinomial.jl",
+        "emg_log_scale.jl",
+        "inline_rebound_locals.jl",
+        "omitted_censoring.jl",
+        "plate_ragged_submodels.jl",
+        "skew_tails.jl",
+        "stochastic_matrices.jl",
+    ],
 ]
 
 
@@ -66,7 +93,8 @@ def file_results(log, args):
     if header.split() not in (["Pass", "Total", "Time"], ["Pass", "Broken", "Total", "Time"]):
         raise ValueError(header)
     rows = {}
-    for name, cells in re.findall(r"^    (\S+\.jl) +\|([^\n]+)$", log, re.M):
+    # A file is a row below `test`. If it is the only one, its row is `test/name`.
+    for name, cells in re.findall(r"^  (?:test/|  )(\S+\.jl) +\|([^\n]+)$", log, re.M):
         counts = list(map(int, cells.split()[:-1]))
         passed, *broken, total = counts
         if name in rows or len(broken) > 1 or passed <= 0 or passed + sum(broken) != total:

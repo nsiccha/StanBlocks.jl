@@ -151,6 +151,68 @@ end
     end
 end
 
+"""
+A function calls the same `square` and `exp` in Julia and in Stan code, whether one's own is defined
+after it, before it, or not at all. By their names, the Julia method called one's own that came
+later (todo 0pooczp).
+"""
+@testmodule OwnFunctionOrder begin
+    using StanBlocks
+    const CALLS = :(@deffun @juliacompat begin
+        of_apply(f, a::real)::real = begin f(a) end
+        of_dotted(v::vector[k])::real = begin sum(square.(v)) end
+        of_dotted_base(v::vector[k])::real = begin sum(exp.(v)) end
+        of_called(v::vector[k])::real = begin square(v[1]) + exp(v[1]) end
+        of_closure(v::vector[k])::real = begin of_apply(z -> square(z) + exp(z), v[1]) end
+        of_operator(v::vector[k])::real = begin sum(square.(2.0 .* v)) end
+        # StanBlocks has this one, and `using StanBlocks` doesn't give it to a module.
+        of_unexported(v::vector[k])::real = begin normal_lcdf_stable(v[1], 1.0, 1.0) end
+        of_comprehension(v::vector[k])::real = begin sum([square(z) + exp(z) for z in v]) end
+        @inline of_dotted_inline(v) = begin sum(square.(v)) + sum(exp.(v)) end
+        @inline of_called_inline(v) = begin square(v[1]) + exp(v[1]) end
+        @inline of_closure_inline(v) = begin of_apply(z -> square(z) + exp(z), v[1]) end
+    end)
+    # A function that is passed on by its name is one's own, also if that comes later. Julia has no
+    # `square` without one.
+    const PASSES = :(@deffun @juliacompat begin
+        of_passed(v::vector[k])::real = begin of_apply(square, v[2]) end
+        of_both(v::vector[k])::real = begin of_apply(z -> square(z), v[1]) + of_apply(square, v[2]) end
+        @inline of_both_inline(v) = begin of_apply(z -> square(z), v[1]) + of_apply(square, v[2]) end
+        @inline of_beside_inline(v) = begin square(v[1]) + of_apply(square, v[2]) end
+        @inline of_both_base_inline(v) = begin of_apply(z -> exp(z), v[1]) + of_apply(exp, v[2]) end
+    end)
+    const OWN = :(@deffun @juliacompat begin
+        square(v::real)::real = begin 100.0 * v end
+        exp(v::real)::real = begin 1000.0 * v end
+        normal_lcdf_stable(v::real, m::real, s::real)::real = begin 10.0 * v end
+    end)
+    made(name, blocks...) = Core.eval(@__MODULE__, Expr(:module, true, name, Expr(:block, :(using StanBlocks), blocks...)))
+    made(:Later, CALLS, PASSES, OWN)
+    made(:Alone, CALLS)
+    made(:First, OWN, CALLS, PASSES)
+    const E1, E2 = Base.exp(1.0), Base.exp(2.0)
+    const STANS = (of_dotted=5.0, of_dotted_base=E1 + E2, of_called=1.0 + E1, of_closure=1.0 + E1, of_operator=20.0, of_unexported=-Base.log(2.0),
+        of_comprehension=5.0 + E1 + E2, of_dotted_inline=5.0 + E1 + E2, of_called_inline=1.0 + E1, of_closure_inline=1.0 + E1)
+    const OWNS = (of_dotted=300.0, of_dotted_base=3000.0, of_called=1100.0, of_closure=1100.0, of_operator=600.0, of_unexported=10.0,
+        of_comprehension=3300.0, of_dotted_inline=3300.0, of_called_inline=1100.0, of_closure_inline=1100.0)
+    const VALUES = (
+        Later=(; STANS..., of_passed=200.0, of_both=201.0, of_both_inline=201.0, of_beside_inline=201.0, of_both_base_inline=E1 + 2000.0),
+        Alone=STANS,
+        First=(; OWNS..., of_passed=200.0, of_both=300.0, of_both_inline=300.0, of_beside_inline=300.0, of_both_base_inline=3000.0))
+end
+
+@testitem "slic: a function calls the same function in Julia and in Stan, wherever one's own is defined" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnFunctionOrder, DeffunDraws] begin
+    x = [1.0, 2.0]
+    @testset "$order" for (order, values) in pairs(OwnFunctionOrder.VALUES)
+        M = getproperty(OwnFunctionOrder, order)
+        stan = DeffunDraws.named(M, x, keys(values))
+        @testset "$f" for (f, value) in pairs(values)
+            @test getproperty(M, f)(x) ≈ value
+            @test stan[f] ≈ value
+        end
+    end
+end
+
 @testitem "slic: a default reads no variable of the model" tags=[:slic, :bridgestan, :regression] setup=[DefaultScope, DeffunDraws] begin
     using StanBlocks
     D = DefaultScope
@@ -219,4 +281,60 @@ end
     @test draw["v_size"] == 3.0
     @test 0.0 <= draw["v_rounds"] < 1000.0
     @test all(draw["v_cells.$i"] == 0.0 for i in 1:3)
+end
+
+"""
+An argument pack `args...` is one Stan variable for each argument, `args1`, `args2`, …, so an index
+into it has to tell which one. `args[3]` failed with a `MethodError` (todo 1taozae).
+"""
+@testmodule ArgumentPacks begin
+    using StanBlocks
+    @deffun @juliacompat begin
+        pk_third(args...) = begin y = 1.0 * args[3]; y end
+        @inline pk_third_inline(args...) = begin y = 1.0 * args[3]; y end
+        pk_last(args...) = begin 1.0 * args[end] end
+        @inline pk_last_inline(args...) = begin y = 1.0 * args[end - 1]; y + args[end] end
+        pk_number(z::real, args...) = begin z * args[begin][2] * args[2] end
+        pk_at(i::int, args...) = begin 1.0 * args[i] end
+        @inline pk_at_inline(i, args...) = begin 1.0 * args[i] end
+        pk_loop(args...) = begin s = 0.0; for i in 1:2; s = s + args[i][1]; end; s end
+        @inline pk_put_inline(args...) = begin args[1][1] = 7.0; args[1][1] end
+        pk_put(args...) = begin args[1][1] = 7.0; args[1][1] end
+        # Its copy of an argument is its own.
+        pk_written(args...) = begin u = 1.0 * args[1]; u[1] = 7.0; u[1] + 10.0 * args[1][1] end
+    end
+    const CASES = (
+        third = (3.0, :(pk_third(x, 2.0 * x, 3.0 * x)[1])),
+        third_inline = (3.0, :(pk_third_inline(x, 2.0 * x, 3.0 * x)[1])),
+        last = (2.0, :(pk_last(x, 2.0 * x)[1])),
+        last_inline = (3.0, :(pk_last_inline(x, 2.0 * x)[1])),
+        number = (30.0, :(pk_number(5.0, x, 3.0))),
+        at_inline = (2.0, :(pk_at_inline(2, x, 2.0 * x)[1])),
+        written = (17.0, :(pk_written(x, 2.0 * x))),
+        closure = (2.0, :(begin h = (as...) -> begin as[2] end; h(x[1], x[2]) end)),
+    )
+    for (name, (_, call)) in pairs(CASES)
+        Core.eval(@__MODULE__, :(@deffun @juliacompat $(Symbol(:pk_call_, name))(x::vector[k])::real = begin $call end))
+    end
+end
+
+@testitem "slic: a number in the index picks an argument of a pack" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ArgumentPacks, DeffunDraws] begin
+    using StanBlocks
+    P, x = ArgumentPacks, [1.0, 2.0]
+    names = map(name -> Symbol(:pk_call_, name), keys(P.CASES))
+    stan = DeffunDraws.named(P, x, names)
+    @testset "$f" for (f, (want, _)) in zip(names, P.CASES)
+        @test getproperty(P, f)(x) ≈ want
+        @test stan[f] ≈ want
+    end
+    code(call) = Core.eval(P, :(stan_code(@slic (; x=[1.0, 2.0], y=0.2) begin m ~ std_normal(); y ~ normal(m * $call, 1.0) end)))
+    for call in (:(pk_loop(x, x)), :(pk_at(2, x, x)[1]))
+        @test_throws "An index into the arguments `args...` has to be a number" code(call)
+    end
+    for call in (:(pk_put_inline(1.0 * x, x)), :(pk_put(1.0 * x, x)))
+        @test_throws "Give that argument a name of its own" code(call)
+    end
+    for call in (:(pk_third(x, x)[1]), :(pk_third_inline(x, x)[1]))
+        @test_throws "The arguments `args...` have no entry 3: the call gives 2 of them" code(call)
+    end
 end

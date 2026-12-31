@@ -221,6 +221,31 @@ comprehension over a multi-dimensional outer generator, a matrix element, and
 an element whose length its own statements compute by reassignment (computing
 it before the fill loop would compute the element twice).
 """
+"""
+`b = f_rng(x)` where `f_rng` gives back a `RaggedVector` is one draw. Every read of `b` called the
+function again (todo 1piytwq).
+"""
+@testitem "slic: a ragged draw is drawn once" tags=[:slic, :shapes, :bridgestan, :regression] setup=[DeffunDraws] begin
+    @deffun begin
+        ragged_draws_rng(x::vector[n]) = [to_vector(normal_rng(x, 1.0)) for i in 1:2]
+        ragged_spread_rng(x::vector[n])::real = begin b = ragged_draws_rng(x); b[1][1] - b[1][1] end
+    end
+    model = @slic (; x=[1.0, 2.0], y=0.2) begin
+        m ~ std_normal()
+        y ~ normal(m, 1.0)
+        b = ragged_draws_rng(x)
+        v_same = b[1][1] - b[1][1]
+        v_sum = sum(b[2]) - b[2][1] - b[2][2]
+        v_other = b[1][1] - b[2][1]
+        v_function = ragged_spread_rng(x)
+    end
+    draw = DeffunDraws.draw(model, [0.5])
+    @test draw["v_same"] == 0.0
+    @test abs(draw["v_sum"]) < 1e-12
+    @test draw["v_other"] != 0.0
+    @test draw["v_function"] == 0.0
+end
+
 @testitem "slic: ragged comprehension refusals" tags=[:slic, :shapes] setup=[StanBlocksImports, RaggedComprehensionFixtures] begin
     using .RaggedComprehensionFixtures: ragged_grid, ragged_grid_chain, ragged_matrices,
         ragged_counted_all, ragged_rebound_all

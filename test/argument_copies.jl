@@ -17,6 +17,37 @@ too (todo 1n39cpj).
         @inline ac_put(v, z) = begin v[1] = z; sum(v) end
         @inline ac_outer(v, z) = begin e = ac_put(v, z); e end
         @inline ac_keep(v) = begin v[1] = 5.0; v end
+        @inline ac_put_list(b, z) = begin b[1][1] = z; sum(b[1]) end
+        @inline ac_new_list(b, v) = begin b[1] = v; 0.0 end
+        # In Julia, `c` is `b` itself where a body writes into neither of them.
+        @inline ac_list_beside(b, u) = begin c = b; e = ac_put(u, 7.0); c[1][1] + e end
+        @inline ac_list_part_beside(b, u) = begin c = b[1:2]; e = ac_put(u, 7.0); c[1][1] + e end
+        @inline ac_list_kept_beside(b, u) = begin c = b; h = ac_keeper(c); e = ac_put(u, 7.0); h(1.0)[1][1] end
+        @inline ac_list_put_second(b) = begin c = b; e = ac_put(c[1], 7.0); b[1][1] + 10.0 * c[1][1] end
+        @inline ac_list_read_beside(b, u) = begin c = b; s = sum(to_vector(c[1])); e = ac_put(u, 7.0); c[1][1] + e + 0.0 * s end
+        @inline ac_list_put_each(b) = begin c = b; e = sum([ac_put(v, 5.0) for v in c]); b[1][1] + 10.0 * c[1][1] end
+        @inline ac_list_put_first(b) = begin c = b; e = ac_put(ac_first(c), 7.0); b[1][1] + 10.0 * c[1][1] end
+        @inline ac_list_put_given(b, f) = begin c = b; e = f(c[1], 7.0); b[1][1] + 10.0 * c[1][1] end
+        @inline ac_list_either(b, d, z) = begin if z > 0.0; c = b; s = c[1][1]; else; c = d; e = ac_put(d[1], 7.0); s = c[1][1]; end; s end
+        @inline ac_list_field(v) = begin t = ([2.0 * v for i in 1:2], 1.0); c = t[1]; t = ([3.0 * v for i in 1:2], 1.0); c[1][1] end
+        @inline ac_list_part_new(b, d, v) = begin c = b[1:2]; d[1] = v; c[1][1] end
+        @inline ac_list_read_by(f, b, u) = begin c = b; s = f(c[1]); e = ac_put(u, 7.0); c[1][1] + e + 0.0 * s end
+        @inline ac_list_closure(b, u) = begin p = z -> begin c = b; e = ac_put(u, z); c[1][1] + e end; p(7.0) end
+        @inline ac_list_chosen(b, d, u, z) = begin if z > 0.0; c = b; e = ac_put(u, 7.0); s = c[1][1] + e; else; c = d; s = c[1][1]; end; s end
+        @inline ac_list_part_local(b, u) = begin c = b[1:2]; r = 2.0 * u; r[1] = 0.0; e = ac_put(u, 7.0); c[1][1] + e end
+        @inline ac_list_closure_given(b) = begin p = v -> begin c = b; e = ac_put(v, 7.0); c[1][1] + e end; p(b[1]) end
+        @inline ac_list_closure_called(b) = begin p = v -> begin c = ac_same(b); e = ac_put(v, 7.0); c[1][1] + e end; p(b[1]) end
+        @inline ac_list_closure_by(f, b) = begin p = v -> begin c = b; e = f(v, 7.0); c[1][1] + e end; p(b[1]) end
+        @inline ac_list_closure_twice(b, d) = begin p = z -> begin c = d; b[2][1] = z; 10.0 * c[1][1] + c[2][1] end; p(6.5) end
+        @inline ac_list_closure_new(b, d, v) = begin p = z -> begin c = ac_same(b); d[1] = z * v; c[1][1] end; p(4.0) end
+        @inline ac_list_put_and_new(b, u, d, v) = begin c = b; b[1][1] = 8.0; e = ac_new_list(d, 5.0 * v); c[1][1] + u[1] end
+        @inline ac_list_called(b, u) = begin c = ac_same(b); e = ac_put(u, 7.0); c[1][1] + e end
+        @inline ac_list_scaled_beside(b, u) = begin c = 3.0 .* b; e = ac_put(u, 7.0); c[1][1] + e end
+        @inline ac_list_part_other(b, d, u, v) = begin c = b[1:2]; d[1] = v; e = ac_put(u, 7.0); c[1][1] + e end
+        @inline ac_list_twice(b, d, u, z) = begin if z > 0.0; r = b; c = r; e = ac_put(u, 7.0); s = c[1][1] + e; else; r = d; s = r[1][1]; end; s end
+        @inline ac_list_two_names(v) = begin b = [2.0 * v for i in 1:2]; c = b; d = c; c[1][1] = 7.0; 10.0 * d[1][1] + c[1][1] end
+        @inline ac_beside_list(v, u) = begin b = [v for i in 1:2]; h = ac_keeper(b); e = ac_put(u, 7.0); h(1.0)[1][1] end
+        @inline ac_named_list(v) = begin w = 1.0 * v; b = [w for i in 1:2]; h = ac_keeper(b); w[1] = 7.0; h(1.0)[1][1] end
         @inline ac_two(a, b) = begin a[1] = 5.0; b[1] end
         @inline ac_corner(m, z) = begin m[1, 1] = z; z end
         ac_store!(v, z) = begin v[1] = z; z end
@@ -103,6 +134,17 @@ too (todo 1n39cpj).
         ac_plain_third(args...) = begin ac_plain_last(args...) end
         @inline ac_local_then_first(a) = begin u = a; u[1] end
         @inline ac_local_first_keeper(a) = begin u = a; z -> begin u[1] end end
+        # In Julia, a comprehension of vectors has the vectors themselves.
+        @inline ac_entries(v) = begin [v for i in 1:2] end
+        @inline ac_entries_local(v) = begin u = v; [u for i in 1:2] end
+        @inline ac_entries_keeper(v) = begin u = v; vs = [u for i in 1:2]; z -> begin vs end end
+        @inline ac_pick(b) = begin u = b[1]; u end
+        @inline ac_second(b) = begin c = b; c[1][1] = 7.0; b[1][1] end
+        ac_plain_entries(v::vector[n]) = begin [v for i in 1:2] end
+        # New vectors, which Stan code has as a `RaggedVector` that the function gives back.
+        ac_plain_scaled(v::vector[n], s::real) = begin [s * v for i in 1:2] end
+        ac_plain_starts(v::vector[n], m::int) = begin [v[1:m] for i in 1:2] end
+        @inline ac_local_scaled(v) = begin b = ac_plain_scaled(v, 2.0); b end
         @inline ac_curried(a) = begin d -> begin v -> begin v[1] = a * d; a end end end
         # What `f` gives back, only its type tells.
         @inline ac_beside(f, w) = begin ac_two(w, f(w)) end
@@ -438,6 +480,123 @@ too (todo 1n39cpj).
         own_local_state = (7.0, :(begin w = 1.0 * x; h = ac_local_state(w); h(5.0) end)),
         own_local_called_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper(ac_local_called(w)); w = 3.0 * x; w[1] = 7.0; h(1.0)[1] end)),
         own_local_assigned = (1.0, :(begin w = 1.0 * x; b = ac_local(w); w[1] = 7.0; b[1] end)),
+        # A comprehension of new vectors, and one whose vector `w` or `a[1]` gets a new one in its place.
+        own_comprehension_new = (2.0, :(begin w = 1.0 * x; h = ac_keeper([2.0 * w for i in 1:2]); w[1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_not_new = (1.0, :(begin w = 1.0 * x; h = ac_keeper([w for i in 1:2]); w = 3.0 * x; w[1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_entry_not_new = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper([a[i] for i in 1:2]); a[1] = 3.0 * x; h(1.0)[1][1] end)),
+        own_comprehension_other = (1.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper([a[1] for i in 1:2]); a[2][1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_read = (1.0, :(begin w = 1.0 * x; h = ac_keeper([w for i in 1:2]); e = h(1.0)[1][1]; w[1] = 7.0; e end)),
+        own_comprehension_numbers = (1.0, :(begin w = 1.0 * x; h = ac_keeper([w[i] for i in 1:2]); w[1] = 7.0; h(1.0)[1] end)),
+        own_comprehension_flat = (1.0, :(begin w = 1.0 * x; h = ac_keeper([y for i in 1:2 for y in w]); w[1] = 7.0; h(1.0)[1] end)),
+        own_comprehension_slice = (1.0, :(begin w = 1.0 * x; h = ac_keeper([w[1:2] for i in 1:2]); w[1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_assigned = (1.0, :(begin w = 1.0 * x; b = ac_plain_entries(w); h = ac_keeper(b); w[1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_function = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_entries(2.0 * w)); w[1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_result = (2.0, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_scaled(w, 2.0)); w[1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_own = (72.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b[1]); g = ac_keeper(b[2]); b[1][1] = 7.0; 10.0 * h(1.0)[1] + g(1.0)[1] end)),
+        own_comprehension_own_whole = (7.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b); b[1][1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_put = (11.0, :(begin w = 1.0 * x; b = ac_entries(w); e = ac_put(b[1], 7.0); w[1] + 10.0 * b[2][1] end)),
+        # Such a result of a function is computed once, before what it was made from changes.
+        ragged_written = (2.0, :(begin w = 1.0 * x; b = ac_plain_scaled(w, 2.0); w[1] = 7.0; b[1][1] end)),
+        ragged_new = (2.0, :(begin w = 1.0 * x; b = ac_plain_scaled(w, 2.0); w = 3.0 * x; b[1][1] end)),
+        ragged_itself = (1.0, :(begin w = 1.0 * x; b = ac_plain_entries(w); w[1] = 7.0; b[1][1] end)),
+        ragged_number = (1.0, :(begin s = 1.0; b = ac_plain_scaled(x, s); s = 5.0; b[1][1] end)),
+        ragged_number_branch = (1.0, :(begin s = 1.0; b = ac_plain_scaled(x, s); if x[1] > 0.0; s = 5.0; end; b[1][1] end)),
+        ragged_rounds = (6.0, :(begin e = 0.0; s = 1.0; for i in 1:2; b = ac_plain_scaled(x, s); s = 5.0; e = e + b[1][1]; end; e end)),
+        ragged_put = (2.0, :(begin w = 1.0 * x; b = ac_plain_scaled(w, 2.0); e = ac_put(w, 7.0); b[1][1] end)),
+        ragged_count = (1.0, :(begin m = 2; b = ac_plain_starts(x, m); m = 5; c = b[1]; c[1] end)),
+        ragged_read = (22.0, :(begin w = 1.0 * x; b = ac_plain_scaled(w, 2.0); w[1] = 7.0; e = 0.0; for v in b; e = e + v[1]; end; c = [3.0 * v for v in b]; e + sum(sum(b)) + c[1][1] end)),
+        ragged_inline = (2.0, :(begin w = 1.0 * x; b = ac_local_scaled(w); w[1] = 7.0; b[1][1] end)),
+        # It can be written into, and `c = b` copies then.
+        ragged_entry = (97.0, :(begin b = ac_plain_scaled(x, 2.0); b[1][1] = 7.0; b[2] = 9.0 * x; b[1][1] + 10.0 * b[2][1] end)),
+        ragged_entry_put = (7.0, :(begin b = ac_plain_scaled(x, 2.0); e = ac_put(b[1], 7.0); b[1][1] end)),
+        ragged_entry_rounds = (15.0, :(begin b = ac_plain_scaled(x, 2.0); e = 0.0; for i in 1:2; b[i][1] = 5.0 * i; e = e + b[i][1]; end; e end)),
+        ragged_second = (72.0, :(begin b = ac_plain_scaled(x, 2.0); c = b; b[1][1] = 7.0; 10.0 * b[1][1] + c[1][1] end)),
+        comprehension_second = (72.0, :(begin b = [2.0 * x for i in 1:2]; c = b; b[1][1] = 7.0; 10.0 * b[1][1] + c[1][1] end)),
+        comprehension_second_other = (72.0, :(begin b = [2.0 * x for i in 1:2]; c = b; c[1][1] = 7.0; b[1][1] + 10.0 * c[1][1] end)),
+        # Stan takes no write into `b` whose index reads `b`.
+        index_of_itself = (5.0, :(begin b::int[2]; b[1] = 2; b[2] = 1; b[b[1]] = 5; 1.0 * b[2] end)),
+        # Its vectors are entries of their own, like `a[1]`: a write into one is seen, and a new one in its place is not.
+        own_comprehension_replaced = (2.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b[1]); b[1] = 3.0 * x; h(1.0)[1] end)),
+        own_comprehension_replaced_written = (2.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b[1]); b[1] = 3.0 * x; b[1][1] = 7.0; h(1.0)[1] end)),
+        own_comprehension_other_replaced = (7.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b[1]); b[2] = 3.0 * x; b[1][1] = 7.0; h(1.0)[1] end)),
+        own_comprehension_other_put = (2.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b[2]); e = ac_put(b[1], 7.0); h(1.0)[1] end)),
+        own_comprehension_same_put = (7.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b[1]); e = ac_put(b[1], 7.0); h(1.0)[1] end)),
+        own_comprehension_index = (7.0, :(begin b = [2.0 * x for i in 1:2]; i = 1; h = ac_keeper(b[i]); i = 2; b[1][1] = 7.0; h(1.0)[1] end)),
+        own_comprehension_named = (1.0, :(begin w = 1.0 * x; b = [w for i in 1:2]; h = ac_keeper(b); w[1] = 7.0; h(1.0)[1][1] end)),
+        own_comprehension_named_inline = (1.0, :(begin w = 1.0 * x; b = ac_entries(w); h = ac_keeper(b); w[1] = 7.0; h(1.0)[1][1] end)),
+        own_ragged_entry = (7.0, :(begin b = ac_plain_scaled(x, 2.0); h = ac_keeper(b[1]); b[1][1] = 7.0; h(1.0)[1] end)),
+        own_ragged_entry_replaced = (2.0, :(begin b = ac_plain_scaled(x, 2.0); h = ac_keeper(b[1]); b[1] = 3.0 * x; h(1.0)[1] end)),
+        own_ragged_entry_other = (2.0, :(begin b = ac_plain_scaled(x, 2.0); h = ac_keeper(b[1]); b[2][1] = 7.0; h(1.0)[1] end)),
+        own_ragged_whole = (7.0, :(begin b = ac_plain_scaled(x, 2.0); h = ac_keeper(b); b[1][1] = 7.0; h(1.0)[1][1] end)),
+        # Part of a list, what is computed from it, and the field of a tuple are lists of their own under a new name.
+        ragged_second_part = (2.0, :(begin b = ac_plain_scaled(x, 2.0); c = b[1:2]; b[1][1] = 7.0; c[1][1] end)),
+        ragged_second_computed = (6.0, :(begin b = ac_plain_scaled(x, 2.0); c = 3.0 .* b; b[1][1] = 7.0; c[1][1] end)),
+        ragged_second_number = (2.0, :(begin s = 1.0; b = [2.0 * x for i in 1:2]; c = s .* b; s = 5.0; c[1][1] end)),
+        ragged_second_field = (2.0, :(begin t = ([2.0 * x for i in 1:2], 1.0); c = t[1]; c[1][1] = 7.0; t[1][1][1] end)),
+        ragged_second_field_put = (2.0, :(begin t = ([2.0 * x for i in 1:2], 1.0); c = t[1]; e = ac_put(t[1][1], 7.0); c[1][1] end)),
+        ragged_second_third = (27.0, :(begin b = [2.0 * x for i in 1:2]; c = b; d = c; c[1][1] = 7.0; 10.0 * d[1][1] + c[1][1] end)),
+        ragged_second_argument = (2.0, :(begin ac_second([2.0 * x for i in 1:2]) end)),
+        ragged_updated = (9.0, :(begin b = ac_plain_scaled(x, 2.0); b[1][1] += 7.0; b[1][1] end)),
+        ragged_updated_dotted = (9.0, :(begin b = ac_plain_scaled(x, 2.0); b[1] .= 9.0 * x; b[1][1] end)),
+        # A loop reads each vector when its round begins, and an argument or a captured name can stand for the list.
+        list_loop = (9.0, :(begin b = [2.0 * x for i in 1:2]; e = 0.0; for v in b; b[2][1] = 7.0; e += v[1]; end; e end)),
+        list_loop_numbered = (16.0, :(begin b = [2.0 * x for i in 1:2]; e = 0.0; for (i, v) in enumerate(b); b[2][1] = 7.0; e += i * v[1]; end; e end)),
+        list_in_tuple = (7.0, :(begin b = [2.0 * x for i in 1:2]; t = (b, ac_put(b[1], 7.0)); t[1][1][1] end)),
+        list_comprehension = (185.0, :(begin b = [2.0 * x for i in 1:2]; e = sum([ac_put(v, 5.0) for v in b]); b[1][1] + 10.0 * e end)),
+        list_argument = (13.0, :(begin b = [2.0 * x for i in 1:2]; b[1][1] + ac_put_list(b, 7.0) end)),
+        list_argument_new = (2.0, :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper(b[1]); e = ac_new_list(b, 3.0 * x); h(1.0)[1] end)),
+        list_captured = (2.0, :(begin b = [2.0 * x for i in 1:2]; p = z -> begin b[1][1] = z; 0.0 end; b[1][1] + p(7.0) end)),
+        list_updated_index = (13.0, :(begin b = [2.0 * x for i in 1:2]; k = 1; b[2][k] += ac_put(b[1], 7.0); b[2][1] end)),
+        list_updated_index_stored = (13.0, :(begin b = ac_plain_scaled(x, 2.0); k = 1; b[2][k] += ac_put(b[1], 7.0); b[2][1] end)),
+        list_beside = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_beside(b, b[1]) end)),
+        list_beside_stored = (18.0, :(begin b = ac_plain_scaled(x, 2.0); ac_list_beside(b, b[1]) end)),
+        list_beside_before = (20.0, :(begin b = [2.0 * x for i in 1:2]; b[1][1] + ac_list_beside(b, b[1]) end)),
+        list_beside_before_stored = (20.0, :(begin b = ac_plain_scaled(x, 2.0); b[1][1] + ac_list_beside(b, b[1]) end)),
+        list_part_beside = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_part_beside(b, b[1]) end)),
+        list_kept_beside = (7.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_kept_beside(b, b[1]) end)),
+        list_put_second = (72.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_put_second(b) end)),
+        list_read_beside = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_read_beside(b, b[1]) end)),
+        list_put_each = (52.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_put_each(b) end)),
+        list_put_first = (72.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_put_first(b) end)),
+        list_put_given = (72.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_put_given(b, (v, z) -> begin v[1] = z; z end) end)),
+        list_put_given_through = (72.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_put_given(b, (v, z) -> begin ac_put(v, z) end) end)),
+        list_read_by = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_read_by(sum, b, b[1]) end)),
+        list_closure = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure(b, b[1]) end)),
+        list_chosen = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_chosen(b, b, b[1], 1.0) end)),
+        list_part_local = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_part_local(b, b[1]) end)),
+        list_closure_given = (13.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_given(b) end)),
+        list_closure_called = (13.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_called(b) end)),
+        list_closure_by = (13.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_by(ac_put, b) end)),
+        list_closure_twice = (26.5, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_twice(b, b) end)),
+        list_closure_new = (4.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_closure_new(b, b, x) end)),
+        list_closure_here = (13.0, :(begin b = [2.0 * x for i in 1:2]; p = v -> begin c = b; e = ac_put(v, 7.0); c[1][1] + e end; p(b[1]) end)),
+        list_closure_later = (13.0, :(begin p = v -> begin c = b; e = ac_put(v, 7.0); c[1][1] + e end; b = [2.0 * x for i in 1:2]; p(b[1]) end)),
+        list_closure_outside = (209.0, :(begin b = [2.0 * x for i in 1:2]; p = z -> begin c = b; s = c[1][1]; s end; e = p(1.0); b[1][1] = 7.0; 100.0 * e + 1.0 * p(1.0) + 2.0 end)),
+        list_called = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_called(b, b[1]) end)),
+        list_scaled_beside = (17.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_scaled_beside(b, b[1]) end)),
+        list_part_other = (18.0, :(begin b = [2.0 * x for i in 1:2]; d = [3.0 * x for i in 1:2]; ac_list_part_other(b, d, b[1], 3.0 * x) end)),
+        list_twice = (18.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_twice(b, b, b[1], 1.0) end)),
+        list_two_names = (27.0, :(begin ac_list_two_names(x) end)),
+        list_either = (3.0, :(begin ac_list_either([2.0 * x for i in 1:2], [3.0 * x for i in 1:2], -1.0) end)),
+        list_field_new = (2.0, :(begin ac_list_field(x) end)),
+        list_part_new = (2.0, :(begin b = [2.0 * x for i in 1:2]; ac_list_part_new(b, b, 3.0 * x) end)),
+        # A list that a branch makes can be read after it.
+        list_branch = (2.0, :(begin if x[1] > 0.0; b = ac_plain_scaled(x, 2.0); end; b[1][1] end)),
+        list_branches = (3.0, :(begin if x[1] < 0.0; b = ac_plain_scaled(x, 2.0); else; b = ac_plain_scaled(x, 3.0); end; b[1][1] end)),
+        list_count_branch = (2.0, :(begin m = 1; if x[1] > 0.0; b = ac_plain_starts(x, m); end; m = 2; c = 2.0 .* b; c[1][1] end)),
+        # The entries of such a loop are the array's own.
+        array_loop_entry = (10.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = 0.0; for v in ac_same(a); e += ac_two(v, v); end; e end)),
+        array_loop_kept = (14.0, :(begin a::vector[2, k]; a[1] = x; a[2] = x; e = 0.0; for v in ac_same(a); h = ac_keeper(v); q = ac_put(v, 7.0); e += h(1.0)[1]; end; e end)),
+        # What a function gives back is copied for the loop, if a call in the body writes into it.
+        list_loop_called = (4.0, :(begin b = [2.0 * x for i in 1:2]; e = 0.0; for v in ac_same(b); e += v[1]; q = ac_put(b[2], 7.0); end; e end)),
+        list_loop_put = (9.0, :(begin b = [2.0 * x for i in 1:2]; e = 0.0; for v in b; e += v[1]; q = ac_put(b[2], 7.0); end; e end)),
+        array_loop_called = (4.0, :(begin a::vector[2, k]; a[1] = 2.0 * x; a[2] = 2.0 * x; e = 0.0; for v in ac_same(a); e += v[1]; q = ac_put(a[2], 7.0); end; e end)),
+        list_count_scaled = (2.0, :(begin m = 1; b = ac_plain_starts(x, m); m = 2; c = 2.0 .* b; c[1][1] end)),
+        list_count_tuple = (1.0, :(begin m = 1; b = ac_plain_starts(x, m); m = 2; t = (b, 1.0); t[1][1][1] end)),
+        list_count = (1.0, :(begin m = 1; b = ac_plain_starts(x, m); m = 2; c = b; c[1][1] end)),
+        list_count_below = (2.0, :(begin m = 2; b = ac_plain_starts(x, m); m = 0; c = b; b[1][2] = 7.0; c[1][2] end)),
+        list_named_inline = (1.0, :(begin ac_named_list(x) end)),
+        index_of_itself_updated = (6.0, :(begin b::int[2]; b[1] = 2; b[2] = 1; b[b[1]] += 5; 1.0 * b[2] end)),
         shared_row = (7.0, :(begin w = 1.0 * x; h = ac_keeper(w'); w[1] = 7.0; h(1.0)[1] end)),
         shared_chosen = (7.0, :(begin w = 1.0 * x; h = ac_keeper(x[1] > 0.0 ? w : 2.0 * x); w[1] = 7.0; h(1.0)[1] end)),
         shared_in_tuple = (14.0, :(begin w = 1.0 * x; h = ac_first_of((; a=w, b=2.0)); w[1] = 7.0; h(1.0) end)),
@@ -519,6 +678,8 @@ end
         @inline ac_start!(w, d) = begin w[1] = d; w[2] = 2.0 * d; w end
         @inline ac_change!(w, z) = begin w[1] = z; w end
         @inline ac_group(b, w, z) = begin w[1] = z; sum(b[1]) * z end
+        @inline ac_scaled_read(w, b, z) = begin c = w[1] .* b; w[1] = w[1] + z; sum(c[1]) end
+        @inline ac_second_list(v, s) = begin b = [s * v for i in 1:2]; c = b; c[1][1] = 7.0; c[1][1] + b[1][1] end
         # The write is the last statement of these.
         @inline ac_fill!(w, d) = begin for i in 1:2; w[i] = i * d; end; end
         @inline ac_fill_slice!(w, d) = begin w[1:2] = [d, 2.0 * d]; end
@@ -527,6 +688,7 @@ end
         @inline ac_set_rest!(w) = begin for i in 1:2; w[i + 1] = 0.5 * w[i]; end; end
     end))
     Core.eval(A, :(ac_sub_reads = @slic begin ac_set!(w, z); r = v[1] * z; return r end))
+    Core.eval(A, :(ac_sub_scaled = @slic begin e = ac_scaled_read(q, RaggedVector(v, ends), d); return e end))
     model(body...; data=(; d=0.25, y=0.2)) = Core.eval(A, :(@slic $data begin
         m ~ std_normal()
         w::vector[2]
@@ -565,6 +727,7 @@ end
     @test_throws "`w` changes after `o ~ …` has read it" Base.invokelatest(A.StanBlocks.stan_code, rest(2))
     m, d = 1.5, 0.25
     ragged = (; d, y=0.2, ends=[1, 2])
+    lists = (; d, y=0.2, v=[1.0, 2.0, 3.0], ends=[2, 3])
     # Nothing reads `w` after the last change.
     unread = (
         [:(s = sum(w) * m)] => (:(y ~ normal(s, 1.0)), 3d),
@@ -584,6 +747,12 @@ end
             (model(:(ac_change!(w, m)), :(b = w), :(y ~ normal(b[1] * m, 1.0))), m * m, 2m),
             (model(:(y ~ normal(ac_box(AcBox(w, w[1]), w, m), 1.0))), m * d, d),
             (model(:(y ~ normal(ac_group(RaggedVector(w, ends), w, m), 1.0)); data=ragged), m * m, 2m),
+            # A scaled list keeps its values, and a second name for a list is a copy.
+            (model(:(e = ac_scaled_read(w, RaggedVector(v, ends), d)), :(y ~ normal(m * e, 1.0)); data=lists), 3d * m, 3d),
+            (model(:(c = w[1] .* RaggedVector(v, ends)), :(ac_change!(w, m)), :(y ~ normal(m * sum(c[1]), 1.0)); data=lists), 3d * m, 3d),
+            (model(:(r ~ ac_sub_scaled(; q=w, v, ends, d)), :(y ~ normal(m * r, 1.0)); data=lists), 3d * m, 3d),
+            (model(:(y ~ normal(ac_second_list(v, m), 1.0)); data=lists), 7.0 + m, 1.0),
+            (model(:(y ~ normal(m * ac_second_list(v, 2.0), 1.0)); data=lists), 9m, 9.0),
             (model(:(y ~ normal(ac_group(RaggedVector(2.0 * w, ends), w, m), 1.0)); data=ragged), 2d * m, 2d))
         p = Base.invokelatest(() -> A.instantiate(A.stan_model(spec)))
         lp, grad = A.BridgeStan.log_density_gradient(p.model, [m]; propto=true)
@@ -613,6 +782,9 @@ end
         :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; w[1] = 5.0 * i; e = e + h(1.0)[1]; w = 2.0 * x; end; e end))
     @test_throws "can both write into the array and put a new one in its place" code(:ac_copy_both_vector,
         :(begin w = 1.0 * x; h = ac_keeper(to_vector(w)); for i in 1:2; w[1] = 5.0 * i; w = 2.0 * x; end; h(1.0)[1] end))
+    # The memory of a comprehension has no name that the user knows.
+    @test_throws "A vector of a comprehension is read before a call or in a loop that can both write into the array" code(:ac_copy_both_list,
+        :(begin b = [2.0 * x for i in 1:2]; ac_list_put_and_new(b, b[1], b, x) end))
     # The write is in a function, and only the new array is seen by its name.
     @test_throws "`w` can get a new array and is written into afterwards" code(:ac_copy_both_called,
         :(begin w = 1.0 * x; h = ac_keeper(w); e = 0.0; for i in 1:2; e += ac_put(w, 5.0) + h(1.0)[1]; w = 2.0 * x; end; e end))
@@ -674,6 +846,32 @@ end
     for (i, made) in enumerate((:(ac_keeper(ac_local_picked(a[1], a))), :(ac_keeper(a[1:2][1])), :(ac_keeper(ac_plain_first(a))), :(ac_keeper(ac_local_first(a))), :(ac_keeper(ac_local_then_first(a))), :(ac_local_first_keeper(a))))
         @test_throws "The function can give back `a` itself" code(Symbol(:ac_copy_unsure_entry_, i),
             :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = $made; a[1][1] = 7.0; h(1.0)[1] end))
+    end
+    # A comprehension has the vectors themselves.
+    for (i, given) in enumerate((:([w for i in 1:2]), :(ac_entries(w)), :(ac_entries_local(w)), :([i > 1 ? w : 2.0 * w for i in 1:2]), :([ac_same(w) for i in 1:2]),
+            :([ac_local(w) for i in 1:2]), :([ac_plain(w) for i in 1:2]), :((ac_entries(w), 1.0)[1]), :([v for v in ac_entries(w)])))
+        @test_throws "The comprehension has `w` itself" code(Symbol(:ac_copy_comprehension_, i),
+            :(begin w = 1.0 * x; h = ac_keeper($given); w[1] = 7.0; h(1.0)[2][1] end))
+    end
+    @test_throws "The comprehension has `w` itself" code(:ac_copy_comprehension_one, :(begin w = 1.0 * x; h = ac_keeper(ac_entries(w)[1]); w[1] = 7.0; h(1.0)[1] end))
+    @test_throws "The comprehension has `w` itself" code(:ac_copy_comprehension_keeper, :(begin w = 1.0 * x; h = ac_entries_keeper(w); w[1] = 7.0; h(1.0)[1][1] end))
+    @test_throws "The function can give back `w` itself" code(:ac_copy_comprehension_plain, :(begin w = 1.0 * x; h = ac_keeper(ac_plain_entries(w)); w[1] = 7.0; h(1.0)[1][1] end))
+    for (i, given) in enumerate((:([a[i] for i in 1:2]), :([v for v in a])))
+        @test_throws "The comprehension has `a` itself" code(Symbol(:ac_copy_comprehension_entry_, i),
+            :(begin a::vector[2, k]; a[1] = x; a[2] = x; h = ac_keeper($given); a[1] = 3.0 * x; a[2][1] = 7.0; h(1.0)[2][1] end))
+    end
+    # A new list has the vectors of the old one, and so does the vector that a function gives back.
+    for (i, given) in enumerate((:([v for v in b]), :(ac_pick(b))))
+        @test_throws "vectors of a comprehension, and one of them is written into" code(Symbol(:ac_copy_comprehension_own_, i),
+            :(begin b = [2.0 * x for i in 1:2]; h = ac_keeper($given); b[1][1] = 7.0; sum(h(1.0)[1]) end))
+    end
+    # The vectors of a comprehension can belong to the function around the body that made it.
+    Core.eval(A, :(@deffun @inline ac_beside_twice(v) = begin w = 1.0 * v; ac_beside_list(w, w) end))
+    @test_throws "The comprehension has `w` itself" code(:ac_copy_beside_twice, :(begin ac_beside_twice(x) end))
+    # `b[1:2]` has the same vectors too, and Stan code copies their numbers.
+    for (i, list) in enumerate((:([2.0 * x for i in 1:2]), :(ac_plain_scaled(x, 2.0))))
+        @test_throws "and one of them is written into before it reads them" code(Symbol(:ac_copy_list_part_, i),
+            :(begin b = $list; h = ac_keeper(b[1:2]); b[1][1] = 7.0; h(1.0)[1][1] end))
     end
     @test_throws "writes into the result of a function, which can be `w` itself" code(:ac_copy_result_written,
         :(begin w = 1.0 * x; e = ac_put(ac_local(w), 7.0); w[1] + e end))
@@ -818,4 +1016,109 @@ end
     # Its callers from before know only that it writes nothing.
     @test_logs (:warn, r"`ac_ordinary` gets a method here that writes into its argument") Core.eval(A, :(@deffun @juliacompat @inline ac_ordinary(v::vector[n], z) = begin v[1] = z; z end))
     @test_logs Core.eval(A, :(@deffun @juliacompat @inline ac_ordinary(v::vector[n], z, u) = begin v[1] = z; u end))
+end
+
+@testitem "slic: a solver's closure, a keyword and a changed index keep the values of the function" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws] begin
+    using StanBlocks
+    @deffun @juliacompat begin
+        # `y` has the vectors of the first group, also after `k` changed.
+        @inline ac_group_first(x) = begin k = 1; y = x[k]; k = 2; y[1][1] end
+        @inline ac_group_both(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
+        # Statements that read a parameter are in another block than those that read only data.
+        @inline ac_group_loop(x, m) = begin s = 0.0; for i in 1:2; y = x[i]; s = s + m * sum(y[1]); end; s end
+        @inline ac_group_while(x, m) = begin s = 0.0; k = 1; while k < 2; y = x[k]; k = k + 1; s = s + m * sum(y[1]); end; s end
+        @inline ac_group_chosen(x, m) = begin k = 1; if m > 0.0; k = 2; end; y = x[k]; k = 1; m * y[1][1] end
+        @inline ac_group_scaled(x) = begin k = 1; z = 2.0 .* x[k]; k = 2; sum(z[1]) + 10.0 * z[2][1] end
+        ac_group_scaled_called(x) = begin k = 1; z = 2.0 .* x[k]; k = 2; sum(z[1]) + 10.0 * z[2][1] end
+        # An index that gets one value needs no variable of its own, which other blocks or branches can't read.
+        @inline ac_group_scaled_loop(x, m) = begin s = 0.0; for i in 1:2; z = 2.0 .* x[i]; s = s + m * sum(z[1]); end; s end
+        @inline ac_group_filled(x, m) = begin out::vector[2]; k = 2; for i in 1:2; y = x[k]; z = 2.0 .* x[i]; out[i] = m * (y[i][1] + z[1][1]); end; sum(out) end
+        ac_group_guarded(x, g::int) = begin k = 1 * g; if k > 2; reject("no such group"); else; y = x[k]; end; sum(y[1]) end
+        @inline ac_group_closure(x) = begin k = 1; h = z -> begin k = 2; z end; y = x[k]; e = h(1.0); sum(y[1]) + 0.0 * e end
+        @inline ac_group_named(x) = begin p = (; k=1, n=3); (; k, n) = p; y = x[k]; k = 2; sum(y[1]) + n end
+        @inline ac_group_updated(x) = begin k = 1; y = x[k]; k += 1; sum(y[1]) end
+        ac_group_field(x) = begin p::int[2]; p[1] = 1; p[2] = 2; t = (; g=p, n=1); y = x[t.g[1]]; t.g[1] = 2; sum(y[1]) end
+        # Each loop has an index of its own, and what it computes from that belongs to the block that needs it.
+        @inline ac_group_two_loops(x, m) = begin out::vector[2]; s = 0.0; for i in 1:2; y = x[i]; out[i] = m * sum(y[1]); end; for i in 1:2; s = s + m * i; end; sum(out) + s end
+        @inline ac_fill_reversed(v, m) = begin out::vector[2]; for i in 1:2; l = 3 - i; out[i] = m * v[l]; end; sum(out) + 10.0 * out[1] end
+        @inline ac_group_fill(x, m, g) = begin out::vector[2]; k = 1; if g > 0; k = 2; end; for i in 1:2; y = x[k]; out[i] = m * y[i][1]; end; sum(out) end
+        ac_group_called(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
+        ac_part_new(v::vector[n])::real = begin b = [i * v for i in 1:3]; k = 2; c = b[1:k]; k = 3; b[1][1] = 7.0; s = 0.0; for u in c; s = s + u[1]; end; s end
+    end
+    @deffun begin
+        # The function writes into `w`, and the solver's function returns what an `if` gives.
+        ac_solved(y0::vector[n], ts::real[m], k::vector[p])::real = begin
+            w = 1.0 * k
+            w[1] = 2.0
+            rhs = (t, u) -> begin r = if t > 0.5; w[1]; else; w[2]; end; -r * u end
+            ode_rk45(rhs, y0, 0.0, ts)[1][1]
+        end
+        ac_group_declared(x)::real = begin k::int; h = z -> begin k = z; 1.0 * z end; e = h(1); y = x[k]; e = e + h(2); y[1][1] + 0.0 * e end
+        ac_solved_with(f, y0::vector[n], ts::real[m], k::vector[p])::real = begin
+            s = f(k)
+            rhs = (t, u) -> begin r = k[1]; -r * u end
+            s * ode_rk45(rhs, y0, 0.0, ts)[1][1]
+        end
+        @inline ac_keyword(v; by) = begin v[1] + by[1] end
+        @inline ac_by_keyword(v, w) = begin s = ac_keyword(v; by=w); p = z -> begin k = w[1]; k * z end; s + p(2.0) end
+        @inline ac_by_short(v, by) = begin s = ac_keyword(v; by); p = z -> begin k = by[1]; k * z end; s + p(2.0) end
+        ac_keyword_call(x::vector[n])::real = begin ac_by_keyword(x, 2.0 * x) end
+        ac_short_call(x::vector[n])::real = begin ac_by_short(x, 2.0 * x) end
+    end
+    groups = [[[1.0, 5.0], [2.0]], [[3.0], [4.0], [6.0]]]
+    model = @slic (; K=2, obs=0.2, groups=groups, start=[1.0], rates=[9.0, 1.0]) begin
+        x::vector[K] ~ normal(0.0, 1.0)
+        obs ~ normal(ac_group_loop(groups, x[2]) + ac_group_while(groups, x[2]) + ac_group_chosen(groups, x[2]) + x[1] * ac_group_both(groups), 1.0)
+        v_first = 0.0 * x[1] + ac_group_first(groups)
+        v_both = 0.0 * x[1] + ac_group_both(groups)
+        v_loop = ac_group_loop(groups, x[2])
+        v_while = ac_group_while(groups, x[2])
+        v_chosen = ac_group_chosen(groups, x[2])
+        v_scaled = 0.0 * x[1] + ac_group_scaled(groups)
+        v_scaled_called = 0.0 * x[1] + ac_group_scaled_called(groups)
+        v_scaled_loop = ac_group_scaled_loop(groups, x[2])
+        v_filled = ac_group_filled(groups, x[2])
+        v_guarded = 0.0 * x[1] + ac_group_guarded(groups, 2)
+        v_closure = 0.0 * x[1] + ac_group_closure(groups)
+        v_named = 0.0 * x[1] + ac_group_named(groups)
+        v_updated = 0.0 * x[1] + ac_group_updated(groups)
+        v_field = 0.0 * x[1] + ac_group_field(groups)
+        v_two_loops = ac_group_two_loops(groups, x[2])
+        v_reversed = ac_fill_reversed(rates, x[2])
+        v_fill = ac_group_fill(groups, x[2], 1)
+        v_declared = 0.0 * x[1] + ac_group_declared(groups)
+        v_called = 0.0 * x[1] + ac_group_called(groups)
+        v_part = ac_part_new(x)
+        v_solved = 0.0 * x[1] + ac_solved(start, to_array_1d([1.0]), rates)
+        v_with = ac_solved_with(v -> x[2] * sum(v), start, to_array_1d([1.0]), rates)
+        v_keyword = ac_keyword_call(x)
+        v_short = ac_short_call(x)
+    end
+    draw = DeffunDraws.draw(model, [1.0, 2.0])
+    @test draw["v_first"] == ac_group_first(groups) == 1.0
+    @test draw["v_both"] == ac_group_both(groups) == 26.0
+    @test draw["v_loop"] == ac_group_loop(groups, 2.0) == 18.0
+    @test draw["v_while"] == ac_group_while(groups, 2.0) == 12.0
+    @test draw["v_chosen"] == ac_group_chosen(groups, 2.0) == 6.0
+    @test draw["v_scaled"] == ac_group_scaled(groups) == 52.0
+    @test draw["v_scaled_called"] == ac_group_scaled_called(groups) == 52.0
+    @test draw["v_scaled_loop"] == ac_group_scaled_loop(groups, 2.0) == 36.0
+    @test draw["v_filled"] == ac_group_filled(groups, 2.0) == 30.0
+    @test draw["v_guarded"] == ac_group_guarded(groups, 2) == 3.0
+    @test draw["v_closure"] == ac_group_closure(groups) == 6.0
+    @test draw["v_named"] == ac_group_named(groups) == 9.0
+    @test draw["v_updated"] == ac_group_updated(groups) == 6.0
+    # The Julia method can't write into the array in a named tuple.
+    @test draw["v_field"] == 6.0
+    @test draw["v_two_loops"] == ac_group_two_loops(groups, 2.0) == 24.0
+    @test draw["v_reversed"] == ac_fill_reversed([9.0, 1.0], 2.0) == 40.0
+    @test draw["v_fill"] == ac_group_fill(groups, 2.0, 1) == 14.0
+    @test draw["v_declared"] == 1.0
+    @test draw["v_called"] == ac_group_called(groups) == 26.0
+    @test draw["v_part"] == ac_part_new([1.0, 2.0]) == 3.0
+    @test draw["v_solved"] ≈ exp(-1.5) rtol=1e-3
+    @test draw["v_with"] ≈ 20 * exp(-9.0) rtol=1e-2
+    @test draw["v_keyword"] == draw["v_short"] == 7.0
+    # The solver's function gets what it reads, and nothing of `f`.
+    @test occursin("ode_rk45(closure_", stan_code(model)) && occursin(r"vector closure_\d+\(\s*real t,\s*vector u,\s*vector k\s*\)", stan_code(model))
 end

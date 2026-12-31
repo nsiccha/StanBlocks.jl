@@ -205,6 +205,9 @@ backward!(x::BlockExpr; info) = remake(x, reverse(backward!.(reverse(x.args); in
 # descending `args[1]` reaches the base Symbol.
 _base_lhs_symbol(x::StanExpr) = _base_lhs_symbol(expr(x))
 _base_lhs_symbol(x::Symbol) = x
+_base_lhs_symbol(::Union{Tuple,AbstractVector}) = error(
+    "A function writes into one of its arguments `args...` by an index, as in `args[1][2] = z`. Stan code has a variable for each of them. ",
+    "Give that argument a name of its own.")
 _base_lhs_symbol(x::CanonicalExpr) = _base_lhs_symbol(x.args[1])
 # The same descent for a SAMPLING lhs, made total. A sampling lhs may be an
 # arbitrary data-qualified expression (`(2.0 * sum(v)) ~ normal(…)` is legal), so

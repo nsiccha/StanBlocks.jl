@@ -152,6 +152,7 @@ forward!(x::CanonicalExprV{:->,A}; info) where {A} = begin
 
     bound = Set{Symbol}(arg_names)
     vararg_name !== nothing && push!(bound, vararg_name)
+    body = _owned_lists_only(body, union(bound, _collected_locals(body)); info)
     # A variable that the function assigns only after the closure (`_with_later_values`).
     later = Symbol[n for n in _outer_names(body, bound) if n isa Symbol && !(n in keys(info))]
     captures = _closure_scope_captures(body, bound; info)
@@ -228,8 +229,47 @@ _call_result(v; asked=()) = v isa StanExpr ? _call_result(v, expr(v); asked) : :
 _call_result(v, x; asked=()) = :value
 # `pair(w)[1]` gives a part of what the call gives, and so does `nid(a)[1]` for an array of vectors.
 # `a[1:2]` is a new array there, but has the same vectors.
-_call_result(v, x::_FieldRead; asked=()) = !_is_number(v) && (_is_part(x) || _holds_vectors(v)) && _array_entry(v) === nothing && _selected_part(v) === v &&
+_call_result(v, x::_FieldRead; asked=()) = !_is_number(v) && (_is_part(x) || _holds_vectors(v) || _is_group(x) || _is_list_part(x)) && _array_entry(v) === nothing && _selected_part(v) === v &&
     !isempty(_arrays_behind(x.args[1], _no_arrays(); asked)) ? :either : :value
+# Vector `i` of a `RaggedVector` is a slice of its memory in Stan, and the vector itself in Julia.
+_is_group(x) = false
+_is_group(x::CanonicalExpr{typeof(getindex)}) = length(x.args) == 2 && (_is_group_span(x.args[2]) || center_type(type(x.args[1])) <: RaggedVector)
+_is_group_span(i) = false
+_is_group_span(i::StanExpr) = _is_group_span(expr(i))
+_is_group_span(i::CanonicalExpr{Colon}) = (start = first(i.args); start isa StanExpr && expr(start) isa CanonicalExpr && head(expr(start)) === builtin.ragged_start)
+# Whether a function that an inlined body gets writes into its argument `at` (forward.jl `_same_lists`).
+_writes_at(f::StanExpr2{<:types.func}, at; info) = Base.invokelatest(_julia_writes, type(f).info.value, Val(at))
+_writes_at(f::StanExpr2{<:types.closure}, at; info) = begin
+    cl = type(f).info.value
+    at isa Int && at in eachindex(cl.arg_names) || return false
+    facts = _deffun_julia_writes(collect(Any, cl.arg_names), cl.body, _writes_scope(get_module(info)), Dict{Symbol,Int}())
+    n = cl.arg_names[at]
+    n in facts.written || (d = get(facts.handed, n, false); d isa Bool ? d : any(d) do (by, k)
+        f = by === nothing ? nothing : _module_path(by, get_module(info))
+        f !== nothing && Base.invokelatest(_julia_writes, something(f), Val(k))
+    end)
+end
+# A closure captures what its marks read (`_owned_in_closures`), so only those stay that tell something
+# about a list, or about a name of the closure, which can be one.
+_owned_lists_only(x, own; info) = x
+_owned_lists_only(x::Expr, own; info) = begin
+    x.head in (:quote, :inert) && return x
+    if x.head === :-> && length(x.args) == 2
+        return Expr(:->, x.args[1], _owned_lists_only(x.args[2], union(own, _lambda_names(x.args[1]), _collected_locals(x.args[2])); info))
+    end
+    args = Any[_owned_lists_only(a, own; info) for a in x.args]
+    x.head === :call && args[1] === _owned_list || return Expr(x.head, args...)
+    # The function can assign `v` after the closure (`_with_later_values`), and a closure can give back a list.
+    known(v) = v in own || v in keys(info)
+    tells(v) = v isa Symbol ? v in own || !known(v) || _can_hold_vectors(info[v]) : v isa StanExpr ? _can_hold_vectors(v) :
+        Meta.isexpr(v, :call) ? !(v.args[1] isa Symbol) || known(v.args[1]) || any(tells, v.args[2:end]) : v isa Expr && any(tells, v.args)
+    tells(args[2]) ? Expr(:call, args...) : args[2]
+end
+_collected_locals(x) = (own = Set{Symbol}(); _collect_locals!(x, own); own)
+# `b[1:2]` of a list has the same vectors too. Stan code copies their numbers from the memory.
+_is_list_part(x) = false
+_is_list_part(x::CanonicalExpr{typeof(getindex)}) = length(x.args) == 2 && x.args[2] isa StanExpr && _selects_vectors(expr(x.args[2]))
+_selects_vectors(i) = i isa Symbol ? startswith(String(i), "ragged_select_index_") : i isa CanonicalExpr && head(i) === builtin.ragged_select_index
 _holds_vectors(v) = v isa StanExpr && center_type(type(v)) <: types.any_vector && l_ndim(type(v)) > 0
 _call_result(v, x::CanonicalExpr; asked=()) = begin
     head(x) isa Function && !_is_number(v) || return :value
@@ -357,8 +397,8 @@ _follow!(now, x::AssignmentExpr, to) = begin
     name isa Symbol || return now
     if _entry_index(target) === nothing
         now[name] = name in to.written ? _Arrays() : _arrays_behind(value, now; to.asked)
-    elseif target isa StanExpr && !_is_number(target) && _array_entry(target) !== nothing
-        # An array of vectors keeps the vector `v` itself after `a[1] = v`.
+    elseif target isa StanExpr && !_is_number(target) && (_array_entry(target) !== nothing || _is_comprehension_name(name))
+        # An array of vectors keeps the vector `v` itself after `a[1] = v`, and so does `[v for i in 1:n]`.
         kept = _held_inside(_arrays_behind(value, now; to.asked))
         isempty(kept) || (now[name] = union(get(now, name, _Arrays()), kept))
     end
@@ -382,10 +422,18 @@ _follow!(now, x::Union{ForExpr,WhileExpr}, to) = begin
     # Each round can pass an array on to one more variable (`c = b; b = v`).
     while true
         before = copy(now)
-        _join_ends!(now, Any[before, _follow!(copy(now), x.args[2], to)])
+        _join_ends!(now, Any[before, _any_round!(_follow!(copy(now), x.args[2], to), x)])
         now == before && return now
     end
 end
+# After a loop over `i`, what was `a[i]` in a round can be any entry.
+_any_round!(now, x) = now
+_any_round!(now, x::ForExpr) = begin
+    i = _base_lhs_symbol(x.args[1].args[1])
+    foreach(name -> now[name] = _any_entry(now[name], i), collect(keys(now)))
+    now
+end
+_any_entry(arrays, i) = _Arrays([(name, map(k -> i in _read_names(k) ? Colon() : k, entry), within) for (name, entry, within) in arrays])
 _join_ends!(now, ends) = begin
     for name in union(map(keys, ends)...)
         # A variable without a new value is still itself.
@@ -417,12 +465,22 @@ _not_replaced(arrays, changes) = filter(arrays) do (name, entry)
     several = any(_is_slice, entry)
     !_replaces(name, entry, filter(c -> c.certain && (!several || c.index === nothing), changes))
 end
-_given_back_message(value, call, name) = string(
-    "A closure or submodel was given the result of ", call, ", and `", name, "` is written into before it reads that. ",
-    "The function can give back `", name, "` itself, which Julia would then read with the write, or a value of its own. ",
-    "Stan code can't tell which. Give it `", _holds_vectors(value) ? "[1.0 * …[i] for i in …]" :
-        expr(value) isa CanonicalExpr && head(expr(value)) isa Function && !(expr(value) isa _FieldRead) ? string("1.0 * ", nameof(head(expr(value))), "(…)") : "1.0 * …",
-    "` for the value from before the write, or `", name, "` itself.")
+_given_back_message(value, call, name) = begin
+    x, plain = expr(value), _plain_local(name)
+    given = "A closure or submodel was given "
+    _is_comprehension_name(name) && return string(given, "vectors of a comprehension, and one of them is written into before it reads them. ",
+        "Julia would read with the write, and Stan code has a copy. Write `1.0 * …` for the vector where it is given, for its value from before the write.")
+    _is_comprehension_name(_written_variable(value)) && return string(given, "vectors of a comprehension, and `", plain, "` is written into before it reads them. ",
+        "The comprehension has `", plain, "` itself, which Julia would then read with the write. Stan code has a copy. ",
+        "Write `1.0 * …` for the vector, in the comprehension or where it is given, for its value from before the write.")
+    (_is_group(x) || _is_list_part(x)) && return string(given, "vectors of `", plain, "`, and one of them is written into before it reads them. ",
+        "Julia would read with the write, and Stan code has a copy. Give it `1.0 * …` for the values from before the write.")
+    string(given, "the result of ", call, ", and `", plain, "` is written into before it reads that. ",
+        "The function can give back `", plain, "` itself, which Julia would then read with the write, or a value of its own. ",
+        "Stan code can't tell which. Give it `", _holds_vectors(value) ? "[1.0 * …[i] for i in …]" :
+            x isa CanonicalExpr && head(x) isa Function && !(x isa _FieldRead) ? string("1.0 * ", nameof(head(x)), "(…)") : "1.0 * …",
+        "` for the value from before the write, or `", plain, "` itself.")
+end
 _is_value(v; asked=()) = _is_whole(v; asked) && _array_entry(v) === nothing && !_is_refused(v) && _call_result(v; asked) === :value
 # The closures in a value, and the value once the inlined body that made it has ended. A closure
 # reads the variables of the body, and from then on they hold what they got (`_note_given_back`).
@@ -854,7 +912,7 @@ _fundef_by_head(::StanExpr2{<:types.closure}, x::CanonicalExpr{<:StanExpr2{<:typ
     _attach_trace_context!(info, context)
     info[:__mod__] = cl.mod
 
-    body = _own_later_names(cl.body, get(cl, :later, ()))
+    body = _own_later_names(_without_owned!(Any[], cl.body), get(cl, :later, ()))
     foreach(n -> _outer_refusal(n, "Stan can't do that in a closure that a function such as a solver calls"),
         _changes_outside(body, cl.arg_names))
     body_with_return = ensure_xreturn(body)
