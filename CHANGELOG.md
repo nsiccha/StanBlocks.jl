@@ -10,9 +10,9 @@ breaking digit).
   `@deffun`.** `n ./ k` on two integer numbers silently rounded toward
   zero, so `1 ./ 8` was 0 and `3 ./ 2` was 1. It now gives 0.125 and 1.5,
   as in Julia and as `n / k` already did. `(n .* k) / m` was rounded as
-  well. Dividing integer arrays elementwise was already right. A size,
-  index or other place that needs an integer now refuses `n ./ k`: write
-  `n ÷ k`. `n .* k` is now an integer, so you can use it there.
+  well. Dividing integer arrays elementwise was already right. `n .* k` is
+  now an integer, so you can use it as a size or an index. `n ./ k` is still
+  refused there: write `n ÷ k`.
 
 ## v0.2.169
 
