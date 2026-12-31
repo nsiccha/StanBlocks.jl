@@ -183,3 +183,47 @@ parameters) and is still computed in the block that uses it, and a pure alias
     @test occursin("sort_indices_asc(", stan_block(code, "transformed parameters"))
     @test stanc_compiles(nested)
 end
+
+@testitem "slic: named Boolean masks in fixed and ragged plate cells" tags=[:slic, :plate, :ragged, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
+    using .StanBlocksTestSetup: stanc_compiles, stan_block
+
+    x = [0.25, 3.0, -0.5]
+    ids = [1, 2, 3]
+    labels = [1, 2, 1]
+    samples = [[1.0, -2.0], [0.5], [-1.0, 0.0, -3.0]]
+    kinds = [[2, 1], [1], [2, 2, 2]]
+    y = [0.2, 0.25, -0.1]
+    model = @slic begin
+        b ~ std_normal()
+        mu ~ plate(ids, samples, kinds; outer=length(ids)) do id, v, k
+            keep = labels .== id
+            pick = k .== 1
+            b * (sum(x[keep]) + sum(v[pick]) + sum(v .* pick))
+        end
+        y ~ normal(mu, 1.0)
+    end
+    base = stan_model(model(; x, ids, labels, samples, kinds, y))
+    code = stan_code(base)
+    data = stan_block(code, "transformed data")
+    @test occursin("array[num_elements(ids), labels_n] int mu_keep;", data)
+    @test occursin("array[sum(mu_pick__pl_len)] int mu_pick;", data)
+    @test occursin(r"findall\(\s*mu_keep\[", code)
+    @test occursin(r"findall\(\s*mu_pick\[", code)
+    @test stanc_compiles(base)
+
+    # Rebinding changes both the selected positions and the lengths of the
+    # stored masks. An all-true mask must not repeat the first entry.
+    b = 0.6
+    for (groups, vs, flags) in ((labels, samples, kinds),
+            (fill(1, 3), reverse(samples), [[1, 1, 1], [2], [1, 2]]))
+        bound = base(; labels=groups, samples=vs, kinds=flags)
+        design = [sum(x[groups .== i]) + 2 * sum(vs[i][flags[i] .== 1]) for i in ids]
+        lp, grad = BridgeStan.log_density_gradient(instantiate(bound).model, [b]; propto=false)
+        residual = y - b * design
+        @test lp ≈ -0.5 * (b^2 + sum(abs2, residual) + (1 + length(y)) * log(2pi))
+        @test only(grad) ≈ sum(residual .* design) - b
+    end
+    # These per-cell indices are checked when the density is evaluated.
+    @test_throws "one mask entry" BridgeStan.log_density(
+        instantiate(base(; labels=[1, 2])).model, [b])
+end

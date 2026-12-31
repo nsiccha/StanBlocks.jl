@@ -4,6 +4,18 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.170
+
+- In an `@slic` plate, you can now name a Boolean vector such as
+  `m = labels .== id` and use `x[m]` to select the same entries as
+  `x[labels .== id]`. Masks may vary in length between cells. They still
+  act as 0 and 1 in arithmetic.
+- **Recheck fits that used a slice of a Boolean vector or a ragged Boolean
+  group as an index.** In `x[flags[idx]]` and `x[groups[g]]`, an all-true
+  slice could silently repeat the first entry and a false value could cause
+  an index-zero error. These masks now select true positions and must match
+  the indexed length. Integer lists still select positions.
+
 ## v0.2.169
 
 - **Recheck fits that used a Boolean mask on a matrix axis in `@slic`.**
