@@ -3687,7 +3687,7 @@ _in_else(trace, tight, branches; info) = begin
     then = _loosened_since(tight; info)
     foreach(n -> _set_shape!(n, tight[n]; info), keys(then))
     traced = trace()
-    left, right = map(_returns, branches)
+    left, right = map(_always_leaves, branches)
     for n in union(keys(then), keys(_loosened_since(tight; info)))
         T, U = get(then, n, tight[n]), type(info[n])
         if _has_reading(T) && left !== right
@@ -3700,12 +3700,13 @@ _in_else(trace, tight, branches; info) = begin
 end
 # If the only branch didn't run, or if it returned, a variable has the value from before the `if`.
 _or_as_before!(tight, branch; info) = foreach(_loosened_since(tight; info)) do (n, T)
-    _has_reading(T) && _set_shape!(n, _returns(branch) ? tight[n] : _common_type(tight[n], T); info)
+    _has_reading(T) && _set_shape!(n, _always_leaves(branch) ? tight[n] : _common_type(tight[n], T); info)
 end
-_returns(x) = false
-_returns(::Union{ReturnExpr,CanonicalExprV{:reject},CanonicalExprV{:fatal_error}}) = true
-_returns(x::BlockExpr) = any(_returns, x.args)
-_returns(x::Union{IfExpr,ElseIfExpr}) = length(x.args) == 3 && all(_returns, x.args[2:3])
+# Whether nothing after `x` runs once `x` has run.
+_always_leaves(x) = false
+_always_leaves(::Union{ReturnExpr,CanonicalExprV{:reject},CanonicalExprV{:fatal_error}}) = true
+_always_leaves(x::BlockExpr) = any(_always_leaves, x.args)
+_always_leaves(x::Union{IfExpr,ElseIfExpr}) = length(x.args) == 3 && all(_always_leaves, x.args[2:3])
 # A helper loop carries values between iterations: in `for i …; t += s; s += b;
 # end`, `t += s` was traced while `s` still read as data. So once a loop that
 # updates a rebound local is traced, every inline local it writes takes the
