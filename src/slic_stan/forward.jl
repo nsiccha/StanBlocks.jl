@@ -5906,7 +5906,7 @@ _plate_cell_shape(T, name) = begin
     # to a Stan `array[outer…, K] int`, indexed by its plate axes as a whole
     # element. A parameter-dependent one never reaches here: the loop core drops
     # it from promotion (snags plate-cell-int, use-a-native-sli-0c201703).
-    center_type(T) === types.int && stan_ndim(T) == 1 && return :int_array
+    center_type(T) <: types.int && stan_ndim(T) == 1 && return :int_array
     # A NATIVE-constrained matrix family (cholesky_factor_corr/cholesky_factor_cov/
     # corr_matrix/cov_matrix) carries ONE size parameter for its K×K value, so its
     # type shape is 1-D and the collected form declares exactly like a constrained
@@ -5978,7 +5978,7 @@ _plate_depends_on(x::Union{Tuple,NamedTuple,AbstractVector}, idxs) =
     any(a -> _plate_depends_on(a, idxs), x)
 _plate_is_ragged_cell(T::StanType, idxs) =
     (stan_ndim(T) == 1 && _plate_depends_on(stan_size(T)[1], idxs) &&
-        (center_type(T) <: types.vector || center_type(T) === types.int)) ||
+        (center_type(T) <: types.vector || center_type(T) <: types.int)) ||
     # A matrix cell whose row or column count depends on the cell.
     (center_type(T) === types.matrix && stan_ndim(T) == 2 &&
         any(s -> _plate_depends_on(s, idxs), stan_size(T))) ||
@@ -6091,7 +6091,7 @@ _plate_ragged_plan(f, T::StanType, outer, idxs, taken; info, mem=f, idx=nothing)
         "cell, which a plate stores only as a nested `@scan`'s carried array (one vector per ",
         "step). Give every cell the same size, or collect a `vector` per cell."
     )
-    (center_type(T) === types.vector || center_type(T) === types.int || matrix) || error(
+    (center_type(T) === types.vector || center_type(T) <: types.int || matrix) || error(
         "plate: ragged constrained cell `$f::$(sigtype(T))` needs the constrained-",
         "parameter transform path and is not represented as unconstrained flat memory. ",
         "Use a plain `vector[K[i]]` cell here, or declare the ragged constrained ",
@@ -6200,11 +6200,12 @@ _plate_outer_decl(f, T::StanType, outer) = begin
         sizes = Any[outer[3:end]...; outer[1]; outer[2]]
         return Expr(:(::), f, _plate_type_expr(int ? :int : :matrix, sizes))
     end
-    if shape in (:array_vector, :matrix)
+    if shape in (:array_vector, :matrix, :int_array)
         # SLIC `vector[outer..., T, K]` renders as the Stan declaration
         # `array[outer..., T] vector[K]`, and `matrix[outer..., R, C]` as
         # `array[outer...] matrix[R, C]`: every dimension except the center's
-        # own trailing ones is an array axis.
+        # own trailing ones is an array axis. Keep the center of a mask as
+        # `bool` so reading the cell selects true positions. Stan prints `int`.
         return Expr(
             :(::), f,
             _plate_type_expr(center_type(T).name.name, Any[outer...; stan_size(T)...]),
@@ -6224,12 +6225,6 @@ _plate_outer_decl(f, T::StanType, outer) = begin
         # `transformed parameters` (the plate result copy) it is validate-only.
         ct = center_type(T).name.name
         return Expr(:(::), f, _plate_type_expr(ct, Any[outer...; K]))
-    end
-    if shape === :int_array
-        # `array[outer…, K] int`: outer dims lead (Stan array), the cell width
-        # K trails. A sampled per-cell integer response (snag omitted-integer)
-        # or a data-only index array (snag use-a-native-sli-0c201703).
-        return Expr(:(::), f, _plate_type_expr(:int, Any[outer...; K]))
     end
     length(outer) == 1 && return Expr(:(::), f, _plate_type_expr(:matrix, Any[K, outer[1]]))
     sizes = Any[outer[2:end]...; K; outer[1]]
@@ -8428,7 +8423,7 @@ _forward_loop_core!(;
     if info isa SubModel && !isempty(ragged_plans)
         # Name the actual ragged centers so the refusal stays precise for both
         # the vector shape the contract pins and the newer int shape.
-        kinds = sort!(unique!([center_type(plan.cell_type) === types.int ? "int" :
+        kinds = sort!(unique!([center_type(plan.cell_type) <: types.int ? "int" :
                                plan.shape === nothing ? "vector" :
                                _plate_is_steps_plan(plan) ? "array-of-vector" : "matrix"
                                for plan in values(ragged_plans)]))
@@ -8540,9 +8535,10 @@ _forward_loop_core!(;
             for s in _plate_ragged_steps_tables(plan, ragged_idx, ragged_outer)
                 _emit!(pending, s; info=rinfo)
             end
-            # Flat storage follows the cell center: `vector[total]` for a
-            # continuous cell, `array[total] int` for a sampled integer cell.
-            mem_ct = center_type(plan.cell_type) === types.int ? :int : :vector
+            # Keep integer positions and Boolean masks distinct in flat
+            # storage too. Both render as `array[total] int`.
+            ct = center_type(plan.cell_type)
+            mem_ct = ct <: types.int ? nameof(ct) : :vector
             mem_decl = Expr(:(::), plan.mem, Expr(:ref, mem_ct, :(sum($(plan.lens)))))
             emitted = forward!(canonical(mem_decl); info=rinfo)
             # The cell's support reaches its flat memory: a bound every coordinate

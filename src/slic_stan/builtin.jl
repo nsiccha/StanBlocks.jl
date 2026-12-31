@@ -5693,6 +5693,10 @@ end
     end
     typeof(getindex) => begin 
         (int[m], int) => int
+        # A plate reads a mask as a range of flat storage (ragged) or a
+        # whole row (fixed width). Both reads must preserve the mask type.
+        (bool[m], int[n]) => bool[n]
+        (bool[m,n], int) => bool[n]
         (int[m], int[n]) => int[n]
         (int[m,n], int) => int[n]
         (int[m,n], int[o], int) => int[o]

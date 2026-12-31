@@ -120,6 +120,33 @@ end
     @test_throws "one mask entry" stan_instantiate(traced(; groups=[groups; [[0.0]]]))
 end
 
+@testitem "slic: Boolean vector slices and ragged groups retain mask semantics" tags=[:slic, :ragged, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    x = [1.5, 0.75, -0.5]
+    y = 0.4
+    idx = [3, 1, 2]
+    flags = trues(3)
+    groups = [falses(1), trues(3)]
+    positions = [[1], [1, 1, 1]]
+    sliced = @slic begin
+        b ~ std_normal()
+        y ~ normal(b * (sum(x[flags[idx]]) + sum(x[groups[g]]) + sum(x[positions[g]])), 1.0)
+    end
+    base = stan_model(sliced(; x, flags, idx, groups, positions, g=2, y))
+    b = 0.6
+    for mask in (flags, BitVector([false, true, true]), falses(3))
+        bound = base(; flags=mask, groups=[falses(1), mask])
+        p = stan_instantiate(bound)
+        design = sum(x[mask[idx]]) + sum(x[mask]) + sum(x[positions[2]])
+        @test BridgeStan.log_density(p.model, [b]; propto=false) ≈
+            -0.5 * (b^2 + (y - b * design)^2 + 2log(2pi))
+    end
+    @test_throws "one mask entry" stan_instantiate(base(; idx=[1, 2]))
+    @test_throws "one mask entry" stan_instantiate(base(; g=1))
+end
+
 @testitem "slic: Boolean vectors select rows and columns independently" tags=[:slic, :regression, :bridgestan] begin
     using StanBlocks
     import BridgeStan
