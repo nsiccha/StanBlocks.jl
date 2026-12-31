@@ -3677,7 +3677,8 @@ _updated_type(x, target, value) = begin
 end
 # What is known of a result that holds whole numbers, besides its type. An entry of Boolean data, or what
 # `*`, `min`, `max` and `abs` make of Booleans, is stored by a plate as an integer, and a comparison as a
-# real. A part of an array that can be a mask or hold positions can be either too.
+# real. A part of an array that can be a mask or hold positions can be either too. What is read out of a
+# tuple has the marks of that part.
 Base.@nospecializeinfer _whole_marks(@nospecialize(x::CanonicalExpr), @nospecialize(T)) = begin
     _is_integral(T) || return (;)
     f, args = head(x), x isa TernaryExpr ? x.args[2:3] : x.args
@@ -3685,7 +3686,8 @@ Base.@nospecializeinfer _whole_marks(@nospecialize(x::CanonicalExpr), @nospecial
     either = f === getindex || f === builtin.reshape ? reading(args[1]) === :either :
         x isa TernaryExpr ? reading(args[1]) !== reading(args[2]) || reading(args[1]) === :either :
         f in (*, Base.BroadcastFunction(*), min, max, abs) && any(a -> reading(a) === :either, args) && !any(a -> reading(a) === :positions, args)
-    whole = !(x isa TernaryExpr) ? _reading(T) !== :mask || f in (getindex, *, min, max, abs) :
+    entry = f === getindex && args[1] isa StanExpr && _is_integral(type(args[1]))
+    whole = !(x isa TernaryExpr) ? _reading(T) !== :mask || entry || f in (*, min, max, abs) :
         any(a -> a isa StanExpr && _is_integral(type(a)) ? _stored_whole(type(a)) : _reading(T) !== :mask, args)
     _reading_marks(T, either ? :either : _reading(T), whole)
 end
@@ -6058,7 +6060,7 @@ _plate_is_tuple_cell(T) = T isa StanType && center_type(T) <: types.tup &&
 _plate_tuple_components(ats) = map(_plate_tuple_component, ats)
 _plate_tuple_component(t::StanType) = center_type(t) <: types.tup ?
     StanType(center_type(t), stan_size(t); arg_types=_plate_tuple_components(t.info.arg_types)) :
-    StanType(center_type(t), stan_size(t))
+    StanType(center_type(t), stan_size(t); (k => true for k in _READING_MARKS if isdefined(getfield(t, :info), k))...)
 # A Stan tuple component has one size for every array element, so a component
 # whose size depends on the cell (`vector[K[i]]`) cannot be collected.
 _plate_tuple_size_free(T, idxs) = all(_plate_tuple_components_list(T)) do t

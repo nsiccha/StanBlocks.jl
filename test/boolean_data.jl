@@ -453,6 +453,7 @@ end
         br_real_product(w::real) = begin r = w > 0.5; r = r * (w > 0.2); return r end
         br_real_count(w::real) = begin r = w > 0.5; for j in 1:2; r += 1; end; return r end
         @inline br_real_inline(w, i) = begin r = w > 0.5; if i == 1; r = false; end; r end
+        br_pair(F::int[m, n], w::real, i::int) = begin t = (w > 0.5, F[i, 1]); return t end
     end
     flags = (br_flag, br_flag_returns, br_flag_later, br_flag_inline, br_flag_branch, br_flag_pair)
     m = @slic begin
@@ -470,21 +471,42 @@ end
             r4[i] = br_real_count(w[i])
             r5[i] = br_real_inline(w[i], i)
         end
+        # Each part of a tuple is stored as it would be on its own.
+        @plate for i in 1:3
+            t = (w[i] > 0.5, F[i, 1], x[i])
+            named = (; high=w[i] > 0.5, keep=F[i, 1])
+            pair = br_pair(F, w[i], i)
+            t1[i] = t[1]
+            t2[i] = named.high
+            t3[i] = pair[1]
+            e1[i] = t[2]
+            e2[i] = named.keep
+            e3[i] = pair[2]
+            both[i] = (w[i] > 0.5, F[i, 1])
+        end
+        @plate for i in 1:3
+            t4[i] = both[i][1]
+            e4[i] = both[i][2]
+        end
+        v ~ normal(b * (dot_product(t1, x) + 10.0 * dot_product(t2, x) + 100.0 * dot_product(t3, x) + 1000.0 * dot_product(t4, x) +
+            x[e1[at] + 1] + 10.0 * x[e2[at] + 1] + 100.0 * x[e3[at] + 1] + 1000.0 * x[e4[at] + 1]), 1.0)
         u ~ normal(b * (dot_product(r1, x) + 10.0 * dot_product(r2, x) + 100.0 * dot_product(r3, x) +
             1000.0 * dot_product(r4, x) + 10000.0 * dot_product(r5, x)), 1.0)
         y ~ normal(b * (br_third(level, 0.25) + 10.0 * br_only(level, 0.25) + 100.0 * sum(x[br_masks(F)])), 1.0)
         z ~ normal(b * (x[k1[at] + 1] + 10.0 * x[k2[at] + 1] + 100.0 * x[k3[at] + 1] + 1000.0 * x[k4[at] + 1] +
             10000.0 * x[k5[at] + 1] + 100000.0 * x[k6[at] + 1]), 1.0)
     end
-    x, w, y, z, u, b = [1.5, 0.75, -0.5], [0.4, 0.95, 0.6], 0.7, -0.4, 0.2, 0.6
-    base = stan_model(m(; x, w, y, z, u, level=60, at=1, F=trues(3, 2)))
+    x, w, y, z, u, v, b = [1.5, 0.75, -0.5], [0.4, 0.95, 0.6], 0.7, -0.4, 0.2, 0.9, 0.6
+    base = stan_model(m(; x, w, y, z, u, v, level=60, at=1, F=trues(3, 2)))
     for (level, F) in ((60, trues(3, 2)), (20, [true false; false true; true true]), (120, [true true; false true; true false])), at in 1:3
         first_mean = br_third(level, 0.25) + 10.0 * br_only(level, 0.25) + 100.0 * sum(x[br_masks(F)])
         second_mean = sum(10.0^(p - 1) * x[f(w[at]) + 1] for (p, f) in enumerate(flags))
         third_mean = sum(x[i] * (br_real(w[i], i) + 10.0 * br_real_entry(F, w[i], i) + 100.0 * br_real_product(w[i]) +
             1000.0 * br_real_count(w[i]) + 10000.0 * br_real_inline(w[i], i)) for i in 1:3)
+        fourth_mean = 1111.0 * (sum(x .* (w .> 0.5)) + x[F[at, 1] + 1])
         @test BridgeStan.log_density(stan_instantiate(base(; level, at, F)).model, [b]; propto=false) ≈
-            -0.5 * (b^2 + (y - b * first_mean)^2 + (z - b * second_mean)^2 + (u - b * third_mean)^2 + 4log(2pi))
+            -0.5 * (b^2 + (y - b * first_mean)^2 + (z - b * second_mean)^2 + (u - b * third_mean)^2 +
+                (v - b * fourth_mean)^2 + 5log(2pi))
     end
     for either in ((@slic begin b ~ std_normal(); y ~ normal(b * sum(x[br_either(F)]), 1.0) end),
             (@slic begin b ~ std_normal(); y ~ normal(b * sum(x[br_either_only(F)]), 1.0) end))
