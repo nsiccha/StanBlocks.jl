@@ -86,6 +86,16 @@ def selections(args):
     return batches, [arg for arg in args if arg in remaining]
 
 
+def only_optional(arg):
+    # `test/<tag>/runtests.jl` runs the items with that tag in an environment of
+    # its own. This suite skips them, so a file without other items has no row.
+    optional = {path.parent.name for path in Path("test").glob("*/runtests.jl")}
+    items = re.findall(r"^@testitem .*$", Path(arg.removeprefix("--file=")).read_text(), re.M)
+    tags = [re.search(r"\btags=\[([^\]]*)\]", item) for item in items]
+    return bool(items) and all(
+        found and optional & set(re.findall(r":(\w+)", found[1])) for found in tags)
+
+
 def file_results(log, args):
     # Single-process Julia Test writes blank columns for files with no broken
     # tests. A successful worker may have no Broken column at all.
@@ -101,8 +111,10 @@ def file_results(log, args):
             raise ValueError((name, cells))
         rows[name] = [passed, sum(broken)]
     expected = {Path(arg).name for arg in args}
-    if rows.keys() != expected:
-        raise ValueError(f"Unexpected or missing test files: {expected ^ rows.keys()}")
+    unexplained = {name for name in expected ^ rows.keys()
+                   if name in rows or not only_optional(f"--file=test/{name}")}
+    if unexplained:
+        raise ValueError(f"Unexpected or missing test files: {unexplained}")
     return rows
 
 
