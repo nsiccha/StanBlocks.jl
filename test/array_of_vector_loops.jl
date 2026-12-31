@@ -425,13 +425,18 @@ end
         Symbol(:first_, g) => :(1.0 * length($g[1])), Symbol(:first_elements_, g) => :(1.0 * num_elements($g[1]))]
     model = Core.eval(A, :(@slic (; K=2, N=3, obs=0.2, $((Expr(:kw, g, first(v)) for (g, v) in pairs(data))...)) begin
         theta::vector[N, K] ~ flat()
+        grid::vector[2, N, K] ~ flat()
         obs ~ normal(theta[1][1], 1.0)
         n = 1.0 * length(theta)
         typed = av_typed(theta)
+        # Stan takes only data as a size here: `N`, and `2 * N` for the grid.
+        by_vector = av_sized(theta)
+        by_grid = av_sized(grid)
         $((:($name = $call + 0.0 * theta[1][1]) for g in keys(data) for (name, call) in reads(g))...)
     end))
-    draw = DeffunDraws.draw(model, collect(1.0:6.0))
+    draw = DeffunDraws.draw(model, collect(1.0:18.0))
     @test draw["n"] == draw["typed"] == 3.0
+    @test count(startswith("by_vector."), keys(draw)) == 3 && count(startswith("by_grid."), keys(draw)) == 6
     @testset "$g" for (g, (value, vectors, numbers, one)) in pairs(data)
         @test draw["here_$g"] == draw["called_$g"] == A.av_untyped(value) == length(value) == vectors
         @test draw["elements_$g"] == draw["called_elements_$g"] == A.av_elements(value) == numbers

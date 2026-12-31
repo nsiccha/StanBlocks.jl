@@ -935,6 +935,7 @@ end
     held = "a tuple that holds an array of vectors is passed to a function that can take the array for a matrix"
     passed, read = "an array of vectors is passed to a function that takes the argument for a matrix",
         "a row is read from a value that can be a matrix or an array of vectors here"
+    counted = "`length` is given a value that can be a matrix or an array of vectors here"
     for (name, message, body) in [
         (:refused_undeclared, passed, :(first_rows(multiples(x)))),
         (:refused_handed_on, passed, :(handed_on(multiples(x)))),
@@ -966,9 +967,21 @@ end
         (:refused_method, "a function that has a method for a matrix as well", :(first_sum(multiples(x)) - 1.0)),
         (:refused_loop, "a loop runs over the entries of an array of vectors", :(sum([v[1] for v in multiples(x)]) - 1.0)),
         # The source holds an array of vectors as a matrix, whose `length` is another one.
-        (:refused_length, "or `length` counts them", :(1.0 * length(multiples(x)))),
-        (:refused_length_later, "or `length` counts them", :(begin A = multiples(x); 1.0 * length(A) end)),
-        (:refused_length_handed_on, passed, :(count_vectors(multiples(x)))),
+        (:refused_length, counted, :(1.0 * length(multiples(x)))),
+        (:refused_length_later, counted, :(begin A = multiples(x); 1.0 * length(A) end)),
+        (:refused_length_handed_on, counted, :(count_vectors(multiples(x)))),
+        (:refused_length_field, counted, :(begin t = (; a = multiples(x), b = M); 1.0 * length(t.a) end)),
+        (:refused_length_slice, counted, :(begin A = multiples(x); 1.0 * length(A[1:2]) end)),
+        (:refused_length_rows, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            1.0 * length(A)
+        end)),
+        (:refused_length_rows_handed_on, counted, :(begin
+            A::row_vector[2, k]
+            A[1] = x'; A[2] = 2.0 * x'
+            count_vectors(A)
+        end)),
         (:refused_new_method, "`new_method`, or a function it calls, has another method since this function was defined",
             :(begin A = new_method(x); 1.0 * rows(A[1]) end)),
         (:refused_later, read, :(begin A = multiples_later(x); 1.0 * rows(A[1]) end)),

@@ -165,6 +165,9 @@ ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_sourc
     StanBlocks._julia_source_loops(args[1].T, args[2].T, map(_function_type, args[3:end])) ?
         ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_LOOP, ReactiveKernelsJAX.location(ctx)) :
         ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_held, args[2:2])
+ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_counted), args::Vector{Operand}) =
+    StanBlocks._julia_source_counts(only(args).T) ? ReactiveKernelsJAX.source_call(ctx, StanBlocks._julia_source_held, args) :
+        ReactiveKernelsJAX.refuse(StanBlocks._JULIA_SOURCE_LENGTH, ReactiveKernelsJAX.location(ctx))
 ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_source_outdated), args::Vector{Operand}) =
     ReactiveKernelsJAX.refuse(StanBlocks._julia_source_outdated_message(only(args[1].T.parameters)), ReactiveKernelsJAX.location(ctx))
 ReactiveKernelsJAX.translate_call(ctx::Context, ::typeof(StanBlocks._julia_held_unsure), args::Vector{Operand}) =

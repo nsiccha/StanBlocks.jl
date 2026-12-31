@@ -55,7 +55,8 @@ _deanon_size_expr(_, s, _, tok) = s
 _deanon_element_count(e::CanonicalExpr, x, tok) = begin
     _is_count_query(e) || return nothing
     a = only(e.args)
-    a isa StanExpr{Symbol} || return nothing
+    # The second dimension of an array of vectors is counted by its first entry (`_vector_count`).
+    a isa StanExpr{Symbol} || head(e) === _array_entries && a isa StanExpr{<:CanonicalExpr{typeof(getindex)}} || return nothing
     arg = _deanon_size_expr(expr(a), a, x, tok)
     arg === a ? nothing : _declared_count(head(e), arg)
 end
