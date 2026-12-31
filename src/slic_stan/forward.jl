@@ -1507,6 +1507,7 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
             name in arg_set && continue
             rename[name] = _inline_local_name(name, id)
         end
+        _note_settled!(rename, stmts; info)
     end
     # Captures (closure case): each pre-resolved definition-site StanExpr
     # gets substituted into the body just like a positional arg. Skip names
@@ -1761,6 +1762,8 @@ _hold_source(source; info) = begin
     pending = _get_inline_pending(info)
     pending === nothing && return source
     own = _inline_local_name(:source, _next_inline_id(info))
+    settled = _trace_field(info, :settled)
+    settled === nothing || push!(settled, own)
     _emit_local!(pending, :($own = $source); info)
     forward!(own; info)
 end

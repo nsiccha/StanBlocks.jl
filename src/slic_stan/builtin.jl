@@ -3713,12 +3713,15 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begi
     info[name] = rhs
     nothing
 end
-# `y = x[k]` keeps the group of that `k`, so `k` is held. The index of a loop can't change in its round.
+# `y = x[k]` and `y = 2.0 .* x[k]` keep the group of that `k`, so `k` is held.
 _with_held_group(c; info) = c
 _with_held_group(c::StanExpr2{<:RaggedVector}; info) = begin
-    record = _nested_ragged_record(c)
-    assigned(n) = _can_change(n; info) && (k = _variable_key(info, n); k !== nothing && info[k] isa StanExpr && haskey(type(info[k]).info, :decl_role))
-    record === nothing || !any(assigned, _read_names(record.group)) ? c : _read_group(record, _hold_source(record.group; info); info)
+    computed, record = _ragged_elementwise_record(c), _nested_ragged_record(c)
+    if computed !== nothing
+        operands = map(a -> _with_held_group(a; info), computed.operands)
+        return all(map(===, operands, computed.operands)) ? c : forward!(CanonicalExpr(computed.f, operands...); info)
+    end
+    record === nothing || !any(n -> _can_change(n; info), _read_names(record.group)) ? c : _read_group(record, _hold_source(record.group; info); info)
 end
 _is_called(c) = expr(c) isa CanonicalExpr && !_is_construction(c) && !(expr(c) isa _FieldRead)
 # A local variable or a field of one, not an argument, which Stan code can't write into.
@@ -3765,8 +3768,33 @@ _forget_copied!(known, memory, name) = _is_inline_local_name(name) ? haskey(know
     filter!(a -> _inline_body(first(a)) != _inline_body(name), known[memory]) : delete!(known, memory)
 _inline_body(n) = (m = match(r"__il_\d+$", String(n)); m === nothing ? "" : m.match)
 # An argument keeps its value, and so does a variable of a model, unless it was declared to be filled.
-_can_change(n; info) = _is_comprehension_name(n) || _is_inline_local_name(n) || (k = _variable_key(info, n); k !== nothing && info[k] isa StanExpr &&
-    (_is_model_decl_scope(info) ? _is_fresh_decl(info[k]) : get(type(info[k]).info, :decl_role, nothing) !== nothing))
+_can_change(n; info) = !_is_settled(n; info) && (_is_comprehension_name(n) || _is_inline_local_name(n) || (k = _variable_key(info, n); k !== nothing && info[k] isa StanExpr &&
+    (_is_model_decl_scope(info) ? _is_fresh_decl(info[k]) : get(type(info[k]).info, :decl_role, nothing) !== nothing)))
+# A number that the body assigns once keeps its value, and so does the index of a loop in its round.
+_is_settled(n; info) = begin
+    key, settled = _variable_key(info, n), _trace_field(info, :settled)
+    (key === nothing || settled === nothing || stan_ndim(info[key]) > 0) && return false
+    _is_inline_local_name(key) ? key in settled : any(f -> f.info === info, _stmt_frames(info)) &&
+        maximum(f -> f.info === info ? _times_assigned(f.stmts, key) : 0, _stmt_frames(info)) == 1
+end
+# An inlined body gets new names, and a name can come back where a trace was undone.
+_note_settled!(rename, stmts; info) = begin
+    settled = _trace_field(info, :settled)
+    settled === nothing || foreach(((n, own),) -> _times_assigned(stmts, n) == 1 ? push!(settled, own) : delete!(settled, own), pairs(rename))
+end
+_times_assigned(x, name) = 0
+_times_assigned(xs::Union{Tuple,AbstractVector}, name) = sum(x -> _times_assigned(x, name), xs; init=0)
+_times_assigned(x::StanExpr, name) = _times_assigned(expr(x), name)
+_times_assigned(x::Union{CanonicalExpr,Expr}, name) =
+    (_is_assigning(_statement_head(x)) && _assigns(x.args[1], name)) + _times_assigned(x.args, name)
+_is_assigning(head) = head in (:(=), :+=, :-=, :*=, :/=, :^=, :÷=, :%=, Symbol(".="))
+_statement_head(x::Expr) = x.head
+_statement_head(x::CanonicalExpr) = head(x)
+# Also in `(k, n) = …`, `(; k, n) = …`, `k::int = …`, and in a closure that assigns the variable outside, `outer(k) = …`.
+_assigns(target, name) = target === name
+_assigns(target::StanExpr, name) = _assigns(expr(target), name)
+_assigns(target::Union{CanonicalExpr,Expr}, name) = _statement_head(target) in (:tuple, :nt, :parameters, :kw, :outer) ?
+    any(a -> _assigns(a, name), target.args) : _statement_head(target) === :(::) && _assigns(target.args[1], name)
 # The variables of an inlined body are gone after it, so a list that it gives back is nobody else's.
 _release_memory!(value, stmts; info) = nothing
 _release_memory!(value::StanExpr2{<:RaggedVector}, stmts; info) = begin

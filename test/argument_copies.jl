@@ -1028,6 +1028,15 @@ end
         @inline ac_group_loop(x, m) = begin s = 0.0; for i in 1:2; y = x[i]; s = s + m * sum(y[1]); end; s end
         @inline ac_group_while(x, m) = begin s = 0.0; k = 1; while k < 2; y = x[k]; k = k + 1; s = s + m * sum(y[1]); end; s end
         @inline ac_group_chosen(x, m) = begin k = 1; if m > 0.0; k = 2; end; y = x[k]; k = 1; m * y[1][1] end
+        @inline ac_group_scaled(x) = begin k = 1; z = 2.0 .* x[k]; k = 2; sum(z[1]) + 10.0 * z[2][1] end
+        ac_group_scaled_called(x) = begin k = 1; z = 2.0 .* x[k]; k = 2; sum(z[1]) + 10.0 * z[2][1] end
+        # An index that gets one value needs no variable of its own, which other blocks or branches can't read.
+        @inline ac_group_scaled_loop(x, m) = begin s = 0.0; for i in 1:2; z = 2.0 .* x[i]; s = s + m * sum(z[1]); end; s end
+        @inline ac_group_filled(x, m) = begin out::vector[2]; k = 2; for i in 1:2; y = x[k]; z = 2.0 .* x[i]; out[i] = m * (y[i][1] + z[1][1]); end; sum(out) end
+        ac_group_guarded(x, g::int) = begin k = 1 * g; if k > 2; reject("no such group"); else; y = x[k]; end; sum(y[1]) end
+        @inline ac_group_closure(x) = begin k = 1; h = z -> begin k = 2; z end; y = x[k]; e = h(1.0); sum(y[1]) + 0.0 * e end
+        @inline ac_group_named(x) = begin p = (; k=1, n=3); (; k, n) = p; y = x[k]; k = 2; sum(y[1]) + n end
+        @inline ac_group_updated(x) = begin k = 1; y = x[k]; k += 1; sum(y[1]) end
         ac_group_called(x) = begin k = 1; y = x[k]; k = 2; sum(y[1]) + 10.0 * y[2][1] end
         ac_part_new(v::vector[n])::real = begin b = [i * v for i in 1:3]; k = 2; c = b[1:k]; k = 3; b[1][1] = 7.0; s = 0.0; for u in c; s = s + u[1]; end; s end
     end
@@ -1059,6 +1068,14 @@ end
         v_loop = ac_group_loop(groups, x[2])
         v_while = ac_group_while(groups, x[2])
         v_chosen = ac_group_chosen(groups, x[2])
+        v_scaled = 0.0 * x[1] + ac_group_scaled(groups)
+        v_scaled_called = 0.0 * x[1] + ac_group_scaled_called(groups)
+        v_scaled_loop = ac_group_scaled_loop(groups, x[2])
+        v_filled = ac_group_filled(groups, x[2])
+        v_guarded = 0.0 * x[1] + ac_group_guarded(groups, 2)
+        v_closure = 0.0 * x[1] + ac_group_closure(groups)
+        v_named = 0.0 * x[1] + ac_group_named(groups)
+        v_updated = 0.0 * x[1] + ac_group_updated(groups)
         v_called = 0.0 * x[1] + ac_group_called(groups)
         v_part = ac_part_new(x)
         v_solved = 0.0 * x[1] + ac_solved(start, to_array_1d([1.0]), rates)
@@ -1072,6 +1089,14 @@ end
     @test draw["v_loop"] == ac_group_loop(groups, 2.0) == 18.0
     @test draw["v_while"] == ac_group_while(groups, 2.0) == 12.0
     @test draw["v_chosen"] == ac_group_chosen(groups, 2.0) == 6.0
+    @test draw["v_scaled"] == ac_group_scaled(groups) == 52.0
+    @test draw["v_scaled_called"] == ac_group_scaled_called(groups) == 52.0
+    @test draw["v_scaled_loop"] == ac_group_scaled_loop(groups, 2.0) == 36.0
+    @test draw["v_filled"] == ac_group_filled(groups, 2.0) == 30.0
+    @test draw["v_guarded"] == ac_group_guarded(groups, 2) == 3.0
+    @test draw["v_closure"] == ac_group_closure(groups) == 6.0
+    @test draw["v_named"] == ac_group_named(groups) == 9.0
+    @test draw["v_updated"] == ac_group_updated(groups) == 6.0
     @test draw["v_called"] == ac_group_called(groups) == 26.0
     @test draw["v_part"] == ac_part_new([1.0, 2.0]) == 3.0
     @test draw["v_solved"] ≈ exp(-1.5) rtol=1e-3
