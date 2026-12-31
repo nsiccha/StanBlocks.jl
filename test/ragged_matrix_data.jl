@@ -128,11 +128,11 @@ end
 
 @testitem "slic: integer ragged matrix data keeps integer groups" tags=[:slic, :ragged, :plate, :regression, :stanc] setup=[StanBlocksImports, StanBlocksTestSetup] begin
     using .StanBlocksTestSetup: stanc_compiles, stan_block
-    # Ingest: integer memory stays integer (`Bool` as `Int`); real memory stays real.
+    # Ingest: integer memory stays integer, and Boolean memory Boolean, so that `x[X[g][:, 1]]` is a mask; real memory stays real.
     to_ragged = StanBlocks.stan.to_ragged
     @test to_ragged([[1 2; 3 4], [5 6 7]]) == (; mem=[1, 3, 2, 4, 5, 6, 7], ends=[4, 7], rows=[2, 1], cols=[2, 3])
     @test to_ragged([[1 2; 3 4]]).mem isa Vector{Int}
-    @test to_ragged([trues(1, 2)]).mem isa Vector{Int}
+    @test to_ragged([trues(1, 2)]).mem isa Vector{Bool}
     @test to_ragged([Int32[1 2]]).mem isa Vector{Int}
     @test to_ragged([Float32[1 2]]).mem isa Vector{Float32}
     @test to_ragged(Matrix{Int}[]) == (; mem=Int[], ends=Int[], rows=Int[], cols=Int[])
