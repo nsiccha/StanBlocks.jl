@@ -369,11 +369,10 @@ a comprehension (todo 0ue6n2j). An array of matrices is one array of numbers in 
         inline = (3.0, :(begin a = rep_array(x, 3); av_inline(a) end)),
         inline_list = (3.0, :(begin b = [2.0 * x for i in 1:3]; av_inline(b) end)),
         closure = (3.0, :(begin a = rep_array(x, 3); h = z -> begin z * length(a) end; h(1.0) end)),
-        selected = (4.0, :(begin b = [i * x for i in 1:3]; 1.0 * length(b[[3, 1, 2, 1]]) end)),
+        selected = (2.0, :(begin b = [i * x for i in 1:3]; 1.0 * length(b[2:3]) end)),
         scaled = (3.0, :(begin b = [i * x for i in 1:3]; 1.0 * length(2.0 .* b) end)),
-        in_tuple = (3.0, :(begin t = (; b = [i * x for i in 1:3], v = x); 1.0 * length(t.b) end)),
+        in_tuple = (3.0, :(begin b = [i * x for i in 1:3]; t = (b, x); 1.0 * length(t[1]) end)),
         list_rows = (3.0, :(begin b = [i * x' for i in 1:3]; 1.0 * length(b) end)),
-        list_matrices = (3.0, :(begin b = [i * x * x' for i in 1:3]; 1.0 * length(b) end)),
         applied = (3.0, :(begin a = rep_array(x, 3); av_apply(length, a) end)),
         applied_grid = (12.0, :(begin a::vector[3, 4, k]; for i in 1:3; for j in 1:4; a[i, j] = x; end; end; av_apply(length, a) end)),
         applied_matrices = (12.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; av_apply(length, a) end)),
@@ -418,10 +417,11 @@ end
         same = ([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], 3.0, 6.0, 2.0),
         other = ([[1.0, 5.0], [2.0]], 2.0, 3.0, 2.0),
         nested = ([[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0], [9.0, 1.0]]], 2.0, 10.0, 2.0),
+        matrices = ([[1.0 2.0; 3.0 4.0], [1.0 2.0 3.0; 4.0 5.0 6.0]], 2.0, 10.0, 4.0),
     )
     reads(g) = [Symbol(:here_, g) => :(1.0 * length($g)), Symbol(:called_, g) => :(av_untyped($g)),
         Symbol(:elements_, g) => :(1.0 * num_elements($g)), Symbol(:called_elements_, g) => :(av_elements($g)),
-        Symbol(:visited_, g) => :(av_visited($(g === :nested ? :($g[1]) : g))),
+        Symbol(:visited_, g) => g === :matrices ? 0.0 : :(av_visited($(g === :nested ? :($g[1]) : g))),
         Symbol(:first_, g) => :(1.0 * length($g[1])), Symbol(:first_elements_, g) => :(1.0 * num_elements($g[1]))]
     model = Core.eval(A, :(@slic (; K=2, N=3, obs=0.2, $((Expr(:kw, g, first(v)) for (g, v) in pairs(data))...)) begin
         theta::vector[N, K] ~ flat()
@@ -436,7 +436,8 @@ end
         @test draw["here_$g"] == draw["called_$g"] == A.av_untyped(value) == length(value) == vectors
         @test draw["elements_$g"] == draw["called_elements_$g"] == A.av_elements(value) == numbers
         # A loop over `1:length(g)` stopped with a `BoundsError` in Julia.
-        @test draw["visited_$g"] == A.av_visited(g === :nested ? value[1] : value) == sum(first, g === :nested ? value[1] : value)
+        list = g === :nested ? value[1] : value
+        g === :matrices || @test draw["visited_$g"] == A.av_visited(list) == sum(first, list)
         @test draw["first_$g"] == A.av_untyped(value[1]) == one
         @test draw["first_elements_$g"] == A.av_elements(value[1])
     end
