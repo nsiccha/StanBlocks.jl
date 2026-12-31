@@ -46,7 +46,7 @@ jobs:
           esac
           [ "${#selection[@]}" -gt 0 ] || { echo "group $GROUP has no tests" >&2; exit 1; }
           printf '%s\n' "${selection[@]}"
-          if [[ "$GROUP" == 1 ]]; then
+          if [[ "$GROUP" == [12] ]]; then
             python3 .github/run_group.py "${selection[@]}"
           else
             julia --project=test test/runtests.jl "${selection[@]}"
