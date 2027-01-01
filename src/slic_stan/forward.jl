@@ -2300,6 +2300,9 @@ end
 _plate_flat_owner(x::StanExpr) = _plate_flat_owner(type(x))
 _plate_flat_owner(T::StanType) = get(T.info, :nested_flat_owner, nothing)
 _plate_flat_owner(_) = nothing
+_is_nested_flat_view(x::StanExpr) = _plate_flat_owner(x) !== nothing && !(expr(x) isa Symbol)
+_without_flat_marks(T::StanType) =
+    StanType(center_type(T), stan_size(T), _strip_flat_marks(T.info))
 # The one-axis loop this plate is traced inside — `(; idx, dim, recipes, flat_owner)`
 # — or `nothing` at model scope.
 _plate_enclosing(info) = _trace_field(info, :plate_enclosing)
@@ -4101,7 +4104,20 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
         _loosen!(name, info[name], type(rhs); info)
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], _whole_tuple(rhs, info[name]; info)), info)
     end
-    _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
+    _is_hoisted(name; info) && return _bind_hoisted!(name, _without_flat_marks(type(rhs)), rhs; info)
+    # A nested plate's outer-cell view (`_forward_flat_nested!`) is already
+    # backed by the flattened storage declared at the root. Returning it from a
+    # sub-model (`return cells`) or aliasing it in the enclosing cell (`v = w`)
+    # binds the view directly instead of declaring a Stan local: it matches
+    # direct nesting and ragged sub-model returns, avoids a local that splits
+    # across Stan blocks, and cannot inherit the storage's `ragged_storage`
+    # restoration mark.
+    if _is_model_decl_scope(info) && !_is_inline_local_name(name) && _is_nested_flat_view(rhs)
+        @assert name ∉ keys(info)
+        view = _without_mark(rhs, :ragged_storage)
+        info isa SubModel ? _plate_bind_local!(info, name, view) : (info[name] = view)
+        return nothing
+    end
     @assert name ∉ keys(info)
     rhs = _raised(_bound_name(name; info), rhs; info)
     # A model-scope `name = rhs` is emitted in transformed data / transformed
@@ -4110,7 +4126,8 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
     # cannot distinguish a sampled parameter from a parameter-dependent
     # transformed value, and parameter constraints need exactly that scope
     # distinction.
-    info[name] = StanExpr(name, remake(type(rhs); value=missing, decl_role=:derived))
+    rhs_type = _without_flat_marks(type(rhs))
+    info[name] = StanExpr(name, remake(rhs_type; value=missing, decl_role=:derived))
     @assert center_type(rhs) != types.anything "tracetype not defined for $name = $(short_expr(rhs))!"
     # During a UDF return-type inference trace, record the single defining
     # expression so a result size routed through this local can be
@@ -4120,9 +4137,9 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
         defs === nothing || (defs[name] = rhs)
     end
     rv = remake(x, info[name], rhs)
-    info[name] = StanExpr(name, remake(type(rhs), [
-        maybe_lazy_size(name, i, sizei, type(rhs); info)
-        for (i, sizei) in enumerate(stan_size(type(rhs)))
+    info[name] = StanExpr(name, remake(rhs_type, [
+        maybe_lazy_size(name, i, sizei, rhs_type; info)
+        for (i, sizei) in enumerate(stan_size(rhs_type))
     ]...; value=missing, decl_role=:derived))
     _note_tuple!(info[name], rhs; info)
     rv
@@ -6397,7 +6414,7 @@ _ragged_cell_reference(entry, ix) = canonical(_ragged_cell_element(entry, ix)::E
 _restore_ragged_storage!(info::StanModel) = begin
     for (name, x) in collect(pairs(vars(info)))
         mem = get(type(x).info, :ragged_storage, nothing)
-        mem === nothing || (info[name] = mem)
+        mem !== nothing && expr(mem) === name && (info[name] = mem)
     end
     info
 end
@@ -7492,7 +7509,8 @@ _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanM
         # A nested plate's flattened tables are declared at the root before this
         # loop (`_forward_flat_nested!`): a size may name them as they are.
         for k in keys(root)
-            k isa Symbol && _plate_flat_owner(root[k]) !== nothing && (size_table[k] = StanExpr(k, StanType(types.int)))
+            k isa Symbol && expr(root[k]) === k && _plate_flat_owner(root[k]) !== nothing &&
+                (size_table[k] = StanExpr(k, StanType(types.int)))
         end
         # The annotated-loop sugar has no collected result (`ret_expr === nothing`).
         ret = ret_expr === nothing ? nothing : forward!(canonical(ret_expr); info=probe)
@@ -9395,7 +9413,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
         view = _with_trace_state(info, :plate_context, nothing) do
             forward!(canonical(view_expr); info=root)
         end
-        remake(view; nested_flat_owner=flat_owner, ragged_storage=root[g])
+        remake(view; nested_flat_owner=flat_owner)
     end
     if info isa SubModel
         for (g, T) in cells
@@ -9408,7 +9426,8 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
     end
     if rv !== nothing
         view = outer_view(rv_g, rv_type, rv)
-        info isa SubModel ? _plate_bind_local!(info, rv, view) : (root[rv_g] = view)
+        info isa SubModel ? _plate_bind_local!(info, rv, view) :
+            (root[rv_g] = remake(view; ragged_storage=root[rv_g]))
     end
     emitted
 end

@@ -485,7 +485,9 @@ end
 # `remake(t, sizes...)`: with no sizes left — a scalar element of an
 # `array[...] int` — that call is the size-keeping `remake(t)`, and the element
 # came back typed as the whole array.
-_peeled_type(t, sizes) = StanType(center_type(t), Tuple(sizes), info(t); value=missing)
+_strip_flat_marks(info::NamedTuple) =
+    Base.structdiff(info, NamedTuple{(:nested_flat_owner, :ragged_storage)})
+_peeled_type(t, sizes) = StanType(center_type(t), Tuple(sizes), _strip_flat_marks(info(t)); value=missing)
 tracetype_by_head(::typeof(getindex), x::CanonicalExpr{<:typeof(getindex),<:Tuple{<:StanExpr,Vararg{Any}}}) = begin
     value = x.args[1]
     indices = x.args[2:end]
@@ -528,7 +530,7 @@ _array_multi_index_type(t::StanType, indices) = begin
         push!(sizes, stan_size(type(i))[1])
     end
     isempty(sizes) && return nothing
-    StanType(center_type(t), Tuple(vcat(sizes, collect(stan_size(t)[length(indices)+1:end]))), info(t); value=missing)
+    StanType(center_type(t), Tuple(vcat(sizes, collect(stan_size(t)[length(indices)+1:end]))), _strip_flat_marks(info(t)); value=missing)
 end
 # A colon on axis `j` is the full range of that axis (`index_shape`, so a
 # constrained square matrix's second axis is its one declared size).

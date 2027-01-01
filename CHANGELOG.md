@@ -17,6 +17,7 @@ breaking digit).
   the same plate reads one, the Stan code now has `(large[i] != 0)` in place of `large[i]`.
   Values and densities are the same. If you store fits by the program text, fits of models
   that read a stored comparison in its own plate, as in `large * a`, are sampled again.
+- A sub-model that returns a collecting `plate(...) do` result (or cell binding) now compiles when called inside another plate cell that reads it — through `sum(w)`, `w[j]`, an alias `v = w`, an outer observation, or a nested sub-model, for scalar, vector, matrix, and constrained cells. Previously, returning the dense outer-cell view copied the flattened storage's restoration mark onto the caller's binding, which caused `stanc` to reject the program with `Identifier "<storage>" is already in use.` (and indexing a matrix cell via `m = w[j]` inherited the same mark).
 
 ## v0.2.179
 
