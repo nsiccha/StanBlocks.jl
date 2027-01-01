@@ -218,6 +218,6 @@ end
     for call in (:(begin s = b; s[1] = m; s[1] end), :(begin s = x; s[1] = m; s[1] end))
         name = gensym(:lb_entry)
         Core.eval(B, :(@deffun @inline $name(b, x, m) = $call))
-        @test_throws "Cannot assign to a slice/element" Base.invokelatest(B.stan_code, B.model_of([:($name(b, x, m))]))
+        @test_throws "An `@inline` function writes into a variable of its own" Base.invokelatest(B.stan_code, B.model_of([:($name(b, x, m))]))
     end
 end

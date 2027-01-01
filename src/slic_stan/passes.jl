@@ -214,7 +214,19 @@ _base_lhs_symbol(x::Symbol) = x
 _base_lhs_symbol(::Union{Tuple,AbstractVector}) = error(
     "A function writes into one of its arguments `args...` by an index, as in `args[1][2] = z`. Stan code has a variable for each of them. ",
     "Give that argument a name of its own.")
-_base_lhs_symbol(x::CanonicalExpr) = _base_lhs_symbol(x.args[1])
+_base_lhs_symbol(x::CanonicalExpr) = _base_lhs_symbol(_written_in(x.args...))
+# A tuple that is written out has a variable for each part, so in `f((2.0, w))` a write into `t[2]` is one into `w`.
+_written_in(x, index...) = x
+_written_in(x::StanExpr{<:Union{TupleExpr,NamedTupleExpr}}, index) = begin
+    parts = expr(x).args
+    i = _part_position(index, parts)
+    i in eachindex(parts) ? _part(parts[i]) : x
+end
+_part_position(i, parts) = nothing
+_part_position(i::Integer, parts) = i
+_part_position(i::StanExpr, parts) = _part_position(expr(i), parts)
+_part_position(name::QuoteNode, parts) = _part_position(name.value, parts)
+_part_position(name::Symbol, parts) = findfirst(a -> a isa StanExpr{<:KwExpr} && first(expr(a).args) === name, parts)
 # The same descent for a SAMPLING lhs, made total. A sampling lhs may be an
 # arbitrary data-qualified expression (`(2.0 * sum(v)) ~ normal(…)` is legal), so
 # the descent can bottom out in a literal rather than a Symbol: `nothing` then
@@ -245,6 +257,10 @@ backward!(x::AssignmentExpr; info) = begin
         # or an ASSIGNMENT-bound/derived var (its qual is already committed — SSA can't
         # un-commit it in one pass; the settled "pre-committed var" bar). Reject all.
         (_is_fresh_decl(info[key]) && _decl_role(info[key]) == :fill) || let q = qual(info[key])
+            _is_inline_local_name(key) && error(
+                "An `@inline` function writes into a variable of its own, as in `c = 1.0 * v; c[1] = z`. Stan code can't do that ",
+                "in a model. Call it in a function without `@inline`, as in `g(x) = f(x)`, and `g` in the model."
+            )
             q == :parameter ? error(
                 "Cannot assign to a slice/element of parameter `", key, "` in the model block — Stan ",
                 "parameters are read-only there (this typically comes from inlining a mutating helper ",

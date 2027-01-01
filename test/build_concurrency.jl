@@ -514,12 +514,12 @@ end
     # Snag interrupt-leaks-533959a8: Ctrl-C while a build took or released its
     # lock left the file with a live process, and every later build waited for it.
     using StanBlocks
-    Sys.iswindows() && return  # no SIGINT can be sent to another process there
     worker = joinpath(@__DIR__, "fixtures", "build_lock_interrupts.jl")
     implementation = joinpath(dirname(pathof(StanBlocks)), "slic_stan", "build.jl")
     # Pkg.test hides @stdlib from children; resolve it through the test manifest.
     project = dirname(Base.active_project())
-    mktempdir() do dir
+    # No SIGINT can be sent to another process on Windows, so the worker would wait there forever.
+    Sys.iswindows() || mktempdir() do dir
         path = joinpath(dir, ".stanblocks-build.pid")
         rounds = 20
         output = read(`$(Base.julia_cmd()) --startup-file=no --project=$project $worker $implementation $path $rounds`, String)
