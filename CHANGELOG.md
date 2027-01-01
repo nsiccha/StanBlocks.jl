@@ -15,9 +15,10 @@ breaking digit).
   `r[j] ~ sub(…)` as `r_z[j, i]`. A later loop's own `u` is then stored as `loop_j_u_2`.
 - **Recheck fits in which a model has a value `u_z` and calls `u ~ sub(…)`, where `sub` binds a `z` of
   its own.** That `z` is stored as `u_z`, and so both could be one variable, without a message. It got
-  both priors, and a data value `u_z` was not read. Two calls `u ~ sub(…)` under one name shared their
-  draws in the same way, if `sub` has no `return`. That stops with a message now, also if the model
-  never reads its data value `u_z`. Rename one of them.
+  both priors, and a data value `u_z` was not read. If `sub` computes its `z` from data and `u_z ~ …`
+  comes after the call, the model had no parameter `u_z`. Two calls `u ~ sub(…)` under one name shared
+  their draws, if `sub` has no `return`. All of these stop with a message now, also if the model never
+  reads its data value `u_z`. Rename one of them.
 - **Recheck fits in which a nested loop calls a submodel that has no `return`.** The inner loop can be
   a `@plate for` or a `@scan`, the outer one also a `plate(…) do`. Each round of the inner loop drew
   the values of all its rounds, so that each prior counted once per round. If the observation was as
