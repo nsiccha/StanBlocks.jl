@@ -2345,9 +2345,10 @@ _plate_promoted_reference(name::Symbol, info::Union{StanModel,SubModel}) = begin
     # Resolve the indexed expression against the top-level outer declaration.
     # Disable the context for this one lookup so resolving its base Symbol does
     # not recursively promote itself.
-    _with_trace_state(info, :plate_context, nothing) do
+    read = _with_trace_state(info, :plate_context, nothing) do
         forward!(lhs; info=_plate_root_info(info))
     end
+    _read_cell(read, _plate_context_entry(name; info); info)
 end
 _plate_bind_local!(::StanModel, _name, _value) = nothing
 _plate_bind_local!(info::SubModel, name, value) = (locals(info)[name] = value)
@@ -3030,7 +3031,7 @@ end
 # statements an `@inline` helper called in the condition needs first stay in the
 # block, ahead of the condition, so they run only where Julia evaluates it
 # (show.jl `_elseif_branch`); an `if` condition's go before the `if`.
-_forward_condition!(x; info) = forward!(x; info)
+_forward_condition!(x; info) = _as_condition(forward!(x; info); info)
 _forward_condition!(x::BlockExpr; info) = _with_trace_state(info, :inline_pending, Any[]) do
     pending, seen = _get_inline_pending(info), length(_trace_field(info, :changes, ()))
     args = Any[]
@@ -3039,6 +3040,7 @@ _forward_condition!(x::BlockExpr; info) = _with_trace_state(info, :inline_pendin
         pending === nothing || (append!(args, pending); empty!(pending))
         push!(args, resolved)
     end
+    isempty(args) || (args[end] = _as_condition(args[end]; info))
     _close_changes!(seen; info)
     remake(x, args...)
 end
@@ -3868,6 +3870,19 @@ _reading_marks(T, reading, whole) = begin
     either = reading === :either ? (; mask_or_positions=true) : (;)
     stan_ndim(T) > 0 || whole === (reading !== :mask) ? either : whole ? (; entry=true) : (; either..., real_cell=true)
 end
+# `flags` marks the reals that hold comparisons: where a plate stores them, and what is read from there.
+# Stan takes no real as a condition, so one of them is `flag != 0` there (`_as_condition`). In the loop
+# that stores it, the discovery of the cells saw a Boolean, and each read gives one again (`_read_cell`).
+# Elsewhere it stays a real, as in `k = 2 * high[i] - 1`, so that `X * k` works too.
+_holds_flags(T) = isdefined(getfield(T, :info), :flags)
+_is_real_flag(T) = stan_ndim(T) == 0 && _is_integral(T) && _reading(T) === :mask && !_stored_whole(T)
+_is_flag(x) = x isa StanExpr && (_holds_flags(type(x)) || _is_integral(type(x)) && _reading(type(x)) === :mask)
+Base.@nospecializeinfer _flag_marks(@nospecialize(x::CanonicalExpr)) =
+    head(x) === getindex && x.args[1] isa StanExpr && _holds_flags(type(x.args[1])) ||
+        x isa TernaryExpr && all(_is_flag, x.args[2:3]) ? (; flags=true) : (;)
+_as_condition(x; info) = x
+_as_condition(x::StanExpr; info) = stan_ndim(type(x)) == 0 && _holds_flags(type(x)) ? forward!(CanonicalExpr(!=, x, 0); info) : x
+_read_cell(x, entry; info) = entry !== nothing && _is_real_flag(entry.cell_type) ? _as_condition(x; info) : x
 _integral_type(T, reading, whole) = StanType(reading === :mask ? types.bool : types.int, stan_size(T),
     merge(Base.structdiff(_unconstrained_info(T), NamedTuple{_READING_MARKS}), _reading_marks(T, reading, whole)))
 # `T` with the reading of `U`, stored as `first` is.
@@ -3895,7 +3910,7 @@ end
 # real. A part of an array that can be a mask or hold positions can be either too. What is read out of a
 # tuple has the marks of that part.
 Base.@nospecializeinfer _whole_marks(@nospecialize(x::CanonicalExpr), @nospecialize(T)) = begin
-    _is_integral(T) || return (;)
+    _is_integral(T) || return _flag_marks(x)
     f, args = head(x), x isa TernaryExpr ? x.args[2:3] : x.args
     reading(a) = a isa StanExpr && _is_integral(type(a)) ? _reading(type(a)) : :positions
     either = f === getindex || f === builtin.reshape ? reading(args[1]) === :either :
@@ -6275,7 +6290,7 @@ _plate_is_tuple_cell(T) = T isa StanType && center_type(T) <: types.tup &&
 _plate_tuple_components(ats) = map(_plate_tuple_component, ats)
 _plate_tuple_component(t::StanType) = center_type(t) <: types.tup ?
     StanType(center_type(t), stan_size(t); arg_types=_plate_tuple_components(t.info.arg_types)) :
-    StanType(center_type(t), stan_size(t); (k => true for k in _READING_MARKS if isdefined(getfield(t, :info), k))...)
+    StanType(center_type(t), stan_size(t); (k => true for k in (_READING_MARKS..., :flags) if isdefined(getfield(t, :info), k))...)
 # A Stan tuple component has one size for every array element, so a component
 # whose size depends on the cell (`vector[K[i]]`) cannot be collected.
 _plate_tuple_size_free(T, idxs) = all(_plate_tuple_components_list(T)) do t
@@ -8918,6 +8933,7 @@ _forward_loop_core!(;
                     plan, key, value, outer_dims[1], idxs[1]; info, pending)))
             end
             emitted = _plate_constrain_decl(plan.mem, emitted, cons; info=rinfo)
+            _holds_flags(plan.cell_type) && (rinfo[plan.mem] = remake(rinfo[plan.mem]; flags=true))
             pending !== nothing && push!(pending, emitted)
             if plan.logical in unbound_cells
                 # A values-free `maybecv` cell: tainting the storage before the
@@ -9090,6 +9106,7 @@ _forward_loop_core!(;
         # An int collection over this loop's iterations is promoted, not inlined,
         # by an ENCLOSING loop (`_is_loop_collection`).
         f !== rv && center_type(T) <: types.int && (tgt[f] = remake(tgt[f]; loop_collection=true))
+        (_is_real_flag(T) || _holds_flags(T)) && (tgt[f] = remake(tgt[f]; flags=true))
         # Inside a called submodel an annotated loop's own array is declared at
         # the root under its flattened name; bind the submodel's local spelling
         # to it, as a do-form result is bound, so the scan's setup statements and
@@ -10771,7 +10788,10 @@ end
 # does) and index it with the forwarded lag; everything else takes the generic
 # call path unchanged. The syntactic lag/window contract was already checked by
 # the pre-pass; current-index accesses never arrive here (desugared to bare).
-forward!(x::CanonicalExprV{:getindex}; info) = _scan_floor_read(x.args[1], _forward_getindex(x; info); info)
+forward!(x::CanonicalExprV{:getindex}; info) =
+    _read_cell(_scan_floor_read(x.args[1], _forward_getindex(x; info); info), _carried_entry(x.args[1]; info); info)
+_carried_entry(base; info) = base isa Symbol && info isa Union{StanModel,SubModel} &&
+    _scan_carried_in_context(_plate_global_name(info, base); info) ? _plate_context_entry(base; info) : nothing
 
 # The qualifier (and cv taint) a carried array's fills join to, or `nothing`:
 # the innermost context that knows `gname` decides, as `_scan_carried_in_context`
@@ -10956,9 +10976,14 @@ _forward_return!(x::ReturnExpr, info) = let rv = _with_trace_state(() -> forward
 end
 forward!(x::DocumentExpr; info) = remake(x, forward!(x.args; info)...)
 # A node that traces to itself over its traced arguments.
-forward!(x::Union{TupleExpr,NamedTupleExpr,BracesExpr,VectExpr,TernaryExpr,LogicalAndExpr,
-        LogicalOrExpr}; info) =
+forward!(x::Union{TupleExpr,NamedTupleExpr,BracesExpr,VectExpr}; info) =
     _trace_stan_expr(remake(x, _forward_in_order(x; info)...), info)
+# Both operands of `&&` and `||` are conditions, and the first one of `a ? b : c`.
+forward!(x::Union{TernaryExpr,LogicalAndExpr,LogicalOrExpr}; info) = begin
+    args = _forward_in_order(x; info)
+    conditions = x isa TernaryExpr ? 1 : length(args)
+    _trace_stan_expr(remake(x, (i <= conditions ? _as_condition(a; info) : a for (i, a) in enumerate(args))...), info)
+end
 forward!(x::Union{BreakExpr,ContinueExpr}; info) = (_note_exit!(x; info); _trace_stan_expr(x, info))
 forward!(x::KwExpr; info) = _trace_stan_expr(remake(x, x.args[1], forward!(x.args[2]; info)), info)
 # Dotted CALLS (`f.(args...)`) share the `:.,` head with property access
@@ -11454,7 +11479,7 @@ forward!(x::WhileExpr; info) = begin
     traced = _in_rounds(x; info) do
         traced, first = _in_braces(; info) do
             _with_trace_state(info, :inline_pending, Any[]) do
-                forward!(cond; info), something(_get_inline_pending(info), ())
+                _forward_condition!(cond; info), something(_get_inline_pending(info), ())
             end
         end
         isempty(first) ? (traced, _with_loop_scope(() -> forward!(body; info), info)) : nothing
