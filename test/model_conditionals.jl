@@ -122,3 +122,110 @@
     end
     @test occursin("reads before the setup", something(refusal(guarded), ""))
 end
+
+# A plate stores a comparison as a real, so that `X * high` works on its cells, and Stan takes only an
+# integer as a condition (snag `stored-compariso-3cbbb1b7`).
+@testitem "slic: a comparison that a plate stores is a condition where it is read" tags=[:slic, :plate, :scan, :regression, :bridgestan] begin
+    using StanBlocks
+    import BridgeStan
+
+    @deffun begin
+        flag_if(c, u, v)::real = begin
+            r = v
+            if c
+                r = u
+            end
+            return r
+        end
+        flag_int(c::int, u::real, v::real)::real = c ? u : v
+        @inline flag_inline(c, u, v)::real = begin
+            r = v
+            if c
+                r = u
+            end
+            r
+        end
+    end
+    flagged = @slic begin
+        positive = xi > 0
+        return positive ? a : 2 * a
+    end
+    m = @slic begin
+        a ~ std_normal()
+        # The two reported forms. In the second, nothing in the conditions changes in the scan, so
+        # they are computed once per cell. Stan can't store `x[i] > a` as an integer at all.
+        named ~ plate(x) do xi
+            large = xi > 0
+            above = xi > a
+            (large ? a : 2 * a) + (above ? a : 3 * a)
+        end
+        @plate for i in eachindex(x)
+            @scan begin
+                h[1] = a
+                for t in 2:3
+                    h[t] = h[t - 1] + (x[i] > 0 ? a : 2 * a) + (x[i] > a && x[t] > 0 ? 7 * a : a)
+                end
+            end
+            moved[i] = h[3]
+        end
+        # In the plate that stores it, a flag is read as the Boolean that it is in Julia.
+        reads ~ plate(x) do xi
+            low = xi > 0
+            high = xi > 1
+            chosen = xi > -1 ? high : low
+            at = low + 1
+            s ~ flagged(; xi, a)
+            (chosen && high || low ? a : 4 * a) + x[at] * a + flag_if(low, a, 5 * a) + flag_int(high, a, 6 * a) + flag_inline(low, a, 7 * a) + s
+        end
+        @scan begin
+            on[1] = x[1] > 0
+            kept[1] = a
+            for t in 2:3
+                on[t] = x[t] > 0
+                step = on[t - 1] + 1
+                kept[t] = (on[t - 1] ? kept[t - 1] : 8 * a) * x[step]
+            end
+        end
+        @plate for i in eachindex(x)
+            @plate for j in 1:n[i]
+                beats[j] = x[j] > x[i]
+                part[j] = beats[j] ? a : 2 * a
+            end
+            groups[i] = sum(part) + (beats[n[i]] ? a : 3 * a)
+        end
+        # Anywhere else it is a real, also for the products with a matrix, except as a condition.
+        high ~ plate(x) do xi
+            xi > 0
+        end
+        again ~ plate(high, x) do flag, xi
+            copied = xi > 0.7 ? flag : high[1]
+            (flag && xi > 0.7 ? a : 6 * a) + (copied ? a : 9 * a)
+        end
+        sign ~ plate(high) do flag
+            2 * flag - 1
+        end
+        y ~ normal(named + 10.0 * moved + 100.0 * reads + 1000.0 * kept + groups + again + a * (X * high) + a * (X * sign), 1.0)
+    end
+    x, y, n, X = [1.0, -2.0, 0.5], [0.3, -0.1, 0.2], [2, 1, 3], [1.0 2.0 0.5; 0.5 -1.5 1.0; 3.0 0.25 2.0]
+    instance = stan_instantiate(m(; x, y, n, X)).model
+    means(a) = begin
+        flags, kept = x .> 0, [a]
+        foreach(t -> push!(kept, (flags[t-1] ? kept[t-1] : 8a) * x[flags[t-1]+1]), 2:3)
+        map(eachindex(x)) do i
+            low, high = x[i] > 0, x[i] > 1
+            named = (low ? a : 2a) + (x[i] > a ? a : 3a)
+            moved = a + sum((low ? a : 2a) + (x[i] > a && x[t] > 0 ? 7a : a) for t in 2:3)
+            reads = ((x[i] > -1 ? high : low) && high || low ? a : 4a) + x[low+1] * a + (low ? a : 5a) + (high ? a : 6a) +
+                (low ? a : 7a) + (low ? a : 2a)
+            groups = sum(x[j] > x[i] ? a : 2a for j in 1:n[i]) + (x[n[i]] > x[i] ? a : 3a)
+            again = (low && x[i] > 0.7 ? a : 6a) + ((x[i] > 0.7 ? low : flags[1]) ? a : 9a)
+            named + 10moved + 100reads + 1000kept[i] + groups + again + a * sum(X[i, :] .* flags) + a * sum(X[i, :] .* (2 .* flags .- 1))
+        end
+    end
+    density(a) = -0.5 * (a^2 + sum(abs2, y - means(a)) + 4log(2pi))
+    for a in (0.6, -0.4, 1.7)   # `x[i] > a` differs between them
+        value, gradient = BridgeStan.log_density_gradient(instance, [a]; propto=false)
+        @test value ≈ density(a)
+        @test only(gradient) ≈ (density(a + 1e-5) - density(a - 1e-5)) / 2e-5 rtol=1e-5
+    end
+end

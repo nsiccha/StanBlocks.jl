@@ -4,6 +4,20 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.178
+
+- **Use a comparison that a plate stores as a condition.** A plate cell can now bind
+  `large = xi > 0` and read `large ? a : b`, or use `large` in `if`, `&&`, `||`, as an index
+  (`x[large + 1]`) or as an integer argument of a function. The same goes for a comparison
+  that StanBlocks computes before a `@scan` in the cell because no step changes it, for one
+  that a `@scan` carries, and for the cells of an earlier plate as conditions in a later one.
+  Stan refused such programs with "Condition in ternary expression must be type int. Instead
+  found type real".
+- The cells of such a plate are still stored as reals, so `X * large` works as before. Where
+  the same plate reads one, the Stan code now has `(large[i] != 0)` in place of `large[i]`.
+  Values and densities are the same. If you store fits by the program text, fits of models
+  that read a stored comparison in its own plate, as in `large * a`, are sampled again.
+
 ## v0.2.177
 
 - **Remove unread lists of vectors from the outputs.** Since 0.2.170, a model with
