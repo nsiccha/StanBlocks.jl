@@ -4,6 +4,23 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.176
+
+- You can now read a value through a Boolean mask, as in `sum(x[mask])`, in a
+  loop inside another loop: a `@plate` or `@scan` in a plate cell, also in a
+  submodel that the cell calls. Stan refused such a program with "Identifier
+  … not in scope". The same goes for groups that a list selects, as in
+  `sum(xs[sel][2])`.
+- A binding that is the same in every round, as in `s = sum(x)`, now works in a
+  loop inside another loop. StanBlocks stopped with "`tracetype` not defined".
+- A loop can read the integer part of a tuple that also holds parameters, as in
+  `t = (n, a .* x)` and `t[1]`. Stan refused the program, because the integer
+  became a parameter.
+- Stan code computes the positions of a mask once before a loop if they are the
+  same in every round, and so does it with a sum over them. If the sum depends on
+  parameters, it is one more transformed parameter, such as `loop_i__pl_inv1`.
+  That was already so for a list of positions.
+
 ## v0.2.175
 
 - **Recheck fits that use a column, row or block of a Boolean matrix as an index.** With

@@ -3918,7 +3918,7 @@ _data_part(x; info) = begin
     center_type(part) <: types.int && qual(part) == :data && !cv(part) || return nothing
     _is_cheap_read(part) && return part
     pending, note = _get_inline_pending(info), _tuple_note(_written_variable(x); info)
-    (pending === nothing || note === nothing || _plate_context(info) !== nothing || _in_compiler_loop(info)) && return nothing
+    (pending === nothing || note === nothing || _plate_in_enclosing_loop(info) || _in_compiler_loop(info)) && return nothing
     block, held = get(note.hoisted, part, (nothing, nothing))
     block === pending && expr(held) in keys(info) && return held
     held = _hoist_index(part, :tuple_part_; info)
@@ -4254,7 +4254,7 @@ end
 # Hoist data-derived positions so `distribute!` computes them once in
 # transformed data, even when the indexed value depends on parameters.
 #
-# INSIDE A PLATE loop (`_plate_context(info) !== nothing`) the hoist is SUPPRESSED and
+# INSIDE A PLATE loop (`_plate_in_enclosing_loop`) the hoist is SUPPRESSED and
 # the `findall` stays inline: a per-cell mask is data-derived, so the hoisted `idx`
 # would land in the transformed-data COPY of the plate loop that `distribute!` splits
 # off — out of scope in the model COPY where the cmt-keyed obs uses it (stanc
@@ -4291,15 +4291,16 @@ end
 # Bind an index computation to a fresh `<stem><id>` in its own statement, so a
 # data-derived one lands in `transformed data` (computed once) and every use reads
 # the name. With no statement context, or inside a plate loop, it stays inline (see
-# above). The binding is marked `index_hoist`: a plate's discovery probe traces
-# the cell without the plate context, so it sees this binding although the cell's
-# emit trace never makes it, and the loop core must not promote it.
+# above), in the loop's discovery probe as in its emit trace. A probe that bound it
+# saw a queued statement that the emit trace never makes, so the two traces
+# disagreed on what a nested loop lifts (`_plate_probe_hoistable`), and the emit
+# trace lifted `sum(x[mask])` to a name the enclosing loop never stored (snag
+# nested-loop-mask-f24c470c).
 _hoist_index(val, stem; info) = begin
     pending = _get_inline_pending(info)
-    (pending === nothing || _plate_context(info) !== nothing) && return val
+    (pending === nothing || _plate_in_enclosing_loop(info)) && return val
     name = _fresh_inline_name(stem, info)
     push!(pending, forward!(CanonicalExpr(:(=), name, val); info))
-    info[name] = remake(info[name]; index_hoist=true)
     info[name]
 end
 # A ragged value indexed by a boolean mask selects groups like the integer indices
