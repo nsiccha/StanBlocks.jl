@@ -2210,6 +2210,58 @@ _plate_context_entry(name::Symbol; info) = begin
     end
     nothing
 end
+# The submodel calls of a nested loop (`u ~ sub(…)`), in the enclosing loop's emit trace: `roots` are
+# the names they bind. That loop has storage for these and for what the submodels bind (`u_z`), which
+# the nested loop marked in the discovery probe (`_plate_mark_submodel_cells!`).
+_plate_nested_cells(roots; info) = begin
+    nested, ctx = Set{Symbol}(), _plate_context(info)
+    while ctx !== nothing && !isempty(roots)
+        for (g, T) in ctx.cell_types
+            (g in roots || T isa StanType && !isdisjoint(get(T.info, :submodel_roots, ()), roots)) && push!(nested, g)
+        end
+        ctx = get(ctx, :parent, nothing)
+    end
+    nested
+end
+# In a discovery probe: marks what the submodel calls of a nested loop bind among its `cells`, `own`
+# being the names that the loop itself writes. The enclosing loop takes the marks over with the types.
+_plate_mark_submodel_cells!(root, cells, roots, own) = foreach(cells) do f
+    f in keys(root) && (f in roots || !(f in own)) && (root[f] = remake(root[f]; submodel_roots=Tuple(roots)))
+end
+# A loop composes its cells with the storage of the loop directly around it. One that finds them in a
+# loop further out would leave out the axis between: `loop_k_u[i, k]`, written for each `j`.
+_reject_storage_two_loops_out(label, name, spelling; info) = begin
+    entry = _plate_context_entry(name; info)
+    entry === nothing || entry.owner === _plate_context(info) || error(
+        label, ": `", spelling, "` is bound in the third of three loops inside each other, and StanBlocks can ",
+        "store two levels. Two `@plate for` loops directly inside each other can be one loop over both axes ",
+        "(`@plate for i in 1:I, j in 1:J`).")
+end
+# The contexts without these names, for the nested loop's own discovery.
+_plate_hide_cells(::Nothing, names) = nothing
+_plate_hide_cells(ctx, names) = merge(ctx, (;
+    cell_types=filter(((g, _),) -> !(g in names), ctx.cell_types),
+    parent=_plate_hide_cells(get(ctx, :parent, nothing), names)))
+# The cell of a nested loop's binding `f` in the enclosing loop's storage, where `cell` is its place in
+# storage of the nested loop alone: with `f[:, i]` for the enclosing cell, `f[j]` is `f[j, i]`. An
+# enclosing cell that is read as a whole element, `f[i]`, has the nested loop's indices after its own.
+_plate_nested_accessor(f, cell; info) = begin
+    entry = _plate_context_entry(f; info=_plate_root_info(info))
+    at = cell.args[2:end]
+    if _ragged_cell_element(entry, 1) !== nothing
+        return length(at) == 1 ? _ragged_cell_element(entry, only(at)) : nothing
+    end
+    outer = entry.accessor === nothing ? _plate_cell_index(f, entry.cell_type, entry.idxs) : entry.accessor
+    _is_storage_ref(outer, f) && !any(_is_range_syntax, outer.args[2:end]) || return nothing
+    slots = findall(==(Symbol(":")), outer.args)
+    isempty(slots) && return Expr(:ref, outer.args..., at...)
+    length(slots) == length(at) || return nothing
+    composed = copy(outer.args)
+    composed[slots] = at
+    Expr(:ref, composed...)
+end
+# Whether `u ~ rhs` calls a submodel, also as the bare name `u ~ sub`.
+_calls_submodel(rhs; info) = _parameter_callee(canonical(rhs), info) !== nothing
 # A name the compiler makes up for a plate — a cell binding's carrier
 # `<ns>_<f>`, a hoisted invariant — must not take a name already bound: `base`,
 # else `base_2`, `base_3`, … (todo `1nws1vv`: two array-less `@plate for i`
@@ -2225,12 +2277,18 @@ end
 # A nested plate's flattened storage (`_forward_flat_nested!`) is bound before
 # its emit trace, by the enclosing loop, and marked with the nested plate's
 # `owner` key: that plate takes such a name as its own, in both traces.
+#
+# A nested loop's submodel call without `return` binds `<name>_m` and not its name, which then doesn't look
+# taken. The trace keeps the names of these calls (`loop_calls`).
 _plate_fresh_name!(base::Symbol, taken; info, owner=nothing) = begin
+    calls, root = _trace_field(info, :loop_calls, ()), _plate_root_info(info)
     for k in Iterators.countfrom(1)
         name = k == 1 ? base : Symbol(base, :_, k)
-        name in taken && continue
-        name in keys(info) || return name
-        owner !== nothing && _plate_flat_owner(info[name]) === owner && return name
+        stored = _plate_global_name(info, name)
+        (name in taken || stored in calls) && continue
+        # In a submodel, a loop's own names are also those that a submodel called there has bound.
+        name in keys(info) || stored in keys(root) || return name
+        owner !== nothing && _plate_flat_owner(name in keys(info) ? info[name] : root[stored]) === owner && return name
         entry = _plate_context_entry(name; info)
         (entry === nothing || entry.global_name in entry.owner.claimed) && continue
         push!(entry.owner.claimed, entry.global_name)
@@ -2246,7 +2304,7 @@ _plate_flat_owner(_) = nothing
 # — or `nothing` at model scope.
 _plate_enclosing(info) = _trace_field(info, :plate_enclosing)
 # A discovery probe's names are discarded with its bindings: restore the claims
-# of every enclosing context, and the result-less plate names, after it.
+# of every enclosing context, the result-less plate names and the names of loops' submodel calls after it.
 _plate_discard_probe_names(f, info) = begin
     sets = _claimed_names(info)
     saved = map(copy, sets)
@@ -2264,7 +2322,7 @@ _claimed_names(info) = begin
         ctx = get(ctx, :parent, nothing)
     end
     context = _trace_context(info)
-    context === nothing || push!(sets, context.resultless_plates)
+    context === nothing || push!(sets, context.resultless_plates, context.loop_calls)
     sets
 end
 _plate_promoted_lhs(name::Symbol; info) = begin
@@ -6785,7 +6843,7 @@ _plate_probe(info::StanModel) =
 _plate_in_enclosing_loop(info) = _plate_context(info) !== nothing || _in_plate_probe(info)
 _in_plate_probe(info::Union{StanModel,SubModel}) = get(meta(_plate_root_info(info)), :plate_probe, false)
 _in_plate_probe(_) = false
-_plate_probe(info::SubModel) = SubModel(_plate_probe(parent(info)), name(info), copy(locals(info)))
+_plate_probe(info::SubModel) = SubModel(_plate_probe(parent(info)), name(info), copy(locals(info)), info.taken)
 _plate_hide_flat!(probe::StanModel, owner) =
     foreach(k -> delete!(vars(probe), k), [k for (k, v) in pairs(vars(probe)) if _plate_flat_owner(v) === owner])
 _plate_hide_flat!(probe::SubModel, owner) = begin
@@ -7340,13 +7398,16 @@ _changing_count(x::Symbol, table, seen=()) = begin
     table[x] === nothing ? x : _changing_count(expr(table[x]), table, (seen..., x))
 end
 
-_plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanModel,SubModel}, hide_owner=nothing) =
-    _plate_discard_probe_names(info) do; _with_trace_state(info, :inline_pending, Any[]) do
+_plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanModel,SubModel}, hide_owner=nothing, nested=Set{Symbol}()) =
+    _plate_discard_probe_names(info) do; _with_trace_state(info, :inline_pending, Any[]) do; _with_trace_state(
+            info, :plate_context, isempty(nested) ? _plate_context(info) : _plate_hide_cells(_plate_context(info), nested)) do
         probe = _plate_probe(info)
         root = _plate_root_info(probe)
         # A nested plate's own flattened storage is already bound in its emit
         # trace; its cells are fresh to its own discovery all the same.
         hide_owner === nothing || _plate_hide_flat!(probe, hide_owner)
+        # Nor are the cells of a submodel that a nested loop calls (`_plate_nested_cells`).
+        foreach(g -> delete!(vars(root), g), nested)
         before = Set(keys(root))
         for idx in idxs
             probe[idx] = StanExpr(idx, StanType(types.int; qual=:data))
@@ -7439,7 +7500,11 @@ _plate_discover(body_stmts, ret_expr, params, iterables, idxs; info::Union{StanM
         end
         (fresh=fresh, ret_type=ret === nothing ? nothing :
             _resolve_return_size_type(type(ret), size_table, "plate cell"))
-    end end
+    end end end
+
+_unsupported_nested_submodel(label, names) = error(
+    label, ": this nested loop, which calls a submodel, binds `", names, "`, whose cells the loop around it can't ",
+    "store yet. Call the submodel in one loop over the cells of both, as in `@plate for c in 1:N`, outside any other loop.")
 
 # ── Plate emitter entry: the public `rv ~ plate(iters…; outer=…) do … end`. ──
 # Trace-then-promote (decision 1vujeta): `_plate_discover` probes the body once to
@@ -8301,6 +8366,7 @@ _forward_loop_core!(;
     spellings=Dict{Symbol,Symbol}(), cv_params=Dict{Symbol,_CVCell}(),
     scratch=Set{Symbol}(), shadow=Set{Symbol}(), label=string(kind), flatten_nested=false,
     column_cells=Set{Symbol}(), scan_floors=Dict{Symbol,@NamedTuple{qual::Symbol, cv::Bool}}(),
+    nested=Set{Symbol}(), submodel_roots=Set{Symbol}(),
 ) = begin
     # Proven length mismatches between positionals and their outer axes (or
     # between siblings) are ill-typed — refuse before any renaming/hoisting.
@@ -8414,7 +8480,7 @@ _forward_loop_core!(;
         recipes=Any[], flat_owner,
     )
     discovered = _plate_discover_scan(body_stmts, ret_expr, setup_stmts, params, iterables, idxs,
-        probe_transform, scan_arrays, floors, child_enclosing; info, hide_owner=flat_owner)
+        probe_transform, scan_arrays, floors, child_enclosing; info, hide_owner=flat_owner, nested)
     if child_enclosing !== nothing && !isempty(child_enclosing.recipes)
         recipe_pending = _get_inline_pending(info)
         recipe_root = _plate_root_info(info)
@@ -8607,6 +8673,11 @@ _forward_loop_core!(;
     # name against the fresh set.
     cell_types = Dict{Symbol,Any}(fresh)
     all_cell_types = copy(cell_types)
+    # What the enclosing loop has no storage for can't be kept for each of its cells.
+    if !isempty(nested)
+        missed = sort!(String[string(f) for f in keys(cell_types) if !(f in nested)])
+        isempty(missed) || _unsupported_nested_submodel(label, join(missed, "`, `"))
+    end
     if rv !== nothing
         global_rv = _plate_global_name(info, rv)
         haskey(cell_types, global_rv) && error("plate: result `$rv` collides with a fresh binding in the do-block.")
@@ -8619,6 +8690,13 @@ _forward_loop_core!(;
         two_level === nothing && (all_cell_types[rv] = rv_type)
     end
 
+    # How the author spells a name of this loop, for messages.
+    own_name(f) = chopprefix(string(get(spellings, f, f)), string(_plate_global_name(info, ns), :_))
+    # One that is not flattened would draw all its cells anew in each of its rounds.
+    flatten_nested && flat_owner === nothing && rv === nothing && !isempty(cell_types) && _plate_in_enclosing_loop(info) && error(
+        "plate: a `plate(…) do` inside another loop is supported if both loops have one axis and start at 1. Its cells ",
+        "bind `", join(sort!(String[own_name(f) for f in keys(cell_types)]), "`, `"), "`. Write it as `@plate for`, ",
+        "or as one loop over all the axes.")
     flat_owner === nothing || return _forward_flat_nested!(;
         enclosing, flat_owner, rv, rv_type, idxs, outer_dims, params, input_subst,
         body_stmts, ret_expr, cell_types, all_cell_types, unbound_cells, label, info,
@@ -8675,6 +8753,7 @@ _forward_loop_core!(;
             "read only inside its cell needs no change."
         )
         _plate_is_ragged_cell(T, index_aliases) || continue
+        f in nested && _unsupported_nested_submodel(label, f)
         ragged_plans[f] = info isa SubModel && length(idxs) == 1 ?
             _plate_ragged_plan(f, T, outer_dims, idxs, plan_taken; info=_plate_root_info(info),
                 mem=f === rv ? _plate_global_name(info, rv) : f,
@@ -8946,10 +9025,26 @@ _forward_loop_core!(;
         (vectorized_sample !== nothing && f === vectorized_sample.global_name) && continue
         tgt = f === rv ? info : root
         own_axes = f === rv || f in public_global
+        if f in nested
+            # The enclosing loop has declared it already.
+            accessor = _plate_nested_accessor(f, _plate_cell_index(f, T, own_axes ? global_idxs : local_positions); info)
+            accessor === nothing && _unsupported_nested_submodel(label, f)
+            cell_accessors[f] = accessor
+            own_axes && _plate_bind_local!(info, public_local[f], root[f])
+            continue
+        end
         outer_for_f = own_axes ? plate_outer : local_outer
         T, per_coordinate = _plate_fold_inner_slices(f, T, index_aliases)
         cons, hoist = scan_carried(f) ? ((;), Pair{Symbol,Any}[]) :
             _plate_promoted_constraints(f, T, index_aliases)
+        # The loop around an annotated loop would take stored bounds for a value of its cell, which
+        # nothing fills (todo `1t3u8h7`).
+        stored_bounds = scan_carried(f) ? Symbol[] : Symbol[first.(hoist); per_coordinate]
+        !isempty(stored_bounds) && startswith(label, "@") && _plate_in_enclosing_loop(info) && error(
+            label, ": `", own_name(f), "` has a `", join(stored_bounds, "=` and a `"), "=` that differs between its ",
+            "elements or between the rounds of this nested loop, which StanBlocks can't store yet. A value of the ",
+            "round can get a name first, as in `lo = L[j]` and `lower=lo`. Or draw it in one loop over the cells of ",
+            "both, as in `@plate for c in 1:N`, outside any other loop.")
         if !isempty(hoist)
             info isa SubModel && error(
                 "plate: hoisting an index-dependent constraint on `", f, "` inside a ",
@@ -9103,6 +9198,8 @@ _forward_loop_core!(;
         view = forward!(canonical(:(NestedRaggedVector($rv, $(two_level.ends), $(two_level.groups)))); info)
         info[rv] = remake(view; ragged_storage=storage_rv)
     end
+    isempty(submodel_roots) || !_in_plate_probe(info) || _plate_mark_submodel_cells!(root, keys(cell_types), submodel_roots,
+        union(Set{Symbol}(_plate_global_name(info, g) for g in values(fresh_rename)), public_global))
     # A missing observation's indexed samples draw once into their promoted
     # storage. Alias that completed storage after the loop, just as a top-level
     # declared missing response does; the alias inherits a ragged layout when
@@ -10011,6 +10108,10 @@ _annotated_nesting(e) = begin
     kind = _annotated_loop(e)
     kind === nothing ? deepest : pushfirst!(deepest, kind)
 end
+# `h[t] ~ sub(…)` in a `@scan` inside another loop.
+_reject_carried_call(label, lhs) = error(
+    label, ": `", lhs, " ~ …` calls a submodel for an array that the recurrence carries, which is not ",
+    "supported inside another loop yet. Give the value a name first: `v ~ …; ", lhs, " = v`.")
 # Annotated loops nest two levels deep: an enclosing loop promotes the nested
 # loop's arrays and locals to its own storage and composes their indices with
 # its accessor (`h[t, j]`), one level at a time. A third level would need that
@@ -10146,6 +10247,8 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
     # ── 3. Classify LHS forms of the loop body ───────────────────────────────
     public = Set{Symbol}()            # model-scope arrays this loop declares
     owned_arrays = Set{Symbol}()      # arrays an enclosing loop already promoted
+    submodel_roots = Set{Symbol}()    # what submodel calls bind here, if a loop is around this one
+    calls_submodel(s) = _plate_in_enclosing_loop(info) && _is_tilde_stmt(s) && _calls_submodel(_stmt_rhs(s); info)
     filled_in_body = Set{Symbol}()
     column_cells = Set{Symbol}()      # filled as a column, `x[:, i]`
     locals = Symbol[]
@@ -10175,7 +10278,11 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
                 "]`) — every element exactly once.")
             base in filled_in_body && error(
                 label, ": `", base, "[…]` is assigned twice in the loop body — every element exactly once.")
-            push!(owned(base) ? owned_arrays : public, base); push!(filled_in_body, base)
+            # `u[j] ~ sub(…)` in a nested loop: a submodel binds a name, not an element.
+            submodel = calls_submodel(s)
+            submodel && kind === :scan && _reject_carried_call(label, tl)
+            submodel && push!(submodel_roots, base)
+            push!(owned(base) && !submodel ? owned_arrays : public, base); push!(filled_in_body, base)
             tl.args[2:end] == idxs || push!(column_cells, base)
         elseif tl isa Symbol
             if tl in params
@@ -10229,6 +10336,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             continue
         end
         if base !== nothing
+            calls_submodel(s) && _reject_carried_call(label, tl)
             owned(base) || base in keys(info) && error(
                 label, ": setup `", tl, "` writes to a value bound outside the block — SB models never mutate.")
             ix = tl.args[2:end]
@@ -10428,10 +10536,20 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
         lo_off(lo) = lo isa Integer ? lo - 1 : :($lo - 1)
         inner_ix = Any[lo == 1 ? idx : :($idx - $(lo_off(lo))) for (idx, lo) in zip(idxs, outer_lo)]
         for f in unique(locals)
+            call = any(s -> _stmt_lhs(s) === f && calls_submodel(s), body_raw)
             hygienic = hygiene[f] =
                 _plate_fresh_name!(Symbol(ns, :_, f), Iterators.flatten((values(hygiene), arrays)); info)
+            call && push!(_trace_field(info, :loop_calls, Set{Symbol}()), _plate_global_name(info, hygienic))
             # One that the probe lifted out of this loop has no inner axis: it is lifted again.
-            owned(hygienic) && !_plate_lifted_by_probe(hygienic; info) || continue
+            _plate_lifted_by_probe(hygienic; info) && continue
+            # A submodel binds names of its own beside `f`, or only those if it has no `return`. The loop
+            # keeps `f ~ sub(…)` as it is written and finds the cells of all these in the enclosing
+            # loop's storage.
+            if call
+                push!(submodel_roots, hygienic)
+                continue
+            end
+            owned(hygienic) || continue
             any(s -> (l = _stmt_lhs(s); l isa Expr && l.head === :(::) && l.args[1] === f), body_raw) &&
                 error(label, ": a typed local (`", f, "::…`) inside a nested annotated loop is not supported yet.")
             # `f ~ vcat(…)` declares `f::vector[n]` (`_forward_vcat!`), a typed local too.
@@ -10549,10 +10667,20 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             owned_floors[f] = (qual=qual(T), cv=cv(T))
         end
     end
+    roots = Set{Symbol}(_plate_global_name(info, f) for f in submodel_roots)
+    nested = _plate_nested_cells(roots; info)
+    foreach(f -> _reject_storage_two_loops_out(label, f, f; info), owned_arrays)
+    foreach(f -> _reject_storage_two_loops_out(label, hygiene[f], f; info), keys(owned_locals))
+    foreach(nested) do f
+        _reject_storage_two_loops_out(label, f, f; info=_plate_root_info(info))
+        # It is this loop's own, as its locals are: a later loop's local may not take it.
+        entry = _plate_context_entry(f; info=_plate_root_info(info))
+        push!(entry.owner.claimed, entry.global_name)
+    end
     emitted = _forward_loop_core!(;
         kind, rv=nothing, rv_ct=nothing, id, idxs, outer_dims, outer_lo,
         params, iterables, input_subst, body_stmts, ret_expr=nothing,
-        setup_stmts, public, probe_transform, probe_exclude=setup_plain,
+        setup_stmts, public, probe_transform, probe_exclude=setup_plain, nested, submodel_roots=roots,
         scan_arrays=(kind === :scan ? public : Set{Symbol}()), scan_floors=owned_floors, info,
         ns, hygiene, shadow, label, column_cells,
         # A local an enclosing loop promoted is that loop's storage, not scratch.
@@ -10676,12 +10804,12 @@ forward!(x::CanonicalExprV{:scan_lag_read}; info) = _raise_to_floor(forward!(x.a
 # `_plate_discover` on the probe's spelling of the body (`probe_transform`),
 # again while a `@scan`'s floors rise (`_scan_raise_floors!`).
 _plate_discover_scan(body_stmts, ret_expr, setup_stmts, params, iterables, idxs,
-        probe_transform, carried, floors, child_enclosing; info, hide_owner) = begin
+        probe_transform, carried, floors, child_enclosing; info, hide_owner, nested) = begin
     aliases = Dict{Symbol,Symbol}()
     discover() = _with_trace_state(info, :plate_enclosing, child_enclosing) do
         probe_body = probe_transform === nothing ? body_stmts :
             probe_transform(setup_stmts, body_stmts, floors, empty!(aliases))
-        _plate_discover(probe_body, ret_expr, params, iterables, idxs; info, hide_owner)
+        _plate_discover(probe_body, ret_expr, params, iterables, idxs; info, hide_owner, nested)
     end
     discovered = discover()
     while _scan_raise_floors!(floors, discovered, aliases, carried; info)

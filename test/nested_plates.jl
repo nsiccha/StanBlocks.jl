@@ -466,3 +466,646 @@ and the plate failed with "inferred cell size references local
         @test [draw["locations.$i"] for i in 1:5] ≈ picked .+ shift[[1, 1, 2, 2, 2]]
     end
 end
+
+# A submodel in the inner of two `@plate for` loops (todo 0hhxzld): what it binds is stored by the outer one.
+@testitem "slic: a nested loop calls a submodel" tags=[:slic, :plate, :submodel, :regression, :bridgestan] setup=[StanBlocksImports] begin
+    using LogDensityProblems, Random
+    drawn = @slic begin
+        z ~ normal(a * w, 1.0)
+        return z
+    end
+    scaled = @slic begin
+        s ~ exponential(1.0)
+        z ~ normal(a * w, s)
+        return z
+    end
+    limits = @slic begin
+        z ~ normal(a * w, 1.0)
+        return (; lo=z, hi=z + w)
+    end
+    observed = @slic begin
+        m ~ normal(a, 1.0)
+        obs ~ normal(m * w, 1.0)
+        return m
+    end
+    inner = @slic begin
+        @plate for j in 1:3
+            u ~ drawn(; w=x[j], a)
+            r[j] = u
+        end
+        return r
+    end
+    data = (; n=2, x=[1.0, 2.0, 4.0], y=[0.1, 0.3], Y=[0.1 0.2 0.3; 0.4 0.5 0.6], ns=[2, 3])
+    # The loops written out name their draws as the submodel does (`u_z`), since the order can differ.
+    drawn_names(p) = replace.(BridgeStan.param_unc_names(p.model), r"loop_(j_k|[ijt])_" => "")
+    same(a, b) = begin
+        p, q = map(m -> instantiate(stan_model(m); nan_on_error=false), (a, b))
+        names = drawn_names(p)
+        @test allunique(names)
+        @test sort(names) == sort(drawn_names(q))
+        order = indexin(drawn_names(q), names)
+        at = randn(Xoshiro(1), length(names))
+        lp, gradient = LogDensityProblems.logdensity_and_gradient(p, at)
+        lq, flat = LogDensityProblems.logdensity_and_gradient(q, at[order])
+        @test isfinite(lp)
+        @test lp ≈ lq rtol=1e-12
+        @test gradient[order] ≈ flat rtol=1e-12
+    end
+
+    # A number, a loop whose length depends on the outer cell, a record, and data of the cell.
+    same((@slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                u ~ drawn(; w=x[j] + i, a)
+                r[j] = u
+            end
+            @plate for j in 1:ns[i]
+                v ~ scaled(; w=x[j], a)
+                t[j] = v
+            end
+            @plate for j in 1:3
+                c ~ limits(; w=x[j], a)
+                q[j] = c.lo * c.hi
+            end
+            @plate for j in 1:3
+                e ~ observed(; w=x[j], a, obs=Y[i, j])
+                m[j] = e
+            end
+            out[i] = sum(r) + sum(t) + sum(q) + sum(m)
+        end
+        y ~ normal(out, 1.0)
+    end), @slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                u_z ~ normal(a * (x[j] + i), 1.0)
+                r[j] = u_z
+            end
+            @plate for j in 1:ns[i]
+                v_s ~ exponential(1.0)
+                v_z ~ normal(a * x[j], v_s)
+                t[j] = v_z
+            end
+            @plate for j in 1:3
+                c_z ~ normal(a * x[j], 1.0)
+                q[j] = c_z * (c_z + x[j])
+            end
+            @plate for j in 1:3
+                e_m ~ normal(a, 1.0)
+                Y[i, j] ~ normal(e_m * x[j], 1.0)
+                m[j] = e_m
+            end
+            out[i] = sum(r) + sum(t) + sum(q) + sum(m)
+        end
+        y ~ normal(out, 1.0)
+    end)
+
+    # An element of an array, two axes, a `@scan`, and the nested loop in a submodel of its own.
+    same((@slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                r[j] ~ drawn(; w=x[j], a)
+            end
+            @plate for j in 1:3, k in 1:2
+                u ~ drawn(; w=x[j] + k, a)
+                q[j, k] = u
+            end
+            @scan begin
+                h[1] = a
+                for t in 2:3
+                    v ~ drawn(; w=x[t], a)
+                    h[t] = h[t-1] + v
+                end
+            end
+            g ~ inner(; x, a)
+            out[i] = sum(r) + sum(q) + h[3] + sum(g)
+        end
+        y ~ normal(out, 1.0)
+    end), @slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                r_z ~ normal(a * x[j], 1.0)
+                r[j] = r_z
+            end
+            @plate for j in 1:3, k in 1:2
+                u_z ~ normal(a * (x[j] + k), 1.0)
+                q[j, k] = u_z
+            end
+            @scan begin
+                h[1] = a
+                for t in 2:3
+                    v_z ~ normal(a * x[t], 1.0)
+                    h[t] = h[t-1] + v_z
+                end
+            end
+            @plate for j in 1:3
+                g_u_z ~ normal(a * x[j], 1.0)
+                g[j] = g_u_z
+            end
+            out[i] = sum(r) + sum(q) + h[3] + sum(g)
+        end
+        y ~ normal(out, 1.0)
+    end)
+
+    # A submodel without `return`, one called by its bare name, and values of the cell whose names
+    # start as the submodel's do (`u_scale`, `u_c`).
+    unreturned = @slic begin
+        m ~ normal(a, 1.0)
+        obs ~ normal(m, 1.0)
+    end
+    plain = @slic begin
+        z ~ std_normal()
+        return z
+    end
+    same((@slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            u_scale[i] ~ exponential(1.0)
+            @plate for j in 1:3
+                e ~ unreturned(; a, obs=Y[i, j])
+            end
+            @plate for j in 1:3
+                u_c[j] = a * x[j]
+            end
+            @plate for j in 1:3
+                u[j] ~ drawn(; w=u_c[j], a=u_scale[i])
+            end
+            @plate for j in 1:3
+                v ~ plain
+                q[j] = v
+            end
+            out[i] = sum(u) + sum(q)
+        end
+        y ~ normal(out, 1.0)
+    end), @slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            u_scale[i] ~ exponential(1.0)
+            @plate for j in 1:3
+                e_m ~ normal(a, 1.0)
+                Y[i, j] ~ normal(e_m, 1.0)
+            end
+            @plate for j in 1:3
+                u_z ~ normal(u_scale[i] * (a * x[j]), 1.0)
+                r[j] = u_z
+            end
+            @plate for j in 1:3
+                v_z ~ std_normal()
+                q[j] = v_z
+            end
+            out[i] = sum(r) + sum(q)
+        end
+        y ~ normal(out, 1.0)
+    end)
+    # With an observation as long as the loop, the whole column was drawn in each round, without a message.
+    whole = stan_code(@slic (; n=2, Y=randn(Xoshiro(1), 3, 6)) begin
+        @plate for i in 1:n
+            @plate for j in 1:3
+                e ~ unreturned(; a=0.0, obs=Y[:, 3 * (i - 1) + j])
+            end
+        end
+    end)
+    @test occursin("loop_j_e_m[j, i] ~ normal(0.0, 1.0)", whole)
+    @test !occursin("loop_j_e_m[:, i]", whole)
+    # Two such loops under one name shared their draws, one for all rounds of a cell.
+    more = (; data..., V=[0.7 0.8 0.9; 1.0 1.1 1.2], v=[0.2, 0.4, 0.6])
+    same((@slic more begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                e ~ unreturned(; a, obs=Y[i, j])
+            end
+            @plate for j in 1:3
+                e ~ unreturned(; a, obs=V[i, j])
+            end
+        end
+    end), @slic more begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                e_m ~ normal(a, 1.0)
+                Y[i, j] ~ normal(e_m, 1.0)
+            end
+            @plate for j in 1:3
+                e_2_m ~ normal(a, 1.0)
+                V[i, j] ~ normal(e_2_m, 1.0)
+            end
+        end
+    end)
+    # What a submodel binds (`b_raw`) and a later loop's own `b_raw`, and a plain name after a call
+    # without `return`: each has its own storage.
+    group = @slic begin
+        raw ~ normal(0.0, 1.0)
+        return a * raw
+    end
+    same((@slic more begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                b ~ group(; a)
+                r[j] = b
+            end
+            @plate for j in 1:3
+                b_raw ~ normal(x[j], 1.0)
+                q[j] = b_raw
+            end
+            @plate for j in 1:3
+                e ~ unreturned(; a, obs=Y[i, j])
+            end
+            @plate for j in 1:3
+                e ~ normal(v[j], 1.0)
+                g[j] = e
+            end
+            y[i] ~ normal(sum(r) + sum(q) + sum(g), 1.0)
+        end
+    end), @slic more begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                b_raw ~ normal(0.0, 1.0)
+                r[j] = a * b_raw
+            end
+            @plate for j in 1:3
+                b_raw ~ normal(x[j], 1.0)
+                q[j] = b_raw
+            end
+            @plate for j in 1:3
+                e_m ~ normal(a, 1.0)
+                Y[i, j] ~ normal(e_m, 1.0)
+            end
+            @plate for j in 1:3
+                e_2 ~ normal(v[j], 1.0)
+                g[j] = e_2
+            end
+            y[i] ~ normal(sum(r) + sum(q) + sum(g), 1.0)
+        end
+    end)
+    # In loops that are not nested, names that don't collide stay as they are.
+    other = @slic begin
+        k ~ normal(0.0, 1.0)
+        obs ~ normal(k, 1.0)
+    end
+    apart = stan_code(@slic more begin
+        @plate for j in 1:3
+            e ~ unreturned(; a=0.0, obs=x[j])
+        end
+        @plate for j in 1:3
+            e ~ other(; obs=v[j])
+        end
+    end)
+    @test occursin("loop_j_e_m[j] ~", apart) && occursin("loop_j_e_k[j] ~", apart)
+    # Names that do collide stop, and a second name for the value helps.
+    @test_throws "Compiler-owned loop body statement `loop_j_e_m" stan_code(@slic more begin
+        @plate for j in 1:3
+            e ~ unreturned(; a=0.0, obs=x[j])
+        end
+        @plate for j in 1:3
+            e ~ unreturned(; a=0.0, obs=v[j])
+        end
+    end)
+    apart = stan_code(@slic more begin
+        @plate for j in 1:3
+            e ~ unreturned(; a=0.0, obs=x[j])
+        end
+        @plate for j in 1:3
+            e2 ~ unreturned(; a=0.0, obs=v[j])
+        end
+    end)
+    @test occursin("loop_j_e_m[j] ~", apart) && occursin("loop_j_e2_m[j] ~", apart)
+
+    # Three levels with two of them in one loop, as the message for three says: in a submodel, and in
+    # `plate(…) do`.
+    folded = @slic begin
+        @plate for j in 1:2, k in 1:3
+            z ~ normal(a * x[k], 1.0)
+            s[j, k] = z
+        end
+        return sum(s)
+    end
+    written = @slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:2, k in 1:3
+                t_z ~ normal(a * x[k], 1.0)
+                s[j, k] = t_z
+            end
+            y[i] ~ normal(sum(s), 1.0)
+        end
+    end
+    same((@slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            t ~ folded(; x, a)
+            y[i] ~ normal(t, 1.0)
+        end
+    end), written)
+    same((@slic data begin
+        a ~ std_normal()
+        p ~ plate(; outer=n) do i
+            @plate for j in 1:2, k in 1:3
+                t ~ drawn(; w=x[k], a)
+                s[j, k] = t
+            end
+            y[i] ~ normal(sum(s), 1.0)
+        end
+    end), written)
+end
+
+@testitem "slic: a loop never stores its draws two loops further out" tags=[:slic, :plate, :submodel, :regression] setup=[StanBlocksImports] begin
+    refusal(build) = try
+        stan_code(build())
+        ""
+    catch err
+        sprint(showerror, err)
+    end
+    drawn = @slic begin
+        z ~ normal(a * w, 1.0)
+        return z
+    end
+    step = @slic begin
+        z ~ normal(prev, 1.0)
+        return z
+    end
+    data = (; n=2, x=[1.0, 2.0, 4.0], y=[0.1, 0.3])
+    # Each round of the middle loop drew the same row again, without a message.
+    called = refusal(() -> @slic data begin
+        a ~ std_normal()
+        p ~ plate(; outer=n) do i
+            @plate for j in 1:2
+                @plate for k in 1:3
+                    u ~ drawn(; w=x[k], a)
+                    r[k] = u
+                end
+            end
+            y[i] ~ normal(sum(r), 1.0)
+        end
+    end)
+    written = refusal(() -> @slic data begin
+        a ~ std_normal()
+        p ~ plate(; outer=n) do i
+            @plate for j in 1:2
+                @plate for k in 1:3
+                    z ~ normal(a * x[k], 1.0)
+                    r[k] = z
+                end
+            end
+            y[i] ~ normal(sum(r), 1.0)
+        end
+    end)
+    for message in (called, written)
+        @test occursin("three loops inside each other", message)
+        @test occursin("`@plate for i in 1:I, j in 1:J`", message)
+    end
+    # A bound that depends on the inner index was declared for all cells and never filled.
+    floored = @slic begin
+        z ~ normal(0.0, 1.0; lower=lo)
+        return z
+    end
+    bounds = (refusal(() -> @slic data begin
+        @plate for i in 1:n
+            @plate for j in 1:3
+                z ~ normal(0.0, 1.0; lower=x[j])
+                r[j] = z
+            end
+            y[i] ~ normal(sum(r), 1.0)
+        end
+    end), refusal(() -> @slic data begin
+        @plate for i in 1:n
+            @plate for j in 1:3
+                u ~ floored(; lo=x[j])
+                r[j] = u
+            end
+            y[i] ~ normal(sum(r), 1.0)
+        end
+    end))
+    for (message, name) in zip(bounds, ("z", "u_z"))
+        @test occursin("`$name` has a `lower=` that differs", message)
+    end
+    # The same for a vector whose elements have different bounds.
+    mixed = @slic begin
+        tau ~ vcat(normal(0.0, s), exponential(1.0))
+        return tau
+    end
+    @test occursin("`t_tau` has a `lower=` that differs", refusal(() -> @slic data begin
+        @plate for i in 1:n
+            @plate for j in 1:3
+                t ~ mixed(; s=1.0)
+                r[j] = t[1] * t[2]
+            end
+            y[i] ~ normal(sum(r), 1.0)
+        end
+    end))
+    # A `plate(…) do` without a result drew all its cells anew in each of its rounds.
+    @test occursin("is supported if both loops have one axis and start at 1. Its cells bind `z`", refusal(() -> @slic (; I=2, J=3, Y=randn(3, 12)) begin
+        @plate for i in 1:I, h in 1:2
+            p ~ plate(; outer=J) do j
+                z ~ normal(0.0, 1.0)
+                Y[:, 6 * (i - 1) + 3 * (h - 1) + j] ~ normal(z, 1.0)
+            end
+        end
+    end))
+    carried = refusal(() -> @slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @scan begin
+                h[1] = a
+                for t in 2:3
+                    h[t] ~ step(; prev=h[t-1])
+                end
+            end
+            y[i] ~ normal(h[3], 1.0)
+        end
+    end)
+    @test occursin("Give the value a name first: `v ~ …; h[t] = v`", carried)
+    @test occursin("Give the value a name first: `v ~ …; h[1] = v`", refusal(() -> @slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @scan begin
+                h[1] ~ step(; prev=a)
+                for t in 2:3
+                    h[t] = h[t-1] + x[t]
+                end
+            end
+            y[i] ~ normal(h[3], 1.0)
+        end
+    end))
+    # What the message says to write.
+    @test occursin("loop_t_v_z[(t - 1), i] ~ normal(h[(t - 1), i], 1.0)", stan_code(@slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @scan begin
+                h[1] = a
+                for t in 2:3
+                    v ~ step(; prev=h[t-1])
+                    h[t] = v
+                end
+            end
+            y[i] ~ normal(h[3], 1.0)
+        end
+    end))
+end
+
+@testitem "slic: a submodel never takes over a value that the model has" tags=[:slic, :plate, :submodel, :regression, :bridgestan] setup=[StanBlocksImports] begin
+    using LogDensityProblems
+    refusal(build) = try
+        stan_code(build())
+        ""
+    catch err
+        sprint(showerror, err)
+    end
+    drawn = @slic begin
+        z ~ normal(a * w, 1.0)
+        return z
+    end
+    computed = @slic begin
+        z = a * w
+        return z + 1.0
+    end
+    group = @slic begin
+        raw ~ normal(m, 1.0)
+        return sum(raw)
+    end
+    data = (; n=2, x=[1.0, 2.0, 4.0], y=[0.1, 0.3, 0.2])
+    # The `z` of `u ~ drawn(…)` is stored as `u_z`. Both drew one variable, without a message.
+    taken(name) = "is stored as `$name`, and the model has another `$name`. Rename one of them."
+    for sub in (drawn, computed)
+        @test occursin(taken("u_z"), refusal(() -> @slic data begin
+            a ~ std_normal()
+            u_z ~ normal(0.0, 1.0)
+            u ~ sub(; w=2.0, a)
+            y ~ normal(u + u_z, 1.0)
+        end))
+    end
+    @test occursin(taken("u_z"), refusal(() -> @slic (; data..., u_z=0.7) begin
+        a ~ std_normal()
+        u ~ drawn(; w=2.0, a)
+        y ~ normal(u + u_z, 1.0)
+    end))
+    @test occursin(taken("u_z"), refusal(() -> @slic data begin
+        a ~ std_normal()
+        @plate for j in 1:3
+            u_z[j] ~ normal(0.0, 1.0)
+            u[j] ~ drawn(; w=x[j], a)
+            y[j] ~ normal(u[j] + u_z[j], 1.0)
+        end
+    end))
+    @test occursin(taken("u_z"), refusal(() -> @slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            u_z[i] ~ normal(0.0, 1.0)
+            @plate for j in 1:3
+                u[j] ~ drawn(; w=x[j], a)
+            end
+            y[i] ~ normal(sum(u) + u_z[i], 1.0)
+        end
+    end))
+    @test occursin(taken("loop_j_b_raw"), refusal(() -> @slic data begin
+        @plate for i in 1:n
+            @plate for j in 1:3
+                b_raw ~ normal(x[j], 1.0)
+                q[j] = b_raw
+            end
+            @plate for j in 1:3
+                b ~ group(; m=x)
+                r[j] = b
+            end
+            y[i] ~ normal(sum(q) + sum(r), 1.0)
+        end
+    end))
+    # Two calls under one name, without a `return`.
+    watched = @slic begin
+        z ~ normal(0.0, 1.0)
+        obs ~ normal(z, 1.0)
+    end
+    @test occursin(taken("u_z"), refusal(() -> @slic data begin
+        u ~ watched(; obs=y[1])
+        u ~ watched(; obs=y[2])
+    end))
+    # After the call, `u_z ~ …` observed a `z` that was computed from data, and a declaration replaced it.
+    constant = @slic begin
+        z = 2.0 * w
+        return z + 1.0
+    end
+    three = @slic begin
+        z::vector[3] ~ normal(0.0, 1.0)
+        return sum(z)
+    end
+    @test occursin(taken("u_z"), refusal(() -> @slic data begin
+        u ~ constant(; w=2.0)
+        u_z ~ normal(0.0, 1.0)
+        y ~ normal(u + u_z, 1.0)
+    end))
+    @test occursin(taken("u_z"), refusal(() -> @slic data begin
+        u ~ three()
+        u_z::vector[3]
+        u_z[1:3] ~ normal(5.0, 1.0)
+        y ~ normal(u, 1.0)
+    end))
+    # What a submodel declares on the way is its own, also in a submodel of a submodel.
+    walk = @slic begin
+        @scan begin
+            h[1] ~ normal(0.0, 1.0)
+            for t in 2:T
+                h[t] ~ normal(h[t-1], 1.0)
+            end
+        end
+        return h
+    end
+    typed = @slic (; obs=[0.1, 0.3]) begin
+        obs::vector[2] ~ normal(m, 1.0)
+    end
+    around = @slic begin
+        m ~ std_normal()
+        v ~ walk(; T)
+        w ~ typed(; m)
+        return v
+    end
+    code = stan_code(@slic (; T=3, y=[0.1, 0.2, 0.3]) begin
+        u ~ around(; T)
+        y ~ normal(u, 1.0)
+    end)
+    @test occursin("u_v_h[1] ~ normal(0.0, 1.0);", code) && occursin("u_w_obs ~ normal(u_m, 1.0);", code)
+    # The other way round inside a submodel, each has its own storage.
+    both = @slic begin
+        @plate for j in 1:3
+            b ~ drawn(; w=x[j], a)
+            r[j] = b
+        end
+        @plate for j in 1:3
+            b_z ~ normal(x[j], 1.0)
+            q[j] = b_z
+        end
+        return sum(r) + sum(q)
+    end
+    density(model, at) = begin
+        p = instantiate(stan_model(model); nan_on_error=false)
+        @test LogDensityProblems.dimension(p) == length(at)
+        LogDensityProblems.logdensity(p, at)
+    end
+    called = density((@slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            g ~ both(; x, a)
+            y[i] ~ normal(g, 1.0)
+        end
+    end), fill(0.25, 13))
+    written = density((@slic data begin
+        a ~ std_normal()
+        @plate for i in 1:n, j in 1:3
+            b[i, j] ~ normal(a * x[j], 1.0)
+            c[i, j] ~ normal(x[j], 1.0)
+        end
+        y[1] ~ normal(sum(b[1, :]) + sum(c[1, :]), 1.0)
+        y[2] ~ normal(sum(b[2, :]) + sum(c[2, :]), 1.0)
+    end), fill(0.25, 13))
+    @test isfinite(called) && called ≈ written
+    # What the submodel binds can still be read by its name in the model.
+    @test occursin("normal((u + u_z), 1.0)", stan_code(@slic data begin
+        a ~ std_normal()
+        u ~ drawn(; w=2.0, a)
+        y ~ normal(u + u_z, 1.0)
+    end))
+end

@@ -40,9 +40,22 @@ _parameter_lhs_name(x) = nothing
 _parameter_definition(x::Union{AssignmentExpr,SamplingExpr}) = _parameter_lhs_name(x.args[1])
 _parameter_definition(x) = nothing
 
+# The names that the statements of a body bind, outside its loops and branches, whose locals have names
+# of their own.
+_bound_by(x::Symbol) = x
+_bound_by(x::DeclExpr) = _bound_by(x.args[1])
+_bound_by(x::Union{AssignmentExpr,SamplingExpr}) = _bound_by(x.args[1])
+_bound_by(x::CanonicalExprV{:getindex}) = _bound_by(x.args[1])
+_bound_by(x) = nothing
+_statement_names(info) = begin
+    context = _trace_context(info)
+    context === nothing ? () : get(context.statement_names, _parameter_scope_key(info), ())
+end
 _register_parameter_scope(body, info) = begin
     context = _trace_context(info)
     key = _parameter_scope_key(info)
+    context === nothing || key === nothing || (context.statement_names[key] = Set{Any}(
+        _bound_by(_parameter_statement(arg)) for arg in (body isa BlockExpr ? body.args : (body,))))
     (context === nothing || key === nothing || context.loop_depth != 0 ||
         context.plate_context !== nothing) && return nothing
     body = body isa BlockExpr ? body : CanonicalExpr(:block, body)
