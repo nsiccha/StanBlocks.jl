@@ -4,6 +4,10 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.179
+
+- A sub-model that returns a collecting `plate(...) do` result (or cell binding) now compiles when called inside another plate cell that reads it — through `sum(w)`, `w[j]`, an alias `v = w`, an outer observation, or a nested sub-model, for scalar, vector, matrix, and constrained cells. Previously, returning the dense outer-cell view copied the flattened storage's restoration mark onto the caller's binding, which caused `stanc` to reject the program with `Identifier "<storage>" is already in use.` (and indexing a matrix cell via `m = w[j]` inherited the same mark).
+
 ## v0.2.178
 
 - **Recheck Julia methods of functions that get the same array as two arguments and write into
