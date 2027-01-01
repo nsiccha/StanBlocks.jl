@@ -840,7 +840,12 @@ _without_changes(trace, names; info) = begin
     traced
 end
 _statement_syntax(x) = x
-_statement_syntax(x::StanExpr) = (memory = _list_memory(x); memory === nothing ? _statement_syntax(expr(x)) : Symbol(_LIST_OF, memory))
+# A part of a tuple that is written out stands for what is given there: `(w, 2.0).1[1] = z` writes into `w`.
+_statement_syntax(x::StanExpr) = begin
+    part, memory = _selected_part(x), _list_memory(x)
+    part === x || return _statement_syntax(part)
+    memory === nothing ? _statement_syntax(expr(x)) : Symbol(_LIST_OF, memory)
+end
 # In a body with the argument `b`, a list stands in the place of `b`. `b[1] = z` writes into its vectors.
 const _LIST_OF = "#list#"
 _list_memory(v) = v isa StanExpr2{<:RaggedVector} && _is_construction(v) && _is_comprehension_name(expr(_ragged_mem(v))) ? expr(_ragged_mem(v)) : nothing
@@ -848,9 +853,24 @@ _statement_syntax(x::CanonicalExpr) = begin
     # `(; w, b) = …` assigns the names, which `canonical` writes as `w = w`.
     isexpr(x, :nt) && return Expr(:tuple, (_statement_syntax(a isa KwExpr ? a.args[2] : a) for a in x.args)...)
     _is_traced_field(x) && return (k = _field_step(x); a = _statement_syntax(x.args[1]); k isa QuoteNode ? Expr(:., a, k) : Expr(:ref, a, k))
+    part = _untraced_part(x)
+    part === x || return _statement_syntax(part)
     f, args = head(x), Any[_statement_syntax(a) for a in x.args]
     f in (getindex, :getindex) ? Expr(:ref, args...) : f isa Symbol && (f in _STATEMENT_HEADS || _udf_assign_head(f)) ? Expr(f, args...) :
         Expr(:call, f isa Function ? nameof(f) : f, args...)
+end
+# The part that `p.a` or `p[1]` reads before it is traced, where a tuple that is written out stands for `p`.
+_untraced_part(x) = x
+_untraced_part(x::StanExpr) = _selected_part(x)
+_untraced_part(x::CanonicalExprV) = begin
+    head(x) in (:., :getindex) && length(x.args) == 2 || return x
+    source, k = _untraced_part(x.args[1]), x.args[2]
+    source isa StanExpr && _list_memory(source) === nothing || return x
+    # `b[1]` of a `@usertype` is what its own method gives.
+    expr(source) isa Union{TupleExpr,NamedTupleExpr} || head(x) === :. && _is_construction(source, types.usertype) || return x
+    names = type(source).info.arg_types
+    at = k isa QuoteNode && names isa NamedTuple ? findfirst(==(k.value), keys(names)) : k isa StanExpr ? expr(k) : k
+    at isa Integer && 1 <= at <= length(expr(source).args) ? _untraced_part(_part(expr(source).args[at])) : x
 end
 _is_traced_field(x) = !isempty(x.args) && x.args[1] isa StanExpr && x.args[end] isa StanExpr && _is_field(x)
 const _STATEMENT_HEADS = (:block, :for, :while, :if, :elseif, :(::), :tuple, :->, :quote, :inert, :outer, :.)
@@ -1389,31 +1409,52 @@ _given_locals!(names, changed, v) = begin
         union!(changed, (_written_variable(a) for (k, a) in cl.captures if k in written && _written_variable(a) !== nothing))
     end
 end
+# What a call computes for an argument (`1.0 * w`) is an array of its own in Julia, so a function can
+# write into it, and so can a function that it hands the argument to, or a part of it. Stan can't write
+# into an expression. So where the first trace had to copy such an argument further down, it gets a
+# variable here, and the body is traced again.
 _expand_inline!(x::CanonicalExpr, meta; info) = begin
+    apart, given = _trace_field(info, :apart), (x.args..., values(x.kwargs)...)
+    (apart === nothing || _get_inline_pending(info) === nothing || !any(v -> _any_computed(_ -> true, v; parts=true), given)) &&
+        return _expand_inline!(x, x.args, x.kwargs, meta; info)
+    start, undo! = length(apart), _undo_trace(info, ())
+    traced = _expand_inline!(x, x.args, x.kwargs, meta; info)
+    copied = apart[start+1:end]
+    copies(v) = any(c -> _taken_from(c, v), copied)
+    any(v -> _any_computed(copies, v; parts=true), given) || return traced
+    undo!()
+    resize!(apart, start)
+    own(v) = _any_computed(copies, v; parts=true) ? _map_computed(a -> copies(a) ? _bind_apart(:given, a; info) : a, v; info, parts=true) : v
+    _expand_inline!(x, map(own, x.args), map(own, x.kwargs), meta; info)
+end
+_expand_inline!(x::CanonicalExpr, args, kwargs, meta; info) = begin
     arg_names = collect(meta.arg_names)
     n_pos = length(arg_names)
-    @assert length(x.args) >= n_pos "@inline: call to $(head(x)) has $(length(x.args)) args, expected ≥ $n_pos."
+    @assert length(args) >= n_pos "@inline: call to $(head(x)) has $(length(args)) args, expected ≥ $n_pos."
     subst = Dict{Symbol,Any}()
     for (i, name) in enumerate(arg_names)
-        subst[name] = x.args[i]
+        subst[name] = args[i]
     end
     if meta.vararg_name !== nothing
-        subst[meta.vararg_name] = collect(x.args[n_pos+1:end])
-    elseif length(x.args) > n_pos
-        error("@inline: call to $(head(x)) has $(length(x.args)) args but the UDF takes exactly $n_pos.")
+        subst[meta.vararg_name] = collect(args[n_pos+1:end])
+    elseif length(args) > n_pos
+        error("@inline: call to $(head(x)) has $(length(args)) args but the UDF takes exactly $n_pos.")
     end
-    foreach(value -> _check_has_value(value, x), (x.args..., values(x.kwargs)...))
+    foreach(value -> _check_has_value(value, x), (args..., values(kwargs)...))
     # What reads an argument: the body and each default that this call leaves out.
     defaults = get(meta, :defaults, ())
     readers = Any[meta.body, last.(defaults)...,
-        (d for (n, d) in get(meta, :kwargs, ()) if d !== missing && !haskey(x.kwargs, n))...]
+        (d for (n, d) in get(meta, :kwargs, ()) if d !== missing && !haskey(kwargs, n))...]
     once(name, value) = _drawn_once(name, value, readers, x; info)
     for name in (arg_names..., (meta.vararg_name === nothing ? () : (meta.vararg_name,))...)
         subst[name] = once(name, subst[name])
     end
+    for name in arg_names
+        subst[name] = _written_apart(name, subst[name], meta; info)
+    end
     # An omitted positional argument with a default, evaluated as Julia does: from left to
     # right, before the keywords.
-    given = Dict{Symbol,Any}(pairs(x.kwargs))
+    given = Dict{Symbol,Any}(pairs(kwargs))
     for (name, default) in defaults
         subst[name] = once(name, _trace_default(name, default, subst, given, x, meta; info))
     end
@@ -1425,7 +1466,7 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
     kwarg_meta = get(meta, :kwargs, ())
     if !isempty(kwarg_meta)
         declared = Set{Symbol}(s[1] for s in kwarg_meta)
-        for (kn, _) in pairs(x.kwargs)
+        for (kn, _) in pairs(kwargs)
             kn in declared || error(
                 "@inline kwcall shim for `$(head(x))`: unknown kwarg `$kn`. ",
                 "Declared kwargs: $(join(string.(collect(declared)), ", "))."
@@ -1445,8 +1486,8 @@ _expand_inline!(x::CanonicalExpr, meta; info) = begin
                 _trace_default(kn, default_expr, subst, given, x, meta; info)
             end)
         end
-    elseif !isempty(x.kwargs)
-        error("@inline call to `$(head(x))` got unexpected kwargs: $(collect(keys(x.kwargs))).")
+    elseif !isempty(kwargs)
+        error("@inline call to `$(head(x))` got unexpected kwargs: $(collect(keys(kwargs))).")
     end
     later = get(meta, :later, ())
     body = _own_later_names(meta.body, later)
@@ -1509,12 +1550,22 @@ _held_argument(name, value, changes, made; info) = begin
     !assigned && _partial_vectors(value) && return _held_vectors(value, changes; info)
     # A constructor given at the call site holds its fields just like a tuple.
     # Preserve the vector itself while still saving computed fields before a write.
-    !assigned && value isa StanExpr && _is_construction(value, types.usertype) &&
-        return _map_parts(a -> _held_before(a, changes; info), value; info)
-    assigned || name in made.written && !_is_number(value) || return _held_before(value, changes; info)
-    _held_target(value, changes; info, instead="Give the new one another name.",
+    written = name in made.written
+    target(v) = _held_target(v, changes; info, instead="Give the new one another name.",
         why=_ -> "A function or closure $(assigned ? "assigns" : "writes into") its argument `$name`, and what it does or calls")
+    !assigned && value isa StanExpr && (expr(value) isa Union{TupleExpr,NamedTupleExpr} || _is_construction(value, types.usertype)) &&
+        return _held_parts(value, changes, v -> written && _is_row_place(v) ? target(v) : _held_before(v, changes; info); info)
+    assigned || written && !_is_number(value) || return _held_before(value, changes; info)
+    target(value)
 end
+# The parts of a tuple or record that is written out, each held by `hold`.
+_held_parts(value, changes, hold; info) = begin
+    expr(value) isa KwExpr && return _trace_stan_expr(remake(expr(value), expr(value).args[1], _held_parts(expr(value).args[2], changes, hold; info)), info)
+    expr(value) isa Union{TupleExpr,NamedTupleExpr} || _is_construction(value, types.usertype) || return hold(value)
+    _reads_changed(value, changes) ? _map_parts(a -> _held_parts(a, changes, hold; info), value; info) : value
+end
+# The row `A[i]` of a matrix: a place that is no array of its own in Julia.
+_is_row_place(v) = !_is_number(v) && _is_place(v) && _array_entry(v) === nothing
 _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) = begin
     # Collect names introduced inside the body so each call site gets fresh
     # locals that can't collide with the caller's vars or with sibling
@@ -1589,9 +1640,8 @@ _trace_inlined(stmts, subst, meta, reader; info, default=false, returned=false) 
     end
 end
 # The bindings `c = b` of a body that make `c` another name of the list `b`. Julia copies the list where
-# the body writes into one of the two, itself or by a function that it calls, so what the Julia method
-# knows of these writes decides here too (`_deffun_julia_writes`). Only where it copies for certain is
-# there a copy here: a body doesn't tell whether another argument is the same list.
+# the body writes into one of the two, itself, by a function that it calls or through another argument, so
+# what the Julia method knows of these writes decides here too (`_deffun_julia_writes`).
 _same_lists(stmts, rename, names, owned; info) = begin
     found = Any[]
     given_list(n) = _can_hold_vectors(get(names, n, nothing))
@@ -1612,15 +1662,26 @@ _same_lists(stmts, rename, names, owned; info) = begin
         haskey(names, by) ? _writes_at(names[by], at; info) :
         (f = _module_path(by, get_module(info)); f !== nothing && Base.invokelatest(_julia_writes, something(f), Val(at))))
     writes(n) = n in facts.written || (d = get(facts.handed, n, false); d isa Bool ? d : any(k -> decides(k...), d))
+    # The list can be another argument too, which the body writes into (`_deffun_julia_beside_arguments`).
+    # So can one of its vectors, as `u` in `f(b, b[1])`, and a function that it gets can write into the list.
+    # A capture that a closure in the body reads too stands here as the name of its variable.
+    given_value(n) = (v = get(names, n, nothing); v isa Symbol && v in keys(info) ? info[v] : v)
+    list(n) = _list_variable(given_value(n))
+    # If the body writes into what such a function gives back, that can be any variable that the function holds.
+    around = all(n -> list(n) === nothing, given) ? () : Any[v for m in given for f in _closures_in(given_value(m)) for v in
+        _written_around(f; info, whole=writes(m))]
+    beside(n) = !haskey(rename, n) && list(n) !== nothing &&
+        (any(m -> m !== n && list(n) in _given_variables(given_value(m)) && writes(m), given) || list(n) in around)
     # A new vector in the place of `d[1]` isn't in `b[1:2]`, even if `d` is `b`.
     stores = _changed_names!(_no_changes(), body).stores
     replaces(root) = (b = _list_variable(get(names, root, nothing)); b !== nothing &&
         any(((d, index, _),) -> length(index) == 1 && _list_variable(get(names, d, nothing)) === b, stores))
     # After `t = …`, `t[1]` is another list. A list itself gets no new value.
     anew(v, root) = Meta.isexpr(v, (:ref, :.)) && !_is_slice_of(v) && get(facts.counts, root, 0) > haskey(rename, root)
-    # In a closure, the function around it decides (`_owned_in_closures`, `_shared_in_closures`).
-    copied(x, roots) = (k = findfirst(((y, _),) -> y === x, owned); k === nothing ? writes(x.args[1]) || any(writes, roots) :
-        (d = owned[k][2]; isempty(d) || any(k -> k !== false && decides(k.args[1], _place(k.args[2])), d)))
+    # In a closure, the function around it decides too (`_owned_in_closures`, `_shared_in_closures`). Where it found
+    # no write into the list and there is one here, another argument is the same list, with one name here.
+    copied(x, roots) = (k = findfirst(((y, _),) -> y === x, owned); any(beside, roots) || any(writes, roots) || (k === nothing ? writes(x.args[1]) :
+        (d = owned[k][2]; isempty(d) || any(k -> k !== false && decides(k.args[1], _place(k.args[2])), d))))
     Any[x for (x, roots) in found if !(copied(x, roots) || any(root -> anew(x.args[2], root) || _is_slice_of(x.args[2]) && replaces(root), roots))]
 end
 # The place of a keyword argument is its name.
@@ -1647,6 +1708,10 @@ _shared_in_closures(x::Expr, is_list, own) = begin
     roots = root isa Symbol ? (root,) : Meta.isexpr(args[2], :call) ? _syntax_names(args[2]) : ()
     any(n -> !(n in own) && is_list(n), roots) ? Expr(:(=), args[1], Expr(:call, _owned_list, args[2], false)) : Expr(:(=), args...)
 end
+# The variables that have the memory of what is given, also of each part of a tuple.
+_given_variables(v) = (n = _list_variable(v); n === nothing ? (_written_variable(v),) : (n,))
+_given_variables(v::StanExpr{<:Union{TupleExpr,NamedTupleExpr}}) = mapreduce(a -> _given_variables(_part(a)), (a, b) -> (a..., b...), expr(v).args; init=())
+_given_variables(v::AbstractVector) = mapreduce(_given_variables, (a, b) -> (a..., b...), v; init=())
 # The variable that has the vectors of a list.
 _list_variable(v) = v isa StanExpr2{<:RaggedVector} ? _written_variable(_is_construction(v) ? _ragged_mem(v) : v) : nothing
 # Whether a function that a body gets as an argument writes into its own argument `at` (closures.jl).
@@ -1765,6 +1830,50 @@ _drawn_once(name, value, readers, x; info) = begin
     end
     _bind_draw(name, value, x; info)
 end
+# A computed argument that the body itself writes into (`_expand_inline!`).
+# In a tuple that is written out, each part is one of its own.
+_written_apart(name, value, meta; info) = begin
+    _chosen_vectors(value) && name in _body_changes(meta.body).written && error(
+        "A function writes into its argument `", name, "`, which is given a part of a list of vectors, as in `f(b[1:2])`. ",
+        "Such a part has the vectors of the list itself. Give the function the whole list, or vectors of its own, as in `f([1.0 * b[i] for i in 1:2])`.")
+    value isa StanExpr{<:Union{TupleExpr,NamedTupleExpr}} || _is_computed_array(value) || return value
+    _any_computed(_ -> true, value) || return value
+    _get_inline_pending(info) !== nothing && name in _body_changes(meta.body).written || return value
+    _map_computed(a -> _bind_apart(name, a; info), value; info)
+end
+# `b[1:2]` of a list `b` of vectors: a list whose memory is a choice from that of `b`.
+_chosen_vectors(v) = v isa StanExpr && center_type(type(v)) <: RaggedVector && expr(v) isa CanonicalExpr &&
+    (mem = first(expr(v).args); mem isa StanExpr && _is_list_part(expr(mem)))
+# The same, or `a[1:2]` of an array `a` of vectors.
+_is_vectors_part(v) = _chosen_vectors(v) || v isa StanExpr && expr(v) isa CanonicalExpr{typeof(getindex)} &&
+    _written_variable(v) !== nothing && _is_second_name(v, expr(v))
+# The calls around this one see in `apart` what was copied.
+_bind_apart(name, value; info) = begin
+    apart, own = _trace_field(info, :apart), _inline_local_name(name, _next_inline_id(info))
+    apart === nothing || push!(apart, value)
+    _emit_local!(_get_inline_pending(info), :($own = $value); info)
+    forward!(own; info)
+end
+# Whether `test` holds for a computed array in what is given, and that with `g(v)` for each. `(2.0 * w)'`
+# is one as a whole, and `(; a = 2.0 * w).a` stands for its part. With `parts`, `b[1:2]` counts too.
+_any_computed(test, v; parts=false) = _is_own_array(v) || parts && _is_vectors_part(v) ? test(v) :
+    !_is_whole(v) && any(a -> _any_computed(test, a; parts), _given_parts(v))
+_map_computed(g, v; info, parts=false) = _is_own_array(v) || parts && _is_vectors_part(v) ? g(v) :
+    _is_whole(v) ? v : _map_parts(a -> _map_computed(g, a; info, parts), v; info)
+_is_own_array(v) = _is_computed_array(v) && _selected_part(v) === v
+_is_computed_array(v) = false
+_is_computed_array(v::StanExpr) = !_is_number(v) && expr(v) isa CanonicalExpr && !(expr(v) isa KwExpr) && _array_entry(v) === nothing && !_is_place(v) &&
+    center_type(type(v)) <: Union{types.complex,types.any_vector,types.matrix} && isempty(_arrays_behind(v, _no_arrays()))
+# A variable, or a place in one that a statement can write into, as the row `A[i]` or the field `t.a`.
+_is_place(x) = x isa Symbol
+_is_place(x::StanExpr) = _is_place(expr(x))
+_is_place(x::CanonicalExpr{typeof(getfield)}) = _is_place(x.args[1])
+_is_place(x::CanonicalExpr{typeof(getindex)}) = _is_place(x.args[1]) && !any(_is_slice, x.args[2:end])
+# Whether `copy` is `value` or a part of it. A value like `(2.0 * w)'` is made anew where it is read.
+_taken_from(copy, value) = begin
+    copy = _selected_part(copy)
+    expr(copy) === expr(value) || _stan_snippet(copy) == _stan_snippet(value) || expr(copy) isa CanonicalExpr{<:Union{typeof(getindex),typeof(getfield)}} && _taken_from(expr(copy).args[1], value)
+end
 _bind_draw(name, value, x; info) = begin
     pending = _get_inline_pending(info)
     pending === nothing && error(
@@ -1797,7 +1906,7 @@ end
 # `_trace_held` holds those where they are replaced.
 _loop_source(x, result) = x
 forward!(x::CanonicalExpr{typeof(_loop_source)}; info) = begin
-    source = forward!(x.args[1]; info)
+    source = _selected_part(forward!(x.args[1]; info))
     x.args[2] || _array_entry(source) === nothing ? _hold_value(expr(source), source; info) : source
 end
 # The same for a call `f(b)` where only a function that the body calls can change `b`. Its trace tells.
@@ -1945,7 +2054,11 @@ _emit!(pending, s; info) = begin
     emitted
 end
 # The same for a compiler local. In a plate's cell it belongs to each block that reads it.
-_emit_local!(pending, s; info) = push!(pending, _trace_scratch_wrap(forward!(canonical(s); info); info))
+_emit_local!(pending, s; info) = begin
+    traced = forward!(canonical(s); info)
+    # The assignment of a list of vectors has written its statements already.
+    traced === nothing || push!(pending, _trace_scratch_wrap(traced; info))
+end
 _get_inline_pending(info) = _trace_field(info, :inline_pending)
 
 # Ragged informative priors are emitted as compiler-owned indexed sampling
@@ -3070,13 +3183,15 @@ function _destructure_iteration(lhs::TupleExpr, source_raw, sources; info)
 end
 # What a loop or a generator goes through, traced: the containers of `enumerate` and `zip`, or
 # the one source.
-_iteration_sources(lhs, source_raw; info) = Any[_one_draw(forward!(source_raw; info); info)]
+# `p.c` of a record that is written out stands for the array itself.
+_iteration_source(x; info) = _one_draw(_selected_part(forward!(x; info)); info)
+_iteration_sources(lhs, source_raw; info) = Any[_iteration_source(source_raw; info)]
 _iteration_sources(lhs::TupleExpr, source_raw; info) = begin
     names = lhs.args
     all(n -> n isa Symbol, names) || error(
         "@deffun destructuring iteration: the tuple binding must contain only names, got `", lhs, "`."
     )
-    traced(a, ctx, what) = _checked_iterable(_one_draw(forward!(a; info); info), ctx, what)
+    traced(a, ctx, what) = _checked_iterable(_iteration_source(a; info), ctx, what)
     if source_raw isa CanonicalExprV{:enumerate}
         length(source_raw.args) == 1 || error(
             "@deffun `enumerate(c)`: expected exactly one container argument, got ", length(source_raw.args), "."
@@ -3181,8 +3296,16 @@ function forward!(x::ComprehensionExpr; info)
         "@deffun array comprehension: ", length(specs), "-dimensional comprehensions are unsupported ",
         "(SLIC scalar containers are at most 2-D). Write explicit nested loops filling a typed result."
     )
-    _trace_held([_iteration_sources(lhs, src; info) for (lhs, src) in specs]; info) do sources
-        _forward_comprehension(value_raw, specs, flatten, sources, pending; info)
+    # If a function around it was given `b[1:2]`, that copy is for the whole function (`_expand_inline!`).
+    hold(_, v, changes) = begin
+        held, apart = map(s -> _held_before(s, changes; info), v), _trace_field(info, :apart)
+        apart === nothing || append!(apart, s for (s, h) in zip(v, held) if h !== s && _is_vectors_part(s))
+        held
+    end
+    _trace_held([_iteration_sources(lhs, src; info) for (lhs, src) in specs]; info, hold) do sources
+        _with_trace_state(info, :loop_sources, (_trace_field(info, :loop_sources, ())..., Iterators.flatten(sources)...)) do
+            _forward_comprehension(value_raw, specs, flatten, sources, pending; info)
+        end
     end
 end
 function _forward_comprehension(value_raw, specs, flatten, sources, pending; info)
@@ -3485,6 +3608,7 @@ end
 # ends of a `RaggedVector` that a function gave back are both parts of one variable.
 _with_index_apart(target; info) = target
 _with_index_apart(target::StanExpr; info) = begin
+    target = _written_place(target; info)
     x = expr(target)
     if x isa CanonicalExpr{typeof(getindex)} && center_type(type(x.args[1])) <: RaggedVector && expr(x.args[1]) isa Symbol
         # `b[i]` reads by a function, and a vector is written into the memory.
@@ -3498,6 +3622,33 @@ _with_index_apart(target::StanExpr; info) = begin
         _trace_stan_expr(remake(expr(i), map(apart, expr(i).args)...), info) : _hold_source(i; info)
     _trace_stan_expr(remake(x, x.args[1], map(apart, x.args[2:end])...), info)
 end
+# The variable itself, where the target is a part of a tuple that is written out. Stan can't write into `(w, 2.0).1`.
+_written_place(target; info) = target
+_written_place(target::StanExpr{<:CanonicalExpr{<:Union{typeof(getindex),typeof(getfield)}}}; info) = begin
+    part = _selected_part(target)
+    part === target || return _written_place(part; info)
+    x = expr(target)
+    around = _written_place(x.args[1]; info)
+    _check_written_place(around; info)
+    around === x.args[1] ? target :
+        # `t.a[1]` with a vector `t.a = b[2]` of a list is at another place in its memory.
+        _is_group(expr(around)) ? forward!(canonical(Expr(:ref, around, x.args[2:end]...)); info) :
+        _trace_stan_expr(remake(x, around, x.args[2:end]...), info)
+end
+# What a function gives back can be the memory of a variable in Julia, as `w'` is, and `b[1:2]` has the
+# vectors of the list `b`. So neither is an array of its own (`_is_computed_array`), nor is `c ? w : 2.0 * w`.
+# A comprehension over `b[1:2]` goes through a copy of it where its element writes (`_trace_held`).
+_check_written_place(x; info) = nothing
+_check_written_place(x::StanExpr; info) = _is_second_name(x, expr(x)) && !_is_copied_source(x; info) && error(
+    "A function writes into its argument `", _stan_snippet(x), "`, which can be the memory of a variable. ",
+    "In Julia the write can reach that variable, and Stan code can't do that. Give the function the variable itself, or ",
+    _holds_vectors(x) ? "`[1.0 * v for v in …]`" : "`1.0 * …`", " for a value of its own.")
+_is_copied_source(x; info) = expr(x) isa CanonicalExpr{typeof(getindex)} && _written_variable(x) !== nothing &&
+    any(v -> v isa StanExpr && expr(v) === expr(x), _trace_field(info, :loop_sources, ()))
+_is_second_name(v, x) = false
+_is_second_name(v, x::CanonicalExpr{<:Function}) = head(x) !== getfield
+_is_second_name(v, x::CanonicalExpr{typeof(getindex)}) = _holds_vectors(v) && any(_is_slice, x.args[2:end])
+_is_second_name(v, x::TernaryExpr) = true
 # Stan assigns the parts of a tuple one after another, and computes each only then. So a tuple
 # made from what `target` holds, as in `p = (; a = p.b, b = p.a)`, is a variable first.
 _whole_tuple(value, target; info) = value
@@ -11075,7 +11226,7 @@ forward!(x::ForExpr; info) = begin
     # index-iteration path below; any other indexable container value-iterates
     # (`for xi in c` → `for _vi in 1:length(c); xi = c[_vi]; <body>`). The range
     # never references `idx`, so forwarding it before binding `idx` is safe.
-    idx_range = _one_draw(forward!(head.args[2]; info); info)
+    idx_range = _iteration_source(head.args[2]; info)
     if !_is_bounded_colon(idx_range)
         _is_value_iterable(idx_range) || error(
             "@deffun `for $idx in <iterable>`: iteration source is neither a bounded ",

@@ -4,6 +4,65 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.178
+
+- **Recheck Julia methods of functions that get the same array as two arguments and write into
+  it.** With `f(v, u) = begin c = v; u[1] = 7.0; c[1] end`, the call `f(w, w)` gave 7 in Julia,
+  where `c` was `w` itself, and the old `w[1]` in Stan code, where `c` is a copy. The Julia
+  method copies there now, as Stan does, if the two share memory. That goes for matrices, for
+  entries such as `c = b[1]` of a list or an array of vectors, for tuples, for what a loop or a
+  comprehension goes through, and where another function does the writing. It also goes for:
+  - a function that is an argument and holds the array, as in `f(z -> w, w)` or
+    `f(z -> begin w[1] = z; 0.0 end, w)`, also in a record, as in `f((; get = z -> w, b = 1.0), w)`;
+  - a closure that writes into a variable around it;
+  - a default that gives back another argument, as in `f(v, u = same(v))`;
+  - a field of a `@usertype`, as in `p = Box(w, 2.0); w[1] = 7.0; p.c[1]`.
+- **Recheck fits and Julia methods in which a function keeps a second name for a list of vectors
+  and writes into the list through another argument.** With
+  `f(b, u) = begin c = b; u[1] = 7.0; c[1][1] end`, the call `f(b, b[1])` gave 7 in both languages.
+  Now `c` has the old value in both, as it already had if the function wrote into `b` itself, and as
+  a second name for a vector has. To see the write, read `b` instead of `c`.
+- **Recheck fits and Julia methods with a loop over what a function gives back, if the loop
+  writes into that array**, as in `for e in f(v); u[2] = 7.0; s += e; end`, where `f(v)` and `u`
+  are the same. The loop read the new entries there. It goes through a copy now, in Stan code
+  and in Julia. Stan code did that already where a function that the loop calls does the writing.
+- **Recheck Julia methods in which a function writes into an array that it gets in a tuple or
+  record which the call writes out**, as in `f((; a = w, b = 2.0))` with
+  `f(p) = begin p.a[1] = 7.0; … end`. The Julia method wrote into a copy, so `w` stayed as it was,
+  and the Stan code didn't compile. Both write into `w` now, as plain Julia does. The other parts,
+  as in `(; a = w, b = sum(w))`, have their values from before the call. A variable
+  `p = (; a = w, b = 2.0)` still has its own copy of `w`.
+- In the body of a function, an inline function or a closure can write into an argument that the
+  call computes, as in `f(w, 1.0 * w)`, `f(w, w[1:2])`, `f(w, A[1, :])` or `f((; a = 1.0 * w))`.
+  Stan code stopped with an internal error or didn't compile. In a model, in a function with
+  keywords and for one of several arguments `vs...` it still stops, with a message.
+- **Some writes stop with a message now.** An argument such as `w'`, `to_vector(w)` or
+  `c ? w : 2.0 * w` can be the memory of `w` in plain Julia, so a write into it would reach `w`.
+  Stan code can't do that, and it didn't compile. The same goes for a function that isn't inline
+  and hands its argument to one that writes there. Pass `w` itself, or a value of its own, such
+  as `1.0 * w'`.
+- **Recheck fits in which a function writes into the vectors of a part `b[1:2]` of a list.** Stan
+  code wrote into `b`, and the Julia method into a copy. It stops with a message now. Pass the
+  whole list, or vectors of its own, as in `f([1.0 * v for v in b[1:2]])`. A comprehension over
+  the part, as in `f(c) = begin e = sum([put(v, 5.0) for v in c]); e + c[1][1] end`, writes into a
+  copy in both languages. What `f` reads from `c` afterwards has the new values now in Stan code
+  too. It had the old ones there.
+- The Julia method stops if a function writes into a row of a matrix that a closure such as
+  `i -> A[i]` gives back, because it only has a copy of the row. Pass the row itself, as in
+  `put(A[i], z)`.
+- **Recheck Julia methods that hand on a vector of fixed length.** If `f([1.0, z])` or `f(w[1:2])`
+  handed its argument to another function that writes into it, `f` didn't see the write. It gave
+  219 instead of 279 in our test. Stan code was right for the slice.
+- Known differences, without a message:
+  - With `get(fs, z) = fs.get(z)`, a comprehension over `get(fs, 1.0)` can see its own writes in
+    Julia and not in Stan code. That needs a record in which one function holds the array that is
+    written, and another one gives back something else that is made of it.
+  - A function gets a row `A[i]` of a matrix and hands it on to another function, or to a closure,
+    that writes into it. What the first one reads from the row afterwards can differ, and so can
+    the matrix. If the call leaves out a default, as `fill!(A[i])` does with
+    `fill!(row, z = 1.0)`, the write reaches the matrix in Julia only. Use a vector of its own
+    instead, as in `v = to_vector(A[i]); f(v); A[i] = v'`.
+
 ## v0.2.177
 
 - **Remove unread lists of vectors from the outputs.** Since 0.2.170, a model with

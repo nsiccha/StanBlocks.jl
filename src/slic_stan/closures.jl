@@ -241,13 +241,30 @@ _is_group_span(i::CanonicalExpr{Colon}) = (start = first(i.args); start isa Stan
 _writes_at(f::StanExpr2{<:types.func}, at; info) = Base.invokelatest(_julia_writes, type(f).info.value, Val(at))
 _writes_at(f::StanExpr2{<:types.closure}, at; info) = begin
     cl = type(f).info.value
-    at isa Int && at in eachindex(cl.arg_names) || return false
+    at isa Int && at in eachindex(cl.arg_names) && _writes_name(cl; info)(cl.arg_names[at])
+end
+# Whether the body of a closure writes into the variable of a name.
+_writes_name(cl; info) = begin
     facts = _deffun_julia_writes(collect(Any, cl.arg_names), cl.body, _writes_scope(get_module(info)), Dict{Symbol,Int}())
-    n = cl.arg_names[at]
-    n in facts.written || (d = get(facts.handed, n, false); d isa Bool ? d : any(d) do (by, k)
+    n -> n in facts.written || (d = get(facts.handed, n, false); d isa Bool ? d : any(d) do (by, k)
+        # `k` in `z -> k(b, z)` can be a closure that this one holds.
+        by isa Symbol && haskey(cl.captures, by) && return _writes_at(cl.captures[by], k; info)
         f = by === nothing ? nothing : _module_path(by, get_module(info))
         f !== nothing && Base.invokelatest(_julia_writes, something(f), Val(k))
     end)
+end
+# The variables around a closure that it writes into, itself or through another closure that it holds,
+# also in a record, or all that it holds (`whole`). A closure that calls itself holds itself.
+_written_around(f::StanExpr2{<:types.closure}; info, whole=false, seen=Any[]) = begin
+    cl = type(f).info.value
+    any(c -> c === cl, seen) && return Any[]
+    push!(seen, cl)
+    writes, out = _writes_name(cl; info), Any[]
+    for (n, v) in pairs(cl.captures)
+        foreach(g -> append!(out, _written_around(g; info, whole, seen)), _closures_in(v))
+        v isa StanExpr2{<:types.closure} || (whole || writes(n)) && append!(out, _given_variables(v))
+    end
+    out
 end
 # A closure captures what its marks read (`_owned_in_closures`), so only those stay that tell something
 # about a list, or about a name of the closure, which can be one.
