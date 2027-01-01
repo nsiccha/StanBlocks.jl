@@ -674,8 +674,11 @@ _names_in!(names, x::StanExpr) = _names_in!(_names_in!(names, expr(x)), type(x))
 _names_in!(names, x::StanType) = _names_in!(_names_in!(names, stan_size(x)), x.info)
 # `stmts` without the variables that hold a value for a closure (`_hold_closures!`) and that neither
 # they nor `value` read. Before the end of the function, a closure can still be called (`callable`).
-_drop_unread(stmts, value=nothing; info, callable=_given_now(info)) = begin
+# At the end of a body, where `copies` is true, the same goes for the memory of a list of vectors that
+# has a name but no reader (`_with_own_memory`). In a model it would be written to every draw.
+_drop_unread(stmts, value=nothing; info, callable=_given_now(info), copies=false) = begin
     held = Set{Symbol}(_trace_field(info, :held_names, ()))
+    copies && union!(held, Iterators.filter(_is_copied_memory, _trace_field(info, :shared_memory, ())))
     isempty(held) && return stmts
     read, through = Set{Symbol}(), Dict{Symbol,Set{Symbol}}()
     foreach(s -> _held_reads!(read, through, held, s), stmts)
@@ -782,7 +785,7 @@ _trace_unsplit(trace, own; info) = begin
     (pending === nothing || raised === nothing || isempty(own) || !_is_model_decl_scope(info)) && return trace()
     context, place, undo! = _trace_context(info), length(pending), _undo_trace(info, own)
     # The same names again, also for the variables of the bodies inlined in this one.
-    counter = context.inline_counter
+    counters = (context.inline_counter, context.copy_counter)
     kept = map(f -> copy(getfield(context, f)), (; reassigned=:reassigned, branch_locals=:branch_locals, held_arrays=:held_arrays, given_back=:given_back, shared_memory=:shared_memory))
     # A variable of the function around a closure is bound there, and gets its block there.
     around = Set{Symbol}(keys(info))
@@ -805,7 +808,7 @@ _trace_unsplit(trace, own; info) = begin
         end
         merge!(raised, later)
         undo!()
-        context.inline_counter = counter
+        context.inline_counter, context.copy_counter = counters
         for (f, before) in pairs(kept)
             setfield!(context, f, copy(before))
         end
@@ -2340,7 +2343,7 @@ _forward_block!(x; info) = _with_trace_state(info, :inline_pending, Any[]) do
             end
         end
     end
-    whole && (new_args = _drop_unread(new_args; info, callable=_returned(info)))
+    whole && (new_args = _drop_unread(new_args; info, callable=_returned(info), copies=true))
     root_body && _check_model_copies(new_args; info)
     remake(x, new_args...)
 end
@@ -3145,6 +3148,9 @@ _reads_number_table(x::CanonicalExpr{typeof(getindex)}) = _is_number_table(type(
 _fresh_comprehension_result(info, role=:result) =
     _fresh_inline_name(Symbol(:comprehension_, role, :__lc_), info)
 _is_comprehension_name(name) = name isa Symbol && occursin(r"(^|_)comprehension_result__lc_\d+$", String(name))
+# The memory of another name for such a result, or of a list made from one (builtin.jl `_with_own_memory`).
+_fresh_copied_memory(info) = _fresh_inline_name(:copied_comprehension_result__lc_, info, _next_copy_id)
+_is_copied_memory(name) = _is_comprehension_name(name) && occursin(r"(^|_)copied_comprehension_result__lc_\d+$", String(name))
 # Output index for one dimension: the loop index for a `1:hi` range, else the
 # dense offset `(i - lo) + 1`.
 _result_index(emitted_idx, lo; info) = _is_literal_one(lo) ? emitted_idx :

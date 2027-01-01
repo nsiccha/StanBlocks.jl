@@ -3759,7 +3759,7 @@ _with_own_memory(c::StanExpr2{<:_RaggedContainer}, name; info) = begin
     elseif expr(memory) isa Symbol || !any(n -> _can_change(n; info), _read_names(memory))
         return c
     end
-    own = _fresh_comprehension_result(info)
+    own = _fresh_copied_memory(info)
     push!(pending, _trace_scratch_wrap(forward!(CanonicalExpr(:(=), own, memory); info); info))
     # A submodel's variable has another name in Stan code.
     now = expr(info[own])

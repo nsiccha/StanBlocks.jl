@@ -290,8 +290,10 @@ mutable struct TraceContext
     # Every `break` and `continue` of the loop being traced, with the types of the variables there
     # (forward.jl `_in_rounds`).
     loop_exits::Vector{Any}
+    # Numbers the stored copies of lists of vectors (tracing.jl `_next_copy_id`).
+    copy_counter::Int
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}(), IdDict{Any,Any}(), Symbol[], Dict{Symbol,Any}(), Dict{Symbol,Int}(), 0, Set{Any}(), Dict{Symbol,Vector{Tuple{Symbol,Tuple,Bool}}}(), Set{Symbol}(), Set{Symbol}(), Any[])
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}(), IdDict{Any,Any}(), Symbol[], Dict{Symbol,Any}(), Dict{Symbol,Int}(), 0, Set{Any}(), Dict{Symbol,Vector{Tuple{Symbol,Tuple,Bool}}}(), Set{Symbol}(), Set{Symbol}(), Any[], 0)
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value
