@@ -3523,7 +3523,8 @@ begin
     _outer_targets(x::Expr, visible, outside) = begin
         x.head in (:quote, :inert, :macrocall) && return x
         recur(a) = _outer_targets(a, visible, outside)
-        inside(a, own, outside) = _outer_targets(a, union(visible, own, _scope_names!(Set{Symbol}(), a)), setdiff(outside, own))
+        # Of the names, each scope gets only those that it mentions (`_mentioned`).
+        inside(a, own, outside) = _outer_targets(a, _scope_names!(union!(_mentioned(a, visible), own), a), setdiff!(_mentioned(a, outside), own))
         if x.head === :->
             own = _syntax_names(x.args[1])
             return Expr(:->, x.args[1], inside(x.args[2], own, visible))
@@ -3550,6 +3551,9 @@ begin
         end
         Expr(x.head, map(recur, x.args)...)
     end
+    # Those of the `names` that are in `x`. A copy of all of them for each loop and closure of a body
+    # would cost the square of its length.
+    _mentioned(x, names) = filter!(in(names), _syntax_names(x))
     # What is assigned in a scope itself. Loops, comprehensions and closures have their own.
     _scope_names!(names, x) = names
     _scope_names!(names, x::Expr) = begin
@@ -3911,23 +3915,55 @@ begin
     _entry_steps(x) = Any[]
     _entry_steps(x::Expr) = x.head === :ref ? Any[_entry_steps(x.args[1])..., x.args[2:end]...] :
         x.head === :. ? Any[_entry_steps(x.args[1])..., x.args[2] isa Symbol ? QuoteNode(x.args[2]) : x.args[2]] : Any[]
-    # What a loop's body changes, also through the local `functions` that it names. `more(body, params)`
-    # gives other names that a body writes.
-    _loop_changes(body, functions, more=(_, _) -> ()) = begin
-        acc, left = _changed_names!(_no_changes(), body), collect(Any, functions)
+    # What a loop's body changes, also through the local `functions` that it names, which are there by name.
+    # `more(body, params)` gives other names that a body writes. `changing` has the functions that change something
+    # themselves among those that a function calls (`_changing_functions`), if that is known, and `kept` what each
+    # of them changes.
+    _loop_changes(body, functions, more, kept, changing=nothing) = begin
+        acc = _changed_names!(_no_changes(), body)
         union!(acc.written, more(body, ()))
-        reads = _syntax_names(body)
-        while true
-            i = findfirst(f -> f[1] in reads, left)
-            i === nothing && return acc
-            _, params, inner = popat!(left, i)
-            own = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
-            made = _changed_names!(_no_changes(), inner)
-            union!(made.written, more(inner, params))
-            foreach(k -> union!(acc[k], setdiff(made[k], own)), (:assigned, :written))
-            append!(acc.stores, filter(s -> !(s[1] in own), made.stores))
-            union!(reads, _syntax_names(inner))
+        left = Symbol[n for n in _syntax_names(body) if haskey(functions, n)]
+        isnothing(changing) || (left = collect(foldl((all, n) -> union!(all, changing[n]), left; init=Set{Symbol}())))
+        reads = Set{Symbol}(left)
+        while !isempty(left)
+            for made in kept(pop!(left))
+                union!(acc.assigned, made.assigned)
+                union!(acc.written, made.written)
+                append!(acc.stores, made.stores)
+                isnothing(changing) || continue
+                for n in made.called
+                    n in reads || (push!(reads, n); push!(left, n))
+                end
+            end
         end
+        acc
+    end
+    # What the local functions of a name change themselves, and the local functions that they name.
+    _own_changes(name, functions, more=(_, _) -> ()) = map(functions[name]) do (_, params, inner)
+        own = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
+        made = _changed_names!(_no_changes(), inner)
+        union!(made.written, more(inner, params))
+        (; assigned=setdiff!(made.assigned, own), written=setdiff!(made.written, own),
+            stores=filter!(s -> !(s[1] in own), made.stores), called=Symbol[n for n in _syntax_names(inner) if haskey(functions, n)])
+    end
+    # For each local function those that change something themselves, among it and all that it calls, also through
+    # others. A walk along a chain of functions for each of them would cost the square of its length.
+    _changing_functions(functions, kept) = begin
+        changing, callers, left = Dict{Symbol,Set{Symbol}}(), Dict{Symbol,Vector{Symbol}}(), Tuple{Symbol,Symbol}[]
+        for name in keys(functions)
+            changing[name] = Set{Symbol}()
+            for made in kept(name)
+                foreach(n -> push!(get!(Vector{Symbol}, callers, n), name), made.called)
+                isempty(made.assigned) && isempty(made.written) && isempty(made.stores) || push!(left, (name, name))
+            end
+        end
+        while !isempty(left)
+            name, f = pop!(left)
+            f in changing[name] && continue
+            push!(changing[name], f)
+            foreach(n -> push!(left, (n, f)), get(callers, name, ()))
+        end
+        changing
     end
     # The defaults that a call can leave out, group by group, with the sizes they read (`n` of
     # an `x::vector[n]` before them) taken from the argument and with loop variables of their
@@ -4996,31 +5032,55 @@ begin
     # What the body tells about its names, from everything it binds to each of them:
     # `containers`, the tuples and literals, whose entries can be rows, and `orientations`.
     _deffun_julia_source_facts(body, names) = begin
-        row_vectors, vectors, bound = copy(names.row_vectors), Set{Symbol}(), Dict{Symbol,Vector{Any}}()
+        row_vectors, vectors, bound = _around(names.row_vectors), Set{Symbol}(), OrderedDict{Symbol,Vector{Any}}()
         _deffun_julia_vectors!(row_vectors, vectors, body)
         inner = Set{Symbol}()
         _deffun_julia_bound_values!(bound, body, inner)
-        containers, orientations = copy(names.containers), copy(names.orientations)
+        containers, orientations = _around(names.containers), _around(names.orientations)
         # A name of an outer scope, or an argument, has a value from there as well, and one
         # that a closure binds can change at an unknown time.
         foreach(name -> (name in names.scope || name in inner) && push!(bound[name], nothing), keys(bound))
-        names = (; names..., row_vectors, containers, orientations, scope=union(names.scope, keys(bound)),
+        names = (; names..., row_vectors, containers, orientations, scope=_around(names.scope, Set{Symbol}(keys(bound))),
             judged=IdDict{Any,Any}())
-        for _ in 1:length(bound)+1
-            before = (copy(containers), copy(orientations))
+        _settle_in_order(bound) do name, values
             empty!(names.judged)
-            for (name, values) in bound
-                any(a -> _deffun_julia_holds_entries(a, names), values) && push!(containers, name)
-                (name in vectors || name in row_vectors) && continue
-                nothing in values && (orientations[name] = nothing; continue)
-                orientation = _deffun_julia_orientation(first(values), names)
-                orientations[name] = orientation
-                all(a -> _deffun_julia_orientation(a, names) == orientation, values) || (orientations[name] = nothing)
+            before = (name in containers, haskey(orientations, name), get(orientations, name, nothing))
+            any(a -> _deffun_julia_holds_entries(a, names), values) && push!(containers, name)
+            if !(name in vectors || name in row_vectors)
+                # What the first value tells holds for the others, as for `s + x` after `s = 0.0`.
+                orientations[name] = nothing in values ? nothing : _deffun_julia_orientation(first(values), names)
+                all(a -> _deffun_julia_orientation(a, names) == orientations[name], values) || (orientations[name] = nothing)
             end
-            before == (containers, orientations) && break
+            before != (name in containers, haskey(orientations, name), get(orientations, name, nothing))
         end
         empty!(names.judged)
         names
+    end
+    # `look(name, values)` at each name of `bound` after the names that its `values` mention, so that once is
+    # enough. Where names depend on each other, those that mention one are looked at again when `look` tells that
+    # it has changed. Rounds over all names until nothing changes would need one for each name of a chain.
+    _settle_in_order(look, bound) = begin
+        order, place, users = Symbol[], Dict{Symbol,Int}(), Dict{Symbol,Vector{Symbol}}()
+        visit(name) = begin
+            place[name] = 0
+            for n in _syntax_names(Expr(:block, bound[name]...))
+                haskey(bound, n) || continue
+                push!(get!(Vector{Symbol}, users, n), name)
+                haskey(place, n) || visit(n)
+            end
+            push!(order, name)
+            place[name] = length(order)
+        end
+        foreach(name -> haskey(place, name) || visit(name), keys(bound))
+        left, waiting, looks = BinaryMinHeap(collect(eachindex(order))), trues(length(order)), zeros(Int, length(order))
+        while !isempty(left)
+            i = pop!(left)
+            waiting[i] = false
+            look(order[i], bound[order[i]]) && (looks[i] += 1) <= length(order) || continue
+            for j in (place[n] for n in get(users, order[i], ()))
+                waiting[j] || (waiting[j] = true; push!(left, j))
+            end
+        end
     end
     # The results of a body (`_deffun_julia_mark_results`).
     _deffun_julia_results!(out, x) = out
@@ -5030,11 +5090,11 @@ begin
     end
     # The facts inside a scope that binds the names `bound` anew.
     _deffun_julia_source_shadow(names, bound) = begin
-        orientations = copy(names.orientations)
-        foreach(name -> orientations[name] = nothing, bound)
-        (; names..., orientations, judged=IdDict{Any,Any}(), scope=setdiff(names.scope, bound), row_vectors=setdiff(names.row_vectors, bound),
-            ranks=filter(((name, _),) -> !(name in bound), names.ranks), numbers=setdiff(names.numbers, bound),
-            dense=setdiff(names.dense, bound))
+        hidden = Set{Symbol}(bound)
+        without(all) = _around(all, empty(all.here), hidden)
+        (; names..., orientations=_around(names.orientations, Dict{Symbol,Any}(name => nothing for name in bound)), judged=IdDict{Any,Any}(),
+            scope=without(names.scope), row_vectors=without(names.row_vectors), ranks=without(names.ranks), numbers=without(names.numbers),
+            dense=without(names.dense))
     end
     # The values a body binds to each name, and `nothing` for one that is not written there.
     # `inner` collects those that closures bind.
@@ -5642,7 +5702,7 @@ begin
             scope.made[name] = isnothing(old) ? Set{Any}() : something(_noted_places(something(old), _made_place), _writes_anything())
             scope.gives[name] = isnothing(old) ? Set{Any}() : something(_noted_places(something(old), _given_place), Set{Any}())
         end
-        by_name(functions) = foldl((out, f) -> (push!(get!(Vector{Any}, out, f[1]), f); out), functions; init=Dict{Symbol,Vector{Any}}())
+        by_name(functions) = foldl((out, f) -> (push!(get!(Vector{Any}, out, f[1]), f); out), functions; init=OrderedDict{Symbol,Vector{Any}}())
         _settled_places!(scope, by_name(inlined), by_name(Any[inlined..., functions...]))
         for (name, _, _) in inlined
             endswith(string(name), "!") && continue
@@ -5692,8 +5752,8 @@ begin
         closure = _deffun_julia_closure(x)
         if !isnothing(closure)
             params = Symbol[n for p in closure[2] for n in _deffun_julia_parameter_names(p)]
-            closures = setdiff!(_deffun_julia_closure_bindings!(copy(closures), closure[3]), params)
-            given = union(given, params)
+            closures = setdiff!(_deffun_julia_closure_bindings!(_mentioned(x, closures), closure[3]), params)
+            given = union!(_mentioned(x, given), params)
         end
         if Meta.isexpr(x, :(::), 2)
             kind = _deffun_julia_declared_kind(x.args[2])
@@ -6239,31 +6299,63 @@ begin
     #
     # In a `scope`, `known` has these sets for the functions of the block and for all names that
     # a body binds, and `made` those of the functions that a call of such a function gives back.
-    # `gives` has the arguments that each function gives back itself (`_gives_back`). `values` has the
-    # names of arguments, which can hold a function, and `bound` the other names that are bound
-    # there, of which the innermost body binds those `here`.
-    _writes_scope(def_mod) = (; known=Dict{Symbol,Set{Any}}(), made=Dict{Symbol,Set{Any}}(), gives=Dict{Symbol,Set{Any}}(),
-        values=Set{Symbol}(), bound=Set{Symbol}(), here=Set{Symbol}(), def_mod)
+    # `gives` has the arguments that each function gives back itself (`_gives_back`). `own` has the
+    # names of arguments, which can hold a function, and `here` the other names that the body binds.
+    # A body inside another one refers to the scope `around` it, which has the other names
+    # (`_places_of`): a copy of them for each closure of a body would cost the square of its length.
+    # `asked` has the names whose sets were read, while `_settled_places!` looks. `changes` keeps what local
+    # functions change (`_generator_changes`).
+    struct _WriteScope
+        known::Dict{Symbol,Set{Any}}
+        made::Dict{Symbol,Set{Any}}
+        gives::Dict{Symbol,Set{Any}}
+        own::Set{Symbol}
+        here::Set{Symbol}
+        around::Union{Nothing,_WriteScope}
+        def_mod::Any
+        asked::Set{Symbol}
+        changes::Dict{Symbol,Any}
+    end
+    _WriteScope(own, here, around, def_mod) = _WriteScope(Dict{Symbol,Set{Any}}(), Dict{Symbol,Set{Any}}(), Dict{Symbol,Set{Any}}(),
+        own, here, around, def_mod, Set{Symbol}(), Dict{Symbol,Any}())
+    _writes_scope(def_mod) = _WriteScope(Set{Symbol}(), Set{Symbol}(), nothing, def_mod)
+    _binds(scope, name) = name in scope.own || name in scope.here
+    # Whether a name is an argument (`:value`) or another variable (`:bound`) of a body, or `nothing`.
+    _variable_of(::Nothing, name) = nothing
+    _variable_of(scope, name) = name in scope.here ? :bound : name in scope.own ? :value : _variable_of(scope.around, name)
+    # The set of a name in `known`, `made` or `gives` (`of`), or `nothing`. What is read from around is kept.
+    _places_of(::Nothing, of, name) = nothing
+    _places_of(scope, of, name) = begin
+        all = getproperty(scope, of)
+        push!(scope.asked, name)
+        haskey(all, name) && return all[name]
+        _binds(scope, name) && return nothing
+        places = _places_of(scope.around, of, name)
+        isnothing(places) ? nothing : (all[name] = of === :gives ? _given_inside(places, scope) : _places_inside(places, scope, of === :made))
+    end
+    _has_places(scope, name) = !isnothing(_places_of(scope, :known, name)) || !isnothing(_variable_of(scope, name))
+    # A function from outside can be decided by a name that means something else here. What it has `made` can
+    # also stand for a value with such a name.
+    _places_inside(places, scope, made=false) = begin
+        hidden(n) = _binds(scope, n)
+        gone(place) = made && place isa Tuple && place[1] === :outer && any(hidden, _syntax_names(place[2]))
+        any(((place, by, _),) -> hidden(by) || gone(place), places) || return places
+        Set{Any}(hidden(by) ? (place, nothing, nothing) : (place, by, at) for (place, by, at) in places if !gone(place))
+    end
+    _given_inside(places, scope) = begin
+        hidden(n) = _binds(scope, n)
+        Set{Any}((place isa Tuple && !_goes_through(place) && hidden(_deffun_julia_owner(only(place))) ? (:_,) : place,
+            _each_need(d -> hidden(d[1] isa Expr ? _deffun_julia_owner(d[1]) : d[1]) ? nothing : (d,), needs), counts) for (place, needs, counts) in places)
+    end
     _inner_scope(params, body, scope) = begin
         own = Set{Symbol}(n for p in params for n in _deffun_julia_parameter_names(p))
-        given = _given_values!(Dict{Symbol,Vector{Any}}(), body)
+        given = _given_values!(OrderedDict{Symbol,Vector{Any}}(), body)
         bound = union!(Set{Symbol}(keys(_deffun_julia_bindings!(Dict{Symbol,Int}(), Set{Symbol}(), body))), keys(given))
-        # A function from outside can be decided by a name that means something else here.
-        seen(places) = any(((_, by, _),) -> by in own || by in bound, places) ?
-            Set{Any}(by in own || by in bound ? (place, nothing, nothing) : (place, by, at) for (place, by, at) in places) : places
-        outside(all) = Dict{Symbol,Set{Any}}(name => copy(seen(places)) for (name, places) in all if !(name in own || name in bound))
-        hidden(n) = n in own || n in bound
-        given_back(places) = Set{Any}((place isa Tuple && !_goes_through(place) && hidden(_deffun_julia_owner(only(place))) ? (:_,) : place,
-            _each_need(d -> hidden(d[1] isa Expr ? _deffun_julia_owner(d[1]) : d[1]) ? nothing : (d,), needs), counts) for (place, needs, counts) in places)
-        gives = Dict{Symbol,Set{Any}}(name => given_back(places) for (name, places) in scope.gives if !hidden(name))
-        made = outside(scope.made)
-        foreach(places -> filter!(((place, _...),) -> !(place isa Tuple && place[1] === :outer && any(hidden, _syntax_names(place[2]))), places), values(made))
-        inner = (; known=outside(scope.known), made, gives,
-            values=setdiff(union(scope.values, own), bound), bound=union(setdiff(scope.bound, own), bound), here=bound, scope.def_mod)
+        inner = _WriteScope(own, bound, scope, scope.def_mod)
         asked = Set{Symbol}()
         for (name, functions) in given
-            around = haskey(scope.known, name) || name in scope.values || name in scope.bound
-            inner.known[name] = name in own ? Set{Any}(((0, name, nothing),)) : around ? copy(seen(_function_places(name, scope))) : Set{Any}()
+            around = _has_places(scope, name)
+            inner.known[name] = name in own ? Set{Any}(((0, name, nothing),)) : around ? copy(_places_inside(_function_places(name, scope), inner)) : Set{Any}()
             inner.made[name] = name in own || around ? _writes_anything() : Set{Any}()
             # Only of a name that always is the same closure is it known here what that gives back.
             name in own || around || length(functions) > 1 || isnothing(_given_closure(only(functions))) ? push!(asked, name) :
@@ -6274,24 +6366,37 @@ begin
     end
     # Adds what the functions `given` to each name write into and give back, and what those that they
     # give back write into. The type of the names `asked` tells what they give back.
+    # The functions of a name are looked at again only where the sets of a name that they ask for have grown.
     _settled_places!(scope, given, makers=given, asked=()) = begin
-        count() = sum(all -> sum(length, values(all); init=0), (scope.known, scope.made, scope.gives))
-        while !isempty(given) || !isempty(makers)
-            before = count()
-            for (name, functions) in given, f in functions
+        left = collect(Symbol, union(keys(given), keys(makers)))
+        waiting, asking = Set{Symbol}(left), Dict{Symbol,Set{Symbol}}()
+        while !isempty(left)
+            name = popfirst!(left)
+            delete!(waiting, name)
+            empty!(scope.asked)
+            known, made, gives = Set{Any}(), Set{Any}(), Set{Any}()
+            for f in get(given, name, ())
                 closure = _given_closure(f)
                 inner = isnothing(closure) ? nothing : _inner_scope(closure[2], closure[3], scope)
-                union!(scope.known[name], isnothing(closure) ? _call_places(f, scope) : _written_places(closure[2], closure[3], scope, inner))
-                isnothing(closure) || name in asked || union!(scope.gives[name], _given_back(closure[2], closure[3], scope, inner))
-                name in asked && Meta.isexpr(f, :call) && union!(scope.gives[name], _held_by_call(f, scope))
-                makers === given || continue
-                union!(scope.made[name], isnothing(closure) ? _made_places(f, scope) : _result_places(closure[2], closure[3], scope, inner))
+                union!(known, isnothing(closure) ? _call_places(f, scope) : _written_places(closure[2], closure[3], scope, inner))
+                isnothing(closure) || name in asked || union!(gives, _given_back(closure[2], closure[3], scope, inner))
+                name in asked && Meta.isexpr(f, :call) && union!(gives, _held_by_call(f, scope))
+                makers === given && union!(made, isnothing(closure) ? _made_places(f, scope) : _result_places(closure[2], closure[3], scope, inner))
             end
-            for (name, functions) in (makers === given ? () : makers), f in functions
-                union!(scope.made[name], _made_places(f, scope))
+            makers === given || foreach(f -> union!(made, _made_places(f, scope)), get(makers, name, ()))
+            foreach(n -> push!(get!(Set{Symbol}, asking, n), name), scope.asked)
+            grown = false
+            for (all, found) in ((scope.known, known), (scope.made, made), (scope.gives, gives))
+                isempty(found) && continue
+                before = length(all[name])
+                grown |= length(union!(all[name], found)) > before
             end
-            count() == before && break
+            grown || continue
+            for n in get(asking, name, ())
+                n in waiting || (push!(waiting, n); push!(left, n))
+            end
         end
+        empty!(scope.asked)
         scope
     end
     # All values that a body gives its names, as far as they are written there: `rd` after
@@ -6391,7 +6496,7 @@ begin
         results = _results!(copy(_deffun_julia_outcomes(body)), body)
         gives(r) = r isa Symbol || !isnothing(_deffun_julia_closure(r)) || Meta.isexpr(r, :if) ||
             Meta.isexpr(r, :call) && r.args[1] isa Symbol && !Base.isoperator(r.args[1]) &&
-                (haskey(scope.made, r.args[1]) || isnothing(scope.def_mod) || !_module_binds(scope.def_mod, r.args[1]) ||
+                (!isnothing(_places_of(scope, :made, r.args[1])) || isnothing(scope.def_mod) || !_module_binds(scope.def_mod, r.args[1]) ||
                     !isnothing(_noted_places(_module_global(scope.def_mod, r.args[1]), _made_place)))
         all(gives, results) || return _writes_anything()
         place_of = _parameter_places(params)
@@ -6545,7 +6650,7 @@ begin
         x.head in (:(::), :...) && return _call_places(x.args[1], scope)
         x.head in (:ref, :.) || return _writes_anything()
         root = _deffun_julia_owner(x)
-        root isa Symbol && (haskey(scope.known, root) || root in scope.values || root in scope.bound) && return _function_places(root, scope)
+        root isa Symbol && _has_places(scope, root) && return _function_places(root, scope)
         named = _module_path(x, scope.def_mod)
         isnothing(named) ? _writes_anything() : something(_noted_places(something(named)),
             endswith(string(x.args[2].value), "!") ? _writes_anything() : Set{Any}())
@@ -6560,10 +6665,10 @@ begin
             Some(getglobal(something(around), x.args[2].value)) : nothing
     end
     _function_places(f::Symbol, scope) = begin
-        haskey(scope.known, f) && return scope.known[f]
-        by_type = Set{Any}(((0, f, nothing),))
-        f in scope.values && return by_type
-        f in scope.bound && return _writes_anything()
+        places = _places_of(scope, :known, f)
+        isnothing(places) || return places
+        by_type, variable = Set{Any}(((0, f, nothing),)), _variable_of(scope, f)
+        isnothing(variable) || return variable === :value ? by_type : _writes_anything()
         named = endswith(string(f), "!") ? _writes_anything() : ()
         (Base.isoperator(f) || isnothing(scope.def_mod) || !_deffun_julia_generic_call(f, scope.def_mod)) && return named
         # One that is defined later.
@@ -6586,8 +6691,9 @@ begin
         places
     end
     _function_results(f, scope) = begin
-        haskey(scope.made, f) && return scope.made[f]
-        (f in scope.values || f in scope.bound || isnothing(scope.def_mod) || !_module_binds(scope.def_mod, f)) && return _writes_anything()
+        places = _places_of(scope, :made, f)
+        isnothing(places) || return places
+        (!isnothing(_variable_of(scope, f)) || isnothing(scope.def_mod) || !_module_binds(scope.def_mod, f)) && return _writes_anything()
         something(_noted_places(_module_global(scope.def_mod, f), _made_place), _writes_anything())
     end
     _made_by_call(x, scope) = begin
@@ -6640,15 +6746,16 @@ begin
         Meta.isexpr(f, :call) && return union!(unknown, _held_by_call(f, scope))
         if Meta.isexpr(f, (:ref, :.))
             root = _deffun_julia_owner(f)
-            root isa Symbol && (haskey(scope.known, root) || root in scope.values || root in scope.bound) && return _gives_as_variable(root, f)
+            root isa Symbol && _has_places(scope, root) && return _gives_as_variable(root, f)
             named = _module_path(f, scope.def_mod)
             return isnothing(named) ? unknown : noted(something(named), root, unknown)
         end
         resolved = _resolved_function(f)
         isnothing(resolved) || return noted(resolved, f, _named_writer(resolved) ? Set{Any}(((0, (), nothing),)) : Set{Any}())
         f isa Symbol || return unknown
-        haskey(scope.gives, f) && return scope.gives[f]
-        (f in scope.values || f in scope.bound) && return _gives_as_variable(f)
+        places = _places_of(scope, :gives, f)
+        isnothing(places) || return places
+        isnothing(_variable_of(scope, f)) || return _gives_as_variable(f)
         named = endswith(string(f), "!") ? Set{Any}(((0, (), nothing),)) : Set{Any}()
         (Base.isoperator(f) || isnothing(scope.def_mod) || !_deffun_julia_generic_call(f, scope.def_mod)) && return named
         # One that is defined later.
@@ -6843,7 +6950,7 @@ begin
         Meta.isexpr(a, (:tuple, :parameters)) ? parts(a.args) : Meta.isexpr(a, (:kw, :(=)), 2) ? parts(a.args[2:2]) :
             Meta.isexpr(a, :...) ? parts(a.args[1:1]) : _makes_record(a, scope) ? parts(a.args[2:end]) : Any[a]
     end
-    _makes_record(a, scope) = Meta.isexpr(a, :call) && a.args[1] isa Symbol && !(a.args[1] in scope.bound || a.args[1] in scope.values) &&
+    _makes_record(a, scope) = Meta.isexpr(a, :call) && a.args[1] isa Symbol && isnothing(_variable_of(scope, a.args[1])) &&
         (T = _module_path(a.args[1], scope.def_mod); !isnothing(T) && something(T) isa Type && something(T) <: types.usertype)
     # In `[put(v, z) for v in a]`, `v` is the entry of `a` itself, as in Stan code, so `a` is written.
     _written_sources!(out, x, scope) = begin
@@ -6869,7 +6976,12 @@ begin
         entries = _deffun_julia_entry_writes!(Set{Symbol}(), body, numeric)
         names = Set{Symbol}(n for p in params for n in _deffun_julia_parameter_names(p))
         given = setdiff!(_given_functions(body, names, inner), keys(numeric))
-        reads, functions = _deffun_julia_function_reads(body, given), first(_deffun_julia_local_functions(body))
+        reads, functions = _deffun_julia_function_reads(body, given), Dict{Symbol,Vector{Any}}()
+        foreach(f -> push!(get!(Vector{Any}, functions, f[1]), f), first(_deffun_julia_local_functions(body)))
+        # Their names from outside, and the function itself.
+        mentions = Dict{Symbol,Set{Symbol}}(name => Set{Symbol}([name]) for name in keys(functions))
+        foreach(((name, all),) -> foreach(f -> union!(mentions[name], setdiff!(_syntax_names(f[3]),
+            mapreduce(_deffun_julia_parameter_names, vcat, f[2]; init=Symbol[]))), all), functions)
         deciders = Dict{Symbol,Set{Any}}()
         for (a, by, at, _) in _handed_over!(Any[], body, inner)
             # A function that gets `z -> w` can write into what that gives back.
@@ -6884,11 +6996,70 @@ begin
             push!(written, n)
             haskey(numeric, n) || push!(entries, n)
         end
-        (; written, entries, handed, scope=inner, counts, reads, functions, arguments=names, near=names, given,
-            holders=_function_holders(body, union(given, first.(functions))), visible=_scope_names!(copy(names), body), outside=Set{Symbol}())
+        (; written, entries, handed, scope=inner, body_scope=inner, counts, functions, mentions,
+            mentioned=foldl(union!, values(mentions); init=Set{Symbol}()), loop_changes=Dict{Symbol,Any}(), changing=Dict{Symbol,Any}(), reads,
+            arguments=_around(names), near=names, given, renamed=Set{Symbol}(),
+            holders=_function_holders(body, union(given, keys(functions))), visible=_around(_scope_names!(copy(names), body)), outside=_around(Set{Symbol}()))
     end
+    # Names, or facts by name, that are found `here` beside those `around`, of which the ones that are `hidden` mean
+    # something else. Each loop and closure of a body has its names so, because a copy for each would cost the square
+    # of its length.
+    struct _Around{T}
+        here::T
+        hidden::Set{Symbol}
+        around::Union{Nothing,_Around{T}}
+    end
+    _around(here::Union{AbstractSet,AbstractDict}) = _Around(here, Set{Symbol}(), nothing)
+    _around(around::_Around{T}, here=empty(around.here), hidden=Set{Symbol}()) where {T} = _Around{T}(here, hidden, around)
+    _is_here(names::AbstractSet, n) = n in names
+    _is_here(facts::AbstractDict, n) = haskey(facts, n)
+    # Those that tell about the name `n`, or `nothing`.
+    _layer(all::_Around, n) = begin
+        while !_is_here(all.here, n)
+            (n in all.hidden || isnothing(all.around)) && return nothing
+            all = all.around
+        end
+        all.here
+    end
+    Base.in(n, names::_Around{<:AbstractSet}) = !isnothing(_layer(names, n))
+    Base.haskey(facts::_Around{<:AbstractDict}, n) = !isnothing(_layer(facts, n))
+    Base.get(facts::_Around{<:AbstractDict}, n, default) = (here = _layer(facts, n); isnothing(here) ? default : here[n])
+    Base.getindex(facts::_Around{<:AbstractDict}, n) = (here = _layer(facts, n); isnothing(here) ? throw(KeyError(n)) : here[n])
+    Base.push!(names::_Around{<:AbstractSet}, n) = (push!(names.here, n); names)
+    Base.setindex!(facts::_Around{<:AbstractDict}, fact, n) = (facts.here[n] = fact; facts)
+    Base.isempty(names::_Around{<:AbstractSet}) = _all_hidden(names, Set{Symbol}())
+    # No more names are looked at than there are `hidden` ones.
+    _all_hidden(::Nothing, hidden) = true
+    _all_hidden(names, hidden) = issubset(names.here, hidden) && _all_hidden(names.around, union(hidden, names.hidden))
+    # What each local function can share: the names that it has itself (`reads`), also with the place of the function
+    # in the body and its parameters (`places`). Of the functions that a body is `given` nothing is known.
+    struct _FunctionReads
+        given::Set{Symbol}
+        reads::Dict{Symbol,Vector{Symbol}}
+        places::Dict{Symbol,Vector{Tuple{Int,Vector{Symbol},Vector{Symbol}}}}
+    end
+    Base.haskey(reads::_FunctionReads, n) = n in reads.given || haskey(reads.reads, n)
+    Base.get(reads::_FunctionReads, n, default) = get(reads.reads, n, default)
     # The names whose memory a function in `x` can give back, where it is written out or a local one.
-    _held_by_function(x, reads) = x isa Symbol ? get(reads, x, Symbol[]) : Symbol[]
+    # A local one also holds what the functions before it hold, that it has.
+    _held_by_function(x, reads) = Symbol[]
+    _held_by_function(x::Symbol, reads) = begin
+        held = Symbol[]
+        foreach(((place, names, params),) -> append!(held, setdiff(_read_before(names, reads.places, place), params)), get(reads.places, x, ()))
+        unique!(held)
+    end
+    # These `names` and what those of them that are functions before `place` read, also through others.
+    _read_before(names, places, place) = begin
+        found, seen, left = Symbol[], Set{Symbol}(), reverse(names)
+        while !isempty(left)
+            n = pop!(left)
+            n in seen && continue
+            push!(seen, n)
+            push!(found, n)
+            foreach(((at, more, _),) -> at < place && append!(left, Iterators.reverse(more)), get(places, n, ()))
+        end
+        found
+    end
     _held_by_function(x::Expr, reads) = begin
         closure = _deffun_julia_closure(x)
         isnothing(closure) || return setdiff(_deffun_julia_value_names!(Symbol[], closure[3], reads),
@@ -6898,25 +7069,53 @@ begin
     end
     # The other names that can hold one of the functions `names`, as `fs` in `fs = (; put = g)`.
     _function_holders(body, names) = begin
-        found = Set{Symbol}(names)
-        holds(x) = x isa Symbol && x in found
-        holds(x::Expr) = x.head === :-> || !(x.head in (:quote, :inert)) &&
-            any(holds, x.head === :call ? x.args[2:end] : x.head in (:ref, :., :(::)) ? x.args[1:1] : x.args)
-        bound(x) = nothing
-        bound(x::Expr) = begin
-            x.head === :(=) && length(x.args) == 2 && !Meta.isexpr(x.args[1], (:call, :where)) && holds(x.args[2]) &&
-                foreach(t -> (n = _deffun_julia_owner(t)) isa Symbol && push!(found, n), _deffun_julia_targets(x.args[1]))
-            foreach(bound, x.args)
+        # The names that a value can hold, and `:->` for a function that is written there.
+        held!(out, x) = x isa Symbol ? push!(out, x) : out
+        held!(out, x::Expr) = x.head === :-> ? push!(out, :->) : x.head in (:quote, :inert) ? out :
+            foldl(held!, x.head === :call ? x.args[2:end] : x.head in (:ref, :., :(::)) ? x.args[1:1] : x.args; init=out)
+        found = _names_reached(Symbol[:->, names...], _renamings(x -> held!(Set{Symbol}(), x), body; to=(targets, held) -> (held, targets)))
+        setdiff!(found, names, (:->,))
+    end
+    # The assignments `t = x` of a body, each as the names `from` which it leads to others (`to`). `held(x)` are the
+    # names in `x`, and `to` says which way it goes: here from `t` to what it stands for.
+    _renamings(held, body; to=(targets, held) -> (targets, held)) = begin
+        out = Tuple{Any,Any}[]
+        renamed(x) = nothing
+        renamed(x::Expr) = begin
+            # `(g, b) = fs` too.
+            x.head === :(=) && length(x.args) == 2 && !Meta.isexpr(x.args[1], (:call, :where)) &&
+                push!(out, to(_deffun_julia_targets(x.args[1]), held(x.args[2])))
+            foreach(renamed, x.args)
         end
-        known = -1
-        while length(found) > known
-            known = length(found)
-            bound(body)
+        renamed(body)
+        out
+    end
+    # The names that these `steps` lead to from `names`, which are among them. Each step is taken once.
+    _names_reached(names, steps) = begin
+        found, left = Set{Symbol}(names), collect(Symbol, names)
+        from = Dict{Symbol,Vector{Int}}()
+        for (i, (here, _)) in enumerate(steps), n in here
+            n isa Symbol && push!(get!(Vector{Int}, from, n), i)
         end
-        setdiff!(found, names)
+        taken = falses(length(steps))
+        while !isempty(left)
+            for i in pop!(from, pop!(left), ())
+                taken[i] && continue
+                taken[i] = true
+                for t in steps[i][2]
+                    n = _deffun_julia_owner(t)
+                    n isa Symbol && !(n in found) && (push!(found, n); push!(left, n))
+                end
+            end
+        end
+        found
     end
     # Whether one of these names is written: `true`, `false`, or what decides it.
-    _deffun_julia_written(names, facts) = any(in(facts.written), names) ? true : _any_decides(Any[get(facts.handed, n, false) for n in names])
+    _deffun_julia_written(names, facts) = any(in(facts.written), names) ? true :
+        _any_decides(Any[_handed_to(n, facts) for n in names if haskey(facts.handed, n)])
+    # What decides whether the array `n` is written, or `true` or `false`. What does has another meaning in a closure
+    # of which a parameter has its name (`renamed`).
+    _handed_to(n, facts) = (d = get(facts.handed, n, false); d isa Bool || !any(((by, _),) -> by in facts.renamed, d) ? d : true)
     _any_decides(all) = any(d -> d === true, all) ? true :
         (left = unique!(Any[d for ds in all if ds !== false for d in ds]); isempty(left) ? false : left)
     # The body of a closure, with a mutable copy of a static argument that it hands to a function which
@@ -6953,9 +7152,9 @@ begin
     # Those of the arguments `names` that can be functions, or hold some: what a body calls, as `g` and `fs`
     # in `g(z)` and `fs.put(z)`, what it hands to a function, and `g` where `h = g` is one. The type of
     # the argument tells whether it is one (`_julia_writes`).
-    _given_functions(body, names, scope) = begin
+    _given_functions(body, names, scope) = isempty(names) ? Set{Symbol}() : filter!(in(names), _called_functions(body, scope))
+    _called_functions(body, scope) = begin
         found, none = Set{Symbol}(), Dict{Symbol,Vector{Symbol}}()
-        isempty(names) && return found
         note(x) = union!(found, _deffun_julia_value_names!(Symbol[], x, none))
         takes_functions(f) = !(f isa Symbol) || !Base.isoperator(f) && (isnothing(scope.def_mod) || _deffun_julia_generic_call(f, scope.def_mod))
         called(x) = nothing
@@ -6971,20 +7170,8 @@ begin
             end
             foreach(called, x.args)
         end
-        renamed(x) = nothing
-        renamed(x::Expr) = begin
-            # `(g, b) = fs` too.
-            x.head === :(=) && length(x.args) == 2 && !Meta.isexpr(x.args[1], (:call, :where)) &&
-                any(t -> t isa Symbol && t in found, _deffun_julia_targets(x.args[1])) && note(x.args[2])
-            foreach(renamed, x.args)
-        end
         called(body)
-        known = -1
-        while length(found) > known
-            known = length(found)
-            renamed(body)
-        end
-        intersect!(found, names)
+        _names_reached(found, _renamings(x -> _deffun_julia_value_names!(Symbol[], x, none), body))
     end
     # The same for a value that stands for `stands` in Stan code (`_standing_for`), if the functions
     # that decide do give that back. Then it is no copy, and neither is one that one of `writers` writes.
@@ -7014,8 +7201,9 @@ begin
             _deffun_julia_beside_arguments(value, :_deffun_julia_own_source_beside, names, facts; owner=(_deffun_julia_owner(c),)) :
             _deffun_julia_beside_arguments(value, :_deffun_julia_own_entries, names, facts; stands=c.head === :ref ? _standing_for(c, facts.scope) : stands)
         if x.head === :for
-            facts = (; facts..., visible=_scope_names!(union(facts.visible, _loop_names(x.args[1])), x.args[2]))
-            changed = _loop_changes(x.args[2], facts.functions)
+            facts = (; facts..., visible=_around(facts.visible, _scope_names!(Set{Symbol}(_loop_names(x.args[1])), x.args[2])))
+            kept(name) = get!(() -> _own_changes(name, facts.functions), facts.loop_changes, name)
+            changed = _loop_changes(x.args[2], facts.functions, (_, _) -> (), kept, get!(() -> _changing_functions(facts.functions, kept), facts.changing, :loop))
             return _deffun_julia_rounds(_deffun_julia_entries(_deffun_julia_own_sources(x, written, reads; beside=beside_source) do c, names, decides
                     _deffun_julia_owned(c, own(c), decides, names)
                 end, 1), recur(x.args[2])) do s, body, refused
@@ -7025,7 +7213,7 @@ begin
                 s = Expr(:(=), _deffun_julia_live_rounds!(entry, target, source, changed)...)
                 # An inlined function can write into the variable that Stan refuses to assign.
                 targets = _deffun_julia_targets(target)
-                decides = _any_decides(Any[written(names), refused ? get(facts.handed, target, false) : written(targets)])
+                decides = _any_decides(Any[written(names), refused ? _handed_to(target, facts) : written(targets)])
                 value = _deffun_julia_beside_arguments(_deffun_julia_owned(target, :_deffun_julia_own, decides, names), :_deffun_julia_own, names, facts)
                 value === target || push!(entry, Expr(:(=), target, value))
                 # `let` binds the names once, so a closure that reads one does not box it.
@@ -7043,16 +7231,13 @@ begin
             return _deffun_julia_live_entries(recur(x.args[1]), _deffun_julia_entries(x, 2).args[2:end], changed, facts.scope)
         elseif x.head === :->
             _, params, body = _deffun_julia_closure(x)
-            own = Symbol[n for p in params for n in _deffun_julia_parameter_names(p)]
-            outside = setdiff(facts.visible, own)
+            own = Set{Symbol}(n for p in params for n in _deffun_julia_parameter_names(p))
+            outside = _around(facts.visible, Set{Symbol}(), own)
             around = setdiff(facts.given, own)
             given = union(around, _given_functions(body, own, facts.scope))
-            reads = merge(Dict{Symbol,Vector{Symbol}}(g => Symbol[] for g in given), facts.reads)
-            # What decides whether a variable from outside is written has another meaning here if a parameter has its name.
-            handed = Dict{Symbol,Any}(n => d === true || any(((by, _),) -> by in own, d) ? true : d for (n, d) in facts.handed)
-            inner = (; facts..., scope=_inner_scope(params, body, facts.scope), arguments=union(facts.arguments, own), outside,
-                given, reads, handed, visible=_scope_names!(union(outside, own), body))
-            changed = intersect!(_generator_changes(body, inner).written, outside)
+            inner = (; facts..., scope=_inner_scope(params, body, facts.scope), arguments=_around(facts.arguments, own), outside,
+                given, reads=_FunctionReads(union(facts.reads.given, given), facts.reads.reads, facts.reads.places), renamed=union(facts.renamed, own), visible=_around(outside, _scope_names!(copy(own), body)))
+            changed = filter!(in(outside), _generator_changes(body, inner).written)
             # Only what the closure writes itself. It would hold any other name for this alone, and a variable
             # that a closure holds is slow where it gets a new value.
             inner = (; inner..., near=union(own, changed))
@@ -7061,7 +7246,8 @@ begin
                 push!(places, (_OUTSIDE, nothing, nothing))
             else
                 # It holds a function that can write into what that one holds.
-                append!(places, (_OUTSIDE, g, _OUTSIDE) for g in _given_functions(body, union(around, intersect(facts.holders, outside)), facts.scope))
+                isempty(around) && isempty(facts.holders) || append!(places, (_OUTSIDE, g, _OUTSIDE) for g in _called_functions(body, facts.scope)
+                    if g in around || g in facts.holders && g in outside)
             end
             closure = Expr(:->, x.args[1], _deffun_julia_writable(params, places, facts.captured, _deffun_julia_mark_owned(body, inner)))
             gives_back = sort!(unique!(Any[((place isa Tuple ? _OUTSIDE : place, counts...), needs) for (place, needs, counts) in _given_back(params, body, facts.scope, inner.scope)
@@ -7087,7 +7273,7 @@ begin
             root isa Symbol || return Expr(:(=), lhs, recur(rhs))
             # An array from outside keeps the value, and nothing is known of what is written there.
             decides = root in facts.entries || root in facts.arguments || !isempty(facts.outside) && !isempty(names) ? true :
-                _any_decides(Any[written(names), get(facts.handed, root, false)])
+                _any_decides(Any[written(names), _handed_to(root, facts)])
             value = _deffun_julia_beside_arguments(recur(rhs), :_deffun_julia_own, names, facts)
             return Expr(:(=), lhs, decides === false ? value :
                 Expr(:__deffun_julia_own_entry__, root, value, decides === true ? () : (decides...,), names...))
@@ -7104,7 +7290,7 @@ begin
         hands_out = !isempty(names) && any(in(facts.outside), targets)
         decides = isempty(names) && length(targets) == 1 ? false : hands_out ? true : written(Any[targets..., names...])
         value = _deffun_julia_beside_arguments(_deffun_julia_owned(value, :_deffun_julia_own, decides, names), :_deffun_julia_own, names, facts)
-        entries = _any_decides(Any[get(facts.handed, n, false) for n in targets])
+        entries = _any_decides(Any[_handed_to(n, facts) for n in targets])
         Expr(:(=), lhs, entries === true ? value : _deffun_julia_owned(value, :_deffun_julia_own_entries, entries, names))
     end
     # A call, with its arguments as the function that it calls needs them. Where the call stands for one
@@ -7208,18 +7394,35 @@ begin
         at, Expr(:__deffun_julia_rounds__, array, index...)
     end
     # What the body of a comprehension writes, also through the functions that it calls. Where it is
-    # not `whole`, only what the local functions write that it names.
-    _generator_changes(body, facts, whole=true) = _loop_changes(body, facts.functions, (b, params) -> begin
-        b === body && !whole && return ()
-        inside = b === body ? facts.scope : _inner_scope(params, b, facts.scope)
-        out = _closure_changes!(Set{Symbol}(), b)
-        for (a, _...) in _handed_over!(Any[], b, inside)
-            root = _deffun_julia_owner(a)
-            root isa Symbol && push!(out, root)
-            union!(out, _held_by_function(a, facts.reads))
+    # not `whole`, only what the local functions write that it names. What such a function writes is kept with the
+    # innermost scope that binds a name of it: inside of that, it means the same everywhere.
+    _generator_changes(body, facts, whole=true) = begin
+        scope = facts.scope
+        more(b, params) = begin
+            b === body && !whole && return ()
+            inside = b === body ? facts.scope : _inner_scope(params, b, scope)
+            out = _closure_changes!(Set{Symbol}(), b)
+            for (a, _...) in _handed_over!(Any[], b, inside)
+                root = _deffun_julia_owner(a)
+                root isa Symbol && push!(out, root)
+                union!(out, _held_by_function(a, facts.reads))
+            end
+            out
         end
-        out
-    end)
+        kept(name) = begin
+            scope = facts.scope
+            while scope !== facts.body_scope && !any(n -> _binds(scope, n), facts.mentions[name])
+                scope = scope.around
+            end
+            get!(() -> _own_changes(name, facts.functions, more), scope.changes, name)
+        end
+        # Where no closure around has a name of its own that a function mentions, all mean the same as in the body.
+        while scope !== facts.body_scope && isdisjoint(scope.own, facts.mentioned) && isdisjoint(scope.here, facts.mentioned)
+            scope = scope.around
+        end
+        scope === facts.body_scope || return _loop_changes(body, facts.functions, more, kept)
+        _loop_changes(body, facts.functions, more, kept, get!(() -> _changing_functions(facts.functions, kept), facts.changing, :call))
+    end
     # What the closures that are written out in `x` write around them, as `w` in `f(z -> begin w[1] = z; 0.0 end)`.
     _closure_changes!(out, x) = out
     _closure_changes!(out, x::Expr) = begin
@@ -7233,7 +7436,7 @@ begin
     # `p = u -> begin w[1] = 0.0; u[1] end`.
     _closure_writes(x, facts) = begin
         names, literal = _syntax_names(x), filter(!isnothing, map(_deffun_julia_closure, mapreduce(a -> _written_out(a, facts.scope), vcat, x.args)))
-        isempty(literal) && !any(f -> f[1] in names, facts.functions) && return Set{Symbol}()
+        isempty(literal) && !any(n -> haskey(facts.functions, n), names) && return Set{Symbol}()
         out = copy(_generator_changes(Expr(:tuple, (a for a in x.args if isnothing(_deffun_julia_closure(a)))...), facts, false).written)
         for (_, params, body) in literal
             own = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
@@ -7351,30 +7554,50 @@ begin
     _deffun_julia_local_functions(x, given=()) = begin
         functions, reads = _deffun_julia_named_functions!(Any[], x), Dict{Symbol,Vector{Symbol}}(g => Symbol[] for g in given)
         foreach(f -> (reads[f[1]] = Symbol[]), functions)
-        called = _called_names!(Set{Symbol}(), x)
-        while _deffun_julia_second_names!(functions, reads, x, called) end
+        _deffun_julia_second_names!(functions, reads, x, _called_names!(Set{Symbol}(), x))
         functions, reads
     end
     _deffun_julia_function_reads(x, given=()) = begin
         functions, reads = _deffun_julia_local_functions(x, given)
-        for (name, params, body) in functions
+        # Only what each one has itself. `_deffun_julia_value_names!` goes on from there.
+        known, places = Dict{Symbol,Vector{Symbol}}(name => Symbol[] for name in keys(reads)), Dict{Symbol,Vector{Tuple{Int,Vector{Symbol},Vector{Symbol}}}}()
+        for (place, (name, params, body)) in enumerate(functions)
             inside = mapreduce(_deffun_julia_parameter_names, vcat, params; init=Symbol[])
-            union!(reads[name], setdiff(_deffun_julia_value_names!(Symbol[], body, reads), inside))
+            all = _deffun_julia_value_names!(Symbol[], body, known)
+            # A parameter with the name of a function before this one counts as that function.
+            shadows = filter(n -> n in inside && haskey(places, n), all)
+            names = setdiff(isempty(shadows) ? all : union(all, _read_before(shadows, places, place)), inside)
+            union!(reads[name], names)
+            push!(get!(Vector{Tuple{Int,Vector{Symbol},Vector{Symbol}}}, places, name), (place, names, inside))
         end
-        reads
+        _FunctionReads(Set{Symbol}(), reads, places)
     end
     # Adds the names that are given a local function known so far, or one that a call gives and that is
-    # called itself (`called`), as in `p = mk(w); p(1.0)`. Tells whether there are new ones.
-    _deffun_julia_second_names!(functions, reads, x, called) = false
-    _deffun_julia_second_names!(functions, reads, x::Expr, called) = begin
-        found = false
-        if x.head === :(=) && x.args[1] isa Symbol && !haskey(reads, x.args[1]) &&
-                any(v -> haskey(reads, v) || x.args[1] in called && (Meta.isexpr(v, :call) || haskey(reads, _deffun_julia_owner(v))), _deffun_julia_outcomes(x.args[2]))
-            push!(functions, (x.args[1], (), x.args[2]))
-            reads[x.args[1]] = Symbol[]
-            found = true
+    # called itself (`called`), as in `p = mk(w); p(1.0)`. They come in the order of their assignments, and one that
+    # is given a name known later in the next `round`, so that each assignment is looked at where it can be one.
+    _deffun_julia_second_names!(functions, reads, x, called) = begin
+        given, by, left = _value_bindings!(Any[], x), Dict{Symbol,Vector{Int}}(), BinaryMinHeap{Tuple{Int,Int}}()
+        for (i, (name, value)) in enumerate(given)
+            haskey(reads, name) && continue
+            for v in _deffun_julia_outcomes(value), n in (name in called ? (v, _deffun_julia_owner(v)) : (v,))
+                n isa Symbol ? push!(get!(Vector{Int}, by, n), i) : name in called && Meta.isexpr(n, :call) && push!(left, (1, i))
+            end
         end
-        foldl((new, a) -> _deffun_julia_second_names!(functions, reads, a, called) || new, x.args; init=found)
+        foreach(n -> foreach(i -> push!(left, (1, i)), get(by, n, ())), collect(keys(reads)))
+        while !isempty(left)
+            round, i = pop!(left)
+            name, value = given[i]
+            haskey(reads, name) && continue
+            push!(functions, (name, (), value))
+            reads[name] = Symbol[]
+            foreach(k -> push!(left, (k > i ? round : round + 1, k)), get(by, name, ()))
+        end
+    end
+    _value_bindings!(out, x) = out
+    _value_bindings!(out, x::Expr) = begin
+        x.head === :(=) && x.args[1] isa Symbol && push!(out, (x.args[1], x.args[2]))
+        foreach(a -> _value_bindings!(out, a), x.args)
+        out
     end
     _called_names!(out, x) = out
     _called_names!(out, x::Expr) = begin
@@ -7539,7 +7762,7 @@ begin
     # a literal closure (`h = z -> w`). A new SVector on each write leaves h with the old one.
     _deffun_julia_captured(body, facts) = begin
         names = _deffun_julia_closure_names!(Set{Symbol}(), body)
-        foreach(read -> union!(names, read), values(facts.reads))
+        foreach(read -> union!(names, read), values(facts.reads.reads))
         intersect!(names, facts.written)
     end
     # The expressions an `int` helper returns, marked as size positions for its
@@ -8063,10 +8286,11 @@ begin
             a.args[2] in (:real, :int) && get(own.counts, a.args[1], 0) == 0)
         assumed = Dict{Symbol,Any}()
         positions = Dict{Symbol,Int}(_julia_arg_name(a) => i for (i, a) in enumerate(first.(mapped_pos)) if _julia_arg_name(a) isa Symbol)
-        names = _deffun_julia_source_facts(recorded, _deffun_julia_source_kinds(recorded, (; ranks=_deffun_julia_source_ranks(recorded,
-                [(_julia_arg_name(a), item[2]) for (a, item) in zip(flat_args, mapped)], own.declared.numeric, own.counts),
-            locals=union(own.locals, keys(own.counts)), own.declared.oriented, own.declared.arrays, row_vectors, row_result, integers=keys(integers), numbers, dense,
-            containers=Set{Symbol}(), orientations=Dict{Symbol,Any}(), scope=Set{Symbol}(arg_names), assumed, untyped, positions, known_dims,
+        names = _deffun_julia_source_facts(recorded, _deffun_julia_source_kinds(recorded, (; ranks=_around(_deffun_julia_source_ranks(recorded,
+                [(_julia_arg_name(a), item[2]) for (a, item) in zip(flat_args, mapped)], own.declared.numeric, own.counts)),
+            locals=union(own.locals, keys(own.counts)), own.declared.oriented, own.declared.arrays, row_vectors=_around(row_vectors), row_result, integers=keys(integers),
+            numbers=_around(numbers), dense=_around(dense), containers=_around(Set{Symbol}()), orientations=_around(Dict{Symbol,Any}()),
+            scope=_around(Set{Symbol}(arg_names)), assumed, untyped, positions, known_dims,
             judged=IdDict{Any,Any}(), generic=Dict{Symbol,Bool}(), functions=Dict{Symbol,Bool}(), rows=true, plain=false, summed=false, def_mod, peers), kinds))
         # Which locals are used where a row matters: fewer of them, once those that only
         # pass a value to the others are known.
