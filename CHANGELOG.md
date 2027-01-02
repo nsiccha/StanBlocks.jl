@@ -10,7 +10,8 @@ breaking digit).
   `large = xi > 0` and read `large ? a : b`, or use `large` in `if`, `&&`, `||`, as an index
   (`x[large + 1]`) or as an integer argument of a function. The same goes for a comparison
   that StanBlocks computes before a `@scan` in the cell because no step changes it, for one
-  that a `@scan` carries, and for the cells of an earlier plate as conditions in a later one.
+  that a `@scan` carries, and for the cells of an earlier plate as conditions in a later one. One that
+  a `plate(...) do` inside another plate stores still stops there.
   Stan refused such programs with "Condition in ternary expression must be type int. Instead
   found type real".
 - The cells of such a plate are still stored as reals, so `X * large` works as before. Where
@@ -32,8 +33,12 @@ breaking digit).
   its own.** That `z` is stored as `u_z`, and so both could be one variable, without a message. It got
   both priors, and a data value `u_z` was not read. If `sub` computes its `z` from data and `u_z ~ …`
   comes after the call, the model had no parameter `u_z`. Two calls `u ~ sub(…)` under one name shared
-  their draws, if `sub` has no `return`. All of these stop with a message now, also if the model never
+  their draws, if `sub` has no `return`. In a plate cell, a plate `u_z` shared the draws of a
+  `z ~ plate(…) do` in `sub`. All of these stop with a message now, also if the model never
   reads its data value `u_z`. Rename one of them.
+- If `sub` observes its argument `ys` with held-out groups, and that argument is a part of the data, as in
+  `u ~ sub(; ys=y[1:2])`, a value `u_ys` of the model was replaced by that data in predictions: `q = u_ys + 1.0`
+  was computed from `y[1:2]`. Now it reads `u_ys`. The density was right.
 - **Recheck fits in which a nested loop calls a submodel that has no `return`.** The inner loop can be
   a `@plate for` or a `@scan`, the outer one also a `plate(…) do`. Each round of the inner loop drew
   the values of all its rounds, so that each prior counted once per round. If the observation was as
