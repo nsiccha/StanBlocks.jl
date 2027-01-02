@@ -1074,6 +1074,25 @@ end
         u ~ watched(; obs=y[1])
         u ~ watched(; obs=y[2])
     end))
+    # After the plate, a call `out_r ~ …` is another one than the `r ~ …` in its cells.
+    observed = @slic begin
+        z ~ plate(; outer=n) do s
+            w ~ normal(0.0, 1.0)
+            w
+        end
+        obs ~ normal(sum(z), 1.0)
+    end
+    late = @slic begin
+        z_w ~ normal(5.0, 1.0; n=4)
+        return sum(z_w)
+    end
+    @test occursin(taken("out_r_z_w"), refusal(() -> @slic data begin
+        out ~ plate(y) do yi
+            r ~ observed(; n=2, obs=yi)
+        end
+        out_r ~ late()
+        0.5 ~ normal(out_r, 1.0)
+    end))
     # After the call, `u_z ~ …` observed a `z` that was computed from data, and a declaration replaced it.
     constant = @slic begin
         z = 2.0 * w
@@ -1152,6 +1171,22 @@ end
         y[2] ~ normal(sum(b[2, :]) + sum(c[2, :]), 1.0)
     end), fill(0.25, 13))
     @test isfinite(called) && called ≈ written
+    # A plate in a submodel stores its cells beside a value that the submodel has bound before.
+    beside = @slic begin
+        z_w ~ normal(5.0, 1.0)
+        z ~ plate(; outer=n) do s
+            w ~ normal(0.0, 1.0)
+            w
+        end
+        return z_w + sum(z)
+    end
+    @test density((@slic (; y=0.5) begin
+        out ~ plate(; outer=3) do e
+            r ~ beside(; n=2)
+            r
+        end
+        y ~ normal(sum(out), 1.0)
+    end), fill(0.25, 9)) ≈ -0.5 * (3 * 4.75^2 + 6 * 0.25^2 + (0.5 - 9 * 0.25)^2)
     # What the submodel binds can still be read by its name in the model.
     @test occursin("normal((u + u_z), 1.0)", stan_code(@slic data begin
         a ~ std_normal()
