@@ -229,3 +229,62 @@ end
         @test only(gradient) ≈ (density(a + 1e-5) - density(a - 1e-5)) / 2e-5 rtol=1e-5
     end
 end
+
+@testitem "slic: a comparison that a nested plate stores is a condition" tags=[:slic, :plate, :submodel, :regression, :bridgestan] setup=[StanBlocksImports] begin
+    import BridgeStan
+    beats = @slic begin
+        cells ~ plate(eta) do e
+            e > w
+        end
+        return cells
+    end
+    named = @slic begin
+        cells ~ plate(eta) do e
+            large = e > w
+            large ? a : 2 * a
+        end
+        return cells
+    end
+    m = @slic begin
+        a ~ std_normal()
+        entry ~ plate(k) do j
+            v ~ beats(; eta=x, w=x[j])
+            v[j] ? a : (v[1] ? 2 * a : 3 * a)
+        end
+        second ~ plate(k) do j
+            v ~ beats(; eta=x, w=x[j])
+            u = v
+            (u[1] ? a : 2 * a) + sum(u) * a
+        end
+        inside ~ plate(k) do j
+            v ~ named(; eta=x, w=x[j], a)
+            sum(v) + v[j]
+        end
+        drawn ~ plate(k) do j
+            v ~ beats(; eta=x, w=a)
+            v[j] ? a : 5 * a
+        end
+        direct ~ plate(k) do j
+            high ~ plate(x) do e
+                e > x[j]
+            end
+            high[2] || high[3] ? a : 7 * a
+        end
+        y ~ normal(entry + 10.0 * second + 100.0 * inside + 1000.0 * drawn + 10000.0 * direct, 1.0)
+    end
+    x, y, k = [1.0, -2.0, 0.5], [0.3, -0.1, 0.2], [2, 1, 3]
+    instance = stan_instantiate(m(; x, y, k)).model
+    means(a) = map(k) do j
+        above = x .> x[j]
+        entry = above[j] ? a : above[1] ? 2a : 3a
+        second = (above[1] ? a : 2a) + sum(above) * a
+        inside = sum(f ? a : 2a for f in above) + (above[j] ? a : 2a)
+        drawn = x[j] > a ? a : 5a
+        direct = above[2] || above[3] ? a : 7a
+        entry + 10second + 100inside + 1000drawn + 10000direct
+    end
+    density(a) = -0.5 * (a^2 + sum(abs2, y - means(a)) + 4log(2pi))
+    for a in (0.6, -0.4, 1.7)   # `x[j] > a` differs between them
+        @test BridgeStan.log_density(instance, [a]; propto=false) ≈ density(a)
+    end
+end

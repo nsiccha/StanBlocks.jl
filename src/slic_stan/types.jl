@@ -163,14 +163,18 @@ struct SubModel#{P,N,L}
 end
 SubModel(parent, name, locals) = SubModel(parent, name, locals, _names_taken(parent, name))
 _names_taken(parent, name) = begin
-    root, start = _plate_root_info(parent), string(_plate_global_name(parent, name), "_")
+    root, start = _plate_root_info(parent), _names_start(parent, name)
+    Set{Symbol}(k for k in keys(root) if k isa Symbol && startswith(string(k), start) && !_is_own_storage(k, start; root))
+end
+# How the names start under which the submodel that `parent` calls as `name` stores its values.
+_names_start(parent, name) = string(_plate_global_name(parent, name), "_")
+# Whether `k` is where the submodel whose names start with `start` stores a value.
+_is_own_storage(k, start; root) =
     # What a loop around the call stores for it is the submodel's own. So is the storage of a `plate(…) do` in the
     # submodel once the plate around the call has declared it. Its discovery probe has looked for clashes before.
     # After that plate, a call `out_r ~ …` is another one than the `r ~ …` in the cells of `out`.
-    own(k) = _plate_context_entry(k; info=root) !== nothing ||
+    _plate_context_entry(k; info=root) !== nothing ||
         _plate_enclosing(root) !== nothing && !_in_plate_probe(root) && startswith(string(_plate_flat_owner(root[k])), start)
-    Set{Symbol}(k for k in keys(root) if k isa Symbol && startswith(string(k), start) && !own(k))
-end
 
 # A change that a statement makes to the variable `name`: a new value where `index` is `nothing`,
 # else a write at that index. `replaced`: the entry there gets a new value (`a[1] = v`). Otherwise
@@ -185,6 +189,21 @@ struct _Change
     certain::Bool
     handed::Bool
     old::Bool
+end
+# The row `A[i]` of a matrix that a call got (`_given_row`), where another function decides whether the call
+# writes into it. `open`: the call is still traced. `written`: something wrote into the row. `read` has the message
+# for a row that is read after another write into the matrix.
+mutable struct _GivenRow
+    called::String
+    open::Bool
+    written::Bool
+    read::Union{Nothing,String}
+end
+# What a call calls, whether by the name of the function, and its rows of that kind.
+struct _Called
+    f::Any
+    named::Bool
+    rows::Vector{_GivenRow}
 end
 # All mutable compiler scratch belongs to one explicit transpilation. Keeping it
 # on the model / UDF `info` graph makes nested tracing and re-entrancy visible in
@@ -314,8 +333,11 @@ mutable struct TraceContext
     # The names that each traced body binds, by its scope's binding dictionary, as in `parameter_scopes`
     # (`_check_submodel_name`).
     statement_names::IdDict{Any,Any}
+    # What the loops of submodels have stored at the root, with how the names of that submodel start
+    # (`_check_own_name`).
+    stored_by::Dict{Symbol,String}
 end
-TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}(), IdDict{Any,Any}(), Symbol[], Dict{Symbol,Any}(), Dict{Symbol,Int}(), 0, Set{Any}(), Dict{Symbol,Vector{Tuple{Symbol,Tuple,Bool}}}(), Set{Symbol}(), Set{Symbol}(), Any[], Any[], 0, (), IdDict{Any,Any}())
+TraceContext() = TraceContext(0, 0, 0, Any[], Ref{Any}(nothing), Any[], (), nothing, Any[], Any[], Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Any}(), 0, OrderedDict{Symbol,Any}(), Dict{Symbol,_CVCell}(), Set{Symbol}(), false, Set{Symbol}(), nothing, OrderedDict{Symbol,Any}(), OrderedDict{Symbol,Any}(), Set{Symbol}(), nothing, Set{Symbol}(), Set{Symbol}(), IdDict{Any,Any}(), 0, Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Dict{Symbol,Symbol}}(), _Change[], Dict{Symbol,Tuple{Symbol,Tuple,Bool}}(), Any[], nothing, Dict{Symbol,Tuple{Symbol,Bool}}(), Set{Symbol}(), Dict{Symbol,Any}(), Set{Any}(), IdDict{Any,Any}(), Symbol[], Dict{Symbol,Any}(), Dict{Symbol,Int}(), 0, Set{Any}(), Dict{Symbol,Vector{Tuple{Symbol,Tuple,Bool}}}(), Set{Symbol}(), Set{Symbol}(), Any[], Any[], 0, (), IdDict{Any,Any}(), Dict{Symbol,String}())
 _context_or_new(context) = context === nothing ? TraceContext() : context
 """
 A named sub-model function, produced by `@slic f(args...) = body`. The value
@@ -515,6 +537,18 @@ locals(x::SubModel) = x.locals
 remake(x::SubModel; kwargs...) = SubModel(remake(parent(x); kwargs...), name(x), locals(x), x.taken)
 Base.getindex(x::SubModel, name) = getindex(locals(x), name)
 Base.setindex!(x::SubModel, value, name) = begin
+    _check_own_name(x, name)
+    stored = name isa Symbol && !(name in keys(x)) ? _plate_global_name(x, name) : nothing
+    root = _plate_root_info(x)
+    new = stored !== nothing && !(stored in keys(root))
+    _bind!(x, value, name)
+    # What only stands for a value of the caller has no name of its own there.
+    new && stored in keys(root) && _note_stored!(stored, x)
+    nothing
+end
+# What a submodel binds, its callers bind too, under their names for it.
+_bind!(x::StanModel, value, name) = setindex!(x, value, name)
+_bind!(x::SubModel, value, name) = begin
     # A local bound to a caller EXPRESSION — a keyword given a slice or a plate
     # cell of caller data (`sub(; ys = rows)` in a plate cell) — has no root
     # binding of its own, so new metadata for it (the cv taint of a held-out
@@ -525,7 +559,7 @@ Base.setindex!(x::SubModel, value, name) = begin
     # observation a parameter (snag `transpile-a-nest-9789d814`).
     _is_expression_alias(x, value, name) && return (locals(x)[name] = value)
     _check_submodel_name(x, name)
-    setindex!(parent(x), supvalue(x, value), supname(x, name))
+    _bind!(parent(x), supvalue(x, value), supname(x, name))
     setindex!(locals(x), getindex(parent(x), supname(x, name)), name)
 end
 # A symbol-valued local is represented by its FLATTENED name in the parent
@@ -539,12 +573,12 @@ end
 # to `y` itself, at the root, and to every scope's view of it. Flattening it
 # minted a second data variable `<lhs>_obs` that later statements observed in
 # place of `y` (snag `scan-inside-call-2ea17cef`).
-Base.setindex!(x::SubModel, value::StanExpr{Symbol}, local_name) = begin
+_bind!(x::SubModel, value::StanExpr{Symbol}, local_name) = begin
     aliased = _submodel_alias(x, value, local_name)
     aliased === nothing || return _set_aliased!(x, aliased, type(value))
     _check_submodel_name(x, local_name)
     parent_name = supname(x, local_name)
-    setindex!(parent(x), StanExpr(parent_name, type(value)), parent_name)
+    _bind!(parent(x), StanExpr(parent_name, type(value)), parent_name)
     setindex!(locals(x), getindex(parent(x), parent_name), local_name)
 end
 # What a submodel binds must not take over another value of the same flattened name: `z` of `u ~ sub(…)` is
@@ -562,6 +596,34 @@ _check_submodel_name(x::SubModel, local_name) = begin
     clash && error("`", name(x), " ~ …` calls a submodel whose `", local_name, "` is stored as `", stored,
         "`, and the model has another `", stored, "`. Rename one of them.")
 end
+# What a loop of a submodel that `x` has called stored is at the root only. A value of `x` itself must not
+# take it over.
+_check_own_name(x::SubModel, local_name) = begin
+    local_name isa Symbol && !(local_name in keys(x)) || return nothing
+    stored, start, root = _plate_global_name(x, local_name), _names_start(parent(x), name(x)), _plate_root_info(x)
+    stored in keys(root) && get(_trace_field(root, :stored_by, (;)), stored, start) != start &&
+        !_is_own_storage(stored, start; root) &&
+        error("`", name(x), " ~ …` calls a submodel that stores two values as `", stored, "`. One is its `", local_name,
+            "`. The other can come from a submodel: the `z` of `r ~ sub(…)` is stored as `r_z`. Rename one of them.")
+    nothing
+end
+_note_stored!(_, ::StanModel) = nothing
+_note_stored!(stored, info::SubModel) = begin
+    context = _trace_context(info)
+    context === nothing || (context.stored_by[stored] = _names_start(parent(info), name(info)))
+    nothing
+end
+# Whether the value `name` of a model or submodel is the `z` of one that it calls, as `r_z` for `r ~ sub(…)`. If
+# `sub` computes it, or has it as data, its own `r_z ~ …` would observe it.
+_is_from_submodel(name, info) = false
+_is_from_submodel(name, info::Union{StanModel,SubModel}) = name isa Symbol && name in keys(info) && begin
+    stored, context = _plate_global_name(info, name), _trace_context(info)
+    # A name that stands for an argument has no value of its own.
+    context !== nothing && haskey(context.stored_by, stored) && info[name] isa StanExpr && expr(info[name]) === stored &&
+        context.stored_by[stored] != _own_start(info)
+end
+_own_start(::StanModel) = nothing
+_own_start(x::SubModel) = _names_start(parent(x), name(x))
 # True when `value` re-types a local that holds a caller expression rather
 # than a flattened binding of this submodel.
 _is_expression_alias(x::SubModel, value, local_name) = begin

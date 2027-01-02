@@ -3686,7 +3686,7 @@ end
 # declaration (`nothing` → `forward!(::BlockExpr)` skips it).
 forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:_PairedContainer}}; info) = begin
     name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
+    _keeps_given(name; info) && return nothing
     held = _with_held_group(rhs; info)
     held === rhs || (rhs = held; x = remake(x, name, rhs))
     name in keys(info) && error(

@@ -486,7 +486,7 @@ end
 # `array[...] int` — that call is the size-keeping `remake(t)`, and the element
 # came back typed as the whole array.
 _strip_flat_marks(info::NamedTuple) =
-    Base.structdiff(info, NamedTuple{(:nested_flat_owner, :ragged_storage)})
+    Base.structdiff(info, NamedTuple{(:nested_flat_owner, :ragged_storage, :given_row)})
 _peeled_type(t, sizes) = StanType(center_type(t), Tuple(sizes), _strip_flat_marks(info(t)); value=missing)
 tracetype_by_head(::typeof(getindex), x::CanonicalExpr{<:typeof(getindex),<:Tuple{<:StanExpr,Vararg{Any}}}) = begin
     value = x.args[1]
@@ -858,8 +858,9 @@ _julia_result_kind(::F, ::Type{T}) where {F,T} = nothing
 # Whether a function writes into the argument that it gets at a place: a number, the name of a
 # keyword, or 0 for any of them. A function `f!`, an `@inline` one and a closure can. The type of
 # the function tells, so the compiler drops a copy that only such a function needs
-# (`_deffun_julia_if_writes`). A function of plain Julia writes where its name ends in `!`.
-_julia_writes(f, at::Val) = _julia_named_writer(f) || _julia_writes_through(f, at)
+# (`_deffun_julia_if_writes`). A function of plain Julia, of which nothing is noted, writes where its
+# name ends in `!`.
+_julia_writes(f, at::Val) = _julia_named_writer(f) && !_julia_noted(f) || _julia_writes_through(f, at)
 _julia_named_writer(f) = false
 @generated _julia_named_writer(::F) where {F<:Function} = isdefined(F, :instance) && endswith(string(nameof(F.instance)), "!")
 # Where a function hands its argument to others, which can get a method that writes later, they tell.
@@ -867,23 +868,22 @@ _julia_writes_through(f, at::Val) = _julia_any_writes(_julia_writing_deciders(f,
 _julia_writing_deciders(f, ::Val) = ()
 _julia_any_writes(::Tuple{}) = false
 _julia_any_writes(deciders::Tuple) = _julia_writes(first(deciders)...) || _julia_any_writes(Base.tail(deciders))
-# Whether it writes there itself. Otherwise it only hands the argument on to a function that does,
-# and in Stan code a row of a matrix is a value then (`_held_before`), no place in the matrix.
-_julia_writes_itself(f, at::Val) = _julia_named_writer(f) && !_julia_noted(f)
 # Whether it is known what a function `f!` does with its arguments (`_register_julia_writes!`).
 _julia_noted(f) = false
-_julia_any_writes_itself(::Tuple{}) = false
-_julia_any_writes_itself(deciders::Tuple) = _julia_writes_itself(first(deciders)...) || _julia_any_writes_itself(Base.tail(deciders))
+# Asks the same without the places that `f` writes into only where a function that it gets does so,
+# as `total(f, v) = sum([f(e) for e in v])`. Who calls `f` asks that function itself.
+struct _JuliaBesides{F}
+    f::F
+end
+_julia_writes_besides(f, at::Val) = false
+_julia_writes(b::_JuliaBesides, at::Val) = _julia_named_writer(b.f) && !_julia_noted(b.f) || _julia_writes_besides(b.f, at) || _julia_writes_through(b.f, at)
 # A local function that isn't bound yet, which can turn out to write.
 struct _JuliaUnbound end
 _julia_writes(::_JuliaUnbound, ::Val) = true
 # A tuple or an array of functions, for one of which `fs[i]` stands.
 _julia_writes(fs::Union{Tuple,NamedTuple}, at::Val) = _julia_any_writes(map(f -> (f, at), values(fs)))
-_julia_writes_itself(fs::Union{Tuple,NamedTuple}, at::Val) = _julia_any_writes_itself(map(f -> (f, at), values(fs)))
 _julia_writes(fs::AbstractArray, at::Val) = any(f -> _julia_writes(f, at), fs)
-_julia_writes_itself(fs::AbstractArray, at::Val) = any(f -> _julia_writes_itself(f, at), fs)
 _julia_writes(::AbstractArray{<:Union{Number,AbstractArray}}, ::Val) = false
-_julia_writes_itself(::AbstractArray{<:Union{Number,AbstractArray}}, ::Val) = false
 # Whether a function that is called with `n` arguments (`nothing` where that isn't known) gives back
 # the one at a place itself, as `idf(v) = v` does (`_gives_back`).
 _julia_gives_back(f, at::Val, n::Val) = !(at isa Val{_OUTSIDE}) && _julia_named_writer(f) && !_julia_noted(f) || _julia_any_gives_back(_julia_giving_ways(f, at, n))
@@ -900,29 +900,28 @@ _julia_gives_back(::AbstractArray{<:Union{Number,AbstractArray}}, ::Val, ::Val) 
 const _OUTSIDE = :__outside__
 # Functions that take numbers only, so that `exp.(v)` can't give back what it was given.
 const _NUMBER_FUNCTIONS = (:exp, :log, :sqrt, :abs, :expm1, :log1p, :logit, :inv_logit, :log1p_exp, :log_inv_logit, :sin, :cos, :tan, :tanh, :square, :inv, :Phi)
-# A closure that writes into the arguments at the places `P`, and at the places `D` itself. `G` has
-# the places of those that it gives back, each with the least and the greatest number of arguments.
-struct _JuliaWriter{P,D,G,F} <: Function
+# A closure that writes into the arguments at the places `P`. `G` has the places of those that it
+# gives back, each with the least and the greatest number of arguments.
+struct _JuliaWriter{P,G,F} <: Function
     f::F
 end
-_JuliaWriter{P,D,G}(f::F) where {P,D,G,F} = _JuliaWriter{P,D,G,F}(f)
+_JuliaWriter{P,G}(f::F) where {P,G,F} = _JuliaWriter{P,G,F}(f)
 # A method with `options...` would be compiled apart where one such closure calls another, and
 # then allocates in each call.
 (w::_JuliaWriter)(args::Vararg{Any,N}) where {N} = w.f(args...)
 Core.kwcall(options::NamedTuple, w::_JuliaWriter, args::Vararg{Any,N}) where {N} = Core.kwcall(options, w.f, args...)
 @generated _julia_writes(::_JuliaWriter{P}, ::Val{at}) where {P,at} =
     at === 0 ? any(!=(_OUTSIDE), P) : at === _OUTSIDE ? at in P : 0 in P || at in P
-@generated _julia_writes_itself(::_JuliaWriter{P,D}, ::Val{at}) where {P,D,at} = at === 0 ? !isempty(D) : 0 in D || at in D
-@generated _julia_gives_back(::_JuliaWriter{P,D,G}, ::Val{at}, ::Val{n}) where {P,D,G,at,n} =
+@generated _julia_gives_back(::_JuliaWriter{P,G}, ::Val{at}, ::Val{n}) where {P,G,at,n} =
     any(((place, least, most),) -> (place === at || (at === 0 || place === 0) && at !== _OUTSIDE && place !== _OUTSIDE) && (isnothing(n) || least <= n <= most), G)
 # `given` has the places that it gives back if other functions do, each with these (`_julia_any_gives_back`).
-_julia_writer(f, places::Val, more::Val, itself::Val, gives::Val, deciders, given::Tuple) =
-    _julia_writer(f, places, more, itself, _julia_giving(gives, given...), deciders)
+_julia_writer(f, places::Val, more::Val, gives::Val, deciders, given::Tuple) =
+    _julia_writer(f, places, more, _julia_giving(gives, given...), deciders)
 _julia_giving(gives::Val) = gives
 _julia_giving(gives::Val{G}, (place, needs)::Tuple{Val{P},Tuple}, given::Vararg{Any,N}) where {G,P,N} =
     _julia_giving(_julia_all_give_back(needs) ? Val{(G..., P)}() : gives, given...)
-_julia_writer(f, ::Val{P}, ::Val{Q}, ::Val{D}, ::Val{G}, deciders) where {P,Q,D,G} =
-    _julia_any_writes(deciders) ? _JuliaWriter{(P..., Q...),D,G}(f) : P === () && G === () ? f : _JuliaWriter{P,D,G}(f)
+_julia_writer(f, ::Val{P}, ::Val{Q}, ::Val{G}, deciders) where {P,Q,G} =
+    _julia_any_writes(deciders) ? _JuliaWriter{(P..., Q...),G}(f) : P === () && G === () ? f : _JuliaWriter{P,G}(f)
 # What `_written_places` finds for a function `f!` or an `@inline` one, each kept by a method, and
 # `()` for a function that was looked at. `nothing` for any other function.
 function _written_place end
@@ -976,7 +975,7 @@ function _register_julia_writes!(f, places, through, mod)
     for place in ((), places...)
         add(:_written_place, Val{place}, nothing)
         place === () && continue
-        for g in (:_julia_writes, (place[3] === :itself ? (:_julia_writes_itself,) : ())...)
+        for g in (:_julia_writes, (place[2] === nothing ? (:_julia_writes_besides,) : ())...)
             add(g, place[1] === 0 ? Val : Val{place[1]}, true)
             add(g, Val{0}, true)
         end
@@ -987,7 +986,7 @@ function _register_julia_writes!(f, places, through, mod)
         isempty(deciders) && continue
         at = at === 0 ? Val : Val{at}
         # Another method of the function hands it to other ones.
-        has(:_julia_writing_deciders, at) ? add(:_julia_writes, at, true) :
+        has(:_julia_writing_deciders, at) ? foreach(g -> add(g, at, true), (:_julia_writes, :_julia_writes_besides)) :
             define(:_julia_writing_deciders, at, Expr(:tuple, deciders...))
         add(:_julia_writes, Val{0}, true)
     end
@@ -1226,6 +1225,7 @@ struct _JuliaOwnFunction{T,S} <: Function end
 @inline (::_JuliaOwnFunction{T,S})(args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...)
 @inline Core.kwcall(kwargs::NamedTuple, ::_JuliaOwnFunction{T,S}, args::Vararg{Any,N}) where {T,S,N} = _julia_own_call(T(), S(), args...; kwargs...)
 _julia_own_function(name::Symbol, mod) = _JuliaOwnFunction{Val{_JuliaOwn{_plain_spelling(name)}},_JuliaCallScope{mod,true}}()
+_own_name(::_JuliaOwnFunction{Val{_JuliaOwn{name}}}) where {name} = name
 # Stan's function where a body writes `square.(x)` and its module had no `square` when the body was
 # defined. By its name, Julia would call one that the module defines later (`_warn_late_own`).
 struct _JuliaStanFunction{name,S} <: Function end
@@ -1712,6 +1712,8 @@ const _JuliaSpan = Union{Colon,AbstractRange,StaticArrays.SUnitRange}
 _julia_index_all(::Val{:value}, x::AbstractMatrix{<:Real}, i::Integer, J::_JuliaSpan) =
     _julia_row(_julia_getindex(x, i, J))
 _julia_index_all(::Val{:value}, x::AbstractMatrix{<:Integer}, i::Integer, J::_JuliaSpan) = _julia_getindex(x, i, J)
+# With three dimensions or more, it can be an array of matrices or one of numbers. That gives no row, so a
+# function that reads `T[1, 2] * x` has to declare `T::matrix[m, n, k]`.
 _julia_index_matrix_row(::Integer, value) = value
 _julia_index_matrix_row(J, value) = _julia_row(value)
 _julia_index_matrix_row(::Union{Colon,AbstractVector}, value::AbstractVector{<:AbstractArray}) = value
@@ -1773,9 +1775,11 @@ _julia_source_copy(x::Union{Tuple,NamedTuple}) = map(_julia_source_copy, x)
 # What is stored into a slice of an array: a row as its entries.
 _julia_source_stored(x) = x
 _julia_source_stored(x::LinearAlgebra.AdjOrTransAbsVec) = Base.vec(x)
-# The kind of what `x[i]` holds: an array of matrices has their rows.
+# The kind of what `x[i]` holds: an array of matrices has their rows. What `rep_array(z, n...)` gives has the
+# number of its counts for a kind (`_deffun_julia_value_kind`). With more dimensions than that, `z` is a matrix.
 _julia_base_kind(x, kind::Val) = kind
-_julia_base_kind(::AbstractArray{<:AbstractArray}, ::Val) = Val(:matrix)
+_julia_base_kind(x::AbstractArray, kind::Val{N}) where {N} =
+    eltype(x) <: AbstractArray || N isa Int && ndims(x) > N ? Val(:matrix) : kind
 # The recorded source keeps an array of vectors as a matrix, so its type does not tell
 # whether `A[1]` is a row vector or a vector. The lowering says what it knows
 # (`_deffun_julia_kind`): `Val(:array)` for such an array, `Val(:unsure)` where it can be
@@ -1981,6 +1985,12 @@ jcall(::Val{:rep_vector}, ::_JuliaScope, x, n::Integer) = fill(x, n)
 jcall(::Val{:rep_vector}, ::_JuliaScope, x, n::_JuliaStaticSize) = _julia_fill(x, (n,))
 jcall(::Val{:rep_array}, ::_JuliaScope, x, dims::Integer...) = fill(x, dims...)
 jcall(::Val{:rep_array}, ::_JuliaScope, x, dims::_JuliaSize...) = _julia_fill(x, dims)
+# Copies of a matrix are one array of numbers, like a declared `a::matrix[3, k, k]`, so that `length` and the
+# entries `M` of `for M in a` are the same as in Stan. Copies of a vector or a row are a list of those.
+jcall(::Val{:rep_array}, ::_JuliaScope, x::AbstractMatrix{<:Number}, dims::Integer...) = _julia_copies(x, dims)
+jcall(::Val{:rep_array}, ::_JuliaScope, x::AbstractMatrix{<:Number}, dims::_JuliaSize...) = _julia_copies(x, map(_julia_size_int, dims))
+_julia_copies(x::LinearAlgebra.AdjOrTransAbsVec, dims::Tuple) = fill(x, dims...)
+_julia_copies(x::AbstractMatrix, dims::Tuple) = repeat(Base.reshape(x, map(_ -> 1, dims)..., size(x)...), dims..., 1, 1)
 jcall(::Val{:rep_matrix}, ::_JuliaScope, x::Number, m::Integer, n::Integer) = fill(x, m, n)
 jcall(::Val{:rep_matrix}, ::_JuliaScope, x::Number, m::_JuliaSize, n::_JuliaSize) = _julia_fill(x, (m, n))
 jcall(::Val{:rep_matrix}, ::_JuliaScope, x::AbstractVector, n::Integer) = repeat(x, 1, n)
@@ -2639,28 +2649,29 @@ _deffun_julia_own_beside(own::F, value, written, givers::Tuple, writers::Tuple, 
         own(value, others...) : value
 _deffun_julia_own_entry_if_writes(A, deciders::Tuple, value, others::Vararg{Any,N}) where {N} =
     _julia_any_writes(deciders) ? _deffun_julia_own_entry(A, value, others...) : value
-# `x[i]` as the place itself, for a function that writes into it (`put(N[1], z)`). A read of
-# numbers makes a new array, such as the row of a matrix. An array of arrays gives the entry.
+# `x[i]` as the place itself, for a function that writes into it (`put(N[1], z)`), itself or through
+# another one. A read of numbers makes a new array, such as the row of a matrix. An array of arrays
+# gives the entry. Stan code sees what is written (forward.jl `_given_row`).
 _deffun_julia_place(deciders::Tuple, kind, x, I::Vararg{Any,N}) where {N} =
-    _julia_any_writes_itself(deciders) ? _deffun_julia_place(kind, x, I...) : _julia_index(kind, x, I...)
+    _julia_any_writes(deciders) ? _deffun_julia_place(kind, x, I...) : _julia_index(kind, x, I...)
 _deffun_julia_place(kind::Val, x, I::Vararg{Any,N}) where {N} = _julia_placed(_julia_index(kind, x, I...), x, I...)
 _julia_placed(read, x, I::Vararg{Any,N}) where {N} = read
 _julia_placed(read::AbstractArray, x::AbstractArray{<:Number,D}, I::Vararg{Integer,N}) where {D,N} =
     N >= D || isbits(x) ? read : _julia_place_as(read, view(x, I..., ntuple(_ -> Colon(), Val(D - N))...))
-# What a function gave back, for one that writes into it itself. In Stan code that is the row of the
+# What a function gave back, for one that writes into it. In Stan code that is the row of the
 # matrix. An inner method has only read the row, so the write would be lost.
 _julia_given_place(value, written, given, f, from::Vararg{Any,N}) where {N} = value
-_julia_given_place(value::LinearAlgebra.AdjOrTransAbsVec, written, given, f, from::Vararg{Any,N}) where {N} = begin
+_julia_given_place(value::AbstractArray{<:Number}, written, given, f, from::Vararg{Any,N}) where {N} = begin
     # A row that one of the arguments holds as it is, as `r` in `(M, r) -> r`, isn't lost.
-    (written === true || _julia_any_writes_itself(written)) && (given === true || _julia_any_gives_back(given)) && any(m -> _julia_lost_row(value, m), from) &&
+    (written === true || _julia_any_writes(written)) && (given === true || _julia_any_gives_back(given)) && any(m -> _julia_lost_row(value, m), from) &&
         !any(m -> _deffun_julia_shares(value, m), from) && throw(ArgumentError(string(
-        f, " gives back a row of a matrix here, and the function that gets the row writes into it. The Julia method has ",
-        "only a copy of the row, so the matrix would stay as it is. Hand on the row itself, as in `g(M[i], z)`.")))
+        f, " gives back a part of an array here, such as the row of a matrix, and the function that gets the part writes into it. ",
+        "The Julia method has only a copy of the part, so the array would stay as it is. Hand on the part itself, as in `g(M[i], z)`.")))
     value
 end
 _julia_lost_row(row, from) = false
-_julia_lost_row(row, from::Union{AbstractArray{<:Number,2},AbstractArray{<:Number,3},AbstractArray{<:Number,4}}) =
-    !(from isa LinearAlgebra.AdjOrTransAbsVec)
+_julia_lost_row(row::AbstractArray{<:Number,D}, from::AbstractArray{<:Number,E}) where {D,E} =
+    (row isa LinearAlgebra.AdjOrTransAbsVec ? 1 : D) < E && !(from isa LinearAlgebra.AdjOrTransAbsVec)
 # A closure, as `i -> M[i]`, reads the row from a matrix that it holds.
 _julia_lost_row(row, from::Union{Function,Core.Box,Tuple,NamedTuple}) = _deffun_julia_any_held(m -> _julia_lost_row(row, m), from, Any[])
 _julia_place_as(read, place) = place
@@ -5707,7 +5718,6 @@ begin
         by_name(functions) = foldl((out, f) -> (push!(get!(Vector{Any}, out, f[1]), f); out), functions; init=OrderedDict{Symbol,Vector{Any}}())
         _settled_places!(scope, by_name(inlined), by_name(Any[inlined..., functions...]))
         for (name, _, _) in inlined
-            endswith(string(name), "!") && continue
             push!(scope.known[name], (0, name, nothing))
             union!(scope.gives[name], _gives_by_type(name))
         end
@@ -5927,7 +5937,8 @@ begin
         part(by::Expr) = :($stan._julia_part($(part(by.args[1])), $(by.args[2] isa QuoteNode ? :(Val($(by.args[2]))) : by.args[2])))
         decider(by::Expr) = (owner = _deffun_julia_owner(by); _deffun_julia_is_argument(owner, static) ? part(by) :
             Expr(:if, Expr(:isdefined, owner), part(by), nothing))
-        decides(deciders) = Expr(:tuple, (Expr(:tuple, decider(by), :($Val{$(QuoteNode(at))}())) for (by, at) in deciders)...)
+        decides(deciders) = Expr(:tuple, (at isa Tuple ? Expr(:tuple, :($stan._JuliaBesides($(decider(by)))), :($Val{$(QuoteNode(last(at)))}())) :
+            Expr(:tuple, decider(by), :($Val{$(QuoteNode(at))}())) for (by, at) in deciders)...)
         # The functions that must all give something back (`_gives_back`).
         asks(needs) = Expr(:tuple, (:(($(decider(by)), $Val{$(QuoteNode(at))}(), $Val{$n}())) for (by, at, n) in needs)...)
         mutable_rhs(name, rhs) = begin
@@ -5940,9 +5951,9 @@ begin
         # What is known of a name by its declaration does not hold for the argument of a
         # closure that has the same name.
         closure = !isnothing(static) && _deffun_julia_closure_arguments(x)
-        if closure isa Vector && any(n -> n in static.oriented || n in static.arrays || haskey(static.numeric, n) || haskey(static.sizes, n), closure)
+        if closure isa Vector && any(n -> n in static.oriented || n in static.arrays || haskey(static.copies, n) || haskey(static.numeric, n) || haskey(static.sizes, n), closure)
             inner = (; static..., sizes=filter(((n, _),) -> !(n in closure), static.sizes), oriented=setdiff(static.oriented, closure), arrays=setdiff(static.arrays, closure),
-                numeric=filter(((n, _),) -> !(n in closure), static.numeric))
+                copies=filter(((n, _),) -> !(n in closure), static.copies), numeric=filter(((n, _),) -> !(n in closure), static.numeric))
             return Expr(x.head, recur(x.args[1]), _deffun_julia_transform(x.args[2], locals, def_mod, fname, promote_args, inner, rows))
         end
         # A write into an indexed place of a local, one bracket at a time: the entry
@@ -6049,9 +6060,8 @@ begin
             gives, given, places = x.args[2], x.args[3], x.args[4:end]
             always = Tuple(unique(place for (place, by, _) in places if !(by isa Symbol)))
             depends = [(place, by, at) for (place, by, at) in places if by isa Symbol && !(place in always)]
-            itself = Tuple(unique(place for (place, _, at) in places if at === :itself))
             return :($stan._julia_writer($(recur(x.args[1])), $Val{$(QuoteNode(always))}(), $Val{$(QuoteNode(Tuple(unique(first.(depends)))))}(),
-                $Val{$(QuoteNode(itself))}(), $Val{$(QuoteNode(gives))}(), $(decides([(by, at) for (_, by, at) in depends])),
+                $Val{$(QuoteNode(gives))}(), $(decides([(by, at) for (_, by, at) in depends])),
                 $((isempty(given) ? () : (Expr(:tuple, (:(($Val{$(QuoteNode(at))}(), $(asks(needs)))) for (at, needs) in given)...),))...)))
         elseif x.head === :__deffun_julia_place__
             place, deciders = x.args[1], x.args[2:end]
@@ -6483,8 +6493,7 @@ begin
             isnothing(reads) && (reads = _deffun_julia_function_reads(body, _given_functions(body, keys(place_of), inner)))
             foreach(n -> haskey(place_of, n) && written_at(place_of[n]), _held_by_function(a, reads))
         end
-        # A call that leaves out `u` in `f(v, u = v)` writes into `v` where the body writes into `u`. Not
-        # as `v[1] = z` does (`:itself`): in Stan code such a write doesn't reach the row `v` of a matrix.
+        # A call that leaves out `u` in `f(v, u = v)` writes into `v` where the body writes into `u`.
         for (u, v) in reverse(_default_arrays(params, inner))
             foreach(((place, by, at),) -> place == place_of[u] &&
                 push!(places, (place_of[v], by, at === :itself ? nothing : at)), collect(places))
@@ -6647,6 +6656,9 @@ begin
     _given_closure(f::Tuple) = f
     _value_places(x, scope) = begin
         x.head === :call && return _made_by_call(x, scope)
+        # An argument, or one's own function of that name.
+        x.head === :__deffun_julia_either__ && return union(_call_places(x.args[1], scope),
+            x.args[2] isa _JuliaOwnFunction ? _function_places(_own_spelling(_own_name(x.args[2])), scope) : _call_places(x.args[2], scope))
         x.head in (:tuple, :vect, :parameters) && return union(Set{Any}(), map(a -> _call_places(a, scope), x.args)...)
         x.head in (:kw, :(=)) && return _call_places(x.args[2], scope)
         x.head in (:(::), :...) && return _call_places(x.args[1], scope)
@@ -6676,7 +6688,7 @@ begin
         # One that is defined later.
         _module_binds(scope.def_mod, f) || return by_type
         noted = _noted_places(_module_global(scope.def_mod, f))
-        isnothing(noted) || named !== () ? something(noted, named) : union!(noted, by_type)
+        isnothing(noted) ? named : union!(noted, by_type)
     end
     # What the function that a call gives back writes into, as `f` after `f = mk(t)`. It can be
     # anything where nothing is known of `mk`.
@@ -6873,8 +6885,8 @@ begin
         end
         out
     end
-    # `mk(z)(w)` as `(g = mk(z))(w)`, so that the type of `g` can be asked for. So is the `mk(z)` of
-    # `ap(mk(z), w)`, if it decides what `ap` gives back.
+    # `mk(z)(w)` as `(g = mk(z))(w)` and `mk(z).put(w)` as `(g = mk(z).put)(w)`, so that the type of `g` can
+    # be asked for. So is the `mk(z)` of `ap(mk(z), w)`, if it decides what `ap` gives back.
     _named_callees(x, scope) = x
     _named_callees(x::Expr, scope) = begin
         x.head in (:quote, :inert) && return x
@@ -6883,7 +6895,8 @@ begin
         named(a) = Meta.isexpr(a, :call) ? Expr(:(=), gensym(:called), a) : a
         deciding = Set{Any}(only(by) for (_, needs, _) in _gives_back(x.args[1], scope) if !isnothing(needs) for (by, _...) in needs if by isa Tuple)
         first_place = Meta.isexpr(get(args, 2, nothing), :parameters) ? 2 : 1
-        Expr(:call, (i == 1 || i - first_place in deciding ? named(a) : a for (i, a) in enumerate(args))...)
+        made(a) = Meta.isexpr(a, (:ref, :.)) && Meta.isexpr(_deffun_julia_owner(a), :call)
+        Expr(:call, (i == 1 && made(a) ? Expr(:(=), gensym(:called), a) : i == 1 || i - first_place in deciding ? named(a) : a for (i, a) in enumerate(args))...)
     end
     # The arguments of a call as pairs of place and value. After `x...` the places aren't known.
     _given_arguments(x) = begin
@@ -6904,10 +6917,12 @@ begin
         given
     end
     # Whether a call of `f` writes into its argument at `place`, as `(by, at, itself)`: always
-    # where `by` is `nothing`. `itself` tells whether that function does so itself, or is `:unknown`.
-    _place_deciders(f, place, scope) = Set{Any}(isnothing(by) ? (nothing, nothing, at === :unknown ? at : at === :itself) : (by, something(at, Some(place)), isnothing(at))
+    # where `by` is `nothing`. `itself` is `:unknown` where nothing is known of `f`, and else `true`.
+    _place_deciders(f, place, scope) = Set{Any}(isnothing(by) ? (nothing, nothing, at === :unknown ? at : true) : (by, something(at, Some(place)), true)
         for (i, by, at) in _call_places(f, scope) if i === 0 || place === 0 || i === place)
-    # The arguments of the calls in `x` that are written there, as `(argument, by, at, itself)`.
+    # The arguments of the calls in `x` that are written there, as `(argument, by, at, itself)`. `itself`
+    # is `false` for an array that only belongs to such an argument, as `w` does to `same(w)`, and `:maybe`
+    # where it isn't known which function decides, as for one that the call leaves to its default.
     _handed_over!(out, x, scope) = out
     _handed_over!(out, x::Expr, scope) = begin
         x.head in (:quote, :inert) && return out
@@ -6929,20 +6944,22 @@ begin
             deciders = _place_deciders(x.args[1], place, scope)
             isempty(deciders) && continue
             others = filter!(!=(a), unique!(Any[first(b) for b in Iterators.flatten((_standing_for(a, scope), _around_part(a, scope)))]))
-            # Which part of a record the function writes isn't known, so a call in one isn't taken to be the place itself.
-            own(itself) = a === whole || itself !== true || _deffun_julia_owner(a) isa Symbol ? itself : false
-            hand(by, at, itself) = (push!(out, (a, by, at, own(itself))); foreach(b -> push!(out, (b, by, at, false)), others))
+            # Which part of a record the function writes isn't known, so each counts.
+            hand(by, at, itself) = (push!(out, (a, by, at, itself)); foreach(b -> push!(out, (b, by, at, false)), others))
             for (by, at, itself) in deciders
                 by isa Tuple || (hand(by, at, itself); continue)
                 # A function that is handed on decides. What that one is handed itself isn't looked at.
                 functions = filter(g -> g[1] === by[1], given)
-                for (b, t, _) in (length(functions) == 1 ? _place_deciders(functions[1][2], at, scope) : ((nothing, nothing, false),))
-                    b isa Tuple ? hand(nothing, nothing, false) : hand(b, t, false)
+                for (b, t, known) in (length(functions) == 1 ? _place_deciders(functions[1][2], at, scope) : (((), nothing, false),))
+                    # Of `g` in `ap(g, row(M, 2))` nothing may be known here, as after `g = mk(2.0).get`. Then it is asked itself.
+                    b isa Tuple ? hand(nothing, nothing, :maybe) :
+                        known === :unknown && _is_name_path(functions[1][2]) ? hand(functions[1][2], at, true) : hand(b, t, true)
                 end
             end
         end
         out
     end
+    _is_name_path(f) = f isa Symbol || Meta.isexpr(f, :., 2) && _is_name_path(f.args[1])
     # What the call in `pair(w)[1]` stands for. If it gives back a tuple, a part of that can be `w` itself.
     _around_part(a, scope) = Meta.isexpr(a, (:ref, :.)) ? (Meta.isexpr(a.args[1], :call) ? _standing_for : _around_part)(a.args[1], scope) : Any[]
     # An argument, or the parts of a tuple or record that is written out there: `w` in `f((; a = w, b = 2.0))`
@@ -7331,15 +7348,27 @@ begin
         a isa Expr && isnothing(_deffun_julia_closure(a)) || return recur(a)
         always = (nothing, nothing)
         found(which) = unique!(Any[(by, at) for (b, by, at, itself) in handed if which(b, itself)])
-        itself, stands = found((b, itself) -> b === a && itself), _standing_for(a, facts.scope)
+        itself, stands = found((b, itself) -> b === a && itself !== false), _standing_for(a, facts.scope)
+        # Who gets a part that another function gave back is refused only if it writes there for certain.
+        certain = found((b, itself) -> b === a && itself === true)
         deciders = always in itself ? () : (sort!(itself; by=repr)...,)
         # What must give a row back, where that is known.
         given(b) = (ways = unique!(Any[needs for (_, _, needs) in _given_by_call(b, facts.scope) if !isnothing(needs)]); () in ways ? true : Tuple(ways))
+        # A function that is handed on is asked itself, so the type of the one that gets it only tells the rest.
+        besides(f, at) = begin
+            f isa Symbol && isnothing(_variable_of(facts.scope, f)) || return at
+            noted = _places_of(facts.scope, :known, f)
+            if isnothing(noted)
+                named = _module_path(f, facts.scope.def_mod)
+                noted = isnothing(named) ? nothing : _noted_places(something(named))
+            end
+            !isnothing(noted) && any(((i, by, _),) -> i === at && by isa Tuple, noted) ? (:besides, at) : at
+        end
         place(b) = b
         place(b::Expr) = isempty(itself) || isempty(_standing_for(b, facts.scope)) ? recur(b) :
             b.head === :ref ? Expr(:__deffun_julia_place__, Expr(:ref, place(b.args[1]), map(recur, b.args[2:end])...), deciders...) :
             b.head === :. ? Expr(:., place(b.args[1]), b.args[2]) :
-            Expr(:__deffun_julia_given__, _deffun_julia_mark_call(b, facts, itself), always in itself ? true : deciders, given(b),
+            Expr(:__deffun_julia_given__, _deffun_julia_mark_call(b, facts, itself), always in certain ? true : Any[(f, besides(f, at)) for (f, at) in deciders if f !== nothing], given(b),
                 b.args[1] isa Symbol ? string("`", _plain_spelling(b.args[1]), "`") : "A closure",
                 unique!(Any[n for n in (_deffun_julia_owner(c) for (_, c, _) in _given_by_call(b, facts.scope)) if n isa Symbol])...)
         value, writers = place(a), found((b, _) -> b === a)
@@ -7905,7 +7934,8 @@ begin
             f = Meta.isexpr(x.args[2], :call) ? x.args[2].args[1] : nothing
             f in (:rep_matrix, :rep_vector) && (out.numeric[x.args[1]] = f === :rep_matrix ? 2 : 1)
             kind = _deffun_julia_value_kind(x.args[2], out)
-            isnothing(kind) || push!(kind === :array ? out.arrays : out.oriented, x.args[1])
+            kind isa Int ? (out.copies[x.args[1]] = kind) :
+                isnothing(kind) || push!(kind === :array ? out.arrays : out.oriented, x.args[1])
         end
         x.head in (:->, :function, :do) || foreach(a -> _deffun_julia_declared!(out, a), x.args)
         out
@@ -7913,14 +7943,17 @@ begin
 
     # Whether a value of two dimensions is a matrix or an array, as far as its
     # expression tells: Stan has no arithmetic of arrays, and does not transpose them.
+    # Copies of a value, `rep_array(z, n...)`, have the number of the counts `n`.
     _deffun_julia_value_kind(x, names) = nothing
     _deffun_julia_value_kind(x::Symbol, names) =
-        x in names.arrays ? :array : x in names.oriented ? :matrix : nothing
+        x in names.arrays ? :array : x in names.oriented ? :matrix : get(names.copies, x, nothing)
     _deffun_julia_value_kind(x::Expr, names) = begin
         x.head === Symbol("'") && return :matrix
         x.head === :call || return nothing
         f, args = x.args[1], x.args[2:end]
-        f === :to_array_2d || f === :rep_array && length(args) > 2 ? :array :
+        f === :to_array_2d ? :array :
+            f === :rep_array && length(args) > 1 && _deffun_julia_plain_args(args) ? length(args) - 1 :
+            f === :rep_array && length(args) > 2 ? :array :
             f === :append_array && !isempty(args) ? _deffun_julia_value_kind(args[1], names) :
             f in (:+, :-, :*, :/, :\, :.+, :.-, :.*, :./, :rep_matrix, :to_matrix, :append_row, :append_col,
                 :diag_matrix, :identity_matrix, :transpose) ? :matrix : nothing
@@ -7964,7 +7997,7 @@ begin
         body = _deffun_julia_row_appends(_deffun_julia_properties(Expr(:block, value)), rows)
         locals = _deffun_julia_local_names!(copy(names), body)
         counts = _deffun_julia_bindings!(Dict{Symbol,Int}(), Set{Symbol}(), body)
-        declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}(), numeric=Dict{Symbol,Int}())
+        declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}(), copies=Dict{Symbol,Int}(), numeric=Dict{Symbol,Int}())
         foreach(a -> _deffun_julia_declared!(declared, a), (args..., body))
         facts = _deffun_julia_writes(args, body, scope, declared.numeric)
         # A later argument isn't bound yet.
@@ -8192,7 +8225,7 @@ begin
         # positions: a call to it in a size position of another body reads the
         # twin, so `n_states(x)::int = 3` sizes `rep_vector(0., n_states(x))`.
         counts = _deffun_julia_bindings!(Dict{Symbol,Int}(), Set{Symbol}(), julia_source_body)
-        declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}(), numeric=Dict{Symbol,Int}())
+        declared = (; oriented=Set{Symbol}(), arrays=Set{Symbol}(), copies=Dict{Symbol,Int}(), numeric=Dict{Symbol,Int}())
         foreach(a -> _deffun_julia_declared!(declared, a), flat_args)
         _deffun_julia_declared!(declared, julia_source_body)
         facts = _deffun_julia_writes(all_args, julia_source_body, peers.writes, declared.numeric)
@@ -8264,7 +8297,7 @@ begin
         recorded = _deffun_julia_apart(julia_source_body, union(arg_names, seen_dims))
         # What is known by name, for the names it has now.
         own = (; locals=_deffun_julia_local_names!(copy(locals), recorded), counts=Dict{Symbol,Int}(),
-            declared=(; oriented=Set{Symbol}(), arrays=Set{Symbol}(), numeric=Dict{Symbol,Int}()))
+            declared=(; oriented=Set{Symbol}(), arrays=Set{Symbol}(), copies=Dict{Symbol,Int}(), numeric=Dict{Symbol,Int}()))
         _deffun_julia_bindings!(own.counts, Set{Symbol}(), recorded)
         foreach(a -> _deffun_julia_declared!(own.declared, a), (flat_args..., recorded))
         integers = _deffun_julia_integers!(Dict{Symbol,Int}(), recorded)
@@ -8297,7 +8330,7 @@ begin
         positions = Dict{Symbol,Int}(_julia_arg_name(a) => i for (i, a) in enumerate(first.(mapped_pos)) if _julia_arg_name(a) isa Symbol)
         names = _deffun_julia_source_facts(recorded, _deffun_julia_source_kinds(recorded, (; ranks=_around(_deffun_julia_source_ranks(recorded,
                 [(_julia_arg_name(a), item[2]) for (a, item) in zip(flat_args, mapped)], own.declared.numeric, own.counts)),
-            locals=union(own.locals, keys(own.counts)), own.declared.oriented, own.declared.arrays, row_vectors=_around(row_vectors), row_result, integers=keys(integers),
+            locals=union(own.locals, keys(own.counts)), own.declared.oriented, own.declared.arrays, own.declared.copies, row_vectors=_around(row_vectors), row_result, integers=keys(integers),
             numbers=_around(numbers), dense=_around(dense), containers=_around(Set{Symbol}()), orientations=_around(Dict{Symbol,Any}()),
             scope=_around(Set{Symbol}(arg_names)), assumed, untyped, positions, known_dims,
             judged=IdDict{Any,Any}(), generic=Dict{Symbol,Bool}(), functions=Dict{Symbol,Bool}(), rows=true, plain=false, summed=false, def_mod, peers), kinds))
@@ -8687,9 +8720,11 @@ begin
         foreach(_check_argument_name(f), all_args)
         julia_surface = emit_julia && is_juliacompat && !is_stanonly ?
             _deffun_julia_expr(fcall, rv, body; source, def_mod, peers) : nothing
-        isnothing(julia_surface) || !is_inline && !endswith(string(f), "!") ||
-            (julia_surface = Expr(:block, julia_surface, _deffun_julia_noted_writes(f, all_args, body, def_mod, peers)))
         isnothing(julia_surface) || (julia_surface = Expr(:block, julia_surface, _deffun_julia_noted_results(f, all_args, body, def_mod, peers)))
+        # Stan code asks what a function writes into as well, whether or not it has a Julia method (forward.jl `_given_row`).
+        # A function of another module, as in `Other.f(x) = …`, has no note.
+        emit_julia && !ismissing(body) && _is_symbol(f) && (is_inline || endswith(string(f), "!")) &&
+            (julia_surface = Expr(:block, julia_surface, _deffun_julia_noted_writes(f, all_args, body, def_mod, peers)))
 
         # Kwargs (`f(x; sigma=1.0, alpha=2.0) = body`) mirror Julia's own
         # lowering: emit a canonical body method in which each kwarg is a

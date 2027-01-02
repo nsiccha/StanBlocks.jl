@@ -193,14 +193,15 @@ _forward_call_kwargs(
     resolved_head::StanExpr2{<:types.func},
     before=Any[];
     info,
-) = _forward_function_kwargs(x, _family_function(resolved_head), before; info)
-_forward_function_kwargs(x, f, before; info) = begin
+    called=resolved_head,
+) = _forward_function_kwargs(x, _family_function(resolved_head), before; info, called)
+_forward_function_kwargs(x, f, before; info, called=nothing) = begin
     _check_call_keywords(f, x)
     spec = _distribution_hof(f)
     optional = isnothing(spec) ? () :
         (get(spec, :optional_kwargs, ())..., get(spec, :forwarded_kwargs, ())...)
     isempty(optional) && (isempty(x.kwargs) || !_sampling_family(f)) &&
-        return _forward_keywords(x.kwargs, before; info)
+        return _forward_keywords(x.kwargs, before; info, called)
     # A distribution HOF owns these kwargs at trace time. Explicit `nothing`
     # is equivalent to omission and must disappear before generic symbol/type
     # resolution; present bounds remain on the canonical call so `autotype`
@@ -212,7 +213,7 @@ _forward_function_kwargs(x, f, before; info) = begin
         for (key, value) in pairs(x.kwargs)
         if !(key in optional && _is_compile_time_nothing(value))
     ]...)
-    _forward_keywords(kept, before; info)
+    _forward_keywords(kept, before; info, called)
 end
 # A sampling family or public combinator refuses a keyword it does not take:
 # dropping it changed the model without a word (`y ~ normal(mu, s; uper = hi)` lost
@@ -589,9 +590,9 @@ _family_values_tokenized(args) = map(args) do a
     token = _family_value_token(a)
     isnothing(token) ? a : token
 end
-_forward_call_args(x::CanonicalExpr, resolved_head::StanExpr2{<:types.func}; info) = begin
+_forward_call_args(x::CanonicalExpr, resolved_head::StanExpr2{<:types.func}; info, called=resolved_head) = begin
     spec = _distribution_hof(_family_function(resolved_head))
-    isnothing(spec) && return _forward_in_order(x; info)
+    isnothing(spec) && return _forward_in_order(x; info, called)
     i = spec.family_arg
     fam = i <= length(x.args) ? x.args[i] : nothing
     called = _is_canonical_expr(fam) ? _family_value_token(_forward_head(head(fam), info)) : nothing
