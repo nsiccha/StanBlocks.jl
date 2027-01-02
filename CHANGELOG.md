@@ -4,6 +4,80 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.180
+
+- **Use a comparison that a plate stores as a condition.** A plate cell can now bind
+  `large = xi > 0` and read `large ? a : b`, or use `large` in `if`, `&&`, `||`, as an index
+  (`x[large + 1]`) or as an integer argument of a function. The same goes for a comparison
+  that StanBlocks computes before a `@scan` in the cell because no step changes it, for one
+  that a `@scan` carries, and for the cells of an earlier plate as conditions in a later one.
+  Stan refused such programs with "Condition in ternary expression must be type int. Instead
+  found type real", and still does for a comparison that a `plate(...) do` inside another plate stores.
+- The cells of such a plate are still stored as reals, so `X * large` works as before. Where
+  the same plate reads one, the Stan code now has `(large[i] != 0)` in place of `large[i]`.
+  Values and densities are the same. If you store fits by the program text, fits of models
+  that read a stored comparison in its own plate, as in `large * a`, are sampled again.
+- A sub-model that returns a collecting `plate(...) do` result (or cell binding) now compiles when called inside another plate cell that reads it — through `sum(w)`, `w[j]`, an alias `v = w`, an outer observation, or a nested sub-model, for scalar, vector, matrix, and constrained cells. Previously, returning the dense outer-cell view copied the flattened storage's restoration mark onto the caller's binding, which caused `stanc` to reject the program with `Identifier "<storage>" is already in use.` (and indexing a matrix cell via `m = w[j]` inherited the same mark).
+
+## v0.2.179
+
+- The inner of two nested `@plate for` loops can now call a submodel, as in `u ~ sub(; w=x[j], a)`
+  or `r[j] ~ sub(; w=x[j], a)`. StanBlocks stopped with an internal error: "expected
+  StanBlocks.StanExpr, got a value of type StanBlocks.SlicModel". The same goes for a `@scan` in a
+  plate cell, as in `v ~ sub(; prev=h[t-1]); h[t] = v`. The submodel can draw several values,
+  observe data, return a record, draw a vector or call a submodel of its own. What it binds is
+  stored with an axis for each loop: `z` of `u ~ sub(…)` as `loop_j_u_z[j, i]`, and `z` of
+  `r[j] ~ sub(…)` as `r_z[j, i]`. A later loop's own `u` is then stored as `loop_j_u_2`.
+- **Recheck fits in which a model has a value `u_z` and calls `u ~ sub(…)`, where `sub` binds a `z` of
+  its own.** That `z` is stored as `u_z`, and so both could be one variable, without a message. It got
+  both priors, and a data value `u_z` was not read. If `sub` computes its `z` from data and `u_z ~ …`
+  comes after the call, the model had no parameter `u_z`. Two calls `u ~ sub(…)` under one name shared
+  their draws, if `sub` has no `return`. In a plate cell, a plate `u_z` shared the draws of a
+  `z ~ plate(…) do` in `sub`. Apart from the kinds below, these stop with a message now, also if the
+  model never reads its data value `u_z`. Rename one of them.
+- **Recheck fits in which a plate cell calls a submodel that binds a value `z_w`, or calls one that does,
+  and then has a `z ~ plate(…) do` with a cell value `w`.** In the cell both were one variable with
+  both priors, and the plate's own storage had none. Now each has its own storage, as it already had outside
+  of a plate.
+- **Five kinds of model still lose a value without a message. Avoid them:**
+  - a submodel that calls `u ~ sub(…)`, where a `@plate for` or a `plate(…) do` in `sub` stores `z`, and then
+    draws its own `u_z ~ …`. At the top of a model and after any such loop, that also goes for a second
+    declaration, as in `z::vector[2]`;
+  - a submodel with a plate cell that calls `u ~ sub(…)`, where `sub` computes `z = …`, and then has `u_z = …`;
+  - `u_k ~ …` after `u ~ sub(…)`, where `sub` has data `k` of its own, or computes `k` from data in a loop.
+    If the draw is in a loop, as in `@plate for s in 1:2; u_k[s] ~ …; end`, it is enough that `sub` computes
+    `k` from data. The model then has no parameter `u_k`;
+  - a submodel with two calls under one name, as in `f ~ a()` and then `f ~ b()`, that each give back a
+    closure or a `RaggedVector`. The second is ignored;
+  - a declaration of data without a draw, as in `y::vector[2]` before `y[1:2] ~ …`. The model then doesn't
+    observe `y`. Leave the declaration out.
+- If `sub` observes its argument `ys` with held-out groups, and that argument is a part of the data, as in
+  `u ~ sub(; ys=y[1:2])`, a value `u_ys` of the model was replaced by that data in predictions: `q = u_ys + 1.0`
+  was computed from `y[1:2]`. Now it reads `u_ys`. The density was right.
+- **Recheck fits in which a nested loop calls a submodel that has no `return`.** The inner loop can be
+  a `@plate for` or a `@scan`, the outer one also a `plate(…) do`. Each round of the inner loop drew
+  the values of all its rounds, so that each prior counted once per round. If the observation was as
+  long as the inner loop, that gave no message. Two such loops in one cell with the same name, as in
+  `e ~ sub(…)` in both, shared one value for all their rounds, without a message too. Two loops that
+  are not nested still stop there if the submodels bind the same name: call one `e2`.
+- **Recheck fits with three loops inside each other, if the outermost is a `plate(…) do` or is
+  around a submodel that has the other two.** The statements of the innermost loop left out the index
+  of the middle one: each round of the middle loop drew the values of all its rounds, and so each
+  prior counted once per round. A sum over the innermost loop, as in `s[j] = sum(r)`, added up the
+  values of all rounds of the middle one too. That stops with a message now. Two `@plate for` loops
+  directly inside each other can be one, as in `@plate for i in 1:I, j in 1:J`.
+- **Recheck fits with a `plate(…) do` that has no result inside a loop with two axes, as in
+  `@plate for i in 1:I, h in 1:H`, or inside a `@scan` that starts after 1.** Each of its rounds drew
+  the values of all its rounds, so that each prior counted once per round. That stops with a message
+  now. Write it as `@plate for`. If both loops have one axis, it was right and works as before.
+- A draw in a nested loop stops with a message if a `lower=`, `upper=`, `offset=` or `multiplier=`
+  depends on the index of that loop, as in `z ~ normal(0, 1; lower=L[j])`, or differs between the
+  elements of a vector. The values were declared in Stan code and never filled, so that Stan
+  rejected every point. `lo = L[j]` in the loop and `lower=lo` work.
+- These still stop with a message in a nested loop: a submodel that draws a simplex or a vector
+  whose length differs between the cells, and `h[1] ~ sub(…)` or `h[t] ~ sub(…)` for the array of a
+  `@scan`.
+
 ## v0.2.178
 
 - **Recheck Julia methods of functions that get the same array as two arguments and write into
