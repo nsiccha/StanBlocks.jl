@@ -33,18 +33,24 @@ breaking digit).
   both priors, and a data value `u_z` was not read. If `sub` computes its `z` from data and `u_z ~ …`
   comes after the call, the model had no parameter `u_z`. Two calls `u ~ sub(…)` under one name shared
   their draws, if `sub` has no `return`. In a plate cell, a plate `u_z` shared the draws of a
-  `z ~ plate(…) do` in `sub`. All of these stop with a message now, also if the model never
-  reads its data value `u_z`. Rename one of them.
+  `z ~ plate(…) do` in `sub`. Apart from the kinds below, these stop with a message now, also if the
+  model never reads its data value `u_z`. Rename one of them.
 - **Recheck fits in which a plate cell calls a submodel that binds a value `z_w`, or calls one that does,
   and then has a `z ~ plate(…) do` with a cell value `w`.** In the cell both were one variable with
   both priors, and the plate's own storage had none. Now each has its own storage, as it already had outside
   of a plate.
-- **Three kinds of model still share a variable without a message. Avoid such names:**
+- **Five kinds of model still lose a value without a message. Avoid them:**
   - a submodel that calls `u ~ sub(…)`, where a `@plate for` or a `plate(…) do` in `sub` stores `z`, and then
     draws its own `u_z ~ …`. At the top of a model and after any such loop, that also goes for a second
     declaration, as in `z::vector[2]`;
   - a submodel with a plate cell that calls `u ~ sub(…)`, where `sub` computes `z = …`, and then has `u_z = …`;
-  - `u_k ~ …` after `u ~ sub(…)`, where `sub` has data `k` of its own.
+  - `u_k ~ …` after `u ~ sub(…)`, where `sub` has data `k` of its own, or computes `k` from data in a loop.
+    If the draw is in a loop, as in `@plate for s in 1:2; u_k[s] ~ …; end`, it is enough that `sub` computes
+    `k` from data. The model then has no parameter `u_k`;
+  - a submodel with two calls under one name, as in `f ~ a()` and then `f ~ b()`, that each give back a
+    closure or a `RaggedVector`. The second is ignored;
+  - a declaration of data without a draw, as in `y::vector[2]` before `y[1:2] ~ …`. The model then doesn't
+    observe `y`. Leave the declaration out.
 - If `sub` observes its argument `ys` with held-out groups, and that argument is a part of the data, as in
   `u ~ sub(; ys=y[1:2])`, a value `u_ys` of the model was replaced by that data in predictions: `q = u_ys + 1.0`
   was computed from `y[1:2]`. Now it reads `u_ys`. The density was right.
