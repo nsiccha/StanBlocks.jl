@@ -2384,7 +2384,14 @@ _forward_plate_assignment!(x, name, lhs, rhs_raw; info) = begin
         forward!(remake(x, lhs, rhs); info=_plate_root_info(info))
     end
     _plate_bind_local!(info, name, expr(fwd).args[1])
+    _claim_cell!(name; info)
     fwd
+end
+# What a cell has bound, also in a submodel, is taken for the loops after it, as it was in the probe
+# (`_plate_fresh_name!`).
+_claim_cell!(name; info) = begin
+    entry = _plate_context_entry(name; info)
+    push!(entry.owner.claimed, entry.global_name)
 end
 
 _forward_plate_sampling!(x, name, lhs, rhs::StanExpr; info, frame=(;)) = begin
@@ -2393,6 +2400,7 @@ _forward_plate_sampling!(x, name, lhs, rhs::StanExpr; info, frame=(;)) = begin
     end
     _mark_stick_cells!(name, fwd, frame; info)
     _plate_bind_local!(info, name, fwd.args[1])
+    _claim_cell!(name; info)
     fwd
 end
 # A simplex cell `t::simplex[K] ~ dirichlet(a)` takes the stick-breaking frame by
