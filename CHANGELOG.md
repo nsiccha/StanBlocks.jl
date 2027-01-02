@@ -36,9 +36,15 @@ breaking digit).
   `z ~ plate(…) do` in `sub`. All of these stop with a message now, also if the model never
   reads its data value `u_z`. Rename one of them.
 - **Recheck fits in which a plate cell calls a submodel that binds a value `z_w`, or calls one that does,
-  and then has a `z ~ plate(…) do` with a cell value `w`.** In the cell both were one variable, and the
-  plate's own storage had no prior. Most such models stopped with an index error, but not if the inner plate
-  has one cell. Now each has its own storage, as it already had outside of a plate.
+  and then has a `z ~ plate(…) do` with a cell value `w`.** In the cell both were one variable with
+  both priors, and the plate's own storage had none. Now each has its own storage, as it already had outside
+  of a plate.
+- **Three kinds of model still share a variable without a message. Avoid such names:**
+  - a submodel that calls `u ~ sub(…)`, where a `@plate for` or a `plate(…) do` in `sub` stores `z`, and then
+    draws its own `u_z ~ …`. At the top of a model and after any such loop, that also goes for a second
+    declaration, as in `z::vector[2]`;
+  - a submodel with a plate cell that calls `u ~ sub(…)`, where `sub` computes `z = …`, and then has `u_z = …`;
+  - `u_k ~ …` after `u ~ sub(…)`, where `sub` has data `k` of its own.
 - If `sub` observes its argument `ys` with held-out groups, and that argument is a part of the data, as in
   `u ~ sub(; ys=y[1:2])`, a value `u_ys` of the model was replaced by that data in predictions: `q = u_ys + 1.0`
   was computed from `y[1:2]`. Now it reads `u_ys`. The density was right.
