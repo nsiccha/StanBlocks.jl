@@ -166,8 +166,9 @@ _names_taken(parent, name) = begin
     root, start = _plate_root_info(parent), string(_plate_global_name(parent, name), "_")
     # What a loop around the call stores for it is the submodel's own. So is the storage of a `plate(…) do` in the
     # submodel once the plate around the call has declared it. Its discovery probe has looked for clashes before.
+    # After that plate, a call `out_r ~ …` is another one than the `r ~ …` in the cells of `out`.
     own(k) = _plate_context_entry(k; info=root) !== nothing ||
-        !_in_plate_probe(root) && startswith(string(_plate_flat_owner(root[k])), start)
+        _plate_enclosing(root) !== nothing && !_in_plate_probe(root) && startswith(string(_plate_flat_owner(root[k])), start)
     Set{Symbol}(k for k in keys(root) if k isa Symbol && startswith(string(k), start) && !own(k))
 end
 
