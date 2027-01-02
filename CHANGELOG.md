@@ -10,10 +10,9 @@ breaking digit).
   `large = xi > 0` and read `large ? a : b`, or use `large` in `if`, `&&`, `||`, as an index
   (`x[large + 1]`) or as an integer argument of a function. The same goes for a comparison
   that StanBlocks computes before a `@scan` in the cell because no step changes it, for one
-  that a `@scan` carries, and for the cells of an earlier plate as conditions in a later one. One that
-  a `plate(...) do` inside another plate stores still stops there.
+  that a `@scan` carries, and for the cells of an earlier plate as conditions in a later one.
   Stan refused such programs with "Condition in ternary expression must be type int. Instead
-  found type real".
+  found type real", and still does for a comparison that a `plate(...) do` inside another plate stores.
 - The cells of such a plate are still stored as reals, so `X * large` works as before. Where
   the same plate reads one, the Stan code now has `(large[i] != 0)` in place of `large[i]`.
   Values and densities are the same. If you store fits by the program text, fits of models
