@@ -2378,12 +2378,26 @@ _plate_nested_accessor(f, cell; info) = begin
     end
     outer = entry.accessor === nothing ? _plate_cell_index(f, entry.cell_type, entry.idxs) : entry.accessor
     _is_storage_ref(outer, f) && !any(_is_range_syntax, outer.args[2:end]) || return nothing
+    _plate_within_cell(outer, at)
+end
+# The part `at` of the cell that `outer` reads.
+_plate_within_cell(outer, at) = begin
     slots = findall(==(Symbol(":")), outer.args)
     isempty(slots) && return Expr(:ref, outer.args..., at...)
     length(slots) == length(at) || return nothing
     composed = copy(outer.args)
     composed[slots] = at
     Expr(:ref, composed...)
+end
+# The index of a nested loop's cell of `name` in the nested loop's own storage, which the enclosing loop
+# has as a cell. A vector is a column there, as in a loop that is not nested: a `matrix[K, N]` has one
+# dimension more than the loop has axes. Any other cell is a whole element, also a vector that a `@scan`
+# carries (`array[T] vector[K]`) or one of a constrained type (`array[N] simplex[K]`).
+_plate_nested_index(name, idxs; info) =
+    _plate_stores_columns(name, length(idxs); info) ? _plate_column_index(idxs) : idxs
+_plate_stores_columns(name, axes; info) = begin
+    T = _plate_context_entry(name; info).cell_type
+    T isa StanType && center_type(T) === types.matrix && stan_ndim(T) == axes + 1
 end
 # Whether `u ~ rhs` calls a submodel, also as the bare name `u ~ sub`.
 _calls_submodel(rhs; info) = _parameter_callee(canonical(rhs), info) !== nothing
@@ -6838,7 +6852,7 @@ _plate_slice_bound_carrier!(f, key, T::StanType, outer, axes, positions, cell_na
         nest = Expr(:block, Expr(:for, Expr(:(=), idx, :($lo:$hi)), nest))
     end
     _emit!(pending, _plate_outer_decl(carrier, T, outer); info)
-    _plate_bound_fill!(carrier, only(nest.args), key, records, cell_names; info, pending, deferred)
+    _plate_bound_fill!(carrier, only(nest.args), map(r -> getproperty(r, key), records), cell_names; info, pending, deferred)
     info[carrier]
 end
 # The fill of a nested `@scan`'s bound carrier, declared before the loop so the
@@ -6851,8 +6865,8 @@ end
 # before that fill, so the carrier is a data fill target from its declaration
 # on (`_check_slice_bounds_data`), as `_ragged_gq_pin` pins its own: a bare
 # declaration otherwise reads as a parameter until its first fill.
-_plate_bound_fill!(carrier, fill, key, records, cell_names; info, pending, deferred) = begin
-    if any(r -> _plate_depends_on(getproperty(r, key), cell_names), records)
+_plate_bound_fill!(carrier, fill, reads, cell_names; info, pending, deferred) = begin
+    if _plate_depends_on(reads, cell_names)
         info[carrier] = remake(info[carrier]; decl_role=:fill, qual=:data)
         push!(deferred, (; fill, info))
     else
@@ -6888,6 +6902,70 @@ end
 _plate_cell_reads(x::CanonicalExpr, reads) = remake(x,
     map(a -> _plate_cell_reads(a, reads), x.args)...;
     map(a -> _plate_cell_reads(a, reads), x.kwargs)...)
+# ── Bounds of a loop nested in another one ──────────────────────────────────
+# A nested loop is traced in the enclosing loop's discovery probe, whose statements are thrown away, and
+# again in its emit trace, where the enclosing loop has declared the storage already. So the nested loop
+# can't fill an array of bounds. It leaves the bounds `values` that differ between its rounds on the
+# type, with its `axes` (`(index, lo, hi)`, outermost first) and the place `at` of a round in its own
+# storage. The enclosing loop declares one array of the shape of its own storage and fills it over the
+# axes of both, before the declaration that names it:
+#
+#     for (i in 1:n) for (j in 1:3) loop_j_z__lower[j, i] = L[j];
+#
+# This also serves the bounds that only the enclosing loop's index or values make differ.
+_plate_round_bounds(T::StanType) = get(T.info, :round_bounds, nothing)
+# Whether Stan can take `value` for the whole storage of `T`: one number for all cells, or the storage of
+# another binding of the same cells (`lo = L[j]; z ~ normal(0, 1; lower=lo)`).
+_plate_bound_fits(value, T::StanType, cells) = begin
+    _plate_depends_on(value, keys(cells)) || return _bound_ndim(value) == 0
+    e = value isa StanExpr ? expr(value) : value
+    e isa Symbol && stan_ndim(cells[e]) == stan_ndim(T)
+end
+# What the nested loop leaves for its cell `f`: the constraints that hold for all its rounds, and the
+# rest. A read of a value that the round binds becomes one of its place in the nested loop's storage.
+_plate_leave_bounds(f, T::StanType, kept, hoist, cells, axes, positions) = begin
+    read(g) = begin
+        place = canonical(_plate_cell_index(g, cells[g], positions))
+        remake(place, StanExpr(g, cells[g]), place.args[2:end]...)
+    end
+    here = Pair{Symbol,Any}[p for p in pairs(kept) if !_plate_depends_on(p.second, keys(cells)) || _plate_bound_fits(p.second, T, cells)]
+    values = map([Pair{Symbol,Any}[p for p in pairs(kept) if !haskey((; here...), p.first)]; hoist]) do (key, value)
+        reads = Dict{Symbol,Any}(g => read(g) for g in keys(cells) if _plate_depends_on(value, (g,)))
+        key => isempty(reads) ? value : StanExpr(_plate_cell_reads(value, reads), type(value))
+    end
+    (; here...), (; axes, at=_plate_cell_index(f, T, positions).args[2:end], values=(; values...))
+end
+# What the enclosing loop stores for a nested loop's cell of type `T`: the constraints that its
+# declaration can name as they are, and the ones that need an array.
+_plate_take_bounds(T::StanType, kept, hoist, cells) = begin
+    rounds = _plate_round_bounds(T)
+    rounds === nothing && return kept, hoist, Pair{Symbol,Any}[]
+    here = Pair{Symbol,Any}[p for p in pairs(kept) if _plate_bound_fits(p.second, T, cells)]
+    stored = Pair{Symbol,Any}[p for p in Iterators.flatten((pairs(kept), hoist, pairs(rounds.values)))
+        if !haskey((; here...), p.first)]
+    (; here...), Pair{Symbol,Any}[], stored
+end
+# Declares as `decl(carrier)` and fills the array of the bounds `value`, at `place(carrier)` in the
+# enclosing loop's storage for each round. `axes` are the enclosing loop's.
+_plate_round_bound_carrier!(f, key, value, T::StanType, axes, cells, decl, place; info, pending, deferred) = begin
+    (_bound_number(value) !== nothing || qual(value) === :data) || error(
+        "plate: the `", key, "=` of `", f, "` differs between the rounds of a nested loop and depends on a ",
+        "parameter. Stan needs such bounds as data, before the parameters.")
+    rounds = _plate_round_bounds(T)
+    column = Symbol(":") in rounds.at
+    _bound_ndim(value) == 0 || column && _bound_ndim(value) == 1 && !(center_type(value) <: types.int) || error(
+        "plate: the `", key, "=` of `", f, "` is a `", sigtype(value), "`. Give it one number for each cell",
+        column ? " or a `vector` with one for each element." : ".")
+    carrier = _slice_carrier_name(f, key; info)
+    fill = column && _bound_ndim(value) == 0 ? :(rep_vector($value, $(stan_size(T)[end-1]))) : value
+    nest = Expr(:(=), place(carrier), fill)
+    for (idx, lo, hi) in reverse([axes; rounds.axes])
+        nest = Expr(:for, Expr(:(=), idx, :($lo:$hi)), Expr(:block, nest))
+    end
+    _emit!(pending, decl(carrier); info)
+    _plate_bound_fill!(carrier, nest, (value, rounds.axes), keys(cells); info, pending, deferred)
+    info[carrier]
+end
 # The per-element `key=` bound of a varying-length cell's flat memory, when a
 # nested `@scan`'s setup and recurrence give its coordinates different support:
 # a `transformed data` vector laid out like the memory, filled per cell
@@ -6903,7 +6981,7 @@ _plate_ragged_bound_carrier!(plan, key, T::StanType, outer, idx, cell_names; inf
         i -> Expr(:ref, carrier, _ragged_offset(start, i)); covered=get(T.info, :slice_tiled, false))
     loop = Expr(:for, Expr(:(=), idx, :(1:$outer)), Expr(:block, fills...))
     _emit!(pending, Expr(:(::), carrier, :(vector[sum($(plan.lens))])); info)
-    _plate_bound_fill!(carrier, loop, key, records, cell_names; info, pending, deferred)
+    _plate_bound_fill!(carrier, loop, map(r -> getproperty(r, key), records), cell_names; info, pending, deferred)
     info[carrier]
 end
 # The `key=` bound of a varying-length cell's flat memory when it depends on the
@@ -6962,7 +7040,10 @@ end
 # to `vector[outer]`, so a `vector[outer]` carrier aligns elementwise) — the
 # submodel and non-scalar cases stay a loud error at the call site. Returns the
 # merged constraint NamedTuple (kept + carrier references).
-_plate_hoist_cell_constraints!(f, T::StanType, kept, hoist, idxs, outer_dims, id; info, pending) = begin
+# A loop that starts past 1 stores its first cell at 1 (`position`), in storage of `size` cells. A bound
+# that reads a value of the cell is filled after the loop that computes it (`_plate_bound_fill!`).
+_plate_hoist_cell_constraints!(f, T::StanType, kept, hoist, idxs, outer_dims, id; lo, size, position, cell_names,
+        info, pending, deferred) = begin
     length(outer_dims) == 1 || error(
         "plate: hoisting an index-dependent constraint on `", f, "` currently requires ",
         "a one-dimensional `outer`; got ", length(outer_dims), " axes."
@@ -6980,13 +7061,13 @@ _plate_hoist_cell_constraints!(f, T::StanType, kept, hoist, idxs, outer_dims, id
             "integer expression; only real-valued constraint hoisting is supported."
         )
         carrier = Symbol(f, :__pl_, key, :_, id)
-        _emit!(pending, :($carrier :: vector[$outer]); info)
+        _emit!(pending, :($carrier :: vector[$size]); info)
         fill_loop = Expr(
             :for,
-            Expr(:(=), idx, :(1:$outer)),
-            Expr(:block, :($carrier[$idx] = $(expr(value)))),
+            Expr(:(=), idx, :($lo:$outer)),
+            Expr(:block, :($carrier[$position] = $(expr(value)))),
         )
-        _emit!(pending, fill_loop; info)
+        _plate_bound_fill!(carrier, fill_loop, (value,), cell_names; info, pending, deferred)
         push!(out, key => info[carrier])
     end
     (; out...)
@@ -7017,9 +7098,9 @@ _plate_cell_index(f, T::StanType, idxs) = begin
     # `array[N…] matrix[R, C]` cell likewise read back as a whole element.
     shape in (:constrained_vector, :constrained_matrix, :array_vector, :int_array, :matrix, :tuple) &&
         return Expr(:ref, f, idxs...)
-    indices = Any[idxs[2:end]...; Symbol(":"); idxs[1]]
-    Expr(:ref, f, indices...)
+    Expr(:ref, f, _plate_column_index(idxs)...)
 end
+_plate_column_index(idxs) = Any[idxs[2:end]...; Symbol(":"); idxs[1]]
 # Coordinate `i` of a vector cell: its accessor with the free `:` slot set to `i`
 # (`f[:, j]` ⇒ `f[i, j]`).
 _plate_cell_coordinate(f, T::StanType, idxs, i) = begin
@@ -8891,6 +8972,13 @@ _forward_loop_core!(;
 
     # How the author spells a name of this loop, for messages.
     own_name(f) = chopprefix(string(get(spellings, f, f)), string(_plate_global_name(info, ns), :_))
+    # The loop around an annotated loop would take stored bounds for a value of its cell, which nothing
+    # fills (todo `1t3u8h7`). It stores those that a nested loop leaves it (`_plate_leave_bounds`).
+    nested_loop = startswith(label, "@") && _plate_in_enclosing_loop(info)
+    reject_stored_bounds(f, bounds) = nested_loop && !isempty(bounds) && error(
+        label, ": `", own_name(f), "` has a `", join(unique(bounds), "=` and a `"), "=` that differs between its ",
+        "elements or between the rounds of this nested loop, which StanBlocks can't store for it yet. Draw it in ",
+        "one loop over the cells of both, as in `@plate for c in 1:N`, outside any other loop.")
     # One that is not flattened would draw all its cells anew in each of its rounds.
     flatten_nested && flat_owner === nothing && rv === nothing && !isempty(cell_types) && _plate_in_enclosing_loop(info) && error(
         "plate: a `plate(…) do` inside another loop is supported if both loops have one axis and start at 1. Its cells ",
@@ -9101,7 +9189,12 @@ _forward_loop_core!(;
             # and a data bound that depends on the cell (`lower=L[g]`) takes a
             # bound vector filled per cell (`_plate_ragged_cell_bound_carrier!`).
             T, per_coordinate = _plate_fold_inner_slices(plan.logical, plan.cell_type, index_aliases)
-            cons, hoist = _plate_promoted_constraints(plan.logical, T, index_aliases)
+            cons, hoist, stored = _plate_take_bounds(T,
+                _plate_promoted_constraints(plan.logical, T, index_aliases)..., all_cell_types)
+            reject_stored_bounds(plan.logical, Symbol[first.(hoist); per_coordinate; first.(stored)])
+            isempty(stored) || stan_ndim(T) == 1 || error(
+                label, ": `", own_name(plan.logical), "::", sigtype(T), "` varies in size from cell to cell and has a `",
+                first(first(stored)), "=` that differs between its entries, which is supported for a `vector` only.")
             sub_ragged && !isempty(hoist) && error(
                 "plate: `", get(spellings, plan.logical, plan.logical), "` has a support that ",
                 "depends on the cell, which a ragged cell inside a called @slic submodel does ",
@@ -9115,6 +9208,14 @@ _forward_loop_core!(;
             for (key, value) in hoist
                 cons = merge(cons, (; key => _plate_ragged_cell_bound_carrier!(
                     plan, key, value, outer_dims[1], idxs[1]; info, pending)))
+            end
+            for (key, value) in stored
+                start = :(ragged_start($(plan.ends), $ragged_idx))
+                cons = merge(cons, (; key => _plate_round_bound_carrier!(
+                    plan.mem, key, value, T, [(ragged_idx, 1, ragged_outer)], all_cell_types,
+                    carrier -> Expr(:(::), carrier, :(vector[sum($(plan.lens))])),
+                    carrier -> Expr(:ref, carrier, _ragged_offset(start, only(_plate_round_bounds(T).at)));
+                    info=rinfo, pending, deferred)))
             end
             emitted = _plate_constrain_decl(plan.mem, emitted, cons; info=rinfo)
             _holds_flags(plan.cell_type) && (rinfo[plan.mem] = remake(rinfo[plan.mem]; flags=true))
@@ -9220,6 +9321,9 @@ _forward_loop_core!(;
     # Storage position of a cell per axis, for a carrier laid out like the cell.
     local_positions = Any[lo == 1 ? idx : :($idx - $(lo_offset(rlo)))
                           for (idx, lo, rlo) in zip(global_idxs, outer_lo, root_lo)]
+    # This loop's axes for the loop around it, which traces them outside this loop's scope.
+    resolved_axes() = Any[(idx, traced_count(lo), traced_count(hi)) for (idx, lo, hi) in zip(global_idxs, root_lo, plate_outer)]
+    traced_count(n) = n isa Integer || n isa StanExpr ? n : forward!(canonical(n); info)
     for (f, T) in all_cell_types
         haskey(ragged_plans, f) && continue
         (vectorized_sample !== nothing && f === vectorized_sample.global_name) && continue
@@ -9235,16 +9339,19 @@ _forward_loop_core!(;
         end
         outer_for_f = own_axes ? plate_outer : local_outer
         T, per_coordinate = _plate_fold_inner_slices(f, T, index_aliases)
-        cons, hoist = scan_carried(f) ? ((;), Pair{Symbol,Any}[]) :
-            _plate_promoted_constraints(f, T, index_aliases)
-        # The loop around an annotated loop would take stored bounds for a value of its cell, which
-        # nothing fills (todo `1t3u8h7`).
-        stored_bounds = scan_carried(f) ? Symbol[] : Symbol[first.(hoist); per_coordinate]
-        !isempty(stored_bounds) && startswith(label, "@") && _plate_in_enclosing_loop(info) && error(
-            label, ": `", own_name(f), "` has a `", join(stored_bounds, "=` and a `"), "=` that differs between its ",
-            "elements or between the rounds of this nested loop, which StanBlocks can't store yet. A value of the ",
-            "round can get a name first, as in `lo = L[j]` and `lower=lo`. Or draw it in one loop over the cells of ",
-            "both, as in `@plate for c in 1:N`, outside any other loop.")
+        cons, hoist, stored = scan_carried(f) ? ((;), Pair{Symbol,Any}[], Pair{Symbol,Any}[]) :
+            _plate_take_bounds(T, _plate_promoted_constraints(f, T, index_aliases)..., all_cell_types)
+        positions = own_axes ? global_idxs : local_positions
+        axes = collect(Any, zip(global_idxs, root_lo, plate_outer))
+        rounds = nothing
+        if nested_loop && !scan_carried(f)
+            reject_stored_bounds(f, Symbol[per_coordinate; first.(stored)])
+            if _in_plate_probe(info) && !(isempty(cons) && isempty(hoist))
+                cons, rounds = _plate_leave_bounds(f, T, cons, hoist, all_cell_types, resolved_axes(), positions)
+                hoist = Pair{Symbol,Any}[]
+            end
+            reject_stored_bounds(f, first.(hoist))
+        end
         if !isempty(hoist)
             info isa SubModel && error(
                 "plate: hoisting an index-dependent constraint on `", f, "` inside a ",
@@ -9252,19 +9359,25 @@ _forward_loop_core!(;
                 "` at model scope."
             )
             cons = _plate_hoist_cell_constraints!(
-                f, T, cons, hoist, idxs, outer_dims, id; info=tgt, pending,
+                f, T, cons, hoist, idxs, outer_dims, id; lo=outer_lo[1], size=outer_for_f[1],
+                position=positions[1], cell_names=keys(all_cell_types), info=tgt, pending, deferred,
             )
         end
         if !isempty(per_coordinate) && !scan_carried(f)
             # Traced at the root under the storage's flattened name (a cell's
             # name is flattened already; a do-form result's is the submodel's
             # local spelling), todo `1ten1ui`.
-            axes = collect(zip(global_idxs, root_lo, plate_outer))
-            positions = own_axes ? global_idxs : local_positions
             cons = merge(cons, (; (key => _plate_slice_bound_carrier!(
                 f === rv ? _plate_global_name(info, f) : f, key, T, outer_for_f, axes, positions,
                 keys(all_cell_types); info=root, pending, deferred,
             ) for key in per_coordinate)...))
+        end
+        for (key, value) in stored
+            g = f === rv ? _plate_global_name(info, f) : f
+            cons = merge(cons, (; key => _plate_round_bound_carrier!(
+                g, key, value, T, axes, all_cell_types, carrier -> _plate_outer_decl(carrier, T, outer_for_f),
+                carrier -> _plate_within_cell(_plate_cell_index(carrier, T, positions), _plate_round_bounds(T).at);
+                info=root, pending, deferred)))
         end
         decl = if scan_carried(f) && !(public_local[f] in column_cells) && _plate_cell_shape(T, f) === :vector
             # A carried array whose steps are vectors keeps one entry per step,
@@ -9279,6 +9392,7 @@ _forward_loop_core!(;
         end
         emitted = forward!(canonical(decl); info=tgt)
         emitted = _plate_constrain_decl(f, emitted, cons; info=tgt)
+        rounds === nothing || (tgt[f] = remake(tgt[f]; round_bounds=rounds))
         tgt === root && _note_stored!(f, info)
         f in unbound_cells && _is_cv_observation(f; info) &&
             (tgt[f] = remake(tgt[f]; unbound_observation=f, cv=true))
@@ -9510,7 +9624,7 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
         g = f === rv ? rv_g : f
         push!(cells, g => T)
         cons, hoist = _plate_promoted_constraints(g, T, index_aliases)
-        isempty(hoist) || error(
+        isempty(hoist) && isempty(last(_plate_take_bounds(T, cons, hoist, all_cell_types))) || error(
             label, ": `", f, "` has a support that depends on the cell, which a plate nested ",
             "in another loop's cell does not support yet.")
         # Stored comparisons are conditions for who reads them (`_as_condition`).
@@ -10690,9 +10804,13 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
     # ── 7. Desugar current-index accesses of the loop's own arrays ───────────
     cell_access(e) = e isa Expr && e.head === :ref && e.args[1] isa Symbol &&
         e.args[1] in public && is_cell_index(e.args[2:end])
+    # An enclosing loop's array stays indexed. If its cells here are vectors, `r[j]` is the column `r[:, j]`.
+    owned_column(e) = e.head === :ref && e.args[1] in owned_arrays && e.args[2:end] == idxs &&
+        _plate_stores_columns(e.args[1], length(idxs); info)
     desugar(e; target=false) = begin
         e isa Expr || return e
         cell_access(e) && return e.args[1]
+        owned_column(e) && return Expr(:ref, e.args[1], _plate_column_index(idxs)...)
         # A read that indexes into the current cell (`p[g][:, 1]`, a column of a
         # matrix cell) becomes the call `getindex(p, :, 1)`, which canonicalizes
         # exactly as `p[:, 1]` does. As a ref it reached the probe's `lagfree`
@@ -10763,7 +10881,7 @@ _forward_annotated_loop!(kind::Symbol, raw; info, prefilled=Set{Symbol}()) = beg
             any(s -> _stmt_lhs(s) === f && _is_raw_vcat_prior(s), body_raw) &&
                 error(label, ": `", f, " ~ vcat(…)` inside a nested annotated loop is not supported ",
                     "yet; like a typed local, it declares `", f, "::vector[n]`.")
-            owned_locals[f] = Expr(:ref, hygienic, inner_ix...)
+            owned_locals[f] = Expr(:ref, hygienic, _plate_nested_index(hygienic, inner_ix; info)...)
             # Inside a called submodel, bind its spelling of the promoted storage
             # (as for owned arrays, below).
             if info isa SubModel
