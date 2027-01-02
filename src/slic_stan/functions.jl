@@ -7062,7 +7062,7 @@ begin
     end
     _held_by_function(x::Expr, reads) = begin
         closure = _deffun_julia_closure(x)
-        isnothing(closure) || return setdiff(_deffun_julia_value_names!(Symbol[], closure[3], reads),
+        isnothing(closure) || return setdiff(_deffun_julia_value_names(closure[3], reads),
             mapreduce(_deffun_julia_parameter_names, vcat, closure[2]; init=Symbol[]))
         x.head in (:tuple, :vect, :parameters) ? mapreduce(a -> _held_by_function(a, reads), vcat, x.args; init=Symbol[]) :
             x.head in (:kw, :(=)) ? _held_by_function(x.args[2], reads) : Symbol[]
@@ -7208,7 +7208,7 @@ begin
                     _deffun_julia_owned(c, own(c), decides, names)
                 end, 1), recur(x.args[2])) do s, body, refused
                 target, source = s.args
-                names = _deffun_julia_value_names!(Symbol[], source, reads)
+                names = _deffun_julia_value_names(source, reads)
                 entry = Any[]
                 s = Expr(:(=), _deffun_julia_live_rounds!(entry, target, source, changed)...)
                 # An inlined function can write into the variable that Stan refuses to assign.
@@ -7260,15 +7260,19 @@ begin
         end
         x.head === :(=) && !Meta.isexpr(x.args[1], (:call, :where)) || return Expr(x.head, map(recur, x.args)...)
         lhs, rhs = x.args
+        # A literal closure (even wrapped in `_JuliaWriter`) is a function, which `_deffun_julia_own`
+        # leaves alone. Its body still needs copy checks. Follow its captures at a call that can
+        # return an array so binding each closure in a chain takes constant work outside its body.
+        lhs isa Symbol && Meta.isexpr(rhs, :->) && return Expr(:(=), lhs, recur(rhs))
         if Meta.isexpr(rhs, :__deffun_julia_into__)
-            names = _deffun_julia_value_names!(Symbol[], rhs.args[2].args[2], reads)
+            names = _deffun_julia_value_names(rhs.args[2].args[2], reads)
             target = Meta.isexpr(lhs, :(::)) ? lhs.args[1] : lhs
             target in facts.entries && return Expr(:(=), lhs, _deffun_julia_owned(rhs, :_deffun_julia_own_entries, true, names))
             value = _deffun_julia_beside_arguments(_deffun_julia_owned(rhs, :_deffun_julia_own, written(names), names), :_deffun_julia_own, names, facts)
             return Expr(:(=), lhs, _deffun_julia_owned(value, :_deffun_julia_own_entries, written((target,)) === true ? false : written((target,)), names))
         end
         if Meta.isexpr(lhs, :ref)
-            names = _deffun_julia_value_names!(Symbol[], rhs, reads)
+            names = _deffun_julia_value_names(rhs, reads)
             root = _deffun_julia_owner(lhs)
             root isa Symbol || return Expr(:(=), lhs, recur(rhs))
             # An array from outside keeps the value, and nothing is known of what is written there.
@@ -7279,7 +7283,7 @@ begin
                 Expr(:__deffun_julia_own_entry__, root, value, decides === true ? () : (decides...,), names...))
         end
         targets = _deffun_julia_targets(lhs)
-        names = _deffun_julia_value_names!(Symbol[], rhs, reads)
+        names = _deffun_julia_value_names(rhs, reads)
         # The array a local held before is no longer reached through its name.
         length(targets) == 1 && filter!(!=(only(targets)), names)
         targets = map(_deffun_julia_write_root, targets)
@@ -7339,7 +7343,7 @@ begin
         value, writers = place(a), found((b, _) -> b === a)
         # Stan refuses a write into a value.
         !isempty(stands) && (_deffun_julia_owner(a) isa Symbol || always in writers) && return value
-        names = _deffun_julia_value_names!(Symbol[], a, facts.reads)
+        names = _deffun_julia_value_names(a, facts.reads)
         written = found((b, _) -> isempty(stands) && b === a || _deffun_julia_owner(b) in names)
         # The function can write into another argument of this body, which is the same array, as in `f(same(v), u)`.
         value = _deffun_julia_beside_arguments(value, :_deffun_julia_own, names, facts; stands, writers)
@@ -7492,7 +7496,7 @@ begin
         source(c::Expr) = begin
             c.head === :call && c.args[1] in (:enumerate, :zip) && return Expr(:call, c.args[1], map(source, c.args[2:end])...)
             (_deffun_julia_range(c) || _deffun_julia_field_owner(c) !== nothing) && return c
-            names = _deffun_julia_value_names!(Symbol[], c, reads)
+            names = _deffun_julia_value_names(c, reads)
             decides = written(names)
             stands = isnothing(scope) ? Any[] : _standing_for(c, scope)
             value = decides === false ? c : isempty(stands) || c.head !== :call ? own(c, names, decides) :
@@ -7526,6 +7530,9 @@ begin
     # give the vectors themselves, but a function such as `exp` only takes numbers. A local function can hand back what it reads from outside (`reads`),
     # wherever it is called, also where it is written (`(i -> v)(1)`). A function that the body was
     # given can hand back what it holds, and an operator makes a new array.
+    # Following `reads` for one call can reach a whole chain of local functions. Keep the
+    # order of first use without searching all the names already seen at each step.
+    _deffun_julia_value_names(x, reads) = collect(_deffun_julia_value_names!(OrderedSet{Symbol}(), x, reads))
     _deffun_julia_value_names!(out, x, reads) = out
     _deffun_julia_value_names!(out, x::Symbol, reads) = begin
         (x in out || x in (:end, :begin, :(:), :_)) && return out
@@ -7626,7 +7633,7 @@ begin
                 :($stan._julia_source_copy($c))
             end, recur(x.args[2])) do s, body, refused
             target, source = s.args
-            names = _deffun_julia_value_names!(Symbol[], source, facts.reads)
+            names = _deffun_julia_value_names(source, facts.reads)
             any(n -> n in facts.written && !(n in facts.plain), names) ||
                 any(in(refused ? facts.handed : facts.written), _deffun_julia_targets(target)) || return nothing
             (s, Expr(:block, Expr(:(=), target, :($stan._julia_source_copy($target))), body.args...))
@@ -7671,7 +7678,7 @@ begin
         # An array of vectors holds the vectors it is made of.
         value.head === :vect && return Expr(:vect, map(same, value.args)...)
         value.head in (:comprehension, :generator) && return Expr(value.head, same(value.args[1]), value.args[2:end]...)
-        shares() = always || any(in(facts.written), _deffun_julia_value_names!(Symbol[], value, facts.reads))
+        shares() = always || any(in(facts.written), _deffun_julia_value_names(value, facts.reads))
         # One index gives a number, unless the name can be a tuple or an array of vectors.
         part = value.head === :ref ? length(value.args) == 2 && !(value.args[1] in facts.plain) :
             value.head === :. && value.args[2] isa QuoteNode
