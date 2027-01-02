@@ -340,6 +340,14 @@ a comprehension (todo 0ue6n2j). An array of matrices is one array of numbers in 
             end
             s
         end
+        av_row(a::matrix[m, n, k], x) = begin a[1, 2] * x end
+        # Here nothing tells that `a` holds numbers.
+        av_sum_row(a, x) = begin sum(a[1, 2] .* x) end
+        av_table(x::vector[k])::real[2, 3, k] = begin
+            a::real[2, 3, k]
+            for i in 1:2, j in 1:3, l in 1:k; a[i, j, l] = 2.0; end
+            a
+        end
         av_sized(a)::vector[length(a)] = begin rep_vector(1.0, length(a)) end
         av_sums(a, i::int, j::int) = begin [sum(v) for v in a[i:j]] end
     end
@@ -364,6 +372,26 @@ a comprehension (todo 0ue6n2j). An array of matrices is one array of numbers in 
             1.0 * length(a)
         end)),
         repeated = (3.0, :(begin a = rep_array(x, 3); 1.0 * length(a) end)),
+        repeated_rows = (3.0, :(begin a = rep_array(x', 3); 1.0 * length(a) end)),
+        repeated_matrices = (12.0, :(begin a = rep_array(x * x', 3); 1.0 * length(a) end)),
+        repeated_matrices_counted = (3.0, :(begin a = rep_array(x * x', 3); av_counted(a) end)),
+        # `a[1, 2]` is a row of the matrix `a[1]`.
+        repeated_row = (1.0, :(begin a = rep_array(x * x', 3); 1.0 + a[1, 2] * x - x[2] * sum(x .* x) end)),
+        repeated_row_dotted = (1.0, :(begin a = rep_array(x * x', 3); 1.0 + sum(a[1, 2] .* x') - x[2] * sum(x .* x) end)),
+        repeated_twice_row = (1.0, :(begin a = rep_array(x * x', 2, 3); 1.0 + a[1, 2][2] * x - x[2] * sum(x .* x) end)),
+        repeated_twice_row_dotted = (1.0, :(begin a = rep_array(x * x', 2, 3); 1.0 + sum(a[1, 2, 2] .* x') - x[2] * sum(x .* x) end)),
+        repeated_row_handed = (1.0, :(begin a = rep_array(x * x', 3); 1.0 + av_row(a, x) - x[2] * sum(x .* x) end)),
+        declared_row_handed = (1.0, :(begin a::matrix[3, k, k]; for i in 1:3; a[i] = x * x'; end; 1.0 + av_row(a, x) - x[2] * sum(x .* x) end)),
+        declared_entry_row = (1.0, :(begin
+            a::matrix[2, 3, k, k]
+            for i in 1:2, j in 1:3; a[i, j] = x * x'; end
+            s = 0.0
+            for S in a; s += S[1, 2] * x; end
+            1.0 + s - 2.0 * x[2] * sum(x .* x)
+        end)),
+        repeated_numbers = (6.0, :(begin a = rep_array(1.0, 2, 3, 4); sum(append_array(a[1, 2], a[2, 3][1:2])) end)),
+        repeated_numbers_handed = (6.0, :(begin a = rep_array(2.0, 2, 3, k); av_sum_row(a, x) end)),
+        given_back_numbers = (6.0, :(begin a = av_table(x); sum(a[1, 2] .* x) end)),
         slice = (2.0, :(begin a = rep_array(x, 3); 1.0 * length(a[2:3]) end)),
         untyped = (3.0, :(begin a = rep_array(x, 3); av_untyped(a) end)),
         untyped_list = (3.0, :(begin b = [2.0 * x for i in 1:3]; av_untyped(b) end)),

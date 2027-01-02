@@ -1093,6 +1093,246 @@ end
         out_r ~ late()
         0.5 ~ normal(out_r, 1.0)
     end))
+    # Two values of one submodel, the other one stored by a loop of a submodel that it calls.
+    filled = @slic begin
+        @plate for s in 1:n
+            z[s] ~ normal(0.0, 1.0)
+        end
+        return sum(z)
+    end
+    looped = @slic begin
+        r ~ filled(; n=2)
+        r_z ~ normal(5.0, 1.0; n=2)
+        return r + sum(r_z)
+    end
+    plated = @slic begin
+        r ~ counted(; n=2)
+        r_z_w ~ normal(5.0, 1.0; n=2)
+        return sum(r) + sum(r_z_w)
+    end
+    for (sub, name) in ((looped, "a_r_z"), (plated, "a_r_z_w"))
+        @test occursin("stores two values as `$name`.", refusal(() -> @slic (; y=0.5) begin
+            a ~ $sub()
+            y ~ normal(a, 1.0)
+        end))
+    end
+    # A value that the model has is not declared again.
+    @test occursin("`z::…` gives a value to `z`, which the model has already", refusal(() -> @slic (; y=0.5) begin
+        @plate for s in 1:2
+            z[s] ~ normal(0.0, 1.0)
+        end
+        z::vector[2]
+        z[1:2] ~ normal(5.0, 1.0)
+        y ~ normal(sum(z), 1.0)
+    end))
+    # In a cell of a submodel, `r_z = …` was written over the `z` that `r` observes with.
+    observing = @slic begin
+        z = 2.0 * b
+        obs ~ normal(z, 1.0)
+        return z
+    end
+    overwriting = @slic begin
+        a ~ std_normal()
+        out ~ plate(ys) do yi
+            r ~ observing(; b=a, obs=yi)
+            r_z = a * yi
+            r + r_z
+        end
+        return sum(out)
+    end
+    @test occursin("`out_r_z`, which the model has already", refusal(() -> @slic (; y=[1.0, 2.0], x=0.5) begin
+        m ~ overwriting(; ys=y)
+        x ~ normal(m, 1.0)
+    end))
+    # A submodel's own data `k` is stored as `r_k`, and `r_k ~ …` observed it.
+    scaled = @slic (; k=3.0) begin
+        z ~ normal(0.0, k)
+        return z
+    end
+    @test occursin(taken("r_k"), refusal(() -> @slic (; y=0.5) begin
+        r ~ scaled()
+        r_k ~ normal(5.0, 1.0)
+        y ~ normal(r + r_k, 1.0)
+    end))
+    # In a loop, and for a `z` that a loop computes, the model's own `r_z ~ …` observed what the submodel has from data.
+    doubled = @slic begin
+        z = 2.0 * w
+        return sum(z)
+    end
+    doubled_cells = @slic begin
+        @plate for s in 1:n
+            z[s] = 2.0 * w[s]
+        end
+        return sum(z)
+    end
+    lists = @slic (; k=[1.0, 2.0]) begin
+        b ~ normal(0.0, 1.0)
+        return b * sum(k)
+    end
+    for (call, name) in ((:($doubled(; w=x)), :r_z), (:($lists()), :r_k))
+        @test occursin("`$name[…]` writes to a value bound outside the loop", refusal(() -> Core.eval(@__MODULE__, :(@slic (; y=0.5, x=[1.0, 2.0]) begin
+            r ~ $call
+            @plate for s in 1:2
+                $name[s] ~ normal(5.0, 1.0)
+            end
+            y ~ normal(r + sum($name), 1.0)
+        end))))
+    end
+    doubled_inside = @slic begin
+        r ~ doubled(; w)
+        @plate for s in 1:2
+            r_z[s] ~ normal(5.0, 1.0)
+        end
+        return r + sum(r_z)
+    end
+    @test occursin("`r_z[…]` writes to a value bound outside the loop", refusal(() -> @slic (; y=0.5, x=[1.0, 2.0]) begin
+        u ~ doubled_inside(; w=x)
+        y ~ normal(u, 1.0)
+    end))
+    for draw in (:(r_z ~ normal(5.0, 1.0)), :(r_z[1:2] ~ normal(5.0, 1.0)), :(r_z::vector[2] ~ normal(5.0, 1.0)))
+        @test occursin("gives a value to `r_z`, which the model has already", refusal(() -> Core.eval(@__MODULE__, :(@slic (; y=0.5, x=[1.0, 2.0]) begin
+            r ~ $doubled_cells(; n=2, w=x)
+            $draw
+            y ~ normal(r + sum(r_z), 1.0)
+        end))))
+    end
+    # A submodel dropped the second of two calls under one name, if they give back closures or lists of groups.
+    shifts = @slic begin
+        z ~ normal(0.0, 1.0)
+        return v -> v + z
+    end
+    scales = @slic begin
+        w ~ normal(5.0, 1.0)
+        return v -> v * w
+    end
+    chosen = @slic begin
+        r ~ shifts()
+        r ~ scales()
+        return r(2.0)
+    end
+    first_groups = @slic begin
+        z ~ normal(0.0, 1.0; n=4)
+        return RaggedVector(z, ends)
+    end
+    second_groups = @slic begin
+        w ~ normal(5.0, 1.0; n=4)
+        return RaggedVector(w, ends)
+    end
+    grouped = @slic begin
+        r ~ first_groups(; ends=[2, 4])
+        r ~ second_groups(; ends=[2, 4])
+        return sum(r[1])
+    end
+    for sub in (chosen, grouped)
+        @test occursin("`r = …` gives a value to `r`, which the model has already", refusal(() -> @slic (; y=0.5) begin
+            u ~ $sub()
+            y ~ normal(u, 1.0)
+        end))
+    end
+    # What a submodel was given in Julia comes before a default in its body, in each of its calls.
+    watching = @slic begin
+        s = 1.0
+        obs ~ normal(m, s)
+    end
+    tight = watching(; s=0.5)
+    code = stan_code(@slic (; y=[1.0, 2.0]) begin
+        m ~ std_normal()
+        u ~ tight(; m, obs=y[1])
+        u ~ tight(; m, obs=y[2])
+    end)
+    @test count("~ normal(m, u_s)", code) == 2
+    linked = @slic begin
+        link = exp
+        b ~ normal(0.0, 1.0)
+        return link(b)
+    end
+    waved = linked(; link=sin)
+    @test occursin("sin(r_b)", stan_code(@slic (; y=0.5) begin
+        r ~ waved()
+        y ~ normal(r, 1.0)
+    end))
+    # A declaration of data leaves it data.
+    for draw in (:(y[1:2] ~ normal(mu, 1.0)), :(y ~ normal(mu, 1.0)))
+        code = stan_code(Core.eval(@__MODULE__, :(@slic (; y=[1.0, 2.0]) begin
+            mu ~ normal(0.0, 1.0)
+            y::vector[2]
+            $draw
+        end)))
+        @test occursin(r"parameters \{\n\s*real mu;\n\}", code) && occursin(r"y(\[1:2\])? ~ normal\(mu, 1.0\)", code)
+    end
+    @test occursin("`y::matrix[2, 2]` declares the data `y`", refusal(() -> @slic (; y=[1.0, 2.0]) begin
+        mu ~ normal(0.0, 1.0)
+        y::matrix[2, 2]
+        y ~ normal(mu, 1.0)
+    end))
+    # So does one in a submodel, for what the caller gives it and for data of its own. Without a value it is a parameter.
+    slices = @slic begin
+        mu ~ normal(0.0, 1.0)
+        y::vector[2]
+        y[1:2] ~ normal(mu, 1.0)
+        return mu
+    end
+    own = slices(; y=[1.0, 2.0])
+    for (call, name) in ((:($slices(; y=ys)), "ys"), (:($slices(; y)), "y"), (:($own()), "r_y"))
+        code = stan_code(Core.eval(@__MODULE__, :(@slic (; y=[1.0, 2.0], ys=[3.0, 4.0]) begin
+            r ~ $call
+        end)))
+        @test occursin(r"parameters \{\n\s*real r_mu;\n\}", code) && occursin("$name[1:2] ~ normal(r_mu, 1.0)", code)
+    end
+    # A caller that gives a parameter keeps it.
+    slopes = @slic begin
+        beta::vector[2]
+        return sum(beta)
+    end
+    code = stan_code(@slic (; x=0.5) begin
+        b ~ normal(0.0, 1.0; n=2)
+        r ~ slopes(; beta=b)
+        x ~ normal(r, 1.0)
+    end)
+    @test occursin(r"parameters \{\n\s*vector\[2\] b;\n\}", code) && occursin("sum(b)", code)
+    @test occursin(r"parameters \{\n\s*vector\[2\] r_beta;\n\}", stan_code(@slic (; x=0.5) begin
+        r ~ slopes()
+        x ~ normal(r, 1.0)
+    end))
+    # So does one that gives what it computes from data, and a declaration with a default changes nothing there.
+    defaults = @slic begin
+        beta::vector[2] = rep_vector(1.0, 2)
+        return sum(beta)
+    end
+    for (sub, given) in ((slopes, :w), (defaults, :w), (defaults, :xs))
+        code = stan_code(Core.eval(@__MODULE__, :(@slic (; xs=[1.0, 2.0], x=0.5) begin
+            w = 2.0 * xs
+            a ~ normal(0.0, 1.0)
+            r ~ $sub(; beta=$given)
+            x ~ normal(a + r, 1.0)
+        end)))
+        # Where the submodel has a default, its value can stand in a variable first.
+        @test occursin(r"parameters \{\n\s*real a;\n\}", code) && occursin(Regex("sum\\($given\\)| = $given;"), code) && !occursin("r_beta", code)
+    end
+    @test occursin("r_beta = rep_vector(1.0, 2)", stan_code(@slic (; x=0.5) begin
+        a ~ normal(0.0, 1.0)
+        r ~ defaults()
+        x ~ normal(a + r, 1.0)
+    end))
+    @test occursin("`y = …` gives a value to `y`, which the model has already", refusal(() -> @slic (; y=[1.0, 2.0], x=0.5) begin
+        a ~ normal(0.0, 1.0)
+        y::vector[2] = rep_vector(0.0, 2)
+        x ~ normal(a + sum(y), 1.0)
+    end))
+    # A second declaration of a value that the submodel has stops, as in a model.
+    declared_again = @slic begin
+        z ~ normal(0.0, 1.0; n=2)
+        z::vector[2]
+        z[1:2] ~ normal(5.0, 1.0)
+        return sum(z)
+    end
+    @test occursin("`z::…` gives a value to `z`, which the model has already", refusal(() -> @slic (; x=0.5) begin
+        r ~ declared_again()
+        x ~ normal(r, 1.0)
+    end))
+    @test occursin("declares the data `y`", refusal(() -> @slic (; ys=1.0) begin
+        r ~ slices(; y=ys)
+    end))
     # After the call, `u_z ~ …` observed a `z` that was computed from data, and a declaration replaced it.
     constant = @slic begin
         z = 2.0 * w

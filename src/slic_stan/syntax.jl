@@ -182,6 +182,9 @@ _read_count(name, x::Expr) = (x.head in (:for, :while, :generator, :->) ? 2 : 1)
 # means the function (`y ~ beta(a, b)` beside a latent `beta`).
 _subst_syms(x, m, vararg=nothing, callees=true) = x
 _subst_syms(x::Symbol, m, vararg=nothing, callees=true) = get(m, x, x)
+# The argument `A[1]`, or one that a call gives back, in `f(vs..., A[1])`. The Julia method doesn't know at which place
+# it stands (`_forward_in_order`).
+_after_spread(x) = x
 _subst_syms(x::Expr, m, vararg=nothing, callees=true) = begin
     x.head === :kw && return Expr(:kw, x.args[1], _subst_syms(x.args[2], m, vararg, callees))
     if x.head === :-> && length(x.args) == 2
@@ -191,10 +194,13 @@ _subst_syms(x::Expr, m, vararg=nothing, callees=true) = begin
         return Expr(:->, x.args[1], _subst_syms(x.args[2], inner, vararg in own ? nothing : vararg, callees))
     end
     called = x.head === :call || Meta.isexpr(x, :., 2) && Meta.isexpr(x.args[2], :tuple)
-    args = Any[]
+    args, spread = Any[], false
     for (i, a) in enumerate(x.args)
         if vararg !== nothing && Meta.isexpr(a, :..., 1) && a.args[1] === vararg
             append!(args, m[vararg])
+            spread = x.head === :call
+        elseif spread && Meta.isexpr(a, (:ref, :tuple, :call, :.))
+            push!(args, Expr(:call, _after_spread, _subst_syms(a, m, vararg, callees)))
         elseif x.head === :parameters && a isa Symbol
             push!(args, Expr(:kw, a, _subst_syms(a, m, vararg, callees)))
         elseif i == 1 && called && !callees && a isa Symbol

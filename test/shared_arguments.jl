@@ -63,6 +63,41 @@ stopped with an internal error.
         @inline sa_fill(row, z) = begin for j in 1:2; row[j] = z * j; end; 0.0 end
         @inline sa_deeper(row, z) = begin sa_fill(row, z) end
         @inline sa_row_default(v, u = v) = begin u[1] = 5.0; s = sa_put(v, 7.0); s + 100.0 * v[1] end
+        @inline sa_kept(v) = begin s = sa_put(v, 7.0); s + 100.0 * v[1] end
+        @inline sa_kept_closure(v) = begin s = sa_call(q -> sa_put(v, q), 7.0); s + 100.0 * v[1] end
+        @inline sa_fill_all!(row, z = 1.0) = begin for j in 1:2; row[j] = z; end; 0.0 end
+        @inline sa_second_then(v, s) = begin v[2] = s; v[1] + s end
+        @inline sa_over_row(v) = begin s = 0.0; for e in v; s += e + 0.0 * sa_second(v, 7.0); end; s end
+        @inline sa_reads_row(v, A) = begin s = v[1]; A[1, 1] = 9.0; s + v[1] end
+        @inline sa_writer(v) = begin z -> begin e = v[1]; s = sa_put(v, z); e + 0.0 * s end end
+        @inline sa_second_set(v) = begin v[2] = 7.0; 0.0 end
+        @inline sa_second_read(v) = begin v[2] end
+        @inline sa_beside!(w, u, A) = begin w[1] = 5.0; A[1, 1] = 9.0; u[1] end
+        @inline sa_then_asks(v, A, f) = begin A[1, 1] = 9.0; s = v[1]; e = f(v); s + e end
+        @inline sa_inner_then_asks(v, A, f) = begin s = sa_over_matrix(v, A); e = f(v); s + e end
+        @inline sa_over_matrix(v, A) = begin A[1, 1] = 9.0; v[1] end
+        @inline sa_part_row(m, a) = begin m[1, 1] = 5.0; sa_over_part(m[2], a) end
+        @inline sa_over_part(v, a) = begin a[1, 2, 1] = 9.0; v[1] end
+        @inline sa_row_of(M, i) = begin M[i] end
+        @inline sa_total(f, v) = begin sum([f(e) for e in v]) end
+        @inline sa_asker(v, f) = begin z -> begin v[1] + f(v) + z end end
+        @inline sa_total_default(v, f = q -> q * q) = begin sum([f(e) for e in v]) end
+        @inline sa_total_here(A) = begin sa_total(q -> q * q, sa_row_of(A, 2)) end
+        @inline sa_in_closure(A) = begin g = z -> z * sa_over_matrix(A[1], A); g(1.0) end
+        @inline sa_default_row(M, u = M[1]) = begin M[1, 1] = 9.0; u[1] end
+        sa_plain_default(v::row_vector[n], s::real, z::real = 1.0)::real = begin v[1] + s * z end
+        @inline sa_maker(t) = begin (; put = (v, z) -> begin v[1] = z; sum(v) end, get = (v, z) -> begin sum(v) + z * t end) end
+        @inline sa_entry_first(T, z) = begin T[1, 1, 1] = z; 0.0 end
+        @inline sa_third(a, b, v, M) = begin M[1, 1] = 9.0; v[1] + 0.0 * a * b end
+        @inline sa_spread(A, vs...) = begin sa_third(vs..., A[1], A) end
+        @inline sa_spread_call(A, vs...) = begin sa_third(vs..., sa_same(A[1]), A) end
+        @inline sa_scaler(t) = begin (; get = v -> t * sum(v), put = v -> begin v[1] = 7.0; 0.0 end) end
+        @inline sa_apply(f, v) = begin f(v) end
+        @inline sa_record_of(v) = begin (; r = v, k = 2.0) end
+        @inline sa_spread_field(A, vs...) = begin sa_third(vs..., sa_record_of(A[1]).r, A) end
+        @inline sa_store(a, v) = begin a[1] = v; 0.0 end
+        @inline sa_store_part(a, v) = begin a[1, 1] = v; 0.0 end
+        @inline sa_over_entry(M, a) = begin a[1, 1, 1] = 9.0; M[1, 1] end
         @inline sa_list_in_closure(b, w) = begin p = u -> begin c = b; e = sa_put(u, 7.0); e + 10.0 * c[1][1] + 100.0 * b[1][1] end; p(w) end
         @inline sa_lists_in_closure(b, d) = begin p = z -> begin c = b; e = sa_call(q -> sa_put(d[1], q), z); e + 10.0 * c[1][1] + 100.0 * b[1][1] end; p(7.0) end
         @inline sa_each_field(p) = begin s = 0.0; for (i, e) in enumerate(p.c); p.c[2] = 7.0; s += e; end; s end
@@ -253,10 +288,53 @@ stopped with an internal error.
         # Two entries of one array.
         pairs=(:(begin a = [i * x for i in 1:3]; s = 0.0; for i in 1:2; for j in i+1:3; s += sa_direct(a[i], a[j]); end; end; s end), 30.0),
         rows=(:(begin A = 0.0 * (x * x'); s = 0.0; for i in 1:2; s += sa_fill(A[i], x[i]); end; s + sum(A) end), 9.0),
-        # A row of a matrix is a value for a function that only hands it on.
-        rows_deeper=(:(begin A = 0.0 * (x * x'); s = 0.0; for i in 1:2; s += sa_deeper(A[i], x[i]); end; s + sum(A) end), 0.0),
+        # A function that hands a row of a matrix on to one that writes there has the row itself, as that one has.
+        rows_deeper=(:(begin A = 0.0 * (x * x'); s = 0.0; for i in 1:2; s += sa_deeper(A[i], x[i]); end; s + sum(A) end), 9.0),
+        row_kept=(:(begin A = x * x'; e = sa_kept(A[1]); e + 1000.0 * A[1][1] end), 7709.0),
+        row_kept_closure=(:(begin A = x * x'; e = sa_kept_closure(A[1]); e + 1000.0 * A[1][1] end), 7709.0),
+        row_omitted=(:(begin A = 0.0 * (x * x'); s = 0.0; for i in 1:2; s += sa_fill_all!(A[i]); end; s + sum(A) end), 4.0),
+        row_twice=(:(begin A = x * x'; e = sa_called(A[1], A[1]); e + 1000.0 * A[1][1] end), 7010.0),
+        row_before=(:(begin A = x * x'; e = sa_second_then(A[1], sa_put(A[1], 7.0)); e + 1000.0 * A[1][1] + 10000.0 * A[1][2] end), 97016.0),
+        row_in_tuple=(:(begin A = x * x'; e = sa_first_then((A[1], A[1][1]), 7.0); e + 1000.0 * A[1][1] end), 7010.0),
+        row_of_several=(:(begin A = x * x'; e = sa_several(A[1], x); e + 1000.0 * A[1][1] end), 7079.0),
+        row_looped=(:(begin A = x * x'; e = sa_over_row(A[1]); e + 1000.0 * A[1][2] end), 7008.0),
+        row_held=(:(begin A = x * x'; g = sa_writer(A[1]); a = g(7.0); b = g(8.0); a + 10.0 * b + 1000.0 * A[1][1] end), 8071.0),
+        row_varargs=(:(begin A = x * x'; g = (vs...) -> begin s = sa_put(vs[1], 7.0); s + 100.0 * vs[1][1] end; e = g(A[1], x); e + 1000.0 * A[1][1] end), 7709.0),
+        # A function that it is given writes there, before or after it reads the row.
+        row_asks=(:(begin A = x * x'; e = sa_then_asks(A[1], A, sa_second_set); e + 1000.0 * A[1][1] + 10000.0 * A[1][2] end), 79009.0),
+        row_asks_later=(:(begin A = x * x'; e = sa_inner_then_asks(A[1], A, sa_second_set); e + 1000.0 * A[1][1] + 10000.0 * A[1][2] end), 79009.0),
+        # Any other function has the row from before the call.
+        row_read=(:(begin A = x * x'; e = sa_reads_row(A[1], A); e + 1000.0 * A[1][1] end), 9002.0),
+        row_read_bang=(:(begin A = x * x'; w = 1.0 * x; e = sa_beside!(w, A[1], A); e + 1000.0 * A[1][1] end), 9001.0),
+        row_read_first=(:(begin A = x * x'; g = (v, M) -> begin s = v[1]; M[1, 1] = 9.0; s end; e = g(A[1], A); e + 1000.0 * A[1][1] end), 9001.0),
+        row_read_only=(:(begin A = x * x'; sa_total(q -> q * q, sa_row_of(A, 2)) end), 20.0),
+        row_read_default=(:(begin A = x * x'; sa_total_default(sa_row_of(A, 2)) end), 20.0),
+        row_read_here=(:(begin A = x * x'; sa_total_here(A) end), 20.0),
+        row_read_closure=(:(begin A = x * x'; e = sa_in_closure(A); e + 1000.0 * A[1][1] end), 9001.0),
+        row_as_default=(:(begin A = x * x'; e = sa_default_row(A); e + 1000.0 * A[1][1] end), 9001.0),
+        row_read_variable=(:(begin sa_over_matrix = 2.0; A = x * x'; e = sa_in_closure(A); e + sa_over_matrix + 1000.0 * A[1][1] end), 9003.0),
+        row_read_plain=(:(begin A = x * x'; e = sa_plain_default(A[1], sa_put(A[1], 7.0)); e + 1000.0 * A[1][1] end), 7010.0),
+        row_made=(:(begin A = x * x'; e = sa_maker(2.0).put(A[1], 7.0); e + 1000.0 * A[1][1] end), 7009.0),
+        row_made_read=(:(begin A = x * x'; sa_maker(2.0).get(sa_row_of(A, 2), 7.0) end), 20.0),
+        # After `vs...`, Julia doesn't know the place of the row, so the function gets the row itself.
+        row_after_spread=(:(begin A = x * x'; e = sa_spread(A, 1.0, 2.0); e + 1000.0 * A[1][1] end), 9009.0),
+        row_call_after_spread=(:(begin A = x * x'; e = sa_spread_call(A, 1.0, 2.0); e + 1000.0 * A[1][1] end), 9009.0),
+        row_field_after_spread=(:(begin A = x * x'; e = sa_spread_field(A, 1.0, 2.0); e + 1000.0 * A[1][1] end), 9009.0),
+        # Of a function that a record gives, only the call tells whether it writes.
+        row_read_field=(:(begin A = x * x'; g = sa_scaler(2.0).get; sa_apply(g, sa_row_of(A, 2)) end), 12.0),
+        # Each round has the vector from its start, also if the element gives the array another one.
+        vector_rounds=(:(begin a::vector[2, k]; a[1] = x; a[2] = x; sum([sa_store(a, 2.0 * x) + v[1] for v in a]) end), 2.0),
+        # Copies of a matrix are one array of numbers, as a declared one is.
+        part_rounds=(:(begin a::vector[2, 2, k]; for i in 1:2; for j in 1:2; a[i, j] = x; end; end; sum([sa_store_part(a, 2.0 * x) + S[1][1] for S in a]) end), 2.0),
+        matrix_rounds_repeated=(:(begin a = rep_array(x * x', 2); sum([sa_entry_first(a, 7.0) + M[1, 1] for M in a]) end), 2.0),
+        matrix_entry_repeated=(:(begin a = rep_array(x * x', 2); e = sa_over_entry(a[1], a); e + 1000.0 * a[1][1, 1] end), 9001.0),
+        # The matrix `M` is a copy from the start of its round.
+        matrix_rounds=(:(begin T::matrix[2, k, k]; for i in 1:2; T[i] = x * x'; end; sum([sa_entry_first(T, 7.0) + M[1, 1] for M in T]) end), 2.0),
+        # `m` is the place `a[1]`, and `m[2]` is a row of its own for the next function.
+        row_of_part=(:(begin a::real[2, 2, k]; for i in 1:2; for j in 1:2; for l in 1:k; a[i, j, l] = x[l]; end; end; end; e = sa_part_row(a[1], a);
+            e + 1000.0 * a[1, 2, 1] + 100000.0 * a[1, 1, 1] end), 509001.0),
         # The same where a default that the call replaces is another name for the row.
-        row_default=(:(begin A = x * x'; w = 1.0 * x; e = sa_row_default(A[1], w); e + 1000.0 * A[1][1] end), 1709.0),
+        row_default=(:(begin A = x * x'; w = 1.0 * x; e = sa_row_default(A[1], w); e + 1000.0 * A[1][1] end), 7709.0),
         # A comprehension goes through a copy of a part.
         # `c` has its own vectors in a closure too, where `u` and `d` are other names for those of `b`.
         closure_entry=(:(begin $LIST; sa_list_in_closure(b, b[1]) end), 731.0),
@@ -315,8 +393,8 @@ stopped with an internal error.
         record=(:(begin w = 1.0 * x; c = w; e = sa_put_field((; a = w, b = 2.0), 7.0); c[1] + e + 10.0 * w[1] end), 80.0),
         record_twice=(:(begin w = 1.0 * x; sa_put_record(w, w) end), 10.0),
         record_entry=(:(begin a = rep_array(x, 2); c = a[1]; e = sa_put_field((; a = a[1], b = 2.0), 7.0); c[1] + e + 10.0 * a[1][1] end), 80.0),
-        # A row that is handed on is a value, as it is without the record.
-        record_row=(:(begin A = x * x'; e = sa_put_field((; a = A[1], b = 2.0), 7.0); e + 10.0 * A[1, 1] end), 19.0),
+        # The same for a row in a record.
+        record_row=(:(begin A = x * x'; e = sa_put_field((; a = A[1], b = 2.0), 7.0); e + 10.0 * A[1, 1] end), 79.0),
         record_computed=(:(begin w = 1.0 * x; sa_field_then((; a = w, b = 2.0 * w), 7.0) end), 11.0),
         tuple_computed=(:(begin w = 1.0 * x; sa_first_then((w, sum(w)), 7.0) end), 12.0),
         record_number=(:(begin w = 1.0 * x; sa_field_direct((; a = w, b = sum(w)), 7.0) end), 3.0),
@@ -353,6 +431,69 @@ end
         @test julia(Symbol(:f_, name))(copy(x)) ≈ value
         @test julia(Symbol(:f_, name))(SVector(1.0, 2.0)) ≈ value
         @test stan["v_f_$name"] ≈ value
+    end
+end
+@testitem "slic: a function writes into a row of a matrix in the same way without @juliacompat" tags=[:slic, :bridgestan, :regression] setup=[SharedArguments] begin
+    using StanBlocks
+    using .SharedArguments: model
+    Core.eval(SharedArguments, :(@deffun begin
+        @inline so_put(v, z) = begin v[1] = z; sum(v) end
+        @inline so_kept(v) = begin s = so_put(v, 7.0); s + 100.0 * v[1] end
+        f_so_kept(x::vector[k])::real = begin A = x * x'; e = so_kept(A[1]); e + 1000.0 * A[1][1] end
+    end))
+    drawn = stan_constrain_draws(stan_instantiate(model([:f_so_kept])), [1.0, 2.0]; seed=1)
+    @test only(drawn.values[:, findfirst(==("v_f_so_kept"), drawn.names)]) ≈ 7709.0
+end
+@testitem "slic: a row that is read after another write stops where a given function decides whether it is a copy" tags=[:slic, :juliacompat, :regression] setup=[SharedArguments] begin
+    using StanBlocks
+    using .SharedArguments: model, julia
+    Core.eval(SharedArguments, :(@deffun @juliacompat begin
+        @inline sr_part(fs, A) = begin fs.get(A[1], A) end
+        @inline sr_apart(fs, A) = begin g = fs.get; g(A[1], A) end
+        f_rounds(x::vector[k])::real = begin T::matrix[2, k, k]; for i in 1:2; T[i] = x * x'; end; sum([sr_put_entry(M, 7.0) for M in T]) end
+        f_closure(x::vector[k])::real = begin A = x * x'; g = (v, M) -> begin M[1, 1] = 9.0; v[1] end; g(A[1], A) end
+        f_given(x::vector[k])::real = begin A = x * x'; sa_then_asks(A[1], A, sa_second_read) end
+        f_part(x::vector[k])::real = begin A = x * x'; sr_part((; put = sa_second_then, get = sa_over_matrix), A) end
+        f_apart(x::vector[k])::real = begin A = x * x'; sr_apart((; put = sa_second_then, get = sa_over_matrix), A) end
+        f_held(x::vector[k])::real = begin A = x * x'; g = sa_asker(A[1], sa_second_read); A[1, 1] = 9.0; g(1.0) end
+        f_held_before(x::vector[k])::real = begin A = x * x'; g = sa_asker(A[1], sa_second_read); e = g(1.0); A[1, 1] = 9.0; e + 10.0 * A[1][1] end
+        @inline sr_put_entry(M, z) = begin M[2, 1] = z; 0.0 end
+        f_matrix_lost(x::vector[k])::real = begin T::matrix[2, k, k]; for i in 1:2; T[i] = x * x'; end; e = sr_put_entry(sa_row_of(T, 1), 7.0); e + T[1][2, 1] end
+    end))
+    message(f) = try stan_code(model([f])); "" catch e; sprint(showerror, e) end
+    for f in (:f_closure, :f_given, :f_part, :f_apart, :f_held)
+        @test occursin("gets the row `", message(f)) && occursin("Give it `1.0 * ", message(f))
+    end
+    @test occursin("is a copy in Julia here", message(:f_rounds))
+    @test message(:f_held_before) == ""
+    @test Base.invokelatest(julia(:f_held_before), [1.0, 2.0]) == 94.0
+    # The Julia method has only a copy of the matrix that `sa_row_of` gives back.
+    @test_throws "`sa_row_of` gives back a part of an array here" Base.invokelatest(julia(:f_matrix_lost), [1.0, 2.0])
+end
+@testitem "slic: a function that is defined later writes into a row, or into an argument of a function `f!`" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[SharedArguments] begin
+    using StanBlocks
+    using .SharedArguments: model, julia
+    for block in (:(begin
+            @inline sl_hands(v) = begin sl_later(v, 7.0) end
+            @inline sl_hands!(v) = begin sl_later(v, 7.0) end
+            @inline sl_reads!(v, A) = begin A[1, 1] = 9.0; v[1] end
+            @inline sl_calls(A) = begin e = sl_reads!(A[1], A); e + 100.0 * A[1][1] end
+        end), :(begin
+            @inline sl_reads!(v) = begin v[1] = 7.0; 0.0 end
+            f_later_method(x::vector[k])::real = begin A = x * x'; sl_calls(A) end
+            @inline sl_later(v, z) = begin v[1] = z; sum(v) end
+            @inline sl_beside(v, u) = begin c = v; e = sl_hands!(u); c[1] + e end
+            f_later_row(x::vector[k])::real = begin A = x * x'; g = q -> sl_hands(q); s = g(A[1]); s + 100.0 * A[1][1] end
+            f_later_bang(x::vector[k])::real = begin A = x * x'; s = sl_hands!(A[1]); s + 100.0 * A[1][1] end
+            f_later_beside(x::vector[k])::real = begin w = 1.0 * x; sl_beside(w, w) + 100.0 * w[1] end
+        end))
+        Core.eval(SharedArguments, :(@deffun @juliacompat $block))
+    end
+    names = [:f_later_row, :f_later_bang, :f_later_beside, :f_later_method]
+    drawn = stan_constrain_draws(stan_instantiate(model(names)), [1.0, 2.0]; seed=1)
+    @testset "$f" for (f, value) in zip(names, (709.0, 709.0, 710.0, 909.0))
+        @test Base.invokelatest(julia(f), [1.0, 2.0]) ≈ value
+        @test only(drawn.values[:, findfirst(==("v_$f"), drawn.names)]) ≈ value
     end
 end
 @testitem "slic: a Stan function that hands its argument to a function that writes there is refused" tags=[:slic, :juliacompat, :regression] setup=[SharedArguments] begin

@@ -277,12 +277,12 @@ too (todo 1n39cpj).
         later_method = (51.0, :(begin w = x; e = ac_later(w, 5.0); x[1] + 10.0 * w[1] end)),
         later_second = (51.0, :(begin w = x; u = x; e = ac_later(x, 5.0, w); u[1] + 10.0 * w[1] end)),
         row_place = (62.0, :(begin M = x * x'; N = M; e = ac_put(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + N[1, 2] end)),
-        # Stan writes into a row that is given to the function itself, not to one that passes it on.
+        # A row of a matrix is written in the matrix, also where the function that gets it hands it on.
         row_in_entry = (70.0, :(begin M = x * x'; a::matrix[2, k, k]; a[1] = M; a[2] = M; e = ac_put(a[1][2], 50.0); a[1][2, 1] + 10.0 * a[2][2, 1] end)),
-        row_passed = (63.0, :(begin M = x * x'; N = M; e = ac_outer(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + e end)),
-        row_given = (71.0, :(begin N = x * x'; e = ac_give(ac_put, N[1]); N[1, 1] + 10.0 * e end)),
-        row_maker = (53.0, :(begin N = x * x'; p = ac_maker(50.0); e = p(N[1]); N[1, 1] + e end)),
-        row_curried = (53.0, :(begin N = x * x'; h = a -> begin d -> begin v -> begin ac_put(v, a * d) end end end; e = h(50.0)(1.0)(N[1]); N[1, 1] + e end)),
+        row_passed = (112.0, :(begin M = x * x'; N = M; e = ac_outer(N[1], 50.0); N[1, 1] + 10.0 * M[1, 1] + e end)),
+        row_given = (75.0, :(begin N = x * x'; e = ac_give(ac_put, N[1]); N[1, 1] + 10.0 * e end)),
+        row_maker = (102.0, :(begin N = x * x'; p = ac_maker(50.0); e = p(N[1]); N[1, 1] + e end)),
+        row_curried = (102.0, :(begin N = x * x'; h = a -> begin d -> begin v -> begin ac_put(v, a * d) end end end; e = h(50.0)(1.0)(N[1]); N[1, 1] + e end)),
         row_closure = (100.0, :(begin N = x * x'; p = (v, z) -> begin v[1] = z; z end; e = p(N[1], 50.0); N[1, 1] + e end)),
         # `a[1][2]` is the entry `a[1, 2]`, also for a function that passes it on.
         entry_in_steps = (171.0, :(begin a::vector[2, 2, k]; for i in 1:2, j in 1:2; a[i, j] = x; end; e = ac_outer(a[1][2], 7.0); x[1] + 10.0 * a[1, 2][1] + 100.0 * a[2, 1][1] end)),
@@ -325,7 +325,7 @@ too (todo 1n39cpj).
         call_made_value = (1.0, :(begin w = x; ac_two(w, ac_call(ac_vec_maker(1.0), w)) end)),
         method_value = (1.0, :(begin w = x; ac_two(w, ac_methods(w)) end)),
         later_put = (501.0, :(begin w = x; p = ac_early_maker(50.0); e = p(w); x[1] + 10.0 * w[1] end)),
-        later_bang = (53.0, :(begin N = x * x'; e = ac_early_bang(N); N[1, 1] + e end)),
+        later_bang = (102.0, :(begin N = x * x'; e = ac_early_bang(N); N[1, 1] + e end)),
         later_value = (1.0, :(begin w = x; ac_early_beside(w) end)),
         row_curried_writes = (100.0, :(begin N = x * x'; e = ac_curried(50.0)(1.0)(N[1]); N[1, 1] + e end)),
         later_added = (51.0, :(begin w = x; e = ac_adds(w, 5.0); x[1] + 10.0 * w[1] end)),
@@ -1009,7 +1009,7 @@ end
         ac_ordinary(m::matrix[a, b], z::real)::real = begin z end
     end))
     M = [1.0 2.0; 3.0 4.0]
-    @test_throws "`ac_row` gives back a row of a matrix here" Base.invokelatest(A.ac_row_lost, M)
+    @test_throws "`ac_row` gives back a part of an array here, such as the row of a matrix" Base.invokelatest(A.ac_row_lost, M)
     @test Base.invokelatest(A.ac_row_kept, M) == 5.0
     @test Base.invokelatest(A.ac_row_read, M) == 7.0
     @test M == [1.0 2.0; 3.0 4.0]

@@ -4,6 +4,65 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.181
+
+- **Recheck fits and Julia methods in which a function hands a row `A[i]` of a matrix on to another
+  function, or to a closure, that writes into it.** With `put(v, z) = begin v[1] = z; sum(v) end` and
+  `f(v) = begin s = put(v, 7.0); s + v[1] end`, the call `f(A[1])` left `A` as it was. What `f` read
+  from `v[1]` afterwards was the old value in Stan code and 7 in Julia. Now the write reaches the
+  matrix in both, and `f` reads 7, as it already did if `f` writes `v[1] = 7.0` itself. That also goes
+  for a row in a tuple or record that the call writes out, as in `f((; a = A[1], b = 2.0))`, for one of
+  several arguments `vs...`, and for a default that the call leaves out. So `fill!(A[i])` with
+  `fill!(row, z = 1.0)` fills the matrix in Stan code too. To keep the matrix as it is, pass a row of
+  its own, as in `f(1.0 * A[1])`.
+- A function that gets a row `A[i]` and doesn't write into it has the row from before the call, also if
+  it writes into `A` in another way, as `f(v, A) = begin A[1, 1] = 9.0; v[1] end` in `f(A[1], A)`. Where
+  that depends on a closure or on a function that the call is given, Stan and Julia code could read
+  different numbers. Such a call stops with a message now, unless something does write into the row.
+  Pass `1.0 * A[1]` for the row from before the call.
+- After a spread argument, as in `f(vs..., A[1], A)` or `f(vs..., same(A[1]), A)`, a function that writes into any
+  of its arguments gets the row itself, in Julia and in Stan code.
+- **Recheck fits with a comprehension over an array of matrices, as in `[f(M) for M in T]`, in which `f`
+  writes into `M` or the element writes into `T`.** In Julia, `M` is a copy from the start of its round. Stan
+  code wrote into `T`, or read what the round had already changed. Now a write into `M` stops with a message,
+  and `M` keeps its values where the element writes into `T`.
+- In Julia, a function that writes into a part of an array that another function gave back, as in
+  `put(part(T), 7.0)` with `part(T) = T[1]`, wrote into a copy without a message if the part was a matrix.
+  Now it stops, as it already did for the row of a matrix.
+- In a function without `@juliacompat` the same rules hold, and so does the one of 0.2.178 for a second
+  name of a list. **Recheck fits with `c = b` for a list `b` of vectors in a function without
+  `@juliacompat`, if it hands `b` or one of its vectors to an `@inline` function that writes there.** `c`
+  has the old values now, as with `@juliacompat`.
+- **Use a comparison that a `plate(…) do` inside another plate stores as a condition,** also if a submodel
+  returns it, as in `v ~ sub(…); v[j] ? a : b`. Stan refused that with "Condition in ternary expression must
+  be type int". Since 0.2.180 this works for a plate that is not nested.
+- **Recheck fits with one of the five kinds of model that v0.2.179 lists as still open.** Four stop with a
+  message now, and then a value needs another name:
+  - a submodel that calls `u ~ sub(…)`, where a loop in `sub` stores `z`, and then draws its own `u_z`, or a
+    second declaration `z::…` of a value that the model has;
+  - `u_z = …` after `u ~ sub(…)` in a plate cell of a submodel;
+  - `u_k ~ …` in a model where `sub` has data `k` of its own, or computes `k` from data. That now also goes for a
+    draw in a loop, and for a `k` that `sub` computes in a loop;
+  - two calls `r ~ a()` and `r ~ b()` in a submodel that each give back a closure or a `RaggedVector`.
+
+  The fifth works now: after the declaration `y::vector[2]` of data `y`, the draw `y[1:2] ~ …` observes `y`. A
+  declaration that the data doesn't fit stops with a message.
+- **Recheck fits with a submodel that declares `y::vector[2]` in a statement of its own, if its caller gives it
+  `y` or it has data `y`.** The declaration made a new parameter of it, so the value was never read. Now the
+  submodel keeps what it was given. That also goes for `tau::vector[2]; tau[1] ~ …; tau[2] ~ …` with a `tau` that
+  the caller fixes, and for a default with a type, `sigma::real = 1.0`. A second declaration of a value that the submodel has stops with a message.
+- **Recheck fits and Julia results with `a = rep_array(M, 3)` for a matrix `M`.** In Julia, `a` is one array with
+  three dimensions now, as a declared `a::matrix[3, k, k]` and Stan's own are. It was a list of three matrices. So
+  `length(a)` is the number of all entries in both, and `M` of `f(M) for M in a` is a copy. Code that calls such
+  a function from Julia gets that array back. Copies of a vector or a row are a list as before. A function that
+  reads a row `T[1, 2]` of such an array has to declare it, as in `f(T::matrix[m, n, k], x) = T[1, 2] * x`. Without
+  the type, Julia has a vector there, as it already had for a declared array. Then this product stops, but
+  `sum(T[1, 2] .* x')` differs from Stan without a message.
+- **Recheck fits with a comprehension that puts a new vector into the list it goes through,** as in
+  `[store(a, 2.0 * x) + v[1] for v in a]` with `store(a, v) = begin a[1] = v; 0.0 end`. Stan code read the new
+  vector for `v`, and Julia the one from the start of the round. Now both read that one. If the element also
+  writes into `v`, the call stops with a message.
+
 ## v0.2.180
 
 - **Use a comparison that a plate stores as a condition.** A plate cell can now bind

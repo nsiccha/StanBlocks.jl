@@ -696,7 +696,7 @@ end
 forward!(v::_ValueCallable; info) = v
 # A raw family head refuses the keywords its `~` does not consume, as a function
 # family's head does (`_check_call_keywords`, lpxf_builtin.jl).
-_forward_call_kwargs(x::CanonicalExpr, v::ValueFamily, before=Any[]; info) =
+_forward_call_kwargs(x::CanonicalExpr, v::ValueFamily, before=Any[]; info, called=nothing) =
     _forward_function_kwargs(x, v, before; info)
 
 _resolve_module_value(v::_ValueCallable) = v

@@ -381,17 +381,21 @@ maybedata!(x::SubModel, key, value) = begin
             "Sub-model data `", name, "` conflicts with an existing ", qual(existing),
             "-qualified binding. Rename one of them.")
         _check_data_binding(existing, bound; info=x)
+        # Backward analysis and observation twins resolve flattened names
+        # at the root. A bound input is shared across plate cells, so its
+        # discovery probe must not promote it into per-cell storage. The mark also
+        # tells that it comes before a default in the submodel's body.
+        bound = remake(bound; submodel_data=true)
         if existing === nothing
-            # Backward analysis and observation twins resolve flattened names
-            # at the root. A bound input is shared across plate cells, so its
-            # discovery probe must not promote it into per-cell storage.
-            bound = remake(bound; submodel_data=true)
+            _check_submodel_name(x, key)
             root[name] = bound
+            _note_stored!(name, x)
         end
     end
     locals(x)[key] = bound
-    # What the caller passed (`_note_input!`, forward.jl).
-    own || _note_input!(x, key)
+    # What the caller passed (`_note_input!`, forward.jl). A function that the submodel was given in Julia is
+    # no variable of it either.
+    own && expr(bound) isa Symbol || _note_input!(x, key)
     bound
 end
 # A caller's keyword is an expression traced in the caller's scope, so a name

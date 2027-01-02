@@ -243,6 +243,9 @@ _writes_at(f::StanExpr2{<:types.closure}, at; info) = begin
     cl = type(f).info.value
     at isa Int && at in eachindex(cl.arg_names) && _writes_name(cl; info)(cl.arg_names[at])
 end
+# What is known of a function that gets the row of a matrix (forward.jl `_given_row`).
+_row_mark(called, f::StanExpr2{<:types.func}, at) = _row_mark(called, type(f).info.value, at)
+_row_mark(called, f::StanExpr2{<:types.closure}, at) = _undecided_row!(called, "A closure")
 # Whether the body of a closure writes into the variable of a name.
 _writes_name(cl; info) = begin
     facts = _deffun_julia_writes(collect(Any, cl.arg_names), cl.body, _writes_scope(get_module(info)), Dict{Symbol,Int}())
@@ -957,7 +960,7 @@ end
 # (todo `14g69y5`).
 forward!(x::AssignmentExpr{Symbol,<:StanExpr2{<:Union{types.func,types.closure}}}; info) = begin
     name, rhs = x.args
-    name in keys(info) && _is_submodel_info(info) && return nothing
+    _keeps_given(name; info) && return nothing
     name in keys(info) && error(
         "`$name = …`: rebinding `$name` to a function is not supported — a function or closure ",
         "bound to a name is a SLIC-side compile-time alias, not a Stan variable. Bind it to a new name."
