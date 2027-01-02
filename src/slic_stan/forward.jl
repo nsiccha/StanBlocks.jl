@@ -4107,6 +4107,8 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], _whole_tuple(rhs, info[name]; info)), info)
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, _without_flat_marks(type(rhs)), rhs; info)
+    name in keys(info) && error("`", name, " = …` gives a value to `", name, "`, which the model has already. A name in a model stands for one ",
+        "value. It can also come from a submodel: the `z` of `r ~ sub(…)` is stored as `r_z`. Use another name.")
     # A nested plate's outer-cell view (`_forward_flat_nested!`) is already
     # backed by the flattened storage declared at the root. Returning it from a
     # sub-model (`return cells`) or aliasing it in the enclosing cell (`v = w`)
@@ -4115,12 +4117,10 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
     # across Stan blocks, and cannot inherit the storage's `ragged_storage`
     # restoration mark.
     if _is_model_decl_scope(info) && !_is_inline_local_name(name) && _is_nested_flat_view(rhs)
-        @assert name ∉ keys(info)
         view = _without_mark(rhs, :ragged_storage)
         info isa SubModel ? _plate_bind_local!(info, name, view) : (info[name] = view)
         return nothing
     end
-    @assert name ∉ keys(info)
     rhs = _raised(_bound_name(name; info), rhs; info)
     # A model-scope `name = rhs` is emitted in transformed data / transformed
     # parameters / generated quantities, never in the parameters block. Keep
