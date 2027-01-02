@@ -4089,7 +4089,8 @@ forward!(x::AssignmentExpr{Symbol,<:StanExpr}; info) = begin
         return _trace_stan_expr(CanonicalExpr(Symbol(".="), info[name], _whole_tuple(rhs, info[name]; info)), info)
     end
     _is_hoisted(name; info) && return _bind_hoisted!(name, type(rhs), rhs; info)
-    @assert name ∉ keys(info)
+    name in keys(info) && error("`", name, " = …` gives a value to `", name, "`, which the model has already. A name in a model stands for one ",
+        "value. It can also come from a submodel: the `z` of `r ~ sub(…)` is stored as `r_z`. Use another name.")
     rhs = _raised(_bound_name(name; info), rhs; info)
     # A model-scope `name = rhs` is emitted in transformed data / transformed
     # parameters / generated quantities, never in the parameters block. Keep
