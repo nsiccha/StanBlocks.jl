@@ -41,3 +41,48 @@ work that goes over the whole body for each statement needs four times as much.
     @test value(:written_names, v) == 4.0 + 3.0
     @test v == [1.0, 2.0]
 end
+
+@testitem "deffun: closures returning a modified array generate code in proportion to the chain" tags=[:slic, :regression] setup=[StanBlocksImports] begin
+    defs = Module(:ArrayChain)
+    Core.eval(defs, :(using StanBlocks; import StanBlocks.stan: @deffun))
+    x(i) = Symbol(:x, i)
+    chain(n, mode) = begin
+        name = Symbol(:dc_, mode, :_, n)
+        call = :($(x(n))(1.0))
+        body = Expr(:block, :(y = 2.0 * x0), :(x1 = z -> y),
+            (:($(x(i)) = z -> $(x(i - 1))(z)) for i in 2:n)...)
+        mode === :saved && push!(body.args, :(old = $call))
+        mode === :read || push!(body.args, :(y[1] = 3.0))
+        push!(body.args, mode === :saved ? :(10.0 * sum(old) + sum($call)) : :(sum($call)))
+        :(@deffun @juliacompat $name(x0::vector[k])::real = $body)
+    end
+    # The expansion quotes the generated Julia method. Counting its syntax catches a copy
+    # check with an ever longer list of names even when allocation grows almost linearly.
+    nodes(x) = 1
+    nodes(x::QuoteNode) = nodes(x.value)
+    nodes(x::Expr) = 1 + sum(nodes, x.args; init=0)
+    code(n, mode) = nodes(macroexpand(defs, chain(n, mode)))
+    @testset "$mode" for (mode, expected) in ((:read, 6.0), (:write, 7.0), (:saved, 67.0))
+        @test code(80, mode) < 5 * code(20, mode)
+        # A call retains access to y, but saving its result makes an independent value.
+        slic_eval(defs, chain(5, mode))
+        v = [1.0, 2.0]
+        @test Base.invokelatest(getglobal(defs, Symbol(:dc_, mode, :_5)), v) == expected
+        @test v == [1.0, 2.0]
+    end
+    # Copy checks inside a closure still apply when it writes the captured array itself.
+    @deffun @juliacompat dc_inside(x::vector[k])::real = begin
+        y = 2.0 * x
+        read_y = z -> y
+        change = z -> begin
+            old = read_y(z)
+            y[1] = z
+            sum(old)
+        end
+        before = change(3.0)
+        10.0 * before + sum(read_y(1.0))
+    end
+    v = [1.0, 2.0]
+    @test dc_inside(v) == 67.0
+    @test v == [1.0, 2.0]
+end
