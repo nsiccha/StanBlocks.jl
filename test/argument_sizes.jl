@@ -4,8 +4,7 @@ where `s` has another size than `n`. Stan code took any `n` without a message (t
 """
 @testmodule ArgumentSizes begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model
-    import BridgeStan
+    import StanBlocks.stan: @deffun
     const X = [1.0, 2.0]
     @deffun @juliacompat begin
         sz_default(s::vector[n], n::int = 3)::real = begin n * sum(s) end
@@ -73,29 +72,24 @@ where `s` has another size than `n`. Stan code took any `n` without a message (t
     )
     in_julia(call) = Core.eval(@__MODULE__, :(let x = X; $call end))
     # The generated quantity `v_i` of case `i` alone: a `reject` ends the whole draw.
-    in_stan(i) = begin
-        model = Core.eval(@__MODULE__, :(@slic (; K=2, pick=$i, obs=0.2) begin
-            x::vector[K] ~ normal(0.0, 1.0)
-            obs ~ normal(x[1], 1.0)
-            $([:($(Symbol(:v_, j)) = pick == $j ? $call : 0.0) for (j, (_, call)) in enumerate(CASES)]...)
-        end))
-        p = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        only(draw[names .== "v_$i"])
-    end
+    model(i) = Core.eval(@__MODULE__, :(@slic (; K=2, pick=$i, obs=0.2) begin
+        x::vector[K] ~ normal(0.0, 1.0)
+        obs ~ normal(x[1], 1.0)
+        $([:($(Symbol(:v_, j)) = pick == $j ? $call : 0.0) for (j, (_, call)) in enumerate(CASES)]...)
+    end))
 end
 
-@testitem "slic: a size that is also an argument is checked in Stan code" tags=[:slic, :deffun, :juliacompat, :bridgestan] setup=[ArgumentSizes] begin
+@testitem "slic: a size that is also an argument is checked in Stan code" tags=[:slic, :deffun, :juliacompat, :bridgestan] setup=[ArgumentSizes, DeffunDraws] begin
     A = ArgumentSizes
+    in_stan(i) = DeffunDraws.draw(A.model(i), A.X)["v_$i"]
     @testset "$name" for (i, (name, (want, call))) in enumerate(pairs(A.CASES))
         in_julia = !startswith(string(name), "vectors")
         if want isa Real
             in_julia && @test A.in_julia(call) ≈ want
-            @test A.in_stan(i) ≈ want
+            @test in_stan(i) ≈ want
         else
             in_julia && @test_throws DimensionMismatch A.in_julia(call)
-            @test_throws want A.in_stan(i)
+            @test_throws want in_stan(i)
         end
     end
 end

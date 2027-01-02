@@ -14,8 +14,7 @@ loop or comprehension is held after that.
 """
 @testmodule ClosureScope begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model
-    import BridgeStan
+    import StanBlocks.stan: @deffun
     const X = [1.0, 2.0]
     @deffun @juliacompat begin
         cs_twice(f, a::real)::real = begin f(a) + f(a) end
@@ -277,35 +276,23 @@ loop or comprehension is held after that.
     end
     # In a submodel, `v_i ~ inner(…)`, the same calls are the statements of another scope.
     const INNER = @slic begin return cs_outer(q) + 100.0 * cs_two_closures(q) end
-    model_of(calls) = Core.eval(@__MODULE__, :(@slic (; K=2, obs=0.2) begin
-        x::vector[K] ~ normal(0.0, 1.0)
-        obs ~ normal(x[1], 1.0)
-        $([c.args[1] === :INNER ? :($(Symbol(:v_, i)) ~ $c) : :($(Symbol(:v_, i)) = $c) for (i, c) in enumerate(calls)]...)
-    end))
-    # The generated quantities `v_i`, one for each call.
-    values_of(calls) = begin
-        p = Base.invokelatest(() -> instantiate(stan_model(model_of(calls))))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        [only(draw[names .== "v_$i"]) for i in eachindex(calls)]
-    end
 end
 
-@testitem "slic: a closure assigns the variables that it assigns in Julia" tags=[:slic, :deffun, :bridgestan, :regression] setup=[ClosureScope] begin
+@testitem "slic: a closure assigns the variables that it assigns in Julia" tags=[:slic, :deffun, :bridgestan, :regression] setup=[ClosureScope, DeffunDraws] begin
     using StanBlocks
     C = ClosureScope
     calls = [:($(Symbol(:cs_call_, name))(x)) for name in keys(C.CASES)]
-    @testset "$name" for (name, (want, _), stan) in zip(keys(C.CASES), C.CASES, C.values_of(calls))
+    @testset "$name" for (name, (want, _), stan) in zip(keys(C.CASES), C.CASES, DeffunDraws.ordered(C, C.X, calls))
         @test getproperty(C, Symbol(:cs_call_, name))(copy(C.X)) ≈ want
         @test stan ≈ want
     end
     @testset "$name" for (name, (message, want, _)) in pairs(C.REFUSED)
         @test getproperty(C, Symbol(:cs_call_, name))(copy(C.X)) ≈ want
-        @test_throws message stan_code(C.model_of([:($(Symbol(:cs_call_, name))(x))]))
+        @test_throws message stan_code(DeffunDraws.vector_model(C, length(C.X), [:(v_1 = $(Symbol(:cs_call_, name))(x))]))
     end
 end
 
-@testitem "slic: a closure keeps what its argument was, also through a view of it" tags=[:slic, :deffun, :bridgestan, :regression] setup=[ClosureScope] begin
+@testitem "slic: a closure keeps what its argument was, also through a view of it" tags=[:slic, :deffun, :bridgestan, :regression] setup=[ClosureScope, DeffunDraws] begin
     using StanBlocks
     import StanBlocks.stan: @deffun
     C = ClosureScope
@@ -318,13 +305,15 @@ end
         cs_renews(x::vector[k])::real = begin w = 1.0 * x; g = v -> begin e = cs_renew!(v); e + sum(v) end; g(w) + 10.0 * sum(w) end
         cs_renews_entry(x::vector[k])::real = begin a::vector[2, k]; a[1] = x; a[2] = 3.0 * x; g = v -> begin e = cs_renew!(v); e + sum(v) end; g(a[1]) + 10.0 * sum(a[1]) end
     end))
-    @test C.values_of([:($f(x)) for f in (:cs_view, :cs_view_given, :cs_view_loop, :cs_renews, :cs_renews_entry)]) ≈ [6.0, 6.0, 9.0, 67.0, 67.0]
+    @test DeffunDraws.ordered(C, C.X, [:($f(x)) for f in (:cs_view, :cs_view_given, :cs_view_loop, :cs_renews, :cs_renews_entry)]) ≈ [6.0, 6.0, 9.0, 67.0, 67.0]
 end
 
-@testitem "slic: an @inline function whose closure assigns its variable works in a model" tags=[:slic, :deffun, :bridgestan] setup=[ClosureScope] begin
+@testitem "slic: an @inline function whose closure assigns its variable works in a model" tags=[:slic, :deffun, :bridgestan] setup=[ClosureScope, DeffunDraws] begin
     using StanBlocks
     C = ClosureScope
-    @test C.values_of([:(cs_outer(x[2])), :(cs_from_number(x[2])), :(cs_two_closures(x[2])), :(INNER(; q = x[2]))]) ≈ [22.0, 12.0, 42.0, 4222.0]
+    model = DeffunDraws.vector_model(C, length(C.X), [
+        :(v_1 = cs_outer(x[2])), :(v_2 = cs_from_number(x[2])), :(v_3 = cs_two_closures(x[2])), :(v_4 ~ INNER(; q = x[2]))])
+    @test DeffunDraws.ordered(model, C.X, 1:4) ≈ [22.0, 12.0, 42.0, 4222.0]
     @test C.cs_outer(2.0) ≈ 22.0
     @test C.cs_from_number(2.0) ≈ 12.0
     @test C.cs_two_closures(2.0) ≈ 42.0

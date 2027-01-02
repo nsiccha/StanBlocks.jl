@@ -8,8 +8,7 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
 """
 @testmodule LocalBounds begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_code, stan_descriptor, stan_model
-    import BridgeStan
+    import StanBlocks.stan: @deffun
     # The same functions in plain Julia. `tau` and `b` are positive, `p` is a simplex, `o` is ordered.
     @deffun @juliacompat begin
         @inline lb_again(tau, m) = begin s = tau; s = m; 2.0 * s end
@@ -120,27 +119,20 @@ for a `simplex`, and a Stan function that copied a `simplex` was no valid Stan c
         sum_of = foldl((a, i) -> :($a + $(Symbol(:v_, i))), total; init=:(0.0 * (tau + m + x[1] + b[1] + p[1] + o[1] + L[2, 1])))
         Core.eval(@__MODULE__, :(@slic (; y = 0.2) begin $(PRIORS.args...); $(values...); y ~ normal($sum_of, 1.0) end))
     end
-    posterior(model) = Base.invokelatest(() -> instantiate(stan_model(model)))
     # Unconstrained: log(tau), m, x, log(b), p, o, L.
     point(m) = [0.3, m, -0.7, 0.4, 0.1, 0.2, 0.3, -0.1, -0.5, 0.4]
-    # The values of the variables `names` at that point, as Julia has them.
-    draw(p, q) = begin
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        found = BridgeStan.param_constrain(p.model, q; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        name -> found[[n == name || startswith(n, "$name.") for n in names]]
-    end
     # The log density without the constants, where the values in the likelihood add up to `total`.
     density(at, total) = -only(at("tau")) - 0.5 * sum(abs2, [at("m"); at("x"); at("o")]) - sum(at("b")) - 0.5 * (0.2 - total)^2
 end
 
-@testitem "slic: a local that starts with a bound has none after its next value" tags=[:slic, :deffun, :bridgestan, :regression] setup=[LocalBounds] begin
+@testitem "slic: a local that starts with a bound has none after its next value" tags=[:slic, :deffun, :bridgestan, :regression] setup=[LocalBounds, DeffunDraws] begin
     import BridgeStan
     B = LocalBounds
-    p = B.posterior(B.model_of([Expr(:call, Symbol(:lb_, name), B.arguments(name)...) for name in B.NAMES]))
+    p = B.stan_instantiate(B.model_of([Expr(:call, Symbol(:lb_, name), B.arguments(name)...) for name in B.NAMES]))
     # Stan rejected the first point, where the old bounds don't hold.
     @testset "m = $m" for m in (-1.0, 0.5, 1.5)
         q = B.point(m)
-        at = B.draw(p, q)
+        at = DeffunDraws.parts(p, q)
         value(k) = k in (:tau, :m) ? only(at("$k")) : k === :L ? reshape(at("L"), 2, 2) : at("$k")
         want = [getproperty(B, Symbol(:lb_, name))(map(value, B.arguments(name))...) for name in B.NAMES]
         @testset "$name" for (i, name) in enumerate(B.NAMES)
@@ -150,14 +142,13 @@ end
     end
 end
 
-@testitem "slic: a local's present value decides which method it gets" tags=[:slic, :deffun, :bridgestan, :regression] setup=[LocalBounds] begin
-    import BridgeStan
+@testitem "slic: a local's present value decides which method it gets" tags=[:slic, :deffun, :bridgestan, :regression] setup=[LocalBounds, DeffunDraws] begin
     B = LocalBounds
     kinds = [:($(Symbol(:lk_, name))(p, m)) for name in keys(B.KINDS)]
     functions = [:($(Symbol(:lf_, name))(p)) for name in keys(B.FUNCTIONS)]
     others = [:(lf_matrix(L)), :(lf_matrix_branches(L, m)), :(lf_vector_branches(p, o, m))]
-    p, q = B.posterior(B.model_of([kinds; functions; others])), B.point(-1.0)
-    at = B.draw(p, q)
+    p, q = B.stan_instantiate(B.model_of([kinds; functions; others])), B.point(-1.0)
+    at = DeffunDraws.parts(p, q)
     @testset "$name" for (i, name) in enumerate(keys(B.KINDS))
         @test only(at("v_$i")) ≈ B.KINDS[name]
     end
@@ -168,7 +159,7 @@ end
     @test last_values ≈ [7.0, 1.0, first(at("o"))]
 end
 
-@testitem "slic: a local of a submodel, a plate and generated quantities has no bound" tags=[:slic, :deffun, :plate, :bridgestan, :regression] setup=[LocalBounds] begin
+@testitem "slic: a local of a submodel, a plate and generated quantities has no bound" tags=[:slic, :deffun, :plate, :bridgestan, :regression] setup=[LocalBounds, DeffunDraws] begin
     using StanBlocks
     import BridgeStan
     B = LocalBounds
@@ -186,10 +177,10 @@ end
             late = lb_gives(a_tau, a_m)
         end
     end)
-    p = B.posterior(model)
+    p = B.stan_instantiate(model)
     names = BridgeStan.param_names(p.model)
     unconstrained(n) = endswith(n, "tau") ? 0.3 : startswith(n, "u_t") ? 0.1 : -1.2
-    at = B.draw(p, unconstrained.(names))
+    at = DeffunDraws.parts(p, unconstrained.(names))
     tau, m, z = exp(0.3), -1.2, -1.2
     @test only(at("late")) ≈ m
     @test at("u") ≈ [2z, 2z]
@@ -218,6 +209,6 @@ end
     for call in (:(begin s = b; s[1] = m; s[1] end), :(begin s = x; s[1] = m; s[1] end))
         name = gensym(:lb_entry)
         Core.eval(B, :(@deffun @inline $name(b, x, m) = $call))
-        @test_throws "An `@inline` function writes into a variable of its own" Base.invokelatest(B.stan_code, B.model_of([:($name(b, x, m))]))
+        @test_throws "An `@inline` function writes into a variable of its own" B.stan_code(B.model_of([:($name(b, x, m))]))
     end
 end

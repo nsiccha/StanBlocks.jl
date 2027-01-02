@@ -99,8 +99,7 @@ generated quantities of the same program without the tuple. A variable that
 changes after the tuple was made doesn't change the tuple (snag
 ragged-value-in-23d58c57).
 """
-@testitem "slic: a read through a tuple has the value of the read without it" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup] begin
-    import BridgeStan
+@testitem "slic: a read through a tuple has the value of the read without it" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DeffunDraws] begin
     using StanBlocks: EachCol
     data = (; t = [[1.0, 3.0], [2.0, 5.0, 4.0], [0.5]], y = 0.3, idx = [3, 2], x = [0.3, 0.1, 0.7], K = 2,
         X = [[1.0 2.0; 3.0 4.0], [5.0 6.0; 7.0 8.0; 9.0 1.0]], D = [1.0 3.0 2.0; 2.0 5.0 1.0])
@@ -176,29 +175,22 @@ ragged-value-in-23d58c57).
         z = rounds(a, x, K)
         y ~ normal(v + w + z, 1.0)
     end
-    bs(m) = BridgeStan.StanModel(stan_library(stan_code(m)),
-        StanBlocks.stan.bridgestan_data(StanBlocks.stan.stan_data(m)))
-    mt, mp, mc = asyncmap(bs, (tupled, plain, changed))
-    generated(m, a) = begin
-        names = BridgeStan.param_names(m; include_tp=true, include_gq=true)
-        values = BridgeStan.param_constrain(m, [a]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(m, 1))
-        Dict(zip(names, values))
-    end
+    mt, mp, mc = asyncmap(stan_instantiate, (tupled, plain, changed))
     std_lpdf(z) = -z^2 / 2 - log(2pi) / 2
     for a in (0.4, -1.3)
-        lt, gt = BridgeStan.log_density_gradient(mt, [a]; propto=false)
-        lp, gp = BridgeStan.log_density_gradient(mp, [a]; propto=false)
+        lt, gt = BridgeStan.log_density_gradient(mt.model, [a]; propto=false)
+        lp, gp = BridgeStan.log_density_gradient(mp.model, [a]; propto=false)
         @test lt ≈ lp
         @test gt ≈ gp
         mu = 11a + 6a + 3 * 4a + 9a + 5a + 3a + 3 + exp(2a) / (exp(2a) + exp(5a) + exp(4a))
         @test lt ≈ std_lpdf(a) + std_lpdf(data.y - mu)
-        at, ap = generated(mt, a), generated(mp, a)
+        at, ap = DeffunDraws.draw(mt, [a]), DeffunDraws.draw(mp, [a])
         for k in ("cell.1", "cell.2", "cell.3", "column.1", "column.2", "head.1", "head.2", "y_likelihood")
             @test at[k] ≈ ap[k]
         end
         # Without the tuple these two are data, which Stan doesn't put out.
         @test at["fixed.2"] == 6 && at["block.3.1"] == 9
         v = 2a + 10 * 2a + 100 * 3a + (a > 0 ? 2a : 3a) + 3 * 2a + 10 * 3 * 2a + 100 * 8a
-        @test BridgeStan.log_density(mc, [a]; propto=false) ≈ std_lpdf(a) + std_lpdf(data.y - v)
+        @test BridgeStan.log_density(mc.model, [a]; propto=false) ≈ std_lpdf(a) + std_lpdf(data.y - v)
     end
 end

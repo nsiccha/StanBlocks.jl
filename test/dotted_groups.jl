@@ -116,22 +116,24 @@ closures did the same, and most other functions were refused (snag
     model(body, data=data) = StanBlocks.stan.SlicModel(body, Dict{Symbol,Any}(pairs(data)), @__MODULE__)
     normlp(y, mu) = sum(@. -0.5 * (y - mu)^2 - 0.5 * log(2pi))
     lp(m, θ) = BridgeStan.log_density(instantiate(m).model, θ; propto=false)
+end
+
+@testsnippet DottedDraws begin
     # The values of the spellings at `a`, read from one compiled model. With `entries`, each is a
     # tuple of two.
     values_at(a, spellings; entries=false) = begin
         value(i, s) = entries ? [:($(Symbol(:t, i)) = $s), :($(Symbol(:o, i)) = [$(Symbol(:t, i))[1], $(Symbol(:t, i))[2]] * one_)] :
             [:($(Symbol(:o, i)) = to_vector($s) * one_)]
         outs = reduce(vcat, [value(i, s) for (i, s) in enumerate(spellings)])
-        p = instantiate(model(:(begin a ~ std_normal(); one_ = a / $a; $(outs...); y ~ normal(a, 1.0) end))).model
-        names = BridgeStan.param_names(p; include_tp=true, include_gq=true)
-        vals = BridgeStan.param_constrain(p, [a]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p, 1))
-        [vals[startswith.(names, "o$i.")] for i in eachindex(spellings)]
+        m = DottedGroups.model(:(begin a ~ std_normal(); one_ = a / $a; $(outs...); y ~ normal(a, 1.0) end))
+        part = DeffunDraws.parts(m, [a])
+        [part("o$i") for i in eachindex(spellings)]
     end
 end
 
-@testitem "slic: a dotted call goes through the groups of a ragged value" tags=[:slic, :ragged, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup, DottedGroups] begin
+@testitem "slic: a dotted call goes through the groups of a ragged value" tags=[:slic, :ragged, :regression, :stanc, :bridgestan] setup=[StanBlocksImports, StanBlocksTestSetup, DottedGroups, DeffunDraws, DottedDraws] begin
     using .StanBlocksTestSetup: stanc_compiles
-    using .DottedGroups: data, model, normlp, lp, values_at
+    using .DottedGroups: data, model, normlp, lp
     a = 0.7
     (; sq, un, ks, v, js, ix, M, Ms, Ks, nest) = data
 
@@ -208,8 +210,8 @@ end
     @test dims(sized(:(sum(dg_size.(un, 2))))) == (8,)
 end
 
-@testitem "slic: a dotted reduction of numbers gives them back" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
-    using .DottedGroups: data, values_at
+@testitem "slic: a dotted reduction of numbers gives them back" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups, DeffunDraws, DottedDraws] begin
+    using .DottedGroups: data
     # Julia's `sum(2.0)` is 2.0. Stan has no reduction of one number and rejected the program.
     (; v, js) = data
     cases = [:(sum.(v)) => v, :(sum.(v .* v)) => v .* v, :(mean.(js)) => js, :(maximum.(v)) => v,
@@ -233,7 +235,7 @@ end
     @test_throws "Make the dotted call in a `@deffun` function" stan_code(weighted(:(sum.(dg_shift.(dg_shifted(un, a), a)))))
 end
 
-@testitem "slic: a dotted call needs vectors of the same length" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
+@testitem "slic: a dotted call needs vectors of the same length" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups, DeffunDraws] begin
     using .DottedGroups: model, normlp, lp
     # The loop took the length of the first one, and left the other entries of a longer one out.
     v, w, js, ks = [1.0, 2.0], [10.0, 20.0, 30.0], [1, 2], [1, 2, 3]
@@ -267,21 +269,20 @@ end
         @test shaped(pick, j) ≈ shifted(sum(want)) rtol = 1e-10
     end
     # A Cholesky factor's type has one size for its rows and columns.
-    chol = StanBlocks.stan.instantiate(model(:(begin
+    chol = model(:(begin
         F::cholesky_factor_corr[3] ~ lkj_corr_cholesky(2.0)
         before = dg_add.(F, 2.0)
         after = dg_add.(rep_matrix(0.5, 3, 3), F)
         y ~ normal(F[2, 1], 1.0)
-    end))).model
-    names = BridgeStan.param_names(chol; include_tp=true, include_gq=true)
-    vals = BridgeStan.param_constrain(chol, [0.3, -0.2, 0.5]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(chol, 1))
-    F, before, after = (vals[startswith.(names, string(n, "."))] for n in ("F", "before", "after"))
+    end))
+    part = DeffunDraws.parts(chol, [0.3, -0.2, 0.5])
+    F, before, after = part(:F), part(:before), part(:after)
     @test before ≈ add.(F, 2.0)
     @test after ≈ add.(0.5, F)
 end
 
-@testitem "slic: a dotted call goes through the entries of a tuple" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups] begin
-    using .DottedGroups: data, model, values_at
+@testitem "slic: a dotted call goes through the entries of a tuple" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, DottedGroups, DeffunDraws, DottedDraws] begin
+    using .DottedGroups: data, model
     a = 0.7
     (; v, w3, un) = data
     # The dot was dropped: `f` got the whole tuple.

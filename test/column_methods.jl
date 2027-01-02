@@ -9,8 +9,7 @@ was a column where the function has `r::row_vector[n]` (todo 0p55uhn).
 """
 @testmodule ColumnMethods begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model
-    import BridgeStan
+    import StanBlocks.stan: @deffun
     using StanBlocks.StaticArrays: SVector, SMatrix
     const X = [1.0, 2.0]
     @deffun @juliacompat begin
@@ -74,23 +73,12 @@ was a column where the function has `r::row_vector[n]` (todo 0p55uhn).
     for (name, (_, call)) in pairs(CASES)
         Core.eval(@__MODULE__, :(@deffun @juliacompat $(Symbol(:cm_call_, name))(x::vector[k])::real = begin $call end))
     end
-    # The generated quantities `v_i`, one for each case.
-    stan_values() = begin
-        model = Core.eval(@__MODULE__, :(@slic (; K=2, obs=0.2) begin
-            x::vector[K] ~ normal(0.0, 1.0)
-            obs ~ normal(x[1], 1.0)
-            $([:($(Symbol(:v_, i)) = $(Symbol(:cm_call_, name))(x)) for (i, name) in enumerate(keys(CASES))]...)
-        end))
-        p = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        [only(draw[names .== "v_$i"]) for i in eachindex(collect(keys(CASES)))]
-    end
 end
 
-@testitem "@juliacompat: a column goes to the method that Stan takes" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ColumnMethods] begin
+@testitem "@juliacompat: a column goes to the method that Stan takes" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ColumnMethods, DeffunDraws] begin
     C = ColumnMethods
-    @testset "$name" for (name, (want, _), stan) in zip(keys(C.CASES), C.CASES, C.stan_values())
+    calls = [:($(Symbol(:cm_call_, name))(x)) for name in keys(C.CASES)]
+    @testset "$name" for (name, (want, _), stan) in zip(keys(C.CASES), C.CASES, DeffunDraws.ordered(C, C.X, calls))
         f = getproperty(C, Symbol(:cm_call_, name))
         @test f(C.X) ≈ want
         @test f(C.SVector(C.X...)) ≈ want

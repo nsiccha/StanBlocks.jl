@@ -5,7 +5,7 @@ too (todo 1n39cpj).
 """
 @testmodule ArgumentCopies begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, @usertype, RaggedVector, instantiate, stan_model
+    import StanBlocks.stan: @deffun, @usertype, RaggedVector
     import BridgeStan
     using StanBlocks.StaticArrays: SVector, MVector
     @usertype struct AcBox
@@ -644,23 +644,12 @@ too (todo 1n39cpj).
     for (name, (_, call)) in pairs(CASES)
         Core.eval(@__MODULE__, :(@deffun @juliacompat $(Symbol(:ac_call_, name))(x::vector[k])::real = begin $call end))
     end
-    # The generated quantities `v_i`, one for each case.
-    stan_values() = begin
-        model = Core.eval(@__MODULE__, :(@slic (; K=2, obs=0.2) begin
-            x::vector[K] ~ normal(0.0, 1.0)
-            obs ~ normal(x[1], 1.0)
-            $([:($(Symbol(:v_, i)) = $(Symbol(:ac_call_, name))(x)) for (i, name) in enumerate(keys(CASES))]...)
-        end))
-        p = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        [only(draw[names .== "v_$i"]) for i in eachindex(collect(keys(CASES)))]
-    end
 end
 
-@testitem "@juliacompat: a function that writes into a copy leaves the caller's array alone" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ArgumentCopies] begin
+@testitem "@juliacompat: a function that writes into a copy leaves the caller's array alone" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ArgumentCopies, DeffunDraws] begin
     A = ArgumentCopies
-    @testset "$name" for (name, (want, _), stan) in zip(keys(A.CASES), A.CASES, A.stan_values())
+    calls = [:($(Symbol(:ac_call_, name))(x)) for name in keys(A.CASES)]
+    @testset "$name" for (name, (want, _), stan) in zip(keys(A.CASES), A.CASES, DeffunDraws.ordered(A, A.X, calls))
         f, x = getproperty(A, Symbol(:ac_call_, name)), copy(A.X)
         @test f(x) ≈ want
         @test x == A.X
@@ -695,7 +684,7 @@ end
         ac_start!(w, d)
         $(body...)
     end))
-    code(body...) = Base.invokelatest(A.StanBlocks.stan_code, model(body...))
+    code(body...) = A.stan_code(model(body...))
     for (source, read) in ((:w, :(b[1])), (:((; c=w, s=d)), :(b.c[1])), (:(AcBox(w, d)), :(b.c[1])))
         @test_throws "holds a copy of `w`" code(:(b = $source), :(ac_change!(w, m)), :(y ~ normal($read * m, 1.0)))
     end
@@ -711,7 +700,7 @@ end
     end))
     fills, sets = (:ac_start!, :ac_fill!, :ac_fill_slice!), (:ac_change!, :ac_set!, :ac_set_rounds!)
     for fill! in fills, set! in sets
-        @test_throws "`w` changes after `o ~ …` has read it" Base.invokelatest(A.StanBlocks.stan_code,
+        @test_throws "`w` changes after `o ~ …` has read it" A.stan_code(
             start(fill!, :(o ~ normal(sum(w) * m, 1.0)), :($set!(w, m)), :(y ~ normal(w[1] * m, 1.0))))
     end
     # A loop that writes other entries is no change of what was read.
@@ -723,8 +712,8 @@ end
         ac_set_rest!(w)
         y ~ normal(w[3], 1.0)
     end))
-    @test A.StanBlocks.stan.stanc_check(String(Base.invokelatest(A.StanBlocks.stan_code, rest(1)))).ok
-    @test_throws "`w` changes after `o ~ …` has read it" Base.invokelatest(A.StanBlocks.stan_code, rest(2))
+    @test A.StanBlocks.stan.stanc_check(String(A.stan_code(rest(1)))).ok
+    @test_throws "`w` changes after `o ~ …` has read it" A.stan_code(rest(2))
     m, d = 1.5, 0.25
     ragged = (; d, y=0.2, ends=[1, 2])
     lists = (; d, y=0.2, v=[1.0, 2.0, 3.0], ends=[2, 3])
@@ -735,9 +724,9 @@ end
         [:(r ~ ac_sub_reads(; v=1.0 * w, w=w, z=m))] => (:(y ~ normal(r, 1.0)), d))
     for (i, (before, (last, slope))) in enumerate(unread), fill! in fills, set! in sets
         spec = start(fill!, before..., :($set!(w, m)), last)
-        @test A.StanBlocks.stan.stanc_check(String(Base.invokelatest(A.StanBlocks.stan_code, spec))).ok
+        @test A.StanBlocks.stan.stanc_check(String(A.stan_code(spec))).ok
         (fill!, set!) === (:ac_fill!, :ac_set!) || i == 1 && (fill!, set!) === (:ac_fill_slice!, :ac_set_rounds!) || continue
-        p = Base.invokelatest(() -> A.instantiate(A.stan_model(spec)))
+        p = A.stan_instantiate(spec)
         lp, grad = A.BridgeStan.log_density_gradient(p.model, [m]; propto=true)
         @test lp ≈ -0.5 * (m^2 + (0.2 - m * slope)^2)
         @test only(grad) ≈ -m + (0.2 - m * slope) * slope
@@ -754,7 +743,7 @@ end
             (model(:(y ~ normal(ac_second_list(v, m), 1.0)); data=lists), 7.0 + m, 1.0),
             (model(:(y ~ normal(m * ac_second_list(v, 2.0), 1.0)); data=lists), 9m, 9.0),
             (model(:(y ~ normal(ac_group(RaggedVector(2.0 * w, ends), w, m), 1.0)); data=ragged), 2d * m, 2d))
-        p = Base.invokelatest(() -> A.instantiate(A.stan_model(spec)))
+        p = A.stan_instantiate(spec)
         lp, grad = A.BridgeStan.log_density_gradient(p.model, [m]; propto=true)
         @test lp ≈ -0.5 * (m^2 + (0.2 - mean)^2)
         @test only(grad) ≈ -m + (0.2 - mean) * slope
@@ -765,7 +754,7 @@ end
     A = ArgumentCopies
     code(name, body) = begin
         Core.eval(A, :(@deffun $name(x::vector[k])::real = begin $body end))
-        Base.invokelatest(A.StanBlocks.stan_code, Core.eval(A, :(@slic (; y=1.0) begin x::vector[2] ~ normal(0.0, 1.0); y ~ normal($name(x), 1.0) end)))
+        A.stan_code(Core.eval(A, :(@slic (; y=1.0) begin x::vector[2] ~ normal(0.0, 1.0); y ~ normal($name(x), 1.0) end)))
     end
     copies(name, body) = occursin("source__il", code(name, body))
     @test_throws "Pass the individual vector" code(:ac_write_and_replace,
@@ -902,14 +891,14 @@ end
         f = Symbol(:ac_model_, name)
         Core.eval(A, :(@deffun @juliacompat @inline $f(z, u) = $body))
         model = Core.eval(A, :(@slic (; d=1.5, y=0.2) begin x::vector[2] ~ normal(0.0, 1.0); y ~ normal($f($(order...)), 1.0) end))
-        p = Base.invokelatest(() -> A.instantiate(A.stan_model(model)))
+        p = A.stan_instantiate(model)
         value(a) = a === :d ? 1.5 : draw[a.args[2]]
         want = -0.5 * sum(abs2, draw) - 0.5 * abs2(0.2 - Base.invokelatest(getproperty(A, f), map(value, order)...))
         @test A.BridgeStan.log_density(p.model, draw; propto=true) ≈ want
     end
     # Stan takes only data in the size of what the closure holds.
     Core.eval(A, :(@deffun @inline ac_model_size(z, u) = begin j = 1; w = [1.0, 2.0, 3.0] * z; h = ac_sum_times(w[j:3]); if u > 0.0; j = 2; end; h(1.0) + j end))
-    @test_throws "`j` is in the size of `source`" A.StanBlocks.stan_code(Core.eval(A, :(@slic (; d=1.5, y=0.2) begin x ~ normal(0.0, 1.0); y ~ normal(ac_model_size(d, x), 1.0) end)))
+    @test_throws "`j` is in the size of `source`" A.stan_code(Core.eval(A, :(@slic (; d=1.5, y=0.2) begin x ~ normal(0.0, 1.0); y ~ normal(ac_model_size(d, x), 1.0) end)))
 end
 
 @testitem "slic: closures that are made by functions don't slow down the translation" tags=[:slic, :regression] setup=[ArgumentCopies] begin
@@ -920,7 +909,7 @@ end
         Core.eval(A, :(@deffun @inline $(Symbol(:ac_level_, d))(z) = begin t = z; h = ac_times(t); t = $inner(t); h(1.0) + t end))
     end
     work(statements) = begin
-        code() = Base.invokelatest(A.StanBlocks.stan_code,
+        code() = A.stan_code(
             Core.eval(A, :(@slic (; y=1.0) begin x ~ normal(0.0, 1.0); $(statements...); y ~ normal(x, 1.0) end)))
         code()
         @allocated code()
@@ -955,6 +944,41 @@ end
     @test Base.invokelatest(A.ac_over, entries) == 16.0
     @test Base.invokelatest(A.ac_over_two, entries) == 25.0
     @test entries == [[1.0, 2.0], [3.0, 4.0]]
+end
+
+@testitem "@juliacompat: a computed index separates loop entries only while it stays fixed" tags=[:slic, :juliacompat, :regression] begin
+    using StanBlocks
+    using StanBlocks.StaticArrays: SVector
+    @deffun @juliacompat begin
+        ac_moving_index(x::vector[k])::real = begin
+            a::vector[2, k]; a[1] = x; a[2] = 2.0 * x
+            idx::int[2]; idx[1] = 1; idx[2] = 2
+            s = 0.0
+            for m in a[idx[1]]
+                idx[1] = 2
+                a[idx[1] - (2 - 1)] = 3.0 * x
+                s += m
+            end
+            s
+        end
+        ac_fixed_index(x::vector[k])::real = begin
+            a::vector[2, k]; a[1] = x; a[2] = 2.0 * x
+            idx::int[2]; idx[1] = 2; idx[2] = 1
+            s = 0.0
+            for m in a[idx[1]]
+                a[idx[1] - 1] = 3.0 * x
+                a[idx[1], 2] = 9.0
+                s += m
+            end
+            s
+        end
+    end
+    for x in ([1.0, 2.0, 4.0], SVector(1.0, 2.0, 4.0))
+        # Replacing the whole vector leaves the loop on the original one.
+        @test ac_moving_index(x) == 7.0
+        # Replacing another vector leaves the write into the loop's vector visible.
+        @test ac_fixed_index(x) == 19.0
+    end
 end
 
 @testitem "@juliacompat: only a function that writes gets a copy" tags=[:slic, :juliacompat, :regression] setup=[ArgumentCopies] begin

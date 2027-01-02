@@ -7,8 +7,7 @@ Julia method of the same function took them by name (todo 0ixsinq).
 """
 @testmodule NamedTargets begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, ValueUDF, instantiate, stan_code, stan_model
-    import BridgeStan
+    import StanBlocks.stan: @deffun, ValueUDF
     const BODIES = (
         # The order of the fields, for variables that have a value already and for new ones.
         order=:(begin r = 0.0; s = 0.0; t = (; s = m, r = 3.0 * m); (; r, s) = t; r + 10.0 * s end),
@@ -67,19 +66,16 @@ Julia method of the same function took them by name (todo 0ixsinq).
     const CALLS = [Symbol(prefix, name) for name in keys(BODIES) for prefix in (name in WRITES ? (:nf_,) : (:nf_, :ni_))]
     model_of(statements) = Core.eval(@__MODULE__,
         :(@slic (; y = 0.2, x = [1.0, 2.0, 3.0], z = [0.1, 0.2, 0.3], rec = (; s = 2.0, r = 3.0)) begin a ~ exponential(1.0); m ~ normal(0.0, 1.0); $(statements...) end))
-    posterior(model) = Base.invokelatest(() -> instantiate(stan_model(model)))
 end
 
-@testitem "slic: `(; r, s) = t` takes the fields by name, as in Julia" tags=[:slic, :deffun, :bridgestan, :regression] setup=[NamedTargets] begin
-    import BridgeStan
+@testitem "slic: `(; r, s) = t` takes the fields by name, as in Julia" tags=[:slic, :deffun, :bridgestan, :regression] setup=[NamedTargets, DeffunDraws] begin
     N = NamedTargets
     values = [:($(Symbol(:v_, f)) = $f(a, m)) for f in N.CALLS]
-    p = N.posterior(N.model_of([values; :(y ~ normal($(Expr(:call, :+, (Symbol(:v_, f) for f in N.CALLS)...)), 1.0))]))
-    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
+    p = N.stan_instantiate(N.model_of([values; :(y ~ normal($(Expr(:call, :+, (Symbol(:v_, f) for f in N.CALLS)...)), 1.0))]))
     @testset "m = $m" for (a, m) in ((0.7, -1.3), (1.9, 0.6))
-        draw = BridgeStan.param_constrain(p.model, [log(a), m]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
+        draw = DeffunDraws.draw(p, [log(a), m])
         @testset "$f" for f in N.CALLS
-            @test draw[findfirst(==("v_$f"), names)] ≈ getproperty(N, f)(a, m)
+            @test draw["v_$f"] ≈ getproperty(N, f)(a, m)
         end
     end
 end
@@ -105,7 +101,7 @@ end
             :(begin @plate for i in 1:3; local q ~ normal(3.0 * x[i] * m - a, 1.0); z[i] ~ normal(q, 1.0); end end)),
     )
     @testset "$name" for (name, both) in pairs(models)
-        named, plain = map(b -> N.posterior(N.model_of(b.args)), both)
+        named, plain = map(b -> N.stan_instantiate(N.model_of(b.args)), both)
         for q in ([0.3, -0.7, 0.2, -0.4, 0.9], [-1.1, 1.9, 0.0, 0.3, 1.2])
             q = q[1:BridgeStan.param_unc_num(named.model)]
             @test BridgeStan.log_density(named.model, q) ≈ BridgeStan.log_density(plain.model, q)
@@ -113,7 +109,7 @@ end
     end
     # A record that is written in a model is no variable of its own, so its fields don't share what one
     # of them is: `ly` is data here, and `mu` isn't held out with `group`.
-    code(body) = replace(Base.invokelatest(N.stan_code, Core.eval(N, :(@slic (; y = [0.1, 0.2], z = [0.3, 0.4], group = $(StanBlocks.maybecv)(:group, [1, 2])) begin
+    code(body) = replace(N.stan_code(Core.eval(N, :(@slic (; y = [0.1, 0.2], z = [0.3, 0.4], group = $(StanBlocks.maybecv)(:group, [1, 2])) begin
         a ~ exponential(1.0); b ~ normal(0.0, 1.0; n = 2); $(body.args...) end))), r"\s+" => " ")
     @test code(:(begin (; ly, mu) = (; mu = 2.0 * a, ly = log(z)); ly ~ normal(mu, 1.0) end)) ==
         code(:(begin ly = log(z); mu = 2.0 * a; ly ~ normal(mu, 1.0) end))
@@ -128,13 +124,13 @@ end
         code(:(begin w::vector[2]; nt_start!(w); s__field = nt_read!(w, a); r = 2.0 * a; y ~ normal(r + w[1], 1.0) end))
     # `merge` replaces such a statement as a whole.
     call = N.model_of(models.call[1].args)
-    merged, plain = N.posterior(merge(call, :((; r, s) = nt_make(m, a)))), N.posterior(N.model_of([:(y ~ normal(3.0 * a + 10.0 * m, 1.0))]))
+    merged, plain = N.stan_instantiate(merge(call, :((; r, s) = nt_make(m, a)))), N.stan_instantiate(N.model_of([:(y ~ normal(3.0 * a + 10.0 * m, 1.0))]))
     @test BridgeStan.log_density(merged.model, [0.3, -0.7]) ≈ BridgeStan.log_density(plain.model, [0.3, -0.7])
 end
 
 @testitem "slic: a field that a record doesn't have stops with a message" tags=[:slic, :regression] setup=[NamedTargets] begin
     N = NamedTargets
-    code(b) = Base.invokelatest(N.stan_code, N.model_of(b.args))
+    code(b) = N.stan_code(N.model_of(b.args))
     @test_throws "`rec` has no field `q`. Its fields are `s` and `r`." code(:(begin (; r, q) = rec; y ~ normal(r + q, a) end))
     @test_throws "The right side of `(; …, q, …) = …` has no field `q`" code(:(begin (; r, q) = nt_make(a, m); y ~ normal(r + q, a) end))
     @test_throws "the right side has no field `q`" code(:(begin (; r, q) = (; r = m, s = a); y ~ normal(r + q, a) end))

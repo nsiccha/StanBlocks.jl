@@ -5,7 +5,7 @@ The calls that StanBlocks writes itself keep reaching Stan's.
 """
 @testsnippet OwnStanFunctions begin
     using StanBlocks, BridgeStan, Test
-    import StanBlocks.stan: @deffun, instantiate, stan_model
+    import StanBlocks.stan: @deffun
     fresh_module() = (P = Module(gensym(:OwnStan)); Core.eval(P, :(using StanBlocks; import StanBlocks.stan: @deffun)); P)
     # Defines `name => (value, body)` as `name(x::vector[k])::real` and compares its value at
     # `x = [1, 2]` in Julia and in compiled Stan.
@@ -14,22 +14,15 @@ The calls that StanBlocks writes itself keep reaching Stan's.
             definition = :($name(x::vector[k])::real = begin $body end)
             Core.eval(P, juliacompat ? :(@deffun @juliacompat $definition) : :(@deffun $definition))
         end
-        model = Core.eval(P, :(@slic (; K = 2, obs = 0.2) begin
-            x::vector[K] ~ normal(0.0, 1.0)
-            obs ~ normal(x[1], 1.0)
-            $([:($(Symbol(:v_, name)) = $name(x)) for name in keys(cases)]...)
-        end))
-        problem = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(problem.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(problem.model, [1.0, 2.0]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(problem.model, 1))
+        draw = DeffunDraws.named(P, [1.0, 2.0], keys(cases))
         @testset "$name" for (name, (value, _)) in pairs(cases)
             juliacompat && @test Base.invokelatest(getglobal(P, name), [1.0, 2.0]) ≈ value
-            @test only(draw[names .== "v_$name"]) ≈ value
+            @test draw[name] ≈ value
         end
     end
 end
 
-@testitem "slic: one's own function comes before Stan's of the same name" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: one's own function comes before Stan's of the same name" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, quote
         @deffun @juliacompat begin
@@ -60,7 +53,7 @@ end
         os_variable = (9.0, :(begin square = 2.0; sum(x) + 3.0 * square end)), os_stan = (3.0, :(sum(x)))))
 end
 
-@testitem "slic: one's own matrix function under a name of Stan's" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: one's own matrix function under a name of Stan's" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@deffun @juliacompat square(x::vector[k])::matrix[k, k] = begin
         L::matrix[k, k]
@@ -71,7 +64,7 @@ end
     check_own(P, (; oq_rows = (307.0, :(begin L = square(x); sum(L[2]) + 100.0 * sum(L[1]) end)), oq_matrix = (6.0, :(sum(matrix(x))))))
 end
 
-@testitem "slic: one's own function under a name of Julia's is called in its own block" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: one's own function under a name of Julia's is called in its own block" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     # To look at `Base.exp` there would keep the module from defining an `exp` of its own.
     P = fresh_module()
     Core.eval(P, :(@deffun @juliacompat begin
@@ -83,7 +76,7 @@ end
     check_own(P, (; oc_after = (24.0, :(ob_after(x))), oc_before = (6.0 + exp(1.0), :(ob_before(x)))))
 end
 
-@testitem "slic: one's own density under a name of Stan's" tags=[:slic, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: one's own density under a name of Stan's" tags=[:slic, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     # The density with a name of Stan's, and what StanBlocks calls itself, stay Stan's.
     P = fresh_module()
     Core.eval(P, :(@deffun reject(v::vector[k])::vector[k] = begin 2.0 * v end))
@@ -119,7 +112,7 @@ end
         Core.eval(P, :(@deffun @juliacompat @inline ol_block(v) = begin sum(jmap(q -> square(q), v)) + square(v[1]) - v[1] end))
         Core.eval(P, :(@deffun @inline ol_passed(v) = begin ol_apply(square, v[1]) end))
         @test_logs (:warn, r"`square` is defined after .*means Stan's") match_mode=:any Core.eval(P, :(@deffun @juliacompat $own))
-        code(call) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; obs = 0.2, w = [1.0, 2.0]) begin
+        code(call) = string(stan_code(Core.eval(P, :(@slic (; obs = 0.2, w = [1.0, 2.0]) begin
             a ~ normal(0.0, 1.0); m = $call; obs ~ normal(m * a, 1.0) end))))
         for f in (:ol_default, :ol_keyword, :ol_mapped, :ol_inline, :ol_block)
             # Julia works out a default that reads no argument itself.
@@ -162,14 +155,14 @@ end
             s6 ~ gamma(gamma, 2.0)
             yv ~ weighted(normal(m, s2[1]), w)
         end))
-        problem = Base.invokelatest(instantiate, Base.invokelatest(stan_model, model))
+        problem = stan_instantiate(model)
         BridgeStan.log_density(problem.model, [0.3, -0.2, 0.1, 0.4, -0.5, 0.2, 0.6, 0.7]; propto=false)
     end
     # A call that is no distribution's is one's own.
     @test density(own, :(logistic(m))) ≈ density(fresh_module(), :(inv_logit(m)))
 end
 
-@testitem "slic: a variable hides one's own function only where it is bound" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: a variable hides one's own function only where it is bound" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@deffun @juliacompat begin
         sd(v::vector[k])::real = begin 9.0 * v[1] end
@@ -237,7 +230,7 @@ end
     define(:(oc_closure(inv::closure, v::real)::real), :(inv(v)))
     define(:(oc_number(inv::real, v::real)::real), :(inv(v)))
     define(:(oc_result(inv, v::vector[n])::typeof(inv(v[1]))[n]), :(jmap(q -> inv(q), v)))
-    code(value) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; obs = 0.2, w = [1.0, 2.0]) begin a ~ normal(0.0, 1.0); obs ~ normal($value, 1.0) end))))
+    code(value) = string(stan_code(Core.eval(P, :(@slic (; obs = 0.2, w = [1.0, 2.0]) begin a ~ normal(0.0, 1.0); obs ~ normal($value, 1.0) end))))
     for f in (:oc_closure, :oc_untyped)
         @test occursin("(v + 1.5)", code(:($f(v -> v + 1.5, a))))
     end
@@ -265,7 +258,7 @@ end
     Core.eval(P, :(@deffun sd(v::vector[k])::real = begin 9.0 * v[1] end))
     Core.eval(P, :(@slic om_prior() = begin s ~ exponential(1.0); return s end))
     Core.eval(P, :(@slic om_component() = begin scale ~ std_normal(; lower=0.0); m = sd(v) * sd; return scale * m end))
-    code(body...) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; x = [1.0, 2.0], beta = 2.0, s = 3.0, obs = 0.2) begin
+    code(body...) = string(stan_code(Core.eval(P, :(@slic (; x = [1.0, 2.0], beta = 2.0, s = 3.0, obs = 0.2) begin
         $(body...); obs ~ normal(m, 1.0) end))))
     for sd in (:(sd ~ om_prior()), :(sd = beta), :(sd = s))
         @test occursin("m = sd__2(x)", code(sd, :(m = sd(x))))
@@ -285,7 +278,7 @@ end
     Core.eval(P, :(@deffun @inline square(v) = begin if v > 0.0; return 100.0 * v; end; return -v end))
     Core.eval(P, :(@slic oq_prior() = begin s ~ exponential(1.0); return s end))
     renamed(x, name) = x === :VAR ? name : x isa Expr ? Expr(x.head, (renamed(a, name) for a in x.args)...) : x
-    code(name, body) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, renamed(:(@slic (; w = [1.0, 2.0], y = [0.1, 0.2], obs = 0.2) begin
+    code(name, body) = string(stan_code(Core.eval(P, renamed(:(@slic (; w = [1.0, 2.0], y = [0.1, 0.2], obs = 0.2) begin
         $(body.args...); obs ~ normal(m, 1.0) end), name))))
     same(name, body) = begin
         c = code(name, body)
@@ -309,7 +302,7 @@ end
     end
 end
 
-@testitem "slic: one's own function as a default" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: one's own function as a default" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@deffun @juliacompat begin
         square(v::real)::real = begin 3.0 * v end
@@ -347,7 +340,7 @@ end
         value = occursin("closure", string(sub)) ? :(sum(jmap(q -> q * mean(v), v))) : :(mean(v))
         Core.eval(P, :(@slic $sub = begin m = $value; return m end))
     end
-    code(call) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; obs = 0.2, x = [1.0, 2.0]) begin
+    code(call) = string(stan_code(Core.eval(P, :(@slic (; obs = 0.2, x = [1.0, 2.0]) begin
         a ~ normal(0.0, 1.0); s ~ $call; obs ~ normal(s * a, 1.0) end))))
     for call in (:(im_named(w -> sum(w), x)), :(im_free(x; mean = w -> sum(w))), :(im_closure(w -> sum(w), x)), :(im_closure_free(x; mean = w -> sum(w))))
         @test !occursin("mean", code(call))
@@ -359,7 +352,7 @@ end
 end
 
 @testitem "slic: names of StanBlocks' own calls and of a model before one's own function" tags=[:slic, :deffun, :regression] setup=[OwnStanFunctions] begin
-    code(P, model) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, model)))
+    code(P, model) = string(stan_code(Core.eval(P, model)))
     plate(data) = :(@slic (; yv = [0.5, 1.5], $(data...)) begin m ~ normal(0.0, 1.0); @plate for y in yv; y ~ normal(m, 1.0); end end)
     expected = code(fresh_module(), plate(()))
     # A plate asks for the length of `yv`.
@@ -379,10 +372,10 @@ end
     P = fresh_module()
     model = Core.eval(P, :(@slic (; x = [1.0, 2.0], obs = 0.2) begin sd ~ exponential(1.0); mu = sd(x); obs ~ normal(mu, sd) end))
     @test_logs (:warn, r"`sd` is defined after a model") Core.eval(P, :(@deffun sd(v::vector[k])::real = begin 9.0 * v[1] end))
-    @test occursin("mu = sd(x)", string(Base.invokelatest(StanBlocks.stan.stan_code, model)))
+    @test occursin("mu = sd(x)", string(stan_code(model)))
 end
 
-@testitem "slic: one's own function of one number is called for each number of a matrix" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: one's own function of one number is called for each number of a matrix" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@deffun @juliacompat begin
         inv_logit(a::real)::real = begin 10.0 * a end
@@ -392,7 +385,7 @@ end
         oe_vector = (30.0, :(sum(inv_logit.(x))))))
 end
 
-@testitem "slic: one's own function gives a size" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: one's own function gives a size" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(@deffun @juliacompat begin
         square(n::int)::int = begin 2 * n end
@@ -407,7 +400,7 @@ end
         oz_rows = (3.0, :(begin w = rep_vector(1.0, rows(x)); sum(w) end))))
 end
 
-@testitem "slic: a package's function under a name of Stan's arrives with `using`" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[OwnStanFunctions] begin
+@testitem "slic: a package's function under a name of Stan's arrives with `using`" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[DeffunDraws, OwnStanFunctions] begin
     P = fresh_module()
     Core.eval(P, :(module Lib
         using ..StanBlocks
@@ -424,7 +417,7 @@ end
     Core.eval(P, :(@deffun length(v::vector[k])::int = begin 1 end))
     density(P) = begin
         model = Core.eval(P, :(@slic (; yv = [0.5, 1.5, 2.5]) begin m ~ normal(0.0, 1.0); @plate for v in yv; v ~ normal(m, 1.0); end end))
-        BridgeStan.log_density(Base.invokelatest(instantiate, Base.invokelatest(stan_model, model)).model, [1.0]; propto=false)
+        BridgeStan.log_density(stan_instantiate(model).model, [1.0]; propto=false)
     end
     @test density(P) ≈ density(fresh_module())
 end
@@ -455,7 +448,7 @@ end
         oa_int(v::vector[k])::real = begin variance(v) end
         oa_matrix(M::matrix[k, k])::real = begin mean(M) end
     end))
-    code(value) = string(Base.invokelatest(StanBlocks.stan.stan_code, Core.eval(P, :(@slic (; K = 2, obs = 0.2) begin
+    code(value) = string(stan_code(Core.eval(P, :(@slic (; K = 2, obs = 0.2) begin
         x::vector[K] ~ normal(0.0, 1.0); L::cholesky_factor_corr[K] ~ lkj_corr_cholesky(2.0); obs ~ normal($value, 1.0) end))))
     for (value, name) in ((:(oa_array(x)), "mean"), (:(oa_vector(x)), "sd"), (:(oa_simplex(x)), "softmax"))
         @test_throws Regex("is Stan's `$name` in Stan code, since your function `$name` doesn't take these types") code(value)
@@ -540,5 +533,5 @@ end
         n = k .+ 1
         y ~ normal(m * sum(n), 1.0)
     end
-    @test occursin("jbroadcasted_add(", string(StanBlocks.stan.stan_code(model)))
+    @test occursin("jbroadcasted_add(", string(stan_code(model)))
 end

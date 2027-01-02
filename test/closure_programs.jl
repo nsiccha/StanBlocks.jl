@@ -7,8 +7,7 @@ code and the Julia method have to give what the same statements give in plain Ju
 """
 @testmodule ClosurePrograms begin
     using StanBlocks, Random
-    import StanBlocks.stan: @deffun, instantiate, stan_model
-    import BridgeStan
+    import StanBlocks.stan: @deffun
     const X = [1.0, 2.0, 3.0]
     const MAKERS = [:(mk(z) = begin v -> begin v * z end end), :(mkc(v) = begin z -> begin v[1] + z * v[2] end end),
         :(mkq(q) = begin z -> begin q.a[1] * q.b + z end end), :(mktu(q) = begin z -> begin q[1][2] * q[2] + z end end),
@@ -138,23 +137,13 @@ code and the Julia method have to give what the same statements give in plain Ju
         occursin(r"Give the (new one|changed value|new array) another name|give the value that it changes to another name", message) || rethrow()
         true
     end
-    model_code(model) = Base.invokelatest(StanBlocks.stan_code, model)
-    # What Stan gives for the variables `v_1` to `v_n`, and the log density.
-    run_stan(model, n) = begin
-        p = Base.invokelatest(() -> instantiate(stan_model(model)))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, X; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        [only(draw[names .== "v_$i"]) for i in 1:n], BridgeStan.log_density(p.model, X; propto=false)
-    end
 end
 
-@testitem "slic: random programs with closures give in a function what they give in Julia" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ClosurePrograms] begin
+@testitem "slic: random programs with closures give in a function what they give in Julia" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ClosurePrograms, DeffunDraws] begin
+    import BridgeStan
     C = ClosurePrograms
-    model(names) = Core.eval(C, :(@slic (; K=3, y=0.2) begin
-        x::vector[K] ~ normal(0.0, 1.0)
-        y ~ normal(x[1], 1.0)
-        $([:($(Symbol(:v_, i)) = $f(x)) for (i, f) in enumerate(names)]...)
-    end))
+    model(names) = DeffunDraws.vector_model(C, length(C.X),
+        [:($(Symbol(:v_, i)) = $f(x)) for (i, f) in enumerate(names)])
     wanted = Pair{Symbol,Float64}[]
     for seed in 1:40
         f, body = Symbol(:program_, seed), C.statements(seed)
@@ -162,16 +151,19 @@ end
         want = Base.invokelatest(getproperty(C.Plain, f), copy(C.X))
         Core.eval(C, :(@deffun @juliacompat $f(x::vector[k])::real = $body))
         @test Base.invokelatest(getproperty(C, f), copy(C.X)) ≈ want
-        C.refused(() -> C.model_code(model([f]))) || push!(wanted, f => want)
+        C.refused(() -> C.stan_code(model([f]))) || push!(wanted, f => want)
     end
     @test length(wanted) >= 30
-    values, _ = C.run_stan(model(first.(wanted)), length(wanted))
+    target = C.stan_instantiate(model(first.(wanted)))
+    values = DeffunDraws.ordered(target, C.X, eachindex(wanted))
+    @test isfinite(BridgeStan.log_density(target.model, C.X; propto=false))
     @testset "$f" for ((f, want), value) in zip(wanted, values)
         @test value ≈ want
     end
 end
 
-@testitem "slic: random programs with closures give in a model what they give in Julia" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ClosurePrograms] begin
+@testitem "slic: random programs with closures give in a model what they give in Julia" tags=[:slic, :juliacompat, :bridgestan, :regression] setup=[ClosurePrograms, DeffunDraws] begin
+    import BridgeStan
     C = ClosurePrograms
     model(names) = Core.eval(C, :(@slic (; K=3, d=$(C.X), y=0.2) begin
         x::vector[K] ~ normal(0.0, 1.0)
@@ -183,10 +175,12 @@ end
         f, body = Symbol(:program_, seed), C.mixed(C.Xoshiro(seed), C.statements(seed; writes=false))
         Core.eval(C.Plain, :($f(x, d) = $body))
         Core.eval(C, :(@deffun @juliacompat @inline $f(x, d) = $body))
-        C.refused(() -> C.model_code(model([f]))) || push!(wanted, f => Base.invokelatest(getproperty(C.Plain, f), copy(C.X), copy(C.X)))
+        C.refused(() -> C.stan_code(model([f]))) || push!(wanted, f => Base.invokelatest(getproperty(C.Plain, f), copy(C.X), copy(C.X)))
     end
     @test length(wanted) >= 15
-    values, density = C.run_stan(model(first.(wanted)), length(wanted))
+    target = C.stan_instantiate(model(first.(wanted)))
+    values = DeffunDraws.ordered(target, C.X, eachindex(wanted))
+    density = BridgeStan.log_density(target.model, C.X; propto=false)
     @testset "$f" for ((f, want), value) in zip(wanted, values)
         @test value ≈ want
     end

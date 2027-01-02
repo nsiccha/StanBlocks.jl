@@ -7,8 +7,7 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
 """
 @testmodule ConstrainedMethods begin
     using StanBlocks
-    import BridgeStan
-    import StanBlocks.stan: @deffun, stan_code, instantiate
+    import StanBlocks.stan: @deffun, stan_code
     @deffun begin
         cm_of(v::vector[n])::real = 1.0 * v[1]
         cm_of(v::simplex[n])::real = 100.0 * v[1]
@@ -194,20 +193,21 @@ called first, and the other calls ran it too, without a message (todo `0r3spv6`)
     # A model of `p` and of the statements alone.
     program(stmts...; more...) = StanBlocks.stan.SlicModel(Expr(:block, :(p::simplex[3] ~ dirichlet([1.0, 1.0, 1.0])), stmts...),
         Dict{Symbol,Any}(pairs((; data..., more...))), @__MODULE__)
-    # The variables of a compiled model at one point, by name.
-    values_at(m) = begin
-        p = instantiate(m).model
-        θ = collect(range(-0.6, 0.7; length=BridgeStan.param_unc_num(p)))
-        names = BridgeStan.param_names(p; include_tp=true, include_gq=true)
-        vals = BridgeStan.param_constrain(p, θ; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p, 1))
-        name -> vals[(names .== string(name)) .| startswith.(names, string(name, "."))]
-    end
     # The definitions of one's own functions in the Stan code.
     defined(m, stem) = sort!(unique(String(first(x.captures)) for x in eachmatch(Regex("^\\w+ (\\w*$(stem)\\w*)\\(", "m"), stan_code(m))))
 end
 
-@testitem "slic: methods that differ only in a constrained type both reach Stan" tags=[:slic, :descriptor, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
-    using .ConstrainedMethods: data, model, values_at
+@testsnippet ConstrainedDraws begin
+    # Compare methods at a point where the unconstrained coordinates differ.
+    values_at(m) = begin
+        target = stan_instantiate(m)
+        θ = collect(range(-0.6, 0.7; length=BridgeStan.param_unc_num(target.model)))
+        DeffunDraws.parts(target, θ)
+    end
+end
+
+@testitem "slic: methods that differ only in a constrained type both reach Stan" tags=[:slic, :descriptor, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods, DeffunDraws, ConstrainedDraws] begin
+    using .ConstrainedMethods: data, model
     import StanBlocks.stan: stan_code
     (; x, N) = data
     # Each entry of `z` in one compiled model, at a point where all values differ.
@@ -236,8 +236,8 @@ end
     end
 end
 
-@testitem "slic: a whole array entry keeps its constraint for method selection" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
-    using .ConstrainedMethods: program, values_at
+@testitem "slic: a whole array entry keeps its constraint for method selection" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods, DeffunDraws, ConstrainedDraws] begin
+    using .ConstrainedMethods: program
     m = program(
         :(ps::simplex[2, 3] ~ dirichlet([1.0, 1.0, 1.0])),
         :(ss::simplex[2, 2, 3] ~ flat()),
@@ -305,8 +305,8 @@ end
     end
 end
 
-@testitem "slic: arrays, stochastic matrices, `bool` and `circular` pick their own methods in Stan" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
-    using .ConstrainedMethods: data, program, values_at
+@testitem "slic: arrays, stochastic matrices, `bool` and `circular` pick their own methods in Stan" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods, DeffunDraws, ConstrainedDraws] begin
+    using .ConstrainedMethods: data, program
     (; x, N) = data
     calls = [
         :(cm_of(R)) => v -> 10000 * v.R[2, 1], :(cm_of(C)) => v -> 100000 * v.C[2, 1], :(cm_of(N)) => v -> N[2, 1],
@@ -337,8 +337,8 @@ end
     end
 end
 
-@testitem "slic: families pick the method for a constrained type" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods] begin
-    using .ConstrainedMethods: data, program, values_at
+@testitem "slic: families pick the method for a constrained type" tags=[:slic, :regression, :bridgestan] setup=[StanBlocksImports, ConstrainedMethods, DeffunDraws, ConstrainedDraws] begin
+    using .ConstrainedMethods: data, program
     import StanBlocks.stan: stan_code
     lpdf(y, mu) = -0.5 * (y - mu)^2 - 0.5 * log(2pi)
     y, x = data.y, data.x

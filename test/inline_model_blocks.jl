@@ -11,8 +11,7 @@ model block, together with all that it reads and all that a loop does `n` times.
 """
 @testmodule InlineModelBlocks begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model
-    import BridgeStan
+    import StanBlocks.stan: @deffun
     # Called with data `d`, `u` and a parameter `z`.
     @deffun @juliacompat begin
         @inline im_split(d, z) = begin s = 1.0 * d; t = 0.0; for i in 1:2; t += s; s += d; end; t += z; t end
@@ -59,19 +58,16 @@ model block, together with all that it reads and all that a loop does `n` times.
         Core.eval(@__MODULE__, :(@slic (; d = $D, u = $U, y = 0.2) begin
             m ~ normal(0.0, 1.0); $(values...); y ~ normal($total, 1.0) end))
     end
-    # Every value at `m = 1`, and the density there without its constants.
-    values_of(calls) = begin
-        p = Base.invokelatest(() -> instantiate(stan_model(model_of(calls))))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, [Z]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        [only(draw[names .== "v_$i"]) for i in eachindex(calls)], BridgeStan.log_density(p.model, [Z]; propto=true)
-    end
 end
 
-@testitem "slic: a variable of an @inline function in a model is read before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelBlocks] begin
+@testitem "slic: a variable of an @inline function in a model is read before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelBlocks, DeffunDraws] begin
+    import BridgeStan
     I = InlineModelBlocks
-    calls = Any[I.call(name) for name in keys(I.CASES)]
-    found, density = I.values_of([calls; :(im_entries(u, m))])
+    calls = [I.call(name) for name in keys(I.CASES)]
+    push!(calls, :(im_entries(u, m)))
+    p = I.stan_instantiate(I.model_of(calls))
+    found = DeffunDraws.ordered(p, [I.Z], eachindex(calls))
+    density = BridgeStan.log_density(p.model, [I.Z]; propto=true)
     @testset "$name" for (name, want, stan) in zip(keys(I.CASES), values(I.CASES), found)
         @test getproperty(I, Symbol(:im_, name))(I.takes_u(name) ? copy(I.U) : I.D, I.Z) ≈ want
         @test stan ≈ want
@@ -82,12 +78,11 @@ end
 
 @testitem "slic: an @inline function in a submodel reads its variables before their later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelBlocks] begin
     using StanBlocks
-    import StanBlocks.stan: instantiate, stan_model
     import BridgeStan
     I = InlineModelBlocks
     @testset "$inner" for (inner, value) in ((:INNER, 2.5), (:INNER_ARRAY, 0.5))
         model = Core.eval(I, :(@slic (; d = $(I.D), y = 0.2) begin m ~ normal(0.0, 1.0); v ~ $inner(; f = d, q = m); y ~ normal(v, 1.0) end))
-        p = Base.invokelatest(() -> instantiate(stan_model(model)))
+        p = stan_instantiate(model)
         @test BridgeStan.log_density(p.model, [I.Z]; propto=true) ≈ -0.5 - 0.5 * (0.2 - value)^2
     end
 end
@@ -113,7 +108,7 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
 """
 @testmodule InlineModelArrays begin
     using StanBlocks
-    import StanBlocks.stan: @deffun, instantiate, stan_model, stan_code, maybecv
+    import StanBlocks.stan: @deffun, stan_code, maybecv
     import BridgeStan
     # `d` is data and `z` a parameter.
     @deffun begin
@@ -268,31 +263,30 @@ earlier part of the model read in another block is traced again (todo 02gfp2x).
     uses(x, name) = x === name || x isa Expr && any(a -> uses(a, name), x.args)
     statements(i, (steps, _, _)) = [(:($(renamed(n, i))::vector[2]) for n in (:v, :w) if uses(steps, n))...; (Meta.isexpr(steps, :block) ? renamed(steps, i).args : [renamed(steps, i)])]
     # All cases in one model, each with its own observation.
-    draws() = begin
+    cases_model() = begin
         body = Any[]
         for (i, case) in enumerate(values(CASES))
             append!(body, statements(i, case))
             push!(body, :($(Symbol(:y, i)) ~ normal($(renamed(case[2], i)), 1.0)))
         end
         ys = [Expr(:kw, Symbol(:y, i), 0.2) for i in eachindex(values(CASES))]
-        p = Base.invokelatest(() -> instantiate(stan_model(Core.eval(@__MODULE__, :(@slic (; d = 0.5, $(ys...)) begin m ~ normal(0.0, 1.0); $(body...) end)))))
-        names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-        draw = BridgeStan.param_constrain(p.model, [1.0]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
-        value(i, n) = draw[[startswith(name, "$(n)_$i.") || name == "$(n)_$i" for name in names]]
-        value, BridgeStan.log_density(p.model, [1.0]; propto=true)
+        Core.eval(@__MODULE__, :(@slic (; d = 0.5, $(ys...)) begin m ~ normal(0.0, 1.0); $(body...) end))
     end
     model(data, body...) = Core.eval(@__MODULE__, :(@slic (; $data...) begin m ~ normal(0.0, 1.0); $(body...) end))
-    code(data, body...) = string(Base.invokelatest(stan_code, model(data, body...)))
+    code(data, body...) = string(stan_code(model(data, body...)))
     # At `m = 1`.
-    density(data, body...) = Base.invokelatest(() -> BridgeStan.log_density(instantiate(stan_model(model(data, body...))).model, [1.0]; propto=true))
+    density(data, body...) = BridgeStan.log_density(stan_instantiate(model(data, body...)).model, [1.0]; propto=true)
 end
 
-@testitem "slic: an array of the model is read before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
+@testitem "slic: an array of the model is read before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays, DeffunDraws] begin
+    import BridgeStan
     A = InlineModelArrays
-    value, density = A.draws()
+    p = A.stan_instantiate(A.cases_model())
+    part = DeffunDraws.parts(p, [1.0])
+    density = BridgeStan.log_density(p.model, [1.0]; propto=true)
     @testset "$name $n" for (i, (name, (_, _, want))) in enumerate(pairs(A.CASES)), (n, values) in pairs(want)
-        found = value(i, n)
         # Stan code gives no values of transformed data.
+        found = part("$(n)_$i", Float64[])
         @test isempty(found) || found ≈ values
     end
     read = (; fill = 1.5, loop = 2.0, read = 0.5, read_loop = 1.5, sum = 2.5, branch = 81.5, two = 2.0, two_loop = 4.0, two_unread = 1.0,
@@ -301,7 +295,7 @@ end
 end
 
 @testitem "slic: a loop and a variable with a declared type read an array before its later writes" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
-    import StanBlocks.stan: instantiate, stan_model
+    using StanBlocks: stan_instantiate
     import BridgeStan
     A = InlineModelArrays
     # It has a variable `w` of its own, which nothing changes.
@@ -320,7 +314,7 @@ end
         ys[1] ~ normal(a + w[1] + s, 1.0)
         ys[2] ~ normal(sum(b) + r + n[1], 1.0)
     end))
-    p = Base.invokelatest(() -> instantiate(stan_model(model)))
+    p = stan_instantiate(model)
     apart(y, means) = -0.5 * sum(abs2, y .- means)
     y = [0.1, 0.3, 0.2]
     # At `m = 1`: a = 0.5, w[1] = 4.5, s = 2; b = [1, 1], r = 2, n[1] = 2.
@@ -328,8 +322,8 @@ end
         -0.5 + apart(y, [2.0, 2.0, 3.0]) + apart(y, [0.5, 1.0, 1.5]) + apart([0.2, 0.2], [7.0, 6.0])
 end
 
-@testitem "slic: a value that a loop changes stays in the loop" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays] begin
-    import StanBlocks.stan: instantiate, stan_model
+@testitem "slic: a value that a loop changes stays in the loop" tags=[:slic, :deffun, :bridgestan, :regression] setup=[InlineModelArrays, DeffunDraws] begin
+    using StanBlocks: stan_instantiate
     import BridgeStan
     A = InlineModelArrays
     named(x, i) = x
@@ -341,14 +335,14 @@ end
         append!(body, (named(s, i) for s in steps))
     end
     data = [Expr(:kw, Symbol(:y, i), [0.1, 0.3, 0.2]) for i in eachindex(values(A.LOOPS))]
-    p = Base.invokelatest(() -> instantiate(stan_model(Core.eval(A, :(@slic (; d = 0.5, u = [2.0, 2.0, 3.0], $(data...)) begin $(body...) end)))))
-    names = BridgeStan.param_names(p.model; include_tp=true, include_gq=true)
-    draw = BridgeStan.param_constrain(p.model, [2.0]; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))
+    model = Core.eval(A, :(@slic (; d = 0.5, u = [2.0, 2.0, 3.0], $(data...)) begin $(body...) end))
+    p = stan_instantiate(model)
+    part = DeffunDraws.parts(p, [2.0])
     values_at_2 = (; before = [1.0, 4.0, 4.0], before_twice = [1.0, 4.0, 4.0], model_block = [2.0, 8.0, 8.0], call = [2.0, 2.0, 2.0],
         part_size = [2.0, 4.0, 6.0], overwritten = [40.0, 40.0, 60.0])
     want(name) = get(values_at_2, name, [4.0, 4.0, 6.0])
     @testset "$name" for (i, name) in enumerate(keys(A.LOOPS))
-        @test draw[startswith.(names, "h_$i.")] ≈ want(name)
+        @test part("h_$i") ≈ want(name)
     end
     @test BridgeStan.log_density(p.model, [2.0]; propto=true) ≈ -2.0 - 0.5 * sum(name -> sum(abs2, [0.1, 0.3, 0.2] .- want(name)), keys(A.LOOPS))
     # What no round changes is still computed once, before the loop.

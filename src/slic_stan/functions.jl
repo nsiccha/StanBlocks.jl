@@ -965,20 +965,24 @@ end
 _julia_decider(name::Symbol, mod::Module) = _module_binds(mod, name) ? _module_global(mod, name) : nothing
 # The name in `(if @isdefined(g); g end, Val(1))`.
 _decider_name(x) = x.args[1].args[2]
-# Methods are added once only, because a module that is being precompiled can't replace one.
+# A precompiling module can't replace a method. Only the exact signature counts:
+# a fallback on Val must still allow a new method on Val{1}.
+function _define_julia_once!(mod, g, types::Tuple, value)
+    sig = Tuple{typeof(g), types...}
+    any(m -> m.sig == sig, methods(g, Tuple{types...})) && return false
+    name = GlobalRef(@__MODULE__, nameof(g))
+    args = [:(::$T) for T in types]
+    slic_eval(mod, :($name($(args...)) = $value))
+    true
+end
 function _register_julia_writes!(f, places, through, mod)
     F = typeof(f)
-    has(g, at) = any(m -> m.sig == Tuple{typeof(getglobal(@__MODULE__, g)),F,at}, methods(getglobal(@__MODULE__, g), Tuple{F,at}))
-    define(g, at, value) = slic_eval(mod, :($(GlobalRef(@__MODULE__, g))(::$F, ::$at) = $value))
-    add(g, at, value) = has(g, at) || define(g, at, value)
-    any(m -> m.sig == Tuple{typeof(_julia_noted),F}, methods(_julia_noted, Tuple{F})) ||
-        slic_eval(mod, :($(GlobalRef(@__MODULE__, :_julia_noted))(::$F) = true))
-    for place in ((), places...)
-        add(:_written_place, Val{place}, nothing)
-        place === () && continue
-        for g in (:_julia_writes, (place[3] === :itself ? (:_julia_writes_itself,) : ())...)
-            add(g, place[1] === 0 ? Val : Val{place[1]}, true)
-            add(g, Val{0}, true)
+    _define_julia_once!(mod, _julia_noted, (F,), true)
+    _register_julia_places!(_written_place, f, places, mod)
+    for place in places
+        for g in (place[3] === :itself ? (_julia_writes, _julia_writes_itself) : (_julia_writes,))
+            _define_julia_once!(mod, g, (F, place[1] === 0 ? Val : Val{place[1]}), true)
+            _define_julia_once!(mod, g, (F, Val{0}), true)
         end
     end
     asked = _undecided(f, Symbol[_decider_name(d) for (_, deciders) in through for d in deciders.args], :writes, mod)
@@ -987,17 +991,15 @@ function _register_julia_writes!(f, places, through, mod)
         isempty(deciders) && continue
         at = at === 0 ? Val : Val{at}
         # Another method of the function hands it to other ones.
-        has(:_julia_writing_deciders, at) ? add(:_julia_writes, at, true) :
-            define(:_julia_writing_deciders, at, Expr(:tuple, deciders...))
-        add(:_julia_writes, Val{0}, true)
+        _define_julia_once!(mod, _julia_writing_deciders, (F, at), Expr(:tuple, deciders...)) ||
+            _define_julia_once!(mod, _julia_writes, (F, at), true)
+        _define_julia_once!(mod, _julia_writes, (F, Val{0}), true)
     end
     _note_asked!(f, :writes, sort!(collect(asked)), mod)
 end
 function _register_julia_places!(noted_by, f, places, mod)
     for place in ((), places...)
-        at = Val{place}
-        any(m -> m.sig == Tuple{typeof(noted_by),typeof(f),at}, methods(noted_by, Tuple{typeof(f),at})) ||
-            slic_eval(mod, :($(GlobalRef(@__MODULE__, nameof(noted_by)))(::$(typeof(f)), ::$at) = nothing))
+        _define_julia_once!(mod, noted_by, (typeof(f), Val{place}), nothing)
     end
 end
 # `later` has a place, the number of arguments and the functions that must give it back too, where
@@ -1013,9 +1015,7 @@ function _register_julia_gives!(f, places, later, mod)
         asked, value = isnothing(value) ? (_julia_gives_back, true) : (_julia_giving_ways, value)
         any_number = place === 0 || isnothing(counts) || last(counts) === typemax(Int)
         for at in (place === 0 ? Val : Val{place}, Val{0}), n in (any_number ? (Val,) : (Val{nothing}, (Val{n} for n in counts[1]:counts[2])...))
-            sig = Tuple{typeof(asked),typeof(f),at,n}
-            any(m -> m.sig == sig, methods(asked, Tuple{typeof(f),at,n})) ||
-                slic_eval(mod, :($(GlobalRef(@__MODULE__, nameof(asked)))(::$(typeof(f)), ::$at, ::$n) = $value))
+            _define_julia_once!(mod, asked, (typeof(f), at, n), value)
         end
     end
 end
@@ -3857,22 +3857,18 @@ begin
     # `written`, a write into the entry (`a[1, 2] = 9.0`, `a[1][2] = 9.0`, `a[1] .= v`).
     _entry_changes(changed, source) = begin
         a, index = source.args[1], source.args[2:end]
-        stores = filter(((root, J, _),) -> root === a && !_deffun_julia_other_entry(index, J, changed.assigned), changed.stores)
+        stores = filter(((root, J, _),) -> root === a && !_deffun_julia_other_entry(index, J, changed), changed.stores)
         stored(s) = s[3] && length(s[2]) <= length(index)
         (; stored=any(stored, stores), written=!all(stored, stores))
     end
     # Two entries are others for certain where their indices tell: `1` and `2`, or `i` and
-    # `i - 1` where the body doesn't assign `i`.
-    _deffun_julia_other_entry(I, J, assigned) = any(zip(I, J)) do (i, j)
-        (a, m), (b, n) = _index_offset(i), _index_offset(j)
-        a == b && m != n && isdisjoint(_syntax_names(a), assigned)
-    end
-    _index_offset(x) = (x, 0)
-    _index_offset(x::Integer) = (nothing, x)
-    _index_offset(x::Expr) = begin
-        x.head === :call && length(x.args) == 3 && x.args[1] in (:+, :-) && x.args[3] isa Integer || return (x, 0)
-        a, m = _index_offset(x.args[2])
-        a, x.args[1] === :+ ? m + x.args[3] : m - x.args[3]
+    # `i - 1` where the body doesn't change `i`. For `idx[1]`, a write into `idx` matters too.
+    _deffun_julia_other_entry(I, J, changed) = any(zip(I, J)) do (i, j)
+        # Two copies of the same Julia expression need not be the same object.
+        (a, m), (b, n) = _entry_offset(i), _entry_offset(j)
+        a == b && m != n || return false
+        names = _syntax_names(a)
+        isdisjoint(names, changed.assigned) && isdisjoint(names, changed.written)
     end
     # The names whose value an expression reads. The size of a variable stays the same.
     _value_reads!(names, x) = names
