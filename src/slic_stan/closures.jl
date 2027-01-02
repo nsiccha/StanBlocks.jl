@@ -1061,6 +1061,9 @@ _change_callees(change, x; value=_ -> true, outside=_ -> :unknown, inside=true, 
     foreach(a -> _hold_argument!(held, a), arguments)
     inside ? _change_body(to, x, held) : _change_callees(to, x, held)
 end
+# What is known of the names that `x` mentions. Nothing else is looked up in `x`, and a copy of all
+# names for each closure, loop or assignment of a body would cost the square of its length.
+_held_in(x, held) = Dict{Symbol,Symbol}(n => held[n] for n in _syntax_names(x) if haskey(held, n))
 _change_body(to, x, held) = _change_callees((; to..., inside=true, signature=false, later=_assigned_names!(copy(held), x, to)), x, held)
 _change_callees(to, x, held) = x
 _change_callees(to, x::Expr, held) = begin
@@ -1069,7 +1072,7 @@ _change_callees(to, x::Expr, held) = begin
     (x.head in (:quote, :inert) || isempty(x.args)) && return x
     if _is_function(x)
         _is_definition(x) && to.inside && _hold_definition!(held, x)
-        inner = mergewith(_either_kind, to.later, held)
+        inner = mergewith(_either_kind, _held_in(x, to.later), _held_in(x, held))
         # The function that is defined here keeps its name.
         signature = _is_definition(x) ? _change_signature(to, x.args[1], inner) : _change_arguments(to, x.args[1], inner)
         return Expr(x.head, signature, _change_body(to, x.args[2], inner))
@@ -1077,18 +1080,18 @@ _change_callees(to, x::Expr, held) = begin
         return _change_loop(to, x, held)
     elseif x.head === :generator
         # Julia works out each source outside. The condition and the entry are inside.
-        inner = copy(held)
+        inner = _held_in(x, held)
         source(s) = Meta.isexpr(s, :(=), 2) ? (rhs = recur(s.args[2]); _hold_entry!(inner, s, held, to); Expr(:(=), s.args[1], rhs)) :
             Meta.isexpr(s, :filter) ? (sources = map(source, s.args[2:end]); Expr(:filter, recur(s.args[1], inner), sources...)) : recur(s)
         sources = map(source, x.args[2:end])
         return Expr(:generator, recur(x.args[1], inner), sources...)
     elseif x.head in (:if, :elseif)
         condition = recur(x.args[1])
-        branches = [copy(held) for _ in x.args[2:end]]
+        before = _held_in(x, held)
+        branches = [copy(before) for _ in x.args[2:end]]
         args = map(recur, x.args[2:end], branches)
-        length(branches) == 1 && push!(branches, copy(held))
-        empty!(held)
-        foreach(branch -> mergewith!(_either_kind, held, branch), branches)
+        length(branches) == 1 && push!(branches, before)
+        merge!(held, mergewith(_either_kind, branches...))
         return Expr(x.head, condition, args...)
     elseif x.head === :(=) && length(x.args) == 2
         rhs, target = recur(x.args[2]), recur(x.args[1])
@@ -1118,7 +1121,7 @@ end
 # The names from outside that the body assigns hold the new value in the next round and afterwards.
 _change_loop(to, x, held) = begin
     recur(a, held) = _change_callees(to, a, held)
-    inner, own = copy(held), Set{Symbol}()
+    inner, own = _held_in(x, held), Set{Symbol}()
     header = x.args[1]
     if x.head !== :while
         entry(s) = Meta.isexpr(s, :(=), 2) ? begin
@@ -1132,8 +1135,8 @@ _change_loop(to, x, held) = begin
     later = _assigned_names!(copy(inner), x.args[2], to)
     x.head === :let || foreach(name -> name in own || (inner[name] = later[name]), collect(keys(inner)))
     x.head === :while && (header = recur(header, inner))
-    body = _change_callees((; to..., later=mergewith(_either_kind, to.later, later)), x.args[2], inner)
-    foreach(name -> name in own || (held[name] = x.head === :let ? inner[name] : later[name]), collect(keys(held)))
+    body = _change_callees((; to..., later=mergewith(_either_kind, _held_in(x, to.later), later)), x.args[2], inner)
+    foreach(((name, kind),) -> name in own || !haskey(held, name) || (held[name] = kind), x.head === :let ? inner : later)
     Expr(x.head, header, body)
 end
 _either_kind(a, b) = a === b ? a : :unknown
@@ -1155,7 +1158,7 @@ _held_kind(x::Expr, held, to) = begin
     elseif x.head in (:if, :elseif) && length(x.args) == 3
         _either_kind(recur(x.args[2]), recur(x.args[3]))
     elseif x.head in (:block, :let)
-        inner = copy(held)
+        inner = _held_in(x, held)
         foreach(a -> _assigned_names!(inner, a, to), x.args)
         _held_kind(x.args[end], inner, to)
     elseif x.head in (:(=), :kw)
@@ -1180,8 +1183,8 @@ _hold!(held, target::Expr, x, to) = begin
         held[target.args[1]] = kind === :unknown ? _held_kind(x, held, to) : kind
     elseif target.head === :tuple
         if Meta.isexpr(x, :tuple, length(target.args)) && !any(a -> Meta.isexpr(a, (:parameters, :...)), (target.args..., x.args...))
-            before = copy(held)
-            foreach((t, a) -> mergewith!((_, new) -> new, held, _only_names(_hold!(copy(before), t, a, to), t)), target.args, x.args)
+            new = [_newly_held(t, a, held, to) for (t, a) in zip(target.args, x.args)]
+            foreach(names -> merge!(held, names), new)
         else
             kind = _entry_kind(_held_kind(x, held, to))
             foreach(name -> (held[name] = kind), _binding_names!(Set{Symbol}(), target))
@@ -1189,7 +1192,11 @@ _hold!(held, target::Expr, x, to) = begin
     end
     held
 end
-_only_names(held, target) = filter(((name, _),) -> name in _binding_names!(Set{Symbol}(), target), held)
+# What the names of `target` hold once `x` is assigned to it.
+_newly_held(target, x, held, to) = begin
+    names = _binding_names!(Set{Symbol}(), target)
+    filter!(((name, _),) -> name in names, _hold!(_held_in(Expr(:(=), target, x), held), target, x, to))
+end
 # A variable of the loop or comprehension over `s`.
 _hold_entry!(inner, s, held, to) = begin
     kind = _entry_kind(_held_kind(s.args[2], held, to))
@@ -1259,11 +1266,11 @@ _assigned_names!(held, x::Expr, to) = begin
     elseif x.head in (:for, :while, :let) && length(x.args) == 2
         own = Set{Symbol}()
         x.head === :while || foreach(s -> Meta.isexpr(s, :(=), 2) && _binding_names!(own, s.args[1]), _block_statements(x.args[1]))
-        inner = _assigned_names!(copy(held), x.args[2], to)
-        foreach(name -> name in own || (held[name] = inner[name]), collect(keys(held)))
+        inner = _assigned_names!(_held_in(x, held), x.args[2], to)
+        foreach(((name, kind),) -> name in own || !haskey(held, name) || (held[name] = kind), inner)
     elseif x.head === :(=) && length(x.args) == 2
         _assigned_names!(held, x.args[2], to)
-        mergewith!(_either_kind, held, _only_names(_hold!(copy(held), x.args[1], x.args[2], to), x.args[1]))
+        mergewith!(_either_kind, held, _newly_held(x.args[1], x.args[2], held, to))
     elseif !(x.head in (:quote, :inert, :generator, :tuple))
         foreach(a -> _assigned_names!(held, a, to), x.args)
     end
