@@ -4,6 +4,24 @@ All notable changes to StanBlocks.jl are documented here. This project follows
 [semantic versioning](https://semver.org/) (pre-1.0: the minor version is the
 breaking digit).
 
+## v0.2.182
+
+- **Recheck fits with a vector draw in the inner of two `@plate for` or `@scan` loops, as in `z ~ normal(x[j] * m, 1.0)`
+  or `r[j] ~ normal(x[j] * m, 1.0)`.** The vectors are the columns of a matrix, and the model wrote and read
+  rows. If the vector is as long as the inner loop has rounds, the model ran: its draws had the two axes swapped, and
+  reading the array in another way after the loop, as in `r[:, 1]` or `r[2, 3]`, gave another element, so the
+  density was wrong too. With any other length the density was `NaN`. Now `r[j]` is the column `r[:, j]`. A vector
+  that is computed there, as in `r[j] = a * x[j] * m`, didn't compile and does now. A single loop,
+  `r[:, j]` throughout, and `u ~ sub(…)` with a vector were right before.
+- **`lower=`, `upper=`, `offset=` and `multiplier=` of a draw in a nested loop can depend on the inner loop,** as in
+  `lower=L[j]` and `lower=M[i, j]`, also in a submodel that the loop calls, for a vector draw, for a value that one of
+  the loops computes from data, and where the number of inner rounds differs. The bounds are one array with the shape
+  of the draws, filled over both loops. Since v0.2.179 that stopped with a message. Still refused are bounds that
+  depend on a parameter, `vcat(…)` with different bounds, and such a bound in a `plate(…) do` inside another loop.
+- A bound in a `@scan` that starts after round 1, as in `lower=L[t]` with `for t in 2:n`, stopped at evaluation
+  with "must match in size". A bound that reads a value of the round, as in `low = 2.0 * L[t]` and `lower=low + x[t]`,
+  didn't compile. Both work now.
+
 ## v0.2.181
 
 - **Recheck fits and Julia methods in which a function hands a row `A[i]` of a matrix on to another

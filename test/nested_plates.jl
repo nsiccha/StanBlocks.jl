@@ -814,6 +814,263 @@ end
     end), written)
 end
 
+@testsnippet NestedDraws begin
+    # The constrained name of each unconstrained coordinate. `param_unc_names` lists an array of matrices
+    # in another order than the coordinates have.
+    coordinates(p) = begin
+        names, at = BridgeStan.param_names(p.model), zeros(LogDensityProblems.dimension(p))
+        here = BridgeStan.param_constrain(p.model, at)
+        map(eachindex(at)) do i
+            moved = copy(at)
+            moved[i] = 1.0
+            names[only(findall(BridgeStan.param_constrain(p.model, moved) .!= here))]
+        end
+    end
+    draws(p, u) = Dict(zip(BridgeStan.param_names(p.model; include_tp=true, include_gq=true),
+        BridgeStan.param_constrain(p.model, u; include_tp=true, include_gq=true, rng=BridgeStan.StanRNG(p.model, 1))))
+end
+
+# A vector of a nested loop is a column of its storage. It was written and read as a row (todo 1b44ynl).
+@testitem "slic: nested loops store vectors in columns" tags=[:slic, :plate, :regression, :bridgestan] setup=[StanBlocksImports, NestedDraws] begin
+    using LogDensityProblems, Random
+    model = @slic begin
+        a ~ std_normal()
+        @plate for i in 1:n
+            @plate for j in 1:3
+                z ~ normal(a * x[j] * m, 1.0)
+                O[:, 3 * (i - 1) + j] ~ normal(z, 1.0)
+                s[j] = x[j] * sum(z) + z[1]
+            end
+            @plate for j in 1:3
+                r[j] ~ normal(x[j] * m, 1.0)
+                q[j] = r[j][2] * x[j]
+            end
+            @plate for j in 1:3, k in 1:2
+                w ~ normal(k * x[j] * m, 1.0)
+                p[j, k] = w[1] * k
+            end
+            @scan begin
+                h[1] = a
+                for t in 2:3
+                    e ~ normal(x[t] * m, 1.0)
+                    h[t] = 0.5 * h[t-1] + e[1] - 2.0 * e[2]
+                end
+            end
+            out[i] = sum(s) + sum(q) + sum(p) + h[3] + sum(r[:, 1]) * r[2, 3]
+        end
+        y ~ normal(out, 1.0)
+    end
+    # Both use nothing of the compiler but the names of the draws.
+    outs(d, (; n, x, m)) = map(1:n) do i
+        K = length(m)
+        z(k, j) = d["loop_j_z.$i.$k.$j"]
+        r(k, j) = d["r.$i.$k.$j"]
+        w(k, j, l) = d["loop_j_k_w.$i.$l.$k.$j"]
+        h = foldl((h, t) -> 0.5h + d["loop_t_e.$i.1.$(t-1)"] - 2d["loop_t_e.$i.2.$(t-1)"], 2:3; init=d["a"])
+        sum(x[j] * sum(z(k, j) for k in 1:K) + z(1, j) for j in 1:3) + sum(r(2, j) * x[j] for j in 1:3) +
+            sum(w(1, j, l) * l for j in 1:3, l in 1:2) + h + sum(r(k, 1) for k in 1:K) * r(2, 3)
+    end
+    reference(d, data) = begin
+        (; n, x, m, y, O) = data
+        N(v, mu) = -(v - mu)^2 / 2
+        lp = N(d["a"], 0.0) + sum(N.(y, outs(d, data)))
+        for i in 1:n, k in eachindex(m)
+            for j in 1:3
+                z = d["loop_j_z.$i.$k.$j"]
+                lp += N(z, d["a"] * x[j] * m[k]) + N(O[k, 3(i-1)+j], z) + N(d["r.$i.$k.$j"], x[j] * m[k])
+                lp += sum(N(d["loop_j_k_w.$i.$l.$k.$j"], l * x[j] * m[k]) for l in 1:2)
+            end
+            lp += sum(N(d["loop_t_e.$i.$k.$(t-1)"], x[t] * m[k]) for t in 2:3)
+        end
+        lp
+    end
+    # Shorter than the three cells, as long, and longer.
+    for K in 2:4
+        data = (; n=2, x=[1.0, 2.0, 4.0], y=[0.1, 0.3], m=[0.5, 3.0, 1.25, -0.7][1:K], O=randn(Xoshiro(K), K, 6))
+        p = instantiate(stan_model(model(; data...)))
+        names = coordinates(p)
+        @test length(names) == 1 + 2K * (3 + 3 + 6 + 2)
+        f(v) = reference(Dict(zip(names, v)), data)
+        u, v = randn(Xoshiro(10K), length(names)), randn(Xoshiro(11K), length(names))
+        (lu, gu), (lv, _) = LogDensityProblems.logdensity_and_gradient.(Ref(p), (u, v))
+        @test lu - lv ≈ f(u) - f(v)
+        @test gu ≈ map(eachindex(u)) do i
+            h = zeros(length(u))
+            h[i] = 1e-4
+            (f(u + h) - f(u - h)) / 2e-4
+        end rtol=1e-6
+        draw = draws(p, u)
+        @test [draw["out.$i"] for i in 1:2] ≈ outs(draw, data)
+        @test all(haskey(draw, "O_gen.$k.$c") for k in 1:K, c in 1:6)
+    end
+end
+
+# A bound that depends on the inner index fills one array over the cells of both loops (todo 1t3u8h7).
+@testitem "slic: bounds of a nested loop depend on both loops" tags=[:slic, :plate, :submodel, :ragged, :regression, :bridgestan] setup=[StanBlocksImports, NestedDraws] begin
+    using LogDensityProblems, Random
+    floored = @slic begin
+        z ~ normal(0.0, 1.0; lower=lo)
+        return z
+    end
+    capped = @slic begin
+        @plate for j in 1:3
+            g ~ normal(0.0, 1.0; upper=up[j] + off)
+            t[j] = g
+        end
+        return t
+    end
+    nested = @slic begin
+        @plate for i in 1:n
+            b = G[i]
+            @plate for j in 1:3
+                lo = L[j]
+                z ~ normal(0.0, 1.0; lower=L[j])
+                r[j] = z
+                both ~ normal(0.0, 1.0; lower=M[i, j], upper=U[j])
+                named ~ normal(0.0, 1.0; lower=lo * lo + b)
+                outer ~ normal(0.0, 1.0; upper=b)
+                u ~ floored(; lo=L[j])
+                v ~ floored(; lo=M[i, j])
+                vec ~ normal(x[j] * m, 1.0; lower=M[i, j])
+                s[j] = 2.0 * both + 3.0 * named + 4.0 * outer + 5.0 * u + 6.0 * v + 7.0 * vec[1] + 8.0 * vec[2]
+            end
+            @plate for j in 1:c[i]
+                some ~ normal(0.0, 1.0; lower=M[i, j])
+                few[j] = some
+            end
+            @plate for j in 1:3, k in 1:2
+                two ~ normal(0.0, 1.0; lower=L[j] + M[k, j])
+                pair[j, k] = k * two
+            end
+            # The first round is 2, and its draw is the first one stored.
+            @scan begin
+                h[1] = 0.0
+                for t in 2:3
+                    low = 2.0 * L[t]
+                    e ~ normal(0.0, 1.0; lower=M[i, t])
+                    l ~ normal(0.0, 1.0; lower=low + M[i, t])
+                    ee = e
+                    h[t] = h[t-1] + t * ee + 4.0 * l
+                end
+            end
+            sub ~ capped(; up=U, off=b)
+            y[i] ~ normal(sum(r) + sum(s) + sum(few) + sum(pair) + h[3] + sum(sub), 1.0)
+        end
+    end
+    flat = @slic begin
+        z::vector[N] ~ normal(mu, 1.0; lower=low, upper=high)
+        y ~ normal(A * z, 1.0)
+    end
+    data = (; n=2, x=[1.0, 2.0, 4.0], m=[0.5, 3.0], y=[0.1, 0.3], L=[-1.0, 0.0, 0.5],
+        M=[-1.0 0.0 0.5; 0.2 -0.3 0.1], U=[1.0, 2.0, 3.0], G=[-0.5, 0.25], c=[3, 2])
+    (; x, m, L, M, U, G, c) = data
+    cells = Dict{String,Any}()
+    cell!(name, i; lower=-Inf, upper=Inf, mu=0.0, weight) = (cells[name] = (; i, lower, upper, mu, weight))
+    for i in 1:2
+        for j in 1:3
+            cell!("loop_j_z.$j.$i", i; lower=L[j], weight=1)
+            cell!("loop_j_both.$j.$i", i; lower=M[i, j], upper=U[j], weight=2)
+            cell!("loop_j_named.$j.$i", i; lower=L[j]^2 + G[i], weight=3)
+            cell!("loop_j_outer.$j.$i", i; upper=G[i], weight=4)
+            cell!("loop_j_u_z.$j.$i", i; lower=L[j], weight=5)
+            cell!("loop_j_v_z.$j.$i", i; lower=M[i, j], weight=6)
+            cell!("loop_i_sub_loop_j_g.$j.$i", i; upper=U[j] + G[i], weight=1)
+            for k in 1:2
+                cell!("loop_j_vec.$i.$k.$j", i; lower=M[i, j], mu=x[j] * m[k], weight=6 + k)
+                cell!("loop_j_k_two.$i.$j.$k", i; lower=L[j] + M[k, j], weight=k)
+            end
+        end
+        for j in 1:c[i]
+            cell!("loop_j_some.$(j + (i == 2 ? c[1] : 0))", i; lower=M[i, j], weight=1)
+        end
+        for t in 2:3
+            cell!("loop_t_e.$(t-1).$i", i; lower=M[i, t], weight=t)
+            cell!("loop_t_l.$(t-1).$i", i; lower=2.0 * L[t] + M[i, t], weight=4)
+        end
+    end
+    bound = nested(; data...)
+    p = instantiate(stan_model(bound))
+    names = coordinates(p)
+    @test sort(names) == sort(collect(keys(cells)))
+    ordered = [cells[name] for name in names]
+    f = instantiate(stan_model(flat(; N=length(ordered), mu=[q.mu for q in ordered], low=[q.lower for q in ordered],
+        high=[q.upper for q in ordered], A=[(q.i == i) * float(q.weight) for i in 1:2, q in ordered], y=data.y)))
+    for seed in 1:2
+        u = randn(Xoshiro(seed), length(names))
+        (lp, gp), (lf, gf) = LogDensityProblems.logdensity_and_gradient.((p, f), Ref(u))
+        @test isfinite(lp) && lp ≈ lf
+        @test gp ≈ gf
+        draw = draws(p, u)
+        @test [draw[name] for name in names] ≈ BridgeStan.param_constrain(f.model, u)
+        @test all(draw["r.$j.$i"] == draw["loop_j_z.$j.$i"] for i in 1:2, j in 1:3)
+    end
+    lowers = Dict(o.name => o.constraint_values for o in StanBlocks.stan.stan_descriptor(bound).outputs)
+    @test lowers[:loop_j_z].lower == [L L]
+    @test lowers[:loop_j_vec].lower == [M[i, j] for i in 1:2, k in 1:2, j in 1:3]
+    @test lowers[:loop_t_l].lower ≈ [2L[t] + M[i, t] for t in 2:3, i in 1:2]
+    @test lowers[:loop_j_some].lower == [M[1, :]; M[2, 1:2]]
+end
+
+# In a loop that is not nested, the array of bounds had a cell for round 1 as well, and a value of the
+# round was read before the loop that computes it.
+@testitem "slic: bounds of a loop that starts at 2" tags=[:slic, :plate, :regression, :bridgestan] setup=[StanBlocksImports, NestedDraws] begin
+    using LogDensityProblems
+    model = @slic begin
+        @scan begin
+            h[1] = 0.0
+            for t in 2:3
+                low = 2.0 * L[t]
+                e ~ normal(0.0, 1.0; lower=L[t])
+                l ~ normal(0.0, 1.0; lower=low + x[t])
+                h[t] = h[t-1] + e + l
+            end
+        end
+        y ~ normal(h[3], 1.0)
+        @plate for i in 1:2
+            @scan begin
+                w[1] = 0.0
+                for t in 2:3
+                    g ~ normal(0.0, 1.0; offset=L[t], multiplier=x[t] * i)
+                    k ~ normal(0.0, 1.0; upper=L[t] * i)
+                    w[t] = 0.5 * w[t-1] + g * k
+                end
+            end
+            Z[i] ~ normal(w[3], 1.0)
+        end
+    end
+    L, x, y, Z = [-1.0, 0.25, 0.5], [1.0, 2.0, 4.0], 0.3, [0.1, -0.4]
+    p = instantiate(stan_model(model(; L, x, y, Z)))
+    names = coordinates(p)
+    # Each name has the value of its coordinate and the log of its derivative.
+    cells = Dict{String,Any}()
+    for t in 2:3
+        cells["loop_t_e.$(t-1)"] = u -> (L[t] + exp(u), u)
+        cells["loop_t_l.$(t-1)"] = u -> (2L[t] + x[t] + exp(u), u)
+        for i in 1:2
+            cells["loop_t_g.$(t-1).$i"] = u -> (L[t] + x[t] * i * u, 0.0)
+            cells["loop_t_k.$(t-1).$i"] = u -> (L[t] * i - exp(u), u)
+        end
+    end
+    @test sort(names) == sort(collect(keys(cells)))
+    N(v, mu) = -(v - mu)^2 / 2
+    f(u) = begin
+        d = Dict(name => cells[name](c)[1] for (name, c) in zip(names, u))
+        sum(cells[name](c)[2] + N(d[name], 0.0) for (name, c) in zip(names, u)) +
+            N(y, sum(d["loop_t_$v.$t"] for v in (:e, :l), t in 1:2)) +
+            sum(N(Z[i], sum(0.5^(2 - t) * d["loop_t_g.$t.$i"] * d["loop_t_k.$t.$i"] for t in 1:2)) for i in 1:2)
+    end
+    u, v = [sin(1.7i) for i in eachindex(names)], [cos(2.3i) for i in eachindex(names)]
+    (lu, gu), (lv, _) = LogDensityProblems.logdensity_and_gradient.(Ref(p), (u, v))
+    @test lu - lv ≈ f(u) - f(v)
+    @test gu ≈ map(eachindex(u)) do i
+        h = zeros(length(u))
+        h[i] = 1e-5
+        (f(u + h) - f(u - h)) / 2e-5
+    end rtol=1e-6
+    draw = draws(p, u)
+    @test [draw[name] for name in names] ≈ [cells[name](c)[1] for (name, c) in zip(names, u)]
+end
+
 @testitem "slic: a loop never stores its draws two loops further out" tags=[:slic, :plate, :submodel, :regression] setup=[StanBlocksImports] begin
     refusal(build) = try
         stan_code(build())
@@ -859,32 +1116,18 @@ end
         @test occursin("three loops inside each other", message)
         @test occursin("`@plate for i in 1:I, j in 1:J`", message)
     end
-    # A bound that depends on the inner index was declared for all cells and never filled.
-    floored = @slic begin
-        z ~ normal(0.0, 1.0; lower=lo)
-        return z
-    end
-    bounds = (refusal(() -> @slic data begin
+    # Bounds are data, also if they depend on both loops.
+    @test occursin("depends on the plate's per-cell position AND on a parameter", refusal(() -> @slic data begin
+        a ~ std_normal()
         @plate for i in 1:n
             @plate for j in 1:3
-                z ~ normal(0.0, 1.0; lower=x[j])
+                z ~ normal(0.0, 1.0; lower=a * x[j])
                 r[j] = z
             end
             y[i] ~ normal(sum(r), 1.0)
         end
-    end), refusal(() -> @slic data begin
-        @plate for i in 1:n
-            @plate for j in 1:3
-                u ~ floored(; lo=x[j])
-                r[j] = u
-            end
-            y[i] ~ normal(sum(r), 1.0)
-        end
     end))
-    for (message, name) in zip(bounds, ("z", "u_z"))
-        @test occursin("`$name` has a `lower=` that differs", message)
-    end
-    # The same for a vector whose elements have different bounds.
+    # The elements of one vector can't have different bounds here.
     mixed = @slic begin
         tau ~ vcat(normal(0.0, s), exponential(1.0))
         return tau

@@ -6930,7 +6930,7 @@ _plate_leave_bounds(f, T::StanType, kept, hoist, cells, axes, positions) = begin
     end
     here = Pair{Symbol,Any}[p for p in pairs(kept) if !_plate_depends_on(p.second, keys(cells)) || _plate_bound_fits(p.second, T, cells)]
     values = map([Pair{Symbol,Any}[p for p in pairs(kept) if !haskey((; here...), p.first)]; hoist]) do (key, value)
-        reads = Dict{Symbol,Any}(g => read(g) for g in keys(cells) if _plate_depends_on(value, (g,)))
+        reads = Dict{Symbol,Any}(g => read(g) for g in _return_size_harvest!(Set{Symbol}(), value) if haskey(cells, g))
         key => isempty(reads) ? value : StanExpr(_plate_cell_reads(value, reads), type(value))
     end
     (; here...), (; axes, at=_plate_cell_index(f, T, positions).args[2:end], values=(; values...))
