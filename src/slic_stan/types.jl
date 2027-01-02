@@ -549,6 +549,7 @@ end
 # What a submodel binds must not take over another value of the same flattened name: `z` of `u ~ sub(…)` is
 # `u_z`, and with a `u_z ~ …` beside the call, both drew one variable. `taken` has what the model held before
 # the call. The bodies around it say what they bind later.
+_check_submodel_name(::StanModel, local_name) = nothing
 _check_submodel_name(x::SubModel, local_name) = begin
     local_name isa Symbol && !(local_name in keys(x)) || return nothing
     stored = _plate_global_name(x, local_name)

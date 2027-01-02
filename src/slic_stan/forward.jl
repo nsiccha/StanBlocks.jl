@@ -2298,6 +2298,8 @@ end
 # The nested plate that owns a flattened carrier or view (`_forward_flat_nested!`),
 # or `nothing`.
 _plate_flat_owner(x::StanExpr) = _plate_flat_owner(type(x))
+# Its key. The `z` of a submodel called as `r` is `r_.z`, and a plate `r_z` beside the call is `.r_z`.
+_flat_owner_key(info, ns) = Symbol(chopsuffix(string(_plate_global_name(info, ns)), string(ns)), ".", ns)
 _plate_flat_owner(T::StanType) = get(T.info, :nested_flat_owner, nothing)
 _plate_flat_owner(_) = nothing
 # The one-axis loop this plate is traced inside — `(; idx, dim, recipes, flat_owner)`
@@ -8389,7 +8391,7 @@ _forward_loop_core!(;
     enclosing === nothing || enclosing.flat_owner === nothing || error(
         label, ": a collecting plate nested two levels deep inside other compiler-owned ",
         "loops is not supported yet; nest at most one plate inside another.")
-    flat_owner = enclosing === nothing ? nothing : _plate_global_name(info, ns)
+    flat_owner = enclosing === nothing ? nothing : _flat_owner_key(info, ns)
 
     # HYGIENE (multiple-plate snag): a fresh cell-local (`z ~ std_normal()`) emits
     # a model-scope Stan parameter named exactly `z` and binds `info[:z]`. Two
@@ -8687,6 +8689,7 @@ _forward_loop_core!(;
             "and index the cell arrays explicitly.")
         rv in keys(info) && (flat_owner === nothing || _plate_flat_owner(info[rv]) !== flat_owner) &&
             error("plate: result `$rv` is already bound in model scope.")
+        flat_owner === nothing || _check_submodel_name(info, rv)
         two_level === nothing && (all_cell_types[rv] = rv_type)
     end
 
@@ -9287,9 +9290,10 @@ _forward_flat_nested!(; enclosing, flat_owner, rv, rv_type, idxs, outer_dims, pa
         label, ": the count of a plate nested in another loop's cell must be data; `",
         _plate_spelling(outer_dims[1]), "` is ", qual(n_e), "-qualified.")
     taken = Set{Symbol}(keys(all_cell_types))
-    counts = _plate_fresh_name!(Symbol(flat_owner, :__pl_n), taken; info=root, owner=flat_owner)
+    stored = replace(string(flat_owner), "." => "")
+    counts = _plate_fresh_name!(Symbol(stored, :__pl_n), taken; info=root, owner=flat_owner)
     push!(taken, counts)
-    nend = _plate_fresh_name!(Symbol(flat_owner, :__pl_nend), taken; info=root, owner=flat_owner)
+    nend = _plate_fresh_name!(Symbol(stored, :__pl_nend), taken; info=root, owner=flat_owner)
     total = :(sum($counts))
     k = :(ragged_start($nend, $e) + $s - 1)
     rv_g = rv === nothing ? nothing : _plate_global_name(info, rv)

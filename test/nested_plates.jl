@@ -1041,6 +1041,31 @@ end
             sum(r) + sum(r_z)
         end
     end))
+    @test occursin("result `out_r_z` is already bound", refusal(() -> @slic begin
+        out ~ plate(; outer=3) do e
+            r ~ counted(; n=2)
+            r_z ~ plate(; outer=2) do s
+                w ~ normal(5.0, 1.0)
+                w
+            end
+            sum(r) + sum(r_z)
+        end
+    end))
+    for computed_first in (true, false)
+        @test occursin(taken("out_r_z"), refusal(computed_first ? () -> @slic(begin
+            out ~ plate(; outer=3) do e
+                r_z = 3.0 * e
+                r ~ counted(; n=2)
+                sum(r) + r_z
+            end
+        end) : () -> @slic(begin
+            out ~ plate(; outer=3) do e
+                r ~ counted(; n=2)
+                r_z = 3.0 * e
+                sum(r) + r_z
+            end
+        end)))
+    end
     # Two calls under one name, without a `return`.
     watched = @slic begin
         z ~ normal(0.0, 1.0)
