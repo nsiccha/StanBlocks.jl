@@ -758,7 +758,7 @@ end
     end)
     @test occursin("loop_j_e_m[j] ~", apart) && occursin("loop_j_e_k[j] ~", apart)
     # Names that do collide stop, and a second name for the value helps.
-    @test_throws "Compiler-owned loop body statement `loop_j_e_m" stan_code(@slic more begin
+    @test_throws "is stored as `loop_j_e_m`, and the model has another `loop_j_e_m`" stan_code(@slic more begin
         @plate for j in 1:3
             e ~ unreturned(; a=0.0, obs=x[j])
         end
@@ -975,7 +975,7 @@ end
         @test occursin(taken("u_z"), refusal(() -> @slic data begin
             a ~ std_normal()
             u_z ~ normal(0.0, 1.0)
-            u ~ sub(; w=2.0, a)
+            u ~ $sub(; w=2.0, a)
             y ~ normal(u + u_z, 1.0)
         end))
     end
@@ -1013,6 +1013,32 @@ end
                 r[j] = b
             end
             y[i] ~ normal(sum(q) + sum(r), 1.0)
+        end
+    end))
+    # A submodel with a plate of its own in a plate cell. The storage of that plate is no clash, but a
+    # plate of the same name in the cell is.
+    counted = @slic begin
+        z ~ plate(; outer=n) do s
+            w ~ normal(0.0, 1.0)
+            w
+        end
+        return z
+    end
+    code = stan_code(@slic begin
+        out ~ plate(; outer=3) do e
+            r ~ counted(; n=2)
+            r
+        end
+    end)
+    @test occursin("out_r_z_w", code)
+    @test occursin("Rename one of them.", refusal(() -> @slic begin
+        out ~ plate(; outer=3) do e
+            r_z ~ plate(; outer=2) do s
+                w ~ normal(5.0, 1.0)
+                w
+            end
+            r ~ counted(; n=2)
+            sum(r) + sum(r_z)
         end
     end))
     # Two calls under one name, without a `return`.

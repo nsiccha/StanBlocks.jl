@@ -164,9 +164,11 @@ end
 SubModel(parent, name, locals) = SubModel(parent, name, locals, _names_taken(parent, name))
 _names_taken(parent, name) = begin
     root, start = _plate_root_info(parent), string(_plate_global_name(parent, name), "_")
-    # What a loop around the call stores for it is the submodel's own.
-    Set{Symbol}(k for k in keys(root) if k isa Symbol && startswith(string(k), start) &&
-        _plate_context_entry(k; info=root) === nothing)
+    # What a loop around the call stores for it is the submodel's own. So is the storage of a `plate(…) do` in the
+    # submodel once the plate around the call has declared it. Its discovery probe has looked for clashes before.
+    own(k) = _plate_context_entry(k; info=root) !== nothing ||
+        !_in_plate_probe(root) && startswith(string(_plate_flat_owner(root[k])), start)
+    Set{Symbol}(k for k in keys(root) if k isa Symbol && startswith(string(k), start) && !own(k))
 end
 
 # A change that a statement makes to the variable `name`: a new value where `index` is `nothing`,
